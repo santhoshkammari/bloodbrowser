@@ -1,0 +1,130 @@
+/// Loading a page: the document, then its style sheets, then its pictures.
+namespace web
+
+/// A page and its style sheets, as they came.
+pub struct Loaded {
+    pub url: str
+    pub doc: html.Doc
+    /// The style sheets in order, with the element that each belongs to.
+    pub sheets: Vec<Sheet> = []
+}
+
+pub struct Sheet { pub node: u32, pub url: str, pub text: str }
+
+/// A picture as it came, with its own size; decoded only when it is drawn.
+pub struct Picture { pub w: f64, pub h: f64, pub data: Vec<u8>, pub svg: bool }
+
+const PAGE: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+
+pub fn load(url: str) -> Loaded needs { http.Client, std.sys.Fs } {
+    let g = get(url, PAGE)
+    if g.error != "" { return Loaded { url: g.url.clone(), doc: html.parse(std.bytes.of_str(sorry(url, g.error)), false) } }
+    let top = hash(url)
+    let end = if top == "" { g.url.clone() } else { "${g.url}#$top" }
+    let page = if g.kind is "text/html" | "application/xhtml+xml" || g.kind == "" && html_like(g.body) { utf8(g.body, g.charset) }
+        else if g.kind.starts_with("image/") { std.bytes.of_str("<!doctype html><title>${plain(url)}</title><body style='margin:0;background:#222;text-align:center'><img src='${plain(url)}'>") }
+        else if g.kind.starts_with("text/") || g.kind is "application/json" | "application/xml" | "application/javascript" { std.bytes.of_str("<!doctype html><title>${plain(url)}</title><pre style='white-space:pre-wrap'>${plain(std.text.from_utf8_lossy(utf8(g.body, g.charset)))}</pre>") }
+        else { std.bytes.of_str(sorry(url, "bloodbrowser cannot show this kind of file (${g.kind}).")) }
+    let l = Loaded { url: end, doc: html.parse(page, false) }
+    let base = base_of(l.doc, l.url)
+    let n = l.doc.after(0, 0)
+    while n != 0 {
+        let name: str = l.doc.at(n).name.clone()
+        if name == "link" && is_sheet(l.doc, n) { link(mut l, n, join(base, l.doc.attr_or(n, "href")), 0) }
+        if name == "style" {
+            let text = inside(l.doc, n)
+            imports(mut l, n, base, text, 0)
+            l.sheets.push(Sheet { node: n, url: base.clone(), text })
+        }
+        n = l.doc.after(n, 0)
+    }
+    l
+}
+
+/// What links on the page start from.
+pub fn base_of(d: html.Doc, url: str) -> str {
+    let n = d.after(0, 0)
+    while n != 0 {
+        if d.at(n).name == "base" && d.attr(n, "href") is .Some(h) { return join(url, h) }
+        if d.at(n).name == "body" { break }
+        n = d.after(n, 0)
+    }
+    url.clone()
+}
+
+fn is_sheet(d: html.Doc, n: u32) -> bool {
+    let words = std.text.ascii_lower_str(d.attr_or(n, "rel")).split(" ")
+    words.contains("stylesheet") && !words.contains("alternate") && d.attr(n, "disabled") is .None && d.attr_or(n, "href") != "" && std.text.ascii_lower_str(d.attr_or(n, "media")).trim() != "print"
+}
+
+fn inside(d: html.Doc, n: u32) -> str {
+    let out: str = ""
+    let k = d.at(n).first
+    while k != 0 { out.push(d.at(k).text); k = d.at(k).next }
+    out
+}
+
+fn link(mut l: Loaded, n: u32, url: str, deep: u64) needs { http.Client, std.sys.Fs } {
+    if l.sheets.len() > 200 { return }
+    let g = get(url, "text/css,*/*;q=0.1")
+    if g.error != "" { return }
+    let text = std.text.from_utf8_lossy(utf8(g.body, g.charset))
+    imports(mut l, n, g.url, text, deep)
+    l.sheets.push(Sheet { node: n, url: g.url, text })
+}
+
+/// Loads what a sheet imports, which comes before its own rules.
+fn imports(mut l: Loaded, n: u32, base: str, text: str, deep: u64) needs { http.Client, std.sys.Fs } {
+    if deep > 4 || !text.contains("@import") { return }
+    let probe = css.Sheet {}
+    probe.add(text, css.Screen {})
+    for i in probe.imports { link(mut l, n, join(base, i.clone()), deep + 1) }
+}
+
+/// The addresses of the pictures of a page, each with the elements that show it.
+pub fn pictures(d: html.Doc, base: str) -> Vec<(str, Vec<u32>)> {
+    let out: Vec<(str, Vec<u32>)> = []
+    let seen: Map<str, u64> = Map.new()
+    let n = d.after(0, 0)
+    while n != 0 {
+        let src = match d.at(n).name { "img" => source(d, n), "video" => d.attr_or(n, "poster"), "input" if d.attr_or(n, "type") == "image" => d.attr_or(n, "src"), _ => "" }
+        if src != "" {
+            let url = join(base, src)
+            if seen.lookup(url) is .Some(i) { out[i].1.push(n) } else { seen.insert(url.clone(), out.len()); out.push((url, [n])) }
+        }
+        n = d.after(n, 0)
+    }
+    out
+}
+
+/// The address of an image: its `src`, or else the first of its `srcset`, or what pages keep for scripts to fill in.
+fn source(d: html.Doc, n: u32) -> str {
+    let src = d.attr_or(n, "src")
+    let later = d.attr_or(n, "data-src")
+    if later != "" && (src == "" || src.starts_with("data:")) { return later }
+    if src != "" { return src }
+    d.attr_or(n, "srcset").trim().split(" ")[0].clone()
+}
+
+/// Fetches a picture and reads its size. Nothing when it is not one that can be drawn.
+pub fn picture(url: str) -> Option<Picture> needs { http.Client, std.sys.Fs } {
+    let g = get(url, "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
+    if g.error != "" || g.body.len() == 0 { return .None }
+    measure(move g.body)
+}
+
+pub fn measure(move data: Vec<u8>) -> Option<Picture> {
+    if image.probe(data, image.Caps.default()) is .Some(h) { return .Some(Picture { w: h.w.to_f64(), h: h.h.to_f64(), data, svg: false }) }
+    let head = std.text.from_utf8_lossy(data.view_of()[0..std.num.min(data.len(), 4096)])
+    if !head.contains("<svg") { return .None }
+    let v = svg.probe_svg_viewport(data, 0, 0) catch { _ => return .None }
+    .Some(Picture { w: v.width.to_f64(), h: v.height.to_f64(), data, svg: true })
+}
+
+fn html_like(b: [u8]) -> bool { std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 1000)])).contains("<") }
+
+pub fn plain(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace("'", "&#39;").replace("\"", "&quot;") }
+
+fn sorry(url: str, why: str) -> str {
+    "<!doctype html><title>Cannot open this page</title><style>body{font:16px sans-serif;color:#333;max-width:640px;margin:120px auto}h1{font-size:24px;font-weight:normal}p{line-height:1.5}code{color:#777;word-break:break-all}</style><h1>This page cannot be opened</h1><p>${plain(why)}</p><p><code>${plain(url)}</code></p>"
+}

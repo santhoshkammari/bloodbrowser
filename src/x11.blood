@@ -1,11 +1,16 @@
 /// The X11 protocol, spoken directly over the display socket: one window, one shared framebuffer.
-/// Cut down from bloodsheet's src/x11.blood; keys, pointer and clipboard come back from there when needed.
+/// From bloodsheet's src/x11.blood; keys, pointer and clipboard are in input.blood.
 namespace x11
 
 pub struct NoDisplay { why: str }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Event {
+    Key { sym: u32, ch: u32, mods: Mods }
+    Press { x: i64, y: i64, button: u8, mods: Mods, time: u32 }
+    Release { x: i64, y: i64, button: u8 }
+    Motion { x: i64, y: i64, held: bool }
+    Paste { text: str }
     Resize { w: i64, h: i64 }
     Expose
     Shown
@@ -13,7 +18,7 @@ pub enum Event {
 }
 
 /// Atoms interned at start, in the order they are asked for.
-const NAMES: [str; 4] = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING"]
+const NAMES: [str; 9] = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "CLIPBOARD", "TARGETS", "INCR", "BLOODBROWSER_CLIP", "text/plain;charset=utf-8"]
 
 pub struct Window {
     fd: i32
@@ -38,6 +43,7 @@ pub struct Window {
     shm_new: bool = false
     waiting: bool = false
     next_id: u32 = 16
+    i: Input = Input {}
     pub w: i64
     pub h: i64
 }
@@ -112,6 +118,8 @@ pub fn Window.open(display: str, auth: [u8], title: str, w: i64, h: i64) -> Wind
     x.screen_h = u16_le(s, screen + 22).to_i64()
     x.visual = u32_le(s, screen + 32)
     x.depth = s[screen + 38]
+    x.i.min_code = s[34]
+    x.i.max_code = s[35]
     if x.depth != 24 && x.depth != 32 { fail NoDisplay { why: "the screen has ${x.depth} bits of colour; 24 are needed" } }
     let k = scale(x.screen_h)
     x.w = std.num.min((w.to_f64() * k).to_i64(), x.screen_w)
@@ -137,9 +145,10 @@ fn Window.named(mut x: Window, op: u8, name: str) {
     pad(mut x.out)
 }
 
-fn Window.property(mut x: Window, name: u32, kind: u32, bits: u32, text: [u8]) {
+fn Window.property(mut x: Window, name: u32, kind: u32, bits: u32, text: [u8]) { x.property_of(x.base + WIN, name, kind, bits, text) }
+fn Window.property_of(mut x: Window, win: u32, name: u32, kind: u32, bits: u32, text: [u8]) {
     x.req(18, 0, 24 + text.len())
-    x.words([x.base + WIN, name, kind, bits, (text.len() / (bits / 8).to_u64()).to_u32()])
+    x.words([win, name, kind, bits, (text.len() / (bits / 8).to_u64()).to_u32()])
     x.out.push_bytes(text)
     pad(mut x.out)
 }
@@ -194,11 +203,11 @@ fn Window.start(mut x: Window, title: str) needs { os.C } fails { NoDisplay } {
     for _ in NAMES { let r = x.reply()?; x.atoms.push(u32_le(r, 8)) }
     if shm[8] == 1 { x.shm_op = shm[9]; x.shm_event = shm[10] }
     let win = x.base + WIN
-    // Exposure and structure events; no background, so no flash.
+    // Exposure, structure, key, button, pointer and property events; no background, so no flash.
     x.req(1, x.depth, 40)
     x.words([win, x.root])
     x.halves([0, 0, x.w, x.h, 0, 1])
-    x.words([x.visual, 0x810, 1, 0x28000])
+    x.words([x.visual, 0x810, 1, 0x42804d])
     x.property(39, 31, 8, title)
     x.property(x.atoms[2], x.atoms[3], 8, title)
     x.property(67, 31, 8, "bloodbrowser\0bloodbrowser\0")
@@ -209,9 +218,15 @@ fn Window.start(mut x: Window, title: str) needs { os.C } fails { NoDisplay } {
     x.words([x.base + GC, win, 0])
     x.req(8, 0, 8)
     x.words([win])
+    x.ask_keys()
     // The server makes the window while the memory is mapped here.
     x.flush()
     if x.shm_op != 0 { x.attach((x.w * x.h).to_u64()); x.flush() }
+}
+
+pub fn Window.title(mut x: Window, s: str) {
+    x.property(39, 31, 8, s)
+    x.property(x.atoms[2], x.atoms[3], 8, s)
 }
 
 /// A new shared framebuffer and the request that makes the server attach to it.
@@ -288,7 +303,8 @@ pub fn Window.busy(x: Window) -> bool { x.waiting }
 
 fn Window.take(mut x: Window, p: [u8]) {
     let kind = p[0] & 0x7f
-    if kind == 12 {
+    if kind is 2 | 4 | 5 | 6 | 28 | 29 | 30 | 31 | 34 || (kind == 1 && p[1] != 0) { x.take_input(p) }
+    else if kind == 12 {
         x.events.push_back(.Expose)
     } else if kind == 22 {
         let w = u16_le(p, 20).to_i64()
@@ -300,7 +316,7 @@ fn Window.take(mut x: Window, p: [u8]) {
         }
     } else if kind == 33 {
         if u32_le(p, 12) == x.atoms[1] { x.events.push_back(.Close) }
-    } else if x.waiting && (kind == 1 || (x.shm_op != 0 && kind == x.shm_event)) {
+    } else if x.waiting && (kind == 1 && x.shm_op == 0 || (x.shm_op != 0 && kind == x.shm_event)) {
         x.waiting = false
         x.events.push_back(.Shown)
     }
