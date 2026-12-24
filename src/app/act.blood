@@ -7,10 +7,10 @@ pub fn App.event(mut a: App, move e: x11.Event) needs { std.sys.Fs } {
         .Shown => {}
         .Close => { a.done = true }
         .Key { sym, ch, mods } => a.key(sym, ch, mods)
-        .Press { x, y, button, mods, .. } => a.press(x.to_f64() / a.k, y.to_f64() / a.k, button, mods)
-        .Release { .. } => { if a.grip is .Some(_) { a.grip = .None; a.stale = true } }
+        .Press { x, y, button, mods, time } => { if button == 1 { a.presses = if time.wrapping_sub(a.pressed) < 400 { a.presses + 1 } else { 1 }; a.pressed = time }; a.press(x.to_f64() / a.k, y.to_f64() / a.k, button, mods) }
+        .Release { button, .. } => { if button == 1 { a.let_go() } }
         .Motion { x, y, held } => a.moved(x.to_f64() / a.k, y.to_f64() / a.k, held)
-        .Paste { text } => { if a.focus == .Bar { a.bar.put(text.trim()); a.stale = true } }
+        .Paste { text } => { if a.focus == .Bar { a.bar.put(text.trim()); a.stale = true } else if a.focus == .Find { a.find.put(text.trim()); a.seek() } }
     }
 }
 
@@ -32,8 +32,10 @@ fn App.key(mut a: App, raw: u32, ch: u32, m: x11.Mods) needs { std.sys.Fs } {
             '+' | '=' if sym < 256 => { a.zoom(1); return }
             '-' if sym < 256 => { a.zoom(-1); return }
             '0' if sym < 256 => { a.zoom(0); return }
-            'v' if sym < 256 => { if a.focus == .Bar { a.w.ask_paste() }; return }
-            'c' | 'x' if sym < 256 => { if a.focus == .Bar { let s = a.bar.chosen(); if s != "" { a.w.offer(s); if low == 120 { a.bar.put("") } } }; return }
+            'v' if sym < 256 => { if a.focus != .Page { a.w.ask_paste() }; return }
+            'c' | 'x' if sym < 256 => { a.to_clipboard(low == 120); return }
+            'f' if sym < 256 => { a.finding = true; a.focus = .Find; a.find.all(); a.seek(); return }
+            'a' if sym < 256 && a.focus == .Page => { if a.tabs[a.now].view.len() > 0 { a.tabs[a.now].view[0].all() }; return }
             _ => {}
         }
         if sym is 0xff09 | 0xfe20 | 0xff55 | 0xff56 {
@@ -51,6 +53,15 @@ fn App.key(mut a: App, raw: u32, ch: u32, m: x11.Mods) needs { std.sys.Fs } {
         let _ = a.bar.key(sym, ch, m)
         return
     }
+    if a.focus == .Find {
+        if sym == 0xff1b { a.stop_finding(); return }
+        if sym is 0xff0d | 0xff52 | 0xff54 { if a.tabs[a.now].view.len() > 0 { a.tabs[a.now].view[0].next(m.shift || sym == 0xff52) }; return }
+        let old: str = a.find.text.clone()
+        let _ = a.find.key(sym, ch, m)
+        if a.find.text != old { a.seek() }
+        return
+    }
+    if sym == 0xff1b { if a.finding { a.stop_finding() } else if a.tabs[a.now].view.len() > 0 { a.tabs[a.now].view[0].none() }; return }
     let (_, h) = a.room()
     let page = h.to_f64() / a.k / a.tabs[a.now].zoom - 40.0
     match sym {
@@ -72,7 +83,7 @@ fn App.press(mut a: App, x: f64, y: f64, button: u8, m: x11.Mods) needs { std.sy
     if !(button is 1 | 2) { return }
     a.stale = true
     let part = a.part(x, y)
-    if part != .Bar && a.focus == .Bar { a.focus = .Page }
+    if !(part is .Bar | .Find) { a.focus = .Page }
     match part {
         .Tab(i) => { if button == 2 { a.close(i) } else { a.now = i; a.picked() } }
         .Shut(i) => a.close(i)
@@ -92,11 +103,42 @@ fn App.press(mut a: App, x: f64, y: f64, button: u8, m: x11.Mods) needs { std.sy
         }
         .Page => {
             let to = a.link_at(x, y)
-            if to == "" { return }
-            if web.scheme(to) is "http" | "https" | "file" | "data" | "about" { if button == 2 || m.ctrl { a.open(to, false) } else { a.go(to) } }
+            let known = web.scheme(to) is "http" | "https" | "file" | "data" | "about"
+            if button == 2 || m.ctrl { if known { a.open(to, false) }; return }
+            a.held = .Some((x, y))
+            a.held_link = if known { to } else { "" }
+            a.dragged = false
+            if a.tabs[a.now].view.len() == 0 { return }
+            let (px, py) = a.on_page(x, y)
+            if a.presses is 2 | 3 { a.tabs[a.now].view[0].word(mut a.fonts, px, py, a.presses == 3); a.dragged = true } else { a.tabs[a.now].view[0].start(mut a.fonts, px, py) }
         }
+        .Find => { a.focus = .Find }
+        .Unfind => a.stop_finding()
         .None => {}
     }
+}
+
+/// The place on the page, in its own pixels, for a point of the window.
+fn App.on_page(a: App, x: f64, y: f64) -> (f64, f64) { let z = a.tabs[a.now].zoom; (x / z, (y - STRIP - BAR) / z) }
+
+/// The button is let go: a link is followed, unless text was being selected.
+fn App.let_go(mut a: App) {
+    if a.grip is .Some(_) { a.grip = .None; a.stale = true }
+    let to: str = std.mem.take(mut a.held_link)
+    let was = a.held
+    a.held = .None
+    if was is .Some(_) && !a.dragged && to != "" { a.go(to) }
+}
+
+fn App.stop_finding(mut a: App) { a.finding = false; a.focus = .Page; a.stale = true }
+
+/// Puts what is selected on the clipboard; with `cut` also takes it out of a box that is typed in.
+fn App.to_clipboard(mut a: App, cut: bool) {
+    let s = match a.focus { .Bar => a.bar.chosen(), .Find => a.find.chosen(), .Page => if a.tabs[a.now].view.len() > 0 { a.tabs[a.now].view[0].copied() } else { "" } }
+    if s == "" { return }
+    a.w.offer(s)
+    if cut && a.focus == .Bar { a.bar.put("") }
+    if cut && a.focus == .Find { a.find.put(""); a.seek() }
 }
 
 /// The address of the link at a point of the window.
@@ -115,9 +157,22 @@ fn App.moved(mut a: App, x: f64, y: f64, held: bool) needs { std.sys.Fs } {
         a.stale = true
         return
     }
+    if a.held is .Some(from) && held {
+        if !a.dragged && (x - from.0).abs() + (y - from.1).abs() < 4.0 { return }
+        a.dragged = true
+        if a.tabs[a.now].view.len() > 0 {
+            let (px, py) = a.on_page(x, y)
+            // Past the edge of the page, the page moves along.
+            let edge = a.w.h.to_f64() / a.k
+            if y > edge - 4.0 { a.scroll(30.0) } else if y < STRIP + BAR { a.scroll(-30.0) }
+            a.tabs[a.now].view[0].stretch(mut a.fonts, px, py)
+        }
+        a.stale = true
+        return
+    }
     let part = a.part(x, y)
     if part == .Bar && held && a.focus == .Bar { a.bar.at = a.bar_at(x); a.stale = true }
     let link = if part == .Page { a.link_at(x, y) } else { "" }
-    a.w.pointer(if link != "" { 4 } else if part == .Bar { 3 } else { 0 })
+    a.w.pointer(if link != "" { 4 } else if part is .Bar | .Find { 3 } else { 0 })
     if link != a.over { a.over = link; a.stale = true }
 }
