@@ -43,3 +43,29 @@ class Client:
     def pixels(self, win, w, h): return self.ask(73, 2, struct.pack("<IhhHHI", win, 0, 0, w, h, 0xffffffff))[32:]
     def resize(self, win, w, h): self.send(12, 0, struct.pack("<IHxxII", win, 12, w, h))
     def close(self, win): self.send(25, 0, struct.pack("<II", win, 0) + struct.pack("<BBHII12x", 33, 32, 0, win, self.atom("WM_PROTOCOLS")) [:12] + struct.pack("<I16x", self.atom("WM_DELETE_WINDOW")))
+    # Keys and pointer, through the XTEST extension.
+    def fake(self, kind, detail, x=0, y=0):
+        if not hasattr(self, "test"):
+            self.test = self.ask(98, 0, struct.pack("<Hxx", 5) + b"XTEST")[9]
+            lo, hi = 8, 255; r = self.ask(101, 0, struct.pack("<BBxx", lo, hi - lo + 1)); per = r[1]
+            syms = struct.unpack_from(f"<{(hi - lo + 1) * per}I", r, 32); self.codes = {}
+            for i, s in enumerate(syms):
+                if s and i % per < 2: self.codes.setdefault(s, (lo + i // per, i % per))
+        self.send(self.test, 2, struct.pack("<BBxxIIxxxxxxxxhhxxxxxxxx", kind, detail, 0, self.root, x, y))
+    def move(self, x, y): self.fake(6, 0, x, y)
+    def click(self, x, y, button=1, hold=()):
+        self.move(x, y); self.press(hold); self.fake(4, button); self.fake(5, button); self.press(hold, 3)
+    KEYS = dict(ctrl=0xffe3, shift=0xffe1, alt=0xffe9, enter=0xff0d, esc=0xff1b, tab=0xff09, back=0xff08, delete=0xffff, left=0xff51, up=0xff52, right=0xff53, down=0xff54, pageup=0xff55, pagedown=0xff56, home=0xff50, end=0xff57, space=32, f5=0xffc2)
+    def press(self, keys, kind=2):
+        if not hasattr(self, "codes"): self.fake(6, 1)  # Finds the key codes.
+        for k in keys: self.fake(kind, self.codes[self.KEYS.get(k) or ord(k)][0])
+    def key(self, name):
+        """Presses keys together, such as `ctrl+l`."""
+        ks = name.split("+") if name != "+" else ["+"]; self.press(ks); self.press(ks[::-1], 3)
+    def type(self, text):
+        self.press(())
+        for c in text:
+            code, shift = self.codes[ord(c)]
+            if shift: self.press(["shift"])
+            self.fake(2, code); self.fake(3, code)
+            if shift: self.press(["shift"], 3)
