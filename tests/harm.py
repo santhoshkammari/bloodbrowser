@@ -28,7 +28,7 @@ PAGES = {
     "masks": "<svg>" + "<g mask='url(#z)'><path d='M0 0h9'/></g>" * 30000, "uses": "".join("<svg><use href='#a9'/></svg>" for _ in range(3000)) + "<p>x" * 20000 + "<svg><symbol id=a9><path d='M0 0h9'/></symbol></svg>", "large-svgs": "<svg width=8000 height=8000><path d='M0 0h9'/></svg>" * 60,
 }
 
-def limits(): resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30)); resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+def limits(): resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30)); resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
 
 def draw(shoot, folder, name):
     p = os.path.join(folder, name + ".html"); open(p, "w").write("<!doctype html>" + PAGES[name]); t = time.time()
