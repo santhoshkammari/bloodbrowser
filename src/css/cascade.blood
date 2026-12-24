@@ -2,20 +2,37 @@
 namespace css
 
 /// Text that a style sheet puts before (1) or after (2) what an element holds, or the look of its first letter (4).
-pub struct Extra { pub node: u32, pub piece: u8, pub style: Style, pub text: str }
+pub struct Extra { pub node: u32, pub piece: u8, pub style: u32, pub text: str }
 
 /// An element whose `::after` waits until what it holds is done, because that may count on.
 struct Late { n: u32, hits: Vec<(Hit, Piece)>, a: Around, vars: u32 }
 
 pub struct Look {
-    /// The style of each node; text has that of what it stands in.
-    pub of: Vec<Style>
+    /// The style of each node, as a number in `styles`; text has that of what it stands in.
+    /// Elements that look the same share one, because a page has far fewer looks than elements.
+    pub of: Vec<u32>
+    pub styles: Vec<Style>
+    /// What was worked out before, by the look around it and the rules that apply: the style and the properties.
+    seen: Map<u64, (u32, u32)> = Map.new()
     pub extras: Vec<Extra> = []
     /// The bullets of list items.
     pub marks: Map<u32, str> = Map.new()
     /// Custom properties. Many elements share one set.
     vars: Vec<Map<str, str>> = [Map.new()]
     vars_of: Vec<u32>
+}
+
+pub fn Look.at(l: Look, n: u32) -> view Style { l.styles[l.of[n.to_u64()].to_u64()] }
+
+fn Look.keep(mut l: Look, s: Style) -> u32 { l.styles.push(s); (l.styles.len() - 1).to_u32() }
+
+/// One number for the rules of a piece and what they start from.
+@overflow(wrap)
+fn key_of(hits: Vec<(Hit, Piece)>, piece: u8, style: u32, vars: u32, own: str) -> u64 {
+    let h = (style.to_u64() << 32 | vars.to_u64()) * 0x9e3779b97f4a7c15 + piece.to_u64()
+    for x in hits { if number(x.1) == piece { h = (h ^ h >> 31 ^ x.0.rule.to_u64()) * 0xbf58476d1ce4e5b9 } }
+    if own != "" { h = (h ^ mark(own)) * 0x94d049bb133111eb }
+    h ^ h >> 29
 }
 
 @derive(Copy)
@@ -59,8 +76,8 @@ fn Sheet.hits(sh: Sheet, d: html.Doc, n: u32, mut above: [u64; 4]) -> Vec<(Hit, 
 
 /// Works out how every element looks.
 pub fn Sheet.look(sh: Sheet, d: html.Doc, screen: Screen) -> Look {
-    let l = Look { of: Vec.filled(d.nodes.len(), Style { display: .None }), vars_of: Vec.filled(d.nodes.len(), 0) }
-    l.of[0] = Style {}
+    let l = Look { of: Vec.filled(d.nodes.len(), 1), styles: [Style {}, Style { display: .None }], vars_of: Vec.filled(d.nodes.len(), 0) }
+    l.of[0] = 0
     let root: f64 = 16.0
     let n = d.after(0, 0)
     let c = Counts {}
@@ -70,7 +87,8 @@ pub fn Sheet.look(sh: Sheet, d: html.Doc, screen: Screen) -> Look {
     while n != 0 {
         while late.len() > 0 && !holds(d, late[late.len() - 1].n, n) { sh.finish(d, mut l, mut c, mut late) }
         let up = d.at(n).up
-        let parent = l.of[up.to_u64()]
+        let above_it = l.of[up.to_u64()]
+        let parent = l.styles[above_it.to_u64()]
         let vars = l.vars_of[up.to_u64()]
         if d.at(n).kind == .Element {
             let around = above[up.to_u64()]
@@ -78,16 +96,20 @@ pub fn Sheet.look(sh: Sheet, d: html.Doc, screen: Screen) -> Look {
             above[n.to_u64()] = around
             let around = Around { parent, root, screen }
             let normal: Vec<Decl> = hints(d, n)
-            let inline: Vec<Decl> = decls(strip(d.attr_or(n, "style")))
-            let s = parent.child()
-            vars = sh.dress(mut s, mut l.vars, vars, hits, 0, normal, inline, around)
+            let text = d.attr_or(n, "style")
+            let key = key_of(hits, 0, above_it, vars, text)
+            let known: Option<(u32, u32)> = if normal.len() > 0 || up == 0 { .None } else { l.seen.lookup(key) }
+            let inline: Vec<Decl> = []
+            if text != "" && (known is .None || text.contains("counter")) { inline = decls(strip(text)) }
+            let s = parent
+            if known is .Some(k) { l.of[n.to_u64()] = k.0; s = l.styles[k.0.to_u64()]; vars = k.1 } else {
+                s = parent.child()
+                vars = sh.dress(mut s, mut l.vars, vars, hits, 0, normal, inline, around)
+                s.settle_display(parent, up == 0)
+                l.of[n.to_u64()] = l.keep(s)
+                if normal.len() == 0 { let _ = l.seen.insert(key, (l.of[n.to_u64()], vars)) }
+            }
             if up == 0 { root = s.size }
-            if s.float != .None || s.out_of_flow() || up == 0 { s.display = on_its_own(s.display) }
-            else if parent.display is .Flex | .InlineFlex { s.display = on_its_own(s.display); s.float = .None }
-            if s.display is .Rows | .Row | .Columns | .Inline { s.clip = false }
-            // A line under or through text goes on through what stands in it, but not into boxes of their own.
-            if !(s.display is .InlineBlock | .InlineFlex | .InlineTable) && s.float == .None && !s.out_of_flow() { s.under = s.under || parent.under; s.strike = s.strike || parent.strike; s.over = s.over || parent.over }
-            l.of[n.to_u64()] = s
             if s.display == .None { l.vars_of[n.to_u64()] = vars; n = d.past(n, 0); continue }
             c.leave(d, up)
             let tag: str = d.at(n).name
@@ -103,12 +125,21 @@ pub fn Sheet.look(sh: Sheet, d: html.Doc, screen: Screen) -> Look {
             let a = Around { parent: s, root, screen }
             for piece in [1u8, 4] { sh.extra(d, n, mut l, mut c, vars, hits, a, piece) }
             for h in hits { if h.1 is .After { late.push(Late { n, hits: move hits, a, vars }); break } }
-        } else { l.of[n.to_u64()] = parent }
+        } else { l.of[n.to_u64()] = above_it }
         l.vars_of[n.to_u64()] = vars
         n = d.after(n, 0)
     }
     while late.len() > 0 { sh.finish(d, mut l, mut c, mut late) }
     l
+}
+
+/// What follows from where the element stands: its `display`, and the lines that go on through it.
+fn Style.settle_display(mut s: Style, parent: Style, root: bool) {
+    if s.float != .None || s.out_of_flow() || root { s.display = on_its_own(s.display) }
+    else if parent.display is .Flex | .InlineFlex { s.display = on_its_own(s.display); s.float = .None }
+    if s.display is .Rows | .Row | .Columns | .Inline { s.clip = false }
+    // A line under or through text goes on through what stands in it, but not into boxes of their own.
+    if !(s.display is .InlineBlock | .InlineFlex | .InlineTable) && s.float == .None && !s.out_of_flow() { s.under = s.under || parent.under; s.strike = s.strike || parent.strike; s.over = s.over || parent.over }
 }
 
 /// Whether `n` stands somewhere inside `b`.
@@ -197,16 +228,23 @@ fn Sheet.extra(sh: Sheet, d: html.Doc, n: u32, mut l: Look, mut c: Counts, vars:
         for x in sh.rules[h.0.rule.to_u64()].decls { if x.name == "content" { content = .Some(if x.text == "" { x.value.clone() } else { pieces(fill(x.text, l.vars[vars.to_u64()], 0) ?? "") }) } }
     }
     if !seen || piece == 4 && !(a.parent.display is .Block | .Item | .InlineBlock | .Cell | .Caption) { return }
-    let s = a.parent.child()
-    let _ = sh.dress(mut s, mut l.vars, vars, hits, piece, [], [], a)
-    if s.display == .None { return }
-    if s.float != .None || s.out_of_flow() || piece != 4 && a.parent.display is .Flex | .InlineFlex { s.display = on_its_own(s.display) }
+    let key = key_of(hits, piece, l.of[n.to_u64()], vars, "")
+    let style: u32 = 0
+    if l.seen.lookup(key) is .Some(k) { style = k.0 } else {
+        let s = a.parent.child()
+        let _ = sh.dress(mut s, mut l.vars, vars, hits, piece, [], [], a)
+        if s.float != .None || s.out_of_flow() || piece != 4 && a.parent.display is .Flex | .InlineFlex { s.display = on_its_own(s.display) }
+        if piece == 4 && s.float == .None && s.display != .None { s.display = .Inline }
+        style = l.keep(s)
+        let _ = l.seen.insert(key, (style, vars))
+    }
+    if l.styles[style.to_u64()].display == .None { return }
     let text = ""
-    if piece == 4 { if s.float == .None { s.display = .Inline } } else {
+    if piece != 4 {
         sh.count(mut c, hits, piece, [], n)
         text = c.content(dense(content ?? return), d, n) ?? return
     }
-    l.extras.push(Extra { node: n, piece, style: s, text })
+    l.extras.push(Extra { node: n, piece, style, text })
 }
 
 /// The browser's own rules, ready for those of a page.
@@ -224,7 +262,7 @@ test "the cascade" {
     sh.add(".b p{color:red!important;padding:1px} #p{color:blue;padding:2px;font:italic bold 20px/1.5 Arial} body{--c:#00f;color:var(--c)} b{font-size:.5em} td{padding:9px} .f{float:left} q::before{content:'<' attr(x) '>'} q::after{content:none}", Screen {})
     let l = sh.look(d, Screen {})
     let by = [Style {}, Style {}, Style {}, Style {}, Style {}, Style {}, Style {}]
-    for i in 1..d.nodes.len() { let k = match d.nodes[i].name { "p" => 0u64, "b" => 1, "i" => 2, "td" => 3, "span" => 4, "h1" => 5, "body" => 6, _ => continue }; by[k] = l.of[i] }
+    for i in 1..d.nodes.len() { let k = match d.nodes[i].name { "p" => 0u64, "b" => 1, "i" => 2, "td" => 3, "span" => 4, "h1" => 5, "body" => 6, _ => continue }; by[k] = l.styles[l.of[i].to_u64()] }
     let (p, b, i, td, f, h1, body) = (by[0], by[1], by[2], by[3], by[4], by[5], by[6])
     assert p.color == 0xffff0000 && p.padding[0].px == 2.0 && p.margin[0].px == 3.0 && p.margin[3].px == 4.0 && p.size == 20.0 && p.line == 1.5 && p.family == .Sans && p.italic
     assert b.size == 10.0 && b.bold() && b.color == p.color && b.display == .Inline
