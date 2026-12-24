@@ -49,7 +49,8 @@ def damaged(cases, n=4000):
         page = bytearray(r.choice(pages))
         for _ in range(r.randint(1, 12)): at = r.randrange(len(page) + 1); page[at:at + r.randint(0, 3)] = r.choice(bits)
         yield "tree", r.choice(["on", "off"]), r.choice(["-", "-", "html:td", "html:template", "html:select", "html:colgroup", "svg:desc", "math:mi"]), bytes(page)
-    for deep in [b"<div>" * 50000, b"<svg>" * 50000, b"<table>" * 5000, b"</>" * 100000, b"".join(b"<b id=%d>" % i for i in range(1000)) + b"<p>x" * 1000]: yield "tree", "off", "-", deep
+    for deep in [b"<div>" * 50000, b"<svg>" * 50000, b"<table>" * 5000, b"</>" * 100000, b"<p>hello <i>x</i> word\n" * 30000, b"<html" + b"".join(b" a%d=1" % i for i in range(30000)) + b">",
+                 b"<select><option>" + b"<selectedcontent></selectedcontent>" * 30, *(b"<span>" * n + b"<table><tr><td><b></table><td><html><a><p></a>" for n in range(500, 515)), b"".join(b"<b id=%d>" % i for i in range(1000)) + b"<p>x" * 1000]: yield "tree", "off", "-", deep
 
 def joined(tokens):
     """Runs of text as one token, however they were cut."""
