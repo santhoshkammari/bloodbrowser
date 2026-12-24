@@ -1,0 +1,155 @@
+/// Fonts: which file draws which style, how wide text is, and masks of the characters drawn so far.
+namespace font
+
+/// A cached mask in `Fonts.ink`, placed relative to the pen and baseline.
+@derive(Copy)
+pub struct Glyph { at: u64, w: i64, h: i64, left: i64, top: i64, adv: f64 }
+
+/// Three families of four faces: regular, bold, italic, bold italic. After them come spares for rare characters.
+const FACES: u64 = 12
+
+pub struct Fonts {
+    faces: Vec<Option<Face>> = []
+    cache: Map<u64, Glyph> = Map.new()
+    /// Widths in font units, by face and character.
+    wide: Map<u64, f64> = Map.new()
+    ink: Vec<u8> = []
+    /// A character was asked for that no face so far has.
+    pub lacks: bool = false
+    spared: bool = false
+}
+
+/// One style of text: face number and pixel size in quarter pixels.
+@derive(Copy, Eq)
+pub struct Type { face: u64, q: u64 }
+
+pub fn kind(family: css.Family, bold: bool, italic: bool, px: f64) -> Type {
+    let f: u64 = match family { .Sans => 0, .Serif => 4, .Mono => 8 }
+    Type { face: f + (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 }), q: (std.f64.clamp(px, 0.0, 2000.0) * 4.0 + 0.5).to_u64() }
+}
+
+const FILES: [str; 12] = [
+    "liberation/LiberationSans-Regular", "liberation/LiberationSans-Bold", "liberation/LiberationSans-Italic", "liberation/LiberationSans-BoldItalic"
+    "liberation/LiberationSerif-Regular", "liberation/LiberationSerif-Bold", "liberation/LiberationSerif-Italic", "liberation/LiberationSerif-BoldItalic"
+    "liberation/LiberationMono-Regular", "liberation/LiberationMono-Bold", "liberation/LiberationMono-Italic", "liberation/LiberationMono-BoldItalic"
+]
+/// Fonts with many scripts, tried in turn for characters that the page's own font lacks.
+const SPARE: [str; 5] = ["dejavu/DejaVuSans", "freefont/FreeSerif", "freefont/FreeSans", "noto/NotoSansSymbols2-Regular", "noto/NotoSansMath-Regular"]
+
+fn load(name: str) -> Option<Face> needs { std.sys.Fs } {
+    for dir in ["/usr/share/fonts/truetype", "/usr/share/fonts", "/usr/local/share/fonts"] {
+        let d = std.sys.Fs.read("$dir/$name.ttf") catch { _ => continue }
+        return .Some(Face.parse(move d) catch { _ => continue })
+    }
+    .None
+}
+
+/// Makes sure the face of a style is there: the system's, or the built-in one when it has none.
+pub fn Fonts.ready(mut fs: Fonts, t: Type) needs { std.sys.Fs } {
+    while fs.faces.len() < FACES { fs.faces.push(.None) }
+    if fs.faces[t.face] is .Some(_) { return }
+    let f = load(FILES[t.face])
+    if f is .None {
+        let d = match t.face % 4 { 0 => fontdata.REGULAR[0..fontdata.REGULAR.len].to_vec(), 1 => fontdata.BOLD[0..fontdata.BOLD.len].to_vec(), 2 => fontdata.ITALIC[0..fontdata.ITALIC.len].to_vec(), _ => fontdata.BOLDITALIC[0..fontdata.BOLDITALIC.len].to_vec() }
+        f = .Some(Face.parse(move d) catch { _ => return })
+    }
+    fs.faces[t.face] = move f
+}
+
+/// Loads the spare fonts once, when a character was missing. True when that may have helped.
+pub fn Fonts.spare(mut fs: Fonts) -> bool needs { std.sys.Fs } {
+    if !fs.lacks || fs.spared { return false }
+    fs.spared = true
+    for name in SPARE { let f = load(name); if f is .Some(_) { fs.faces.push(move f) } }
+    fs.cache.clear()
+    fs.wide.clear()
+    true
+}
+
+/// The face that draws a character in place of `face`, and the character's number there.
+fn Fonts.find(mut fs: Fonts, face: u64, c: u32) -> (u64, u64) {
+    if fs.faces[face] is .Some(f) { let g = f.gid(c); if g != 0 { return (face, g) } }
+    for i in FACES..fs.faces.len() { if fs.faces[i] is .Some(f) { let g = f.gid(c); if g != 0 { return (i, g) } } }
+    if c > 32 && c != 0xa0 { fs.lacks = true }
+    (face, 0)
+}
+
+/// Characters that take no room, such as soft hyphens and joiners.
+fn hidden(c: u32) -> bool { c < 32 || c == 0xad || (c >= 0x200b && c <= 0x200f) || c == 0x2060 || c == 0xfeff || (c >= 0xfe00 && c <= 0xfe0f) }
+
+fn Fonts.advance(mut fs: Fonts, t: Type, c: u32) -> f64 {
+    if hidden(c) { return 0.0 }
+    let key = t.face << 32 | c.to_u64()
+    if fs.wide.lookup(key) is .Some(v) { return v * t.q.to_f64() / 4.0 }
+    let (i, g) = fs.find(t.face, if c == 0xa0 { 32 } else { c })
+    let v = if fs.faces[i] is .Some(f) { f.advance(g) / f.upem } else { 0.5 }
+    fs.wide.insert(key, v)
+    v * t.q.to_f64() / 4.0
+}
+
+pub fn Fonts.width(mut fs: Fonts, t: Type, s: str) -> f64 {
+    let x: f64 = 0.0
+    for c in s.chars() { x += fs.advance(t, c) }
+    x
+}
+
+/// How far the font reaches above and below the baseline.
+pub fn Fonts.reach(fs: Fonts, t: Type) -> (f64, f64) {
+    let px = t.q.to_f64() / 4.0
+    if fs.faces[t.face] is .Some(f) { ((f.ascent * px / f.upem).round(), (-f.descent * px / f.upem).round()) } else { (px * 0.9, px * 0.2) }
+}
+
+fn Fonts.glyph(mut fs: Fonts, t: Type, c: u32, sub: u64) -> Glyph {
+    let key = t.face << 48 | t.q << 32 | sub << 24 | c.to_u64()
+    if fs.cache.lookup(key) is .Some(g) { return g }
+    let g = Glyph { at: fs.ink.len(), w: 0, h: 0, left: 0, top: 0, adv: fs.advance(t, c) }
+    if !hidden(c) && c != 0xa0 && c != 32 {
+        let segs: Vec<(Pt, Pt)> = []
+        let (i, gid) = fs.find(t.face, c)
+        if fs.faces[i] is .Some(f) {
+            let px = t.q.to_f64() / 4.0 / f.upem
+            // Snapping the x-height to whole pixels keeps small text crisp without hinting.
+            let tall = if px * f.upem < 24.0 && f.xheight > 0.0 { std.f64.max((f.xheight * px).round(), 1.0) / f.xheight } else { px }
+            f.outline(gid, Xf { a: px, b: 0.0, c: 0.0, d: -tall, x: sub.to_f64() / 4.0, y: 0.0 }, 0, mut segs)
+        }
+        fs.bake(segs, mut g)
+    }
+    fs.cache.insert(key, g)
+    g
+}
+
+/// Draws an outline into a mask.
+fn Fonts.bake(mut fs: Fonts, segs: [(Pt, Pt)], mut g: Glyph) {
+    if segs.len() == 0 { return }
+    let lo = segs[0].0
+    let hi = lo
+    for s in segs {
+        for p in [s.0, s.1] {
+            lo = Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+            hi = Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+        }
+    }
+    // Damaged fonts can ask for a glyph the size of a wall.
+    if hi.x - lo.x > 8000.0 || hi.y - lo.y > 8000.0 { return }
+    g.left = lo.x.floor().to_i64()
+    g.top = lo.y.floor().to_i64()
+    g.w = hi.x.ceil().to_i64() - g.left + 2
+    g.h = hi.y.ceil().to_i64() - g.top + 1
+    let r = gfx.Raster.new(g.w.to_u64(), g.h.to_u64())
+    let ox = g.left.to_f64()
+    let oy = g.top.to_f64()
+    for s in segs { r.line(s.0.x - ox, s.0.y - oy, s.1.x - ox, s.1.y - oy) }
+    r.finish(mut fs.ink)
+}
+
+/// Draws `s` with its baseline at `y`, with `gap` more after each character.
+pub fn Fonts.draw(mut fs: Fonts, mut c: gfx.Canvas, t: Type, x: f64, y: i64, s: str, color: u32, gap: f64) {
+    let pen = x
+    for ch in s.chars() {
+        let whole = pen.floor()
+        if whole.to_i64() > c.x1 { return }
+        let g = fs.glyph(t, ch, ((pen - whole) * 4.0).to_u64())
+        if g.w > 0 { c.mask(fs.ink.view_of()[g.at..g.at + (g.w * g.h).to_u64()], whole.to_i64() + g.left, y + g.top, g.w, g.h, color) }
+        pen += g.adv + gap
+    }
+}
