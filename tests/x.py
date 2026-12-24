@@ -1,5 +1,5 @@
 """Just enough X11 for the tests, with nothing to install: a private server, and a client that looks at the window."""
-import os, socket, struct, subprocess
+import os, socket, struct, subprocess, time
 
 class Server:
     def __init__(self, screen="1366x768x24", *args, env=None):
@@ -19,6 +19,7 @@ class Client:
         self.s.sendall(struct.pack("<BxHHHHxx", 0x6c, 11, 0, len(name), len(cookie)) + self.pad(name) + self.pad(cookie))
         head = self.read(8); assert head[0] == 1, "refused"
         d = head + self.read(struct.unpack_from("<H", head, 6)[0] * 4)
+        self.base = struct.unpack_from("<I", d, 12)[0]
         at = 40 + (struct.unpack_from("<H", d, 24)[0] + 3) // 4 * 4 + d[29] * 8
         self.root = struct.unpack_from("<I", d, at)[0]; self.size = struct.unpack_from("<HH", d, at + 20)
     pad = staticmethod(lambda b: b + b"\0" * (-len(b) % 4))
@@ -59,6 +60,29 @@ class Client:
     def press(self, keys, kind=2):
         if not hasattr(self, "codes"): self.fake(6, 1)  # Finds the key codes.
         for k in keys: self.fake(kind, self.codes[self.KEYS.get(k) or ord(k)][0])
+    def clipboard(self):
+        """What is on the clipboard, also when it comes in parts."""
+        win = self.own()
+        clip, text, spot, incr = (self.atom(a) for a in ("CLIPBOARD", "UTF8_STRING", "SPOT", "INCR"))
+        def take(first=False):
+            for i in range(1000):
+                # Asked again now and then: the text may not be there yet.
+                if first and i % 20 == 0: self.send(24, 0, struct.pack("<5I", win, clip, text, spot, 0))
+                r = self.ask(20, 1, struct.pack("<5I", win, spot, 0, 0, 0x1fffffff)); kind, n = struct.unpack_from("<I", r, 8)[0], struct.unpack_from("<I", r, 16)[0]
+                if kind: return kind, r[32:32 + n * r[1] // 8]
+                time.sleep(.005)
+            raise AssertionError("nothing on the clipboard")
+        kind, data = take(True)
+        if kind != incr: return data
+        out = []
+        while (part := take()[1]): out.append(part)
+        return b"".join(out)
+    def own(self):
+        """A window of the test's own, never shown."""
+        if not hasattr(self, "mine"):
+            self.mine = self.base + 1; self.send(1, 0, struct.pack("<IIhhHHHHII", self.mine, self.root, 0, 0, 1, 1, 0, 2, 0, 0))
+        return self.mine
+    def focus(self, win): self.send(42, 0, struct.pack("<II", win, 0))
     def key(self, name):
         """Presses keys together, such as `ctrl+l`."""
         ks = name.split("+") if name != "+" else ["+"]; self.press(ks); self.press(ks[::-1], 3)

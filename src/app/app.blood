@@ -5,25 +5,57 @@ namespace app
 struct Place { url: str, top: f64 = 0.0 }
 
 pub struct Tab {
-    pub url: str = "about:blank"
+    /// The pages visited, and which of them is shown.
+    trail: Vec<Place>
+    pub at: u64 = 0
     /// The page it shows, if it has one.
     pub view: Vec<View> = []
-    back: Vec<Place> = []
-    fore: Vec<Place> = []
     zoom: f64 = 1.0
-    /// The number of the load that this tab waits for; answers to older ones are dropped.
+    /// The number of the load that this tab waits for, or 0; answers to older ones are dropped.
     load: u64 = 0
-    pub loading: bool = false
-    /// Where to scroll once the page is there.
-    top: f64 = 0.0
+    /// Where that goes: the address, its place among the pages visited, and whether it is a new one there.
+    next: str = ""
+    to: u64 = 0
+    fresh: bool = false
+}
+
+fn Tab.new() -> Tab { Tab { trail: [Place { url: "about:blank" }] } }
+pub fn Tab.loading(t: Tab) -> bool { t.load != 0 }
+/// The address of the page it shows.
+pub fn Tab.url(t: Tab) -> str { t.trail[t.at].url.clone() }
+pub fn Tab.last(t: Tab) -> u64 { t.trail.len() - 1 }
+
+/// The page that was asked for is there: it takes its place among those visited. Says how far down it was before.
+fn Tab.arrive(mut t: Tab, url: str) -> f64 {
+    if t.view.len() > 0 { t.trail[t.at].top = t.view[0].page.top }
+    t.load = 0
+    if !t.fresh { t.at = std.num.min(t.to, t.last()); t.trail[t.at].url = url.clone(); return t.trail[t.at].top }
+    while t.last() > t.at { let _ = t.trail.pop() ?? break }
+    if t.trail[t.at].url == "about:blank" || t.trail[t.at].url == url { t.trail[t.at] = Place { url: url.clone() } } else { t.trail.push(Place { url: url.clone() }); t.at += 1 }
+    0.0
+}
+
+test "pages visited" {
+    let t = Tab.new()
+    for u in ["a", "b", "b", "c"] { t.fresh = true; let _ = t.arrive(u) }
+    assert t.at == 2 && t.last() == 2 && t.url() == "c"
+    t.fresh = false; t.to = 0
+    let _ = t.arrive("a2")
+    assert t.url() == "a2" && t.last() == 2
+    t.fresh = true
+    let _ = t.arrive("d")
+    assert t.url() == "d" && t.at == 1 && t.last() == 1
 }
 
 @derive(Copy, Eq)
 pub enum Focus { Page, Bar, Find }
 
-/// What the loaders are asked for, and what they bring back.
-pub enum Ask { Page { load: u64, url: str }, Picture { load: u64, url: str }, Font { url: str } }
+/// What the loaders are asked for, and what they bring back. `from` is the page that needs it.
+pub enum Ask { Page { load: u64, url: str }, Picture { load: u64, url: str, from: str }, Font { load: u64, url: str, from: str } }
 pub enum Got { Page { load: u64, page: web.Loaded }, Picture { load: u64, url: str, picture: Option<gfx.Picture> }, Font { url: str, data: Vec<u8> } }
+
+/// How many pictures and fonts are fetched at the same time.
+pub const LOADERS: u64 = 8
 
 pub struct App {
     pub w: x11.Window
@@ -40,8 +72,9 @@ pub struct App {
     /// Where the page was when the search began.
     find_from: f64 = 0.0
     loads: u64 = 0
-    /// Requests for the loaders, handed over by the loop.
-    pub asks: Vec<Ask> = []
+    /// Requests that no loader has yet, and how many pictures and fonts are being fetched.
+    asks: Vec<Ask> = []
+    busy: u64 = 0
     /// How many answers are still to come.
     pub waiting: u64 = 0
     pub stale: bool = true
@@ -56,6 +89,7 @@ pub struct App {
     dragged: bool = false
     /// The time of the last press, and how many came right after each other.
     pressed: u32 = 0
+    press_at: Option<(f64, f64)> = .None
     presses: u64 = 0
 }
 
@@ -75,28 +109,29 @@ pub fn App.open(mut a: App, url: str, show: bool) {
     let at = std.num.min(a.now + 1, a.tabs.len())
     let t: Vec<Tab> = []
     while a.tabs.len() > at { t.push(a.tabs.pop() ?? break) }
-    a.tabs.push(Tab {})
+    a.tabs.push(Tab.new())
     while t.len() > 0 { a.tabs.push(t.pop() ?? break) }
-    let old = a.now
-    a.now = at
-    a.visit(url)
-    if show { a.picked() } else { a.now = old }
+    if show { a.now = at }
+    a.visit(at, url, 0, true)
 }
 
 pub fn App.close(mut a: App, i: u64) {
     if a.tabs.len() <= 1 { a.done = true; return }
     let _gone = a.tabs.remove(i) catch { std.NotFound { .. } => return }
+    let shown = a.now == i
     if a.now > i || a.now >= a.tabs.len() { a.now -= 1 }
-    a.picked()
+    if shown { a.picked() }
+    a.stale = true
 }
 
 /// Brings the current tab to the front.
 pub fn App.picked(mut a: App) {
-    let url: str = a.tabs[a.now].url.clone()
-    a.bar.set(if url == "about:blank" { "" } else { url.clone() })
+    let url: str = if a.tabs[a.now].loading() { a.tabs[a.now].next.clone() } else { a.tabs[a.now].url() }
     a.focus = if url == "about:blank" { .Bar } else { .Page }
+    a.bar.set(if url == "about:blank" { "" } else { url })
     a.over = ""
     a.name()
+    if a.finding && a.tabs[a.now].view.len() > 0 && a.tabs[a.now].view[0].wide > 0.0 { a.find_from = a.top(); a.seek() }
     a.stale = true
 }
 
@@ -104,69 +139,104 @@ fn App.name(mut a: App) { a.w.title(if a.tabs[a.now].view.len() > 0 { "${a.tabs[
 
 /// How far the current page is scrolled down.
 fn App.top(a: App) -> f64 { if a.tabs[a.now].view.len() > 0 { a.tabs[a.now].view[0].page.top } else { 0.0 } }
-/// The number of the tab that waits for this load.
-fn App.waits(a: App, load: u64) -> Option<u64> { for i in 0..a.tabs.len() { if a.tabs[i].load == load { return .Some(i) } }; .None }
+/// The number of the tab that shows the page of this load.
+fn App.shows(a: App, load: u64) -> Option<u64> { for i in 0..a.tabs.len() { if a.tabs[i].view.len() > 0 && a.tabs[i].view[0].load == load { return .Some(i) } }; .None }
 
-/// Goes to an address in the current tab, and remembers the page it leaves.
+/// Goes to an address in the current tab.
 pub fn App.go(mut a: App, url: str) {
     let t = a.now
-    if a.tabs[t].view.len() > 0 {
-        let place = Place { url: a.tabs[t].url.clone(), top: a.top() }
-        // A place on the same page needs no loading.
-        if web.hash(url) != "" && web.without_hash(url) == web.without_hash(a.tabs[t].url) { a.tabs[t].back.push(place); a.tabs[t].fore.clear(); a.tabs[t].url = url.clone(); a.jump(web.hash(url)); a.picked(); return }
-        if a.tabs[t].url != url && a.tabs[t].url != "about:blank" { a.tabs[t].back.push(place) }
+    // A place on the same page needs no loading.
+    if a.tabs[t].view.len() > 0 && url.contains("#") && web.without_hash(url) == web.without_hash(a.tabs[t].url()) {
+        a.tabs[t].fresh = true
+        let _ = a.tabs[t].arrive(url)
+        a.jump(web.hash(url))
+        a.picked()
+        return
     }
-    a.tabs[t].fore.clear()
-    a.visit(url)
+    let to = a.tabs[t].at
+    a.visit(t, url, to, true)
 }
 
-/// Goes back or forward.
+/// Goes back or forward. Pressed again while that loads, it goes one page further.
 pub fn App.step(mut a: App, back: bool) {
     let t = a.now
-    let here = Place { url: a.tabs[t].url.clone(), top: a.top() }
-    let there = if back { a.tabs[t].back.pop() catch { std.NotFound { .. } => return } } else { a.tabs[t].fore.pop() catch { std.NotFound { .. } => return } }
-    let same = web.without_hash(there.url) == web.without_hash(here.url)
-    if back { a.tabs[t].fore.push(here) } else { a.tabs[t].back.push(here) }
-    if same { a.tabs[t].url = there.url.clone(); a.scroll_to(there.top); a.picked(); return }
-    a.visit(there.url)
-    a.tabs[t].top = there.top
+    let from = if a.tabs[t].loading() && !a.tabs[t].fresh { a.tabs[t].to } else { a.tabs[t].at }
+    if if back { from == 0 } else { from >= a.tabs[t].last() } { return }
+    let to = if back { from - 1 } else { from + 1 }
+    let url: str = a.tabs[t].trail[to].url.clone()
+    if a.tabs[t].view.len() > 0 && web.without_hash(url) == web.without_hash(a.tabs[t].url()) {
+        a.tabs[t].fresh = false
+        a.tabs[t].to = to
+        let top = a.tabs[t].arrive(url)
+        a.scroll_to(top)
+        a.picked()
+        return
+    }
+    a.visit(t, url, to, false)
 }
 
-pub fn App.reload(mut a: App) { let url: str = a.tabs[a.now].url.clone(); let top = a.top(); a.visit(url); a.tabs[a.now].top = top }
+pub fn App.reload(mut a: App) { let t = a.now; let (url, to) = (a.tabs[t].url(), a.tabs[t].at); a.visit(t, url, to, false) }
 
-fn App.visit(mut a: App, url: str) {
-    a.loads += 1
-    let t = a.now
-    a.tabs[t].url = url.clone()
-    a.tabs[t].load = a.loads
-    a.tabs[t].top = 0.0
-    a.tabs[t].loading = url != "about:blank"
-    if a.tabs[t].loading { a.asks.push(.Page { load: a.loads, url: url.clone() }); a.waiting += 1 } else { a.tabs[t].view = [] }
-    a.bar.set(if url == "about:blank" { "" } else { url.clone() })
-    a.focus = if url == "about:blank" { .Bar } else { .Page }
-    a.over = ""
+/// Stops loading: the page that is there stays, under its own address.
+pub fn App.stop(mut a: App) { a.tabs[a.now].load = 0; a.picked() }
+
+fn App.visit(mut a: App, t: u64, url: str, to: u64, fresh: bool) {
+    a.tabs[t].next = url.clone()
+    a.tabs[t].to = to
+    a.tabs[t].fresh = fresh
+    if url == "about:blank" { let _ = a.tabs[t].arrive(url); a.tabs[t].view = [] } else {
+        a.loads += 1
+        a.tabs[t].load = a.loads
+        a.asks.push(.Page { load: a.loads, url: url.clone() })
+    }
+    if t == a.now { a.picked() }
     a.stale = true
+}
+
+/// The next requests for the loaders. What no tab wants any more is left out, and the current tab comes first.
+pub fn App.next(mut a: App) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    if a.asks.len() == 0 { return out }
+    let shown = if a.tabs[a.now].view.len() > 0 { a.tabs[a.now].view[0].load } else { 0 }
+    for turn in 0..2u8 {
+        let rest: Vec<Ask> = []
+        for k in std.mem.take(mut a.asks) {
+            match k {
+                .Page { load, .. } => { for t in a.tabs { if t.load == load { out.push(k.clone()); a.waiting += 1; break } } }
+                .Picture { load, .. } | .Font { load, .. } => {
+                    if a.shows(load) is .None { continue }
+                    if a.busy < LOADERS && (turn == 1 || load == shown) { a.busy += 1; a.waiting += 1; out.push(k.clone()) } else { rest.push(k.clone()) }
+                }
+            }
+        }
+        a.asks = move rest
+        if a.busy >= LOADERS { break }
+    }
+    out
 }
 
 /// Takes in what a loader brought.
 pub fn App.take(mut a: App, move g: Got) needs { std.sys.Fs } {
     a.waiting = a.waiting.saturating_sub(1)
+    if !(g is .Page { .. }) { a.busy = a.busy.saturating_sub(1) }
     match move g {
         .Page { load, page } => {
-            let .Some(i) = a.waits(load) else { return }
+            let i: u64 = 0
+            while i < a.tabs.len() && a.tabs[i].load != load { i += 1 }
+            if i >= a.tabs.len() { return }
             let v = View.of(move page)
-            a.tabs[i].url = v.url.clone()
-            a.tabs[i].loading = false
-            for u in v.wanted() { a.asks.push(.Picture { load, url: u.clone() }); a.waiting += 1 }
-            v.page.top = a.tabs[i].top
-            let at = web.hash(v.url)
+            v.load = load
+            v.want = a.tabs[i].arrive(v.url)
+            if v.want == 0.0 { v.aim = spot(web.hash(v.url)) }
+            for u in v.wanted() { a.asks.push(.Picture { load, url: u.clone(), from: v.url.clone() }) }
             a.tabs[i].view = [move v]
+            a.stale = true
             if i != a.now { return }
-            if a.focus != .Bar { let u: str = a.tabs[i].url.clone(); a.bar.set(u) }
+            if a.focus != .Bar { let u = a.tabs[i].url(); a.bar.set(u) }
+            a.over = ""
+            a.held = .None
             a.name()
             a.settle()
-            if at != "" && a.tabs[i].top == 0.0 { a.jump(at) }
-            a.stale = true
         }
         .Font { url, data } => {
             a.fonts.take_in(url, move data)
@@ -175,34 +245,37 @@ pub fn App.take(mut a: App, move g: Got) needs { std.sys.Fs } {
             a.stale = true
         }
         .Picture { load, url, picture } => {
-            let .Some(i) = a.waits(load) else { return }
-            if a.tabs[i].view.len() > 0 && a.tabs[i].view[0].take(url, move picture) { a.tabs[i].view[0].old() }
+            let .Some(i) = a.shows(load) else { return }
+            if a.tabs[i].view[0].take(url, move picture) { a.tabs[i].view[0].old() }
             if i == a.now { a.stale = true }
         }
     }
 }
 
-/// Lays out the current page when the window or the zoom has changed.
+/// Lays out the current page when the window, the zoom or a picture on it has changed.
 pub fn App.settle(mut a: App) needs { std.sys.Fs } {
     let (w, h) = a.room()
-    let k = a.k * a.tabs[a.now].zoom
-    if a.tabs[a.now].view.len() > 0 && !a.tabs[a.now].view[0].fits(w.to_f64() / k, h.to_f64() / k) {
-        a.tabs[a.now].view[0].lay(mut a.fonts, w.to_f64() / k, h.to_f64() / k)
-        let load = a.tabs[a.now].load
-        for u in a.tabs[a.now].view[0].more() { a.asks.push(.Picture { load, url: u.clone() }); a.waiting += 1 }
-        for u in a.tabs[a.now].view[0].more_fonts() { a.asks.push(.Font { url: u.clone() }); a.waiting += 1 }
-        if a.finding { a.seek() }
+    let t = a.now
+    let k = a.k * a.tabs[t].zoom
+    if a.tabs[t].view.len() > 0 && !a.tabs[t].view[0].fits(w.to_f64() / k, h.to_f64() / k) {
+        let first = a.tabs[t].view[0].high == 0.0
+        a.tabs[t].view[0].lay(mut a.fonts, w.to_f64() / k, h.to_f64() / k)
+        let load = a.tabs[t].view[0].load
+        let from: str = a.tabs[t].view[0].url.clone()
+        for u in a.tabs[t].view[0].more() { a.asks.push(.Picture { load, url: u.clone(), from: from.clone() }) }
+        for u in a.tabs[t].view[0].more_fonts() { a.asks.push(.Font { load, url: u.clone(), from: from.clone() }) }
+        if a.finding { if first { a.find_from = a.top(); a.seek() } else { let what: str = a.find.text.clone(); a.tabs[t].view[0].find_again(what) } }
     }
 }
 
 fn App.scroll_to(mut a: App, top: f64) { if a.tabs[a.now].view.len() > 0 { let old = a.tabs[a.now].view[0].page.top; a.tabs[a.now].view[0].scroll(top); if a.tabs[a.now].view[0].page.top != old { a.stale = true } } }
 pub fn App.scroll(mut a: App, by: f64) { let top = a.top() + by; a.scroll_to(top) }
 
+/// The name in the part of an address after its `#`; the top of the page has one of its own.
+fn spot(hash: str) -> str { std.text.from_utf8_lossy(web.unescape(hash)) }
+
 /// Scrolls to the element with this name.
-fn App.jump(mut a: App, name: str) {
-    let raw = std.text.from_utf8_lossy(web.unescape(name))
-    if a.tabs[a.now].view.len() > 0 { if a.tabs[a.now].view[0].place_of(raw) is .Some(y) { a.scroll_to(y) } }
-}
+fn App.jump(mut a: App, name: str) { if a.tabs[a.now].view.len() > 0 { a.tabs[a.now].view[0].jump(spot(name)); a.stale = true } }
 
 pub fn App.zoom(mut a: App, by: i64) {
     let z = a.tabs[a.now].zoom

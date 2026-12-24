@@ -18,6 +18,32 @@ struct Input {
     clip: str = ""
     incoming: Vec<u8> = []
     incr: bool = false
+    /// Text for another program that is too long for one packet: what is left, and where it goes.
+    given: Vec<u8> = []
+    given_at: u64 = 0
+    given_to: [u32; 3] = [0; 3]
+}
+
+/// How much of a long text is handed over at a time.
+const PART: u64 = 200_000
+/// The longest text that is taken in; the address bar needs no more.
+const MOST_PASTED: u64 = 1_000_000
+
+/// Letters of keyboards for Cyrillic and Greek, which X numbers in its own way, from 0x6a1 and from 0x7a1.
+const CYRILLIC: str = "ђѓёєѕіїјљњћќґўџ№ЂЃЁЄЅІЇЈЉЊЋЌҐЎЏюабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ"
+const GREEK: str = "ΆΈΉΊΪ_ΌΎΫ_Ώ__΅―_άέήίϊΐόύϋΰώ_____ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣ_ΤΥΦΧΨΩ_______αβγδεζηθικλμνξοπρσςτυφχψω"
+
+/// The character for a key's number, or 0.
+fn letter(sym: u32) -> u32 {
+    if sym >= 0x20 && sym <= 0x7e || sym >= 0xa0 && sym <= 0xff { return sym }
+    if sym & 0xff000000 == 0x01000000 { return sym & 0xffffff }
+    if sym >= 0xffaa && sym <= 0xffb9 { return sym - 0xff80 }
+    if sym == 0x20ac { return sym }
+    if sym >= 0x1a1 && sym <= 0x1ff { return web.LATIN2[(sym - 0x180).to_u64()].to_u32() }
+    let (from, list) = if sym >= 0x6a1 && sym <= 0x6ff { (0x6a1u32, CYRILLIC) } else if sym >= 0x7a1 && sym <= 0x7f9 { (0x7a1u32, GREEK) } else { return 0 }
+    let i = from
+    for c in list.chars() { if i == sym { return if c == '_' { 0 } else { c } }; i += 1 }
+    0
 }
 
 @inline fn i16_le(b: [u8], at: u64) -> i64 { let v = u16_le(b, at).to_i64(); if v > 0x7fff { v - 0x10000 } else { v } }
@@ -32,14 +58,15 @@ fn Window.ask_keys(mut x: Window) {
 
 fn mods_of(state: u16) -> Mods { Mods { shift: state & 1 != 0, ctrl: state & 4 != 0, alt: state & 8 != 0 } }
 
-fn is_alpha_sym(s: u32) -> bool { (s >= 0x61 && s <= 0x7a) || (s >= 0xe0 && s <= 0xfe && s != 0xf7) }
+fn is_alpha_sym(s: u32) -> bool { (s >= 0x61 && s <= 0x7a) || (s >= 0xe0 && s <= 0xfe && s != 0xf7) || s >= 0x1b1 && s <= 0x7f9 }
 
 fn Window.key(x: Window, code: u8, state: u16) -> (u32, u32) {
     if x.i.per_code == 0 || code < x.i.min_code { return (0, 0) }
     let row = (code - x.i.min_code).to_u64() * x.i.per_code
     if row + x.i.per_code > x.i.keys.len() { return (0, 0) }
     let shift = state & 1 != 0
-    let group: u64 = if (state >> 13) & 3 == 1 && x.i.per_code >= 4 { 2 } else { 0 }
+    // Shortcuts are the same on every keyboard, so with ctrl the Latin letters count.
+    let group: u64 = if (state >> 13) & 3 == 1 && x.i.per_code >= 4 && state & 4 == 0 { 2 } else { 0 }
     let level3 = state & 0x80 != 0 && x.i.per_code >= 6
     let at = if level3 { 4 } else { group }
     let lo = x.i.keys[row + at]
@@ -47,12 +74,7 @@ fn Window.key(x: Window, code: u8, state: u16) -> (u32, u32) {
     let pad = hi >= 0xff80 && hi <= 0xffbd
     let up = if pad { (state & 0x10 != 0) != shift } else { shift != (state & 2 != 0 && is_alpha_sym(lo)) }
     let sym = if up && hi != 0 { hi } else { lo }
-    let ch: u32 = if (sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff) { sym }
-        else if sym & 0xff000000 == 0x01000000 { sym & 0xffffff }
-        else if sym >= 0xffaa && sym <= 0xffb9 { sym - 0xff80 }
-        else if sym == 0x20ac { 0x20ac }
-        else { 0 }
-    (sym, ch)
+    (sym, letter(sym))
 }
 
 /// Pointer shapes from the X cursor font: 0 arrow, 1 cross, 2 column resize, 3 text, 4 hand, 5 row resize.
@@ -107,10 +129,18 @@ fn Window.serve_clip(mut x: Window, p: [u8]) {
         let list: Vec<u8> = []
         for a in [x.atoms[5], x.atoms[3], x.atoms[8], 31u32] { list.push_u32_le(a) }
         x.property_of(who, prop, 4, 32, list)
-    } else if (target == x.atoms[3] || target == x.atoms[8] || target == 31) && x.i.clip.len + 64 < x.max_req {
-        let text = std.mem.take(mut x.i.clip)
-        x.property_of(who, prop, target, 8, text)
-        x.i.clip = move text
+    } else if target == x.atoms[3] || target == x.atoms[8] || target == 31 {
+        if x.i.clip.len + 64 < x.max_req { let text = std.mem.take(mut x.i.clip); x.property_of(who, prop, target, 8, text); x.i.clip = move text }
+        else {
+            // The other program says that it is ready for the next part by deleting the last one.
+            if who != x.base + WIN { x.req(2, 0, 16); x.words([who, 0x800, 0x400000]) }
+            x.i.given = std.bytes.of_str(x.i.clip)
+            x.i.given_at = 0
+            x.i.given_to = [who, prop, target]
+            let size: Vec<u8> = []
+            size.push_u32_le(x.i.clip.len().to_u32())
+            x.property_of(who, prop, x.atoms[6], 32, size)
+        }
     } else {
         ok = false
     }
@@ -118,6 +148,15 @@ fn Window.serve_clip(mut x: Window, p: [u8]) {
     x.words([who, 0])
     x.out.push_bytes([31, 0, 0, 0])
     x.words([u32_le(p, 4), who, u32_le(p, 16), target, if ok { prop } else { 0 }, 0, 0])
+}
+
+/// Hands over the next part of a long text; an empty one is the end.
+fn Window.give(mut x: Window) {
+    let (who, prop, kind) = (x.i.given_to[0], x.i.given_to[1], x.i.given_to[2])
+    let all = std.mem.take(mut x.i.given)
+    let end = std.num.min(x.i.given_at + std.num.min(PART, x.max_req / 2), all.len())
+    x.property_of(who, prop, kind, 8, all[x.i.given_at..end])
+    if x.i.given_at == end { x.i.given_to = [0; 3] } else { x.i.given_at = end; x.i.given = move all }
 }
 
 fn Window.pasted(mut x: Window) {
@@ -140,7 +179,7 @@ fn Window.take_input(mut x: Window, p: [u8]) {
             if 32 + n > p.len() { return }
             if u32_le(p, 8) == x.atoms[6] { x.i.incr = true }
             else if x.i.incr && n == 0 { x.i.incr = false; x.pasted() }
-            else { x.i.incoming.push_bytes(p[32..32 + n]); if !x.i.incr { x.pasted() } }
+            else { if x.i.incoming.len() < MOST_PASTED { x.i.incoming.push_bytes(p[32..32 + n]) }; if !x.i.incr { x.pasted() } }
         }
         2 => {
             x.i.stamp = u32_le(p, 4)
@@ -156,10 +195,10 @@ fn Window.take_input(mut x: Window, p: [u8]) {
             if x.events.back() is .Some(.Motion { .. }) { let _ = x.events.pop_back() }
             x.events.push_back(e)
         }
-        28 => { if x.i.incr && u32_le(p, 8) == x.atoms[7] && p[16] == 0 { x.ask_property() } }
+        28 => { if x.i.incr && u32_le(p, 4) == x.base + WIN && u32_le(p, 8) == x.atoms[7] && p[16] == 0 { x.ask_property() } else if x.i.given_to[0] != 0 && u32_le(p, 4) == x.i.given_to[0] && u32_le(p, 8) == x.i.given_to[1] && p[16] == 1 { x.give() } }
         29 => { x.i.clip = "" }
         30 => { x.serve_clip(p) }
-        31 => { x.i.incoming.clear(); if u32_le(p, 20) != 0 { x.ask_property() } }
+        31 => { x.i.incoming.clear(); x.i.incr = false; if u32_le(p, 20) != 0 { x.ask_property() } }
         34 => { x.ask_keys() }
         _ => {}
     }
@@ -173,6 +212,9 @@ test "keys become letters, with shift and caps lock" {
     for s in [0x61u32, 0x41, 0xff0d, 0] { p.push_u32_le(s) }
     x.take_input(p)
     assert x.key(8, 0) == (0x61, 0x61) && x.key(8, 1) == (0x41, 0x41) && x.key(8, 2) == (0x41, 0x41) && x.key(9, 0) == (0xff0d, 0) && x.key(200, 0) == (0, 0)
+    let some: Vec<(u32, u32)> = [(0x6c1, 'а'), (0x6ff, 'Ъ'), (0x7e1, 'α'), (0x7f9, 'ω'), (0x7d9, 'Ω'), (0x1b1, 'ą')]
+    for s in some { assert letter(s.0) == s.1 }
+    assert letter(0x7d3) == 0 && letter(0xff0d) == 0
     let e: Vec<u8> = Vec.filled(32, 0)
     e[0] = 4; e[1] = 5; e[24] = 0xff; e[25] = 0xff; e[26] = 3; e[28] = 4
     x.take_input(e)

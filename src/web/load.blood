@@ -7,14 +7,17 @@ pub struct Loaded {
     pub doc: html.Doc
     /// The style sheets in order, with the element that each belongs to.
     pub sheets: Vec<Sheet> = []
+    /// Sheets that were fetched ahead, all at the same time.
+    ahead: Map<str, Got> = Map.new()
 }
 
 pub struct Sheet { pub node: u32, pub url: str, pub text: str }
 
+const CSS: str = "text/css,*/*;q=0.1"
 const PAGE: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 
-pub fn load(url: str) -> Loaded needs { http.Client, std.sys.Fs } {
-    let g = get(url, PAGE)
+pub fn load(url: str) -> Loaded needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let g = get(url, PAGE, "")
     let top = hash(url)
     let end = if top == "" { g.url.clone() } else { "${g.url}#$top" }
     let page = if g.error != "" { std.bytes.of_str(sorry(url, g.error)) } else if g.kind == "application/xhtml+xml" { xhtml(utf8(g.body, g.charset)) } else if g.kind == "text/html" || g.kind == "" && html_like(g.body) { utf8(g.body, g.charset) }
@@ -24,6 +27,7 @@ pub fn load(url: str) -> Loaded needs { http.Client, std.sys.Fs } {
     let l = Loaded { url: end, doc: html.parse(page, false) }
     l.doc.number()
     let base = base_of(l.doc, l.url)
+    l.fetch_ahead(base)
     let n = l.doc.after(0, 0)
     while n != 0 {
         let name: str = l.doc.at(n).name.clone()
@@ -36,6 +40,29 @@ pub fn load(url: str) -> Loaded needs { http.Client, std.sys.Fs } {
         n = l.doc.after(n, 0)
     }
     l
+}
+
+/// Fetches the sheets that the page links to, some at a time.
+fn Loaded.fetch_ahead(mut l: Loaded, base: str) needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let list: Vec<str> = []
+    let n = l.doc.after(0, 0)
+    while n != 0 {
+        if l.doc.at(n).name == "link" && is_sheet(l.doc, n) { let url = join(base, l.doc.attr_or(n, "href")); if !list.contains(url) && list.len() < 200 { list.push(url) } }
+        n = l.doc.after(n, 0)
+    }
+    if list.len() < 2 { return }
+    let from: str = l.url.clone()
+    let i: u64 = 0
+    while i < list.len() {
+        let end = std.num.min(i + 8, list.len())
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Got, std.tasks.NoError>>()
+            for k in i..end { tasks.push_linear(fork { get(list[k], CSS, from) }) }
+            let at = i
+            Vec.drain_with<std.tasks.Task<Got, std.tasks.NoError>>(move tasks) { move t => l.ahead.insert(list[at].clone(), t.join_ok()); at += 1 }
+        }
+        i = end
+    }
 }
 
 /// What links on the page start from.
@@ -63,7 +90,7 @@ fn inside(d: html.Doc, n: u32) -> str {
 
 fn link(mut l: Loaded, n: u32, url: str, deep: u64) needs { http.Client, std.sys.Fs } {
     if l.sheets.len() > 200 { return }
-    let g = get(url, "text/css,*/*;q=0.1")
+    let g = l.ahead.remove(url) ?? get(url, CSS, l.url)
     if g.error != "" { return }
     let text = whole(std.text.from_utf8_lossy(utf8(g.body, g.charset)), g.url)
     imports(mut l, n, g.url, text, deep)
@@ -121,8 +148,8 @@ fn source(d: html.Doc, n: u32) -> str {
 }
 
 /// Fetches a picture and reads its size. Nothing when it is not one that can be drawn.
-pub fn picture(url: str) -> Option<gfx.Picture> needs { http.Client, std.sys.Fs } {
-    let g = get(url, "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
+pub fn picture(url: str, from: str) -> Option<gfx.Picture> needs { http.Client, std.sys.Fs } {
+    let g = get(url, "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5", from)
     if g.error != "" || g.body.len() == 0 { return .None }
     let Got { body, .. } = move g
     if redrawn(body) is .Some(b) { return gfx.Picture.of(b) }
@@ -130,18 +157,19 @@ pub fn picture(url: str) -> Option<gfx.Picture> needs { http.Client, std.sys.Fs 
 }
 
 /// Fetches a font; nothing in it when that failed.
-pub fn font(url: str) -> Vec<u8> needs { http.Client, std.sys.Fs } { let Got { body, error, .. } = get(url, "font/woff2,font/woff,*/*;q=0.5"); if error == "" { body } else { [] } }
+pub fn font(url: str, from: str) -> Vec<u8> needs { http.Client, std.sys.Fs } { let Got { body, error, .. } = get(url, "font/woff2,font/woff,*/*;q=0.5", from); if error == "" { body } else { [] } }
 
 /// XHTML in a form that the HTML parser takes: `<b/>` as `<b></b>`, and without its CDATA marks.
 fn xhtml(b: [u8]) -> Vec<u8> {
     let s = std.text.from_utf8_lossy(b).replace("<![CDATA[", "").replace("]]>", "")
+    let all = std.bytes.of_str(s)
     let out: Vec<u8> = []
     let i: u64 = 0
     while i < s.len() {
         let c = s.byte(i)
         let next = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
         if c != '<' || !(next | 32 >= 'a' && next | 32 <= 'z') {
-            if c == '<' && next == '!' && s.matches_at(i, "<!--") { let end = (s.find_from("-->", i) ?? s.len() - 3) + 3; out.push_bytes(std.bytes.of_str(s)[i..end]); i = end; continue }
+            if c == '<' && next == '!' && s.matches_at(i, "<!--") { let end = (s.find_from("-->", i) ?? s.len() - 3) + 3; out.push_bytes(all[i..end]); i = end; continue }
             out.push(c)
             i += 1
             continue
@@ -152,9 +180,9 @@ fn xhtml(b: [u8]) -> Vec<u8> {
         while i < s.len() { let q = s.byte(i); if quote != 0 { if q == quote { quote = 0 } } else if q is '"' | '\'' { quote = q } else if q == '>' { break }; i += 1 }
         let end = from + 1
         while end < i && !(s.byte(end) is ' ' | '\n' | '\t' | '\r' | '/') { end += 1 }
-        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(std.bytes.of_str(s)[from + 1..end]))
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(all[from + 1..end]))
         let closed = i > from + 1 && s.byte(i - 1) == '/' && !(name is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
-        out.push_bytes(std.bytes.of_str(s)[from..if closed { i - 1 } else { i }])
+        out.push_bytes(all[from..if closed { i - 1 } else { i }])
         out.push('>')
         if closed { out.push_str("</$name>") }
         i += 1
