@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Saves a web page with its style sheets and pictures, to open without the web: save.py ADDRESS FOLDER"""
+"""Saves a web page with its style sheets and pictures, to open without the web: save.py ADDRESS FOLDER [ROOT]
+
+ROOT is where addresses that start with a slash are looked for, when that is not the top of the site.
+"""
 import hashlib
 import pathlib
 import re
@@ -16,7 +19,10 @@ def fetch(address):
 
 def keep(address, folder, base):
     """Saves one file that the page needs and returns its new name, or the full address if it cannot be read."""
-    full = urllib.parse.urljoin(base, address.replace("&amp;", "&"))
+    address = address.replace("&amp;", "&")
+    if len(sys.argv) > 3 and address.startswith("/") and not address.startswith("//"):
+        address = sys.argv[3].rstrip("/") + address
+    full = urllib.parse.urljoin(base, address)
     if not full.startswith("http"):
         return address
     end = pathlib.PurePosixPath(urllib.parse.urlparse(full).path).suffix[:6]
@@ -31,6 +37,7 @@ def keep(address, folder, base):
     if end == ".css":
         text = data.decode("utf-8", "replace")
         text = re.sub(r"""(@import\s+(?:url\()?["']?)([^"')\s;]+)""", lambda m: m[1] + keep(m[2], folder, real), text)
+        text = re.sub(r"""(\burl\(\s*["']?)(?!data:|#)([^"')\s]+)""", lambda m: m[1] + keep(m[2], folder, real), text)
         data = text.encode()
     (folder / name).write_bytes(data)
     return name
