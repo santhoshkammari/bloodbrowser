@@ -13,6 +13,9 @@ Needs Blood 0.0.22, Clang 16 or newer, Python 3 and Xvfb. No Python packages.
 - `src/main.blood`: start and event loop
 - `src/x11.blood`: the window, its events and showing a frame. `src/os.blood`: the libc calls
 - `src/gfx.blood`: the canvas that everything is drawn on
+- `src/html/token.blood`: the HTML tokenizer. `src/html/entity.blood`: character references
+- `src/dump.blood`: a second program for the tests; it writes what the engine makes of many small pages
+- `tests/html.py`: runs the public HTML tests through it. `html.py build/dump NAME` shows what fails in one file. `tests/data` holds the tests, copied from html5lib-tests
 - `tests/window.py`: runs the real program on private X servers. `tests/x.py`: the X client it looks with
 
 ## Rules
