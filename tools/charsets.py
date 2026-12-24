@@ -7,7 +7,7 @@ def one(raw, name):
 def rows(name, leads, trails): return [one(bytes([a, b]), name) for a in leads for b in trails]
 low = [t for t in range(0x40, 0xff) if t != 0x7f]
 tables = {n.upper(): [one(bytes([b]), codec) for b in range(128, 256)] for n, codec in [
-    ("latin2", "iso8859-2"), ("latin5", "cp1254"), ("cyrillic", "iso8859-5"), ("greek", "iso8859-7"), ("baltic", "cp1257"), ("koi8", "koi8-r"), ("koi8u", "koi8-u"), ("cp1250", "cp1250"), ("cp1251", "cp1251"), ("cp1253", "cp1253"), ("cp1255", "cp1255"), ("cp1256", "cp1256"), ("cp874", "cp874")]}
+    ("latin2", "iso8859-2"), ("latin5", "cp1254"), ("cyrillic", "iso8859-5"), ("greek", "iso8859-7"), ("baltic", "cp1257"), ("koi8", "koi8-r"), ("koi8u", "koi8-u"), ("cp1250", "cp1250"), ("cp1251", "cp1251"), ("cp1253", "cp1253"), ("cp1255", "cp1255"), ("cp1256", "cp1256"), ("cp874", "cp874"), ("latin9", "iso8859-15"), ("cp1258", "cp1258"), ("mac", "mac-roman"), ("cp866", "cp866"), ("latin3", "iso8859-3"), ("latin4", "iso8859-4"), ("arabic", "iso8859-6"), ("latin6", "iso8859-10"), ("latin8", "iso8859-14"), ("latin10", "iso8859-16")]}
 tables["GBK"] = rows("gb18030", range(0x81, 0xff), low)
 tables["JIS"] = rows("cp932", [*range(0x81, 0xa0), *range(0xe0, 0xfd)], [t for t in low if t < 0xfd])
 tables["KOREAN"] = rows("cp949", range(0x81, 0xff), range(0x41, 0xff))

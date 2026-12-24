@@ -8,6 +8,7 @@ pub struct Rule { sels: Vec<Selector>, decls: Vec<Decl>, counts: bool = false, l
 
 /// Rules outside of any `@layer` win over those in one; a later layer wins over an earlier one.
 const NO_LAYER: u64 = 4095
+const MOST_LAYERS: u64 = 1000
 
 /// The rules of a page, from the browser's own sheet on.
 pub struct Sheet {
@@ -16,16 +17,18 @@ pub struct Sheet {
     pub own: u64 = 0
     /// Rule and selector numbers under the id (`#a`), class (`.a`) or tag (`a`) of the last part.
     found: Map<str, Vec<(u32, u32)>> = Map.new()
-    pub imports: Vec<str> = []
+    /// Sheets to load, each with the layer that its rules belong to.
+    pub imports: Vec<(str, str)> = []
     /// The names of the layers, and how strong each is among them.
     layers: Vec<str> = []
+    numbers: Map<str, u64> = Map.new()
     order: Vec<u64> = []
     /// Fonts that the page brings along.
     pub faces: Vec<WebFont> = []
 }
 
-/// A font from `@font-face`: the number of its name, which style it is for, and where it can be had.
-pub struct WebFont { pub name: u64, pub bold: bool, pub italic: bool, pub urls: Vec<str> }
+/// A font from `@font-face`: the number of its name, its weight (up to `to` when one file has several), and the addresses it can be had at.
+pub struct WebFont { pub name: u64, pub weight: f64, pub to: f64, pub italic: bool, pub urls: Vec<str> }
 
 /// Reads the inside of a rule, or a `style` attribute.
 pub fn decls(s: str) -> Vec<Decl> {
@@ -54,15 +57,25 @@ pub fn decls(s: str) -> Vec<Decl> {
 }
 
 /// Adds the rules of a style sheet that apply on this screen.
-pub fn Sheet.add(mut sh: Sheet, text: str, screen: Screen) { let s = strip(text); sh.rules_in(s, screen, 0, "") }
+pub fn Sheet.add(mut sh: Sheet, text: str, screen: Screen) { sh.add_in(text, screen, "") }
+/// The same for rules that belong to a layer.
+pub fn Sheet.add_in(mut sh: Sheet, text: str, screen: Screen, layer: str) {
+    let s = strip(text)
+    let had = sh.layers.len()
+    sh.rules_in(s, screen, 0, layer, "")
+    if sh.layers.len() != had { sh.sort_layers() }
+}
 
 /// The number of a layer; one that is new comes last, but still before the layer that it is in.
 fn Sheet.layer_of(mut sh: Sheet, name: str) -> u64 {
     if name == "" { return NO_LAYER }
-    for i in 0..sh.layers.len() { if sh.layers[i] == name { return i } }
+    if sh.numbers.lookup(name) is .Some(i) { return i }
+    // No page needs that many, nor that deep.
+    if sh.layers.len() >= MOST_LAYERS || std.text.count(name, ".") > 20 { return NO_LAYER }
     let dot = name.rfind(".") ?? 0
     if dot > 0 { let _ = sh.layer_of(name[0..dot].clone()) }
-    if sh.layers.len() + 1 < NO_LAYER { sh.layers.push(name.clone()); sh.sort_layers() }
+    sh.layers.push(name.clone())
+    sh.numbers.insert(name.clone(), sh.layers.len() - 1)
     sh.layers.len() - 1
 }
 
@@ -76,8 +89,7 @@ fn Sheet.sort_layers(mut sh: Sheet) {
         let name: str = sh.layers[i].clone()
         while at <= name.len() {
             let end = name.find_from(".", at) ?? name.len()
-            let k: u64 = 0
-            while k < i && sh.layers[k] != name[0..end] { k += 1 }
+            let k = sh.numbers.lookup(name[0..end]) ?? i
             key.push("${10000 + k}")
             at = end + 1
         }
@@ -89,7 +101,8 @@ fn Sheet.sort_layers(mut sh: Sheet) {
     for i in 0..keys.len() { sh.order[keys[i].1] = i }
 }
 
-fn Sheet.rules_in(mut sh: Sheet, s: str, screen: Screen, deep: u64, layer: str) {
+/// `parent` is the selector of the rule that these rules stand in, if they do.
+fn Sheet.rules_in(mut sh: Sheet, s: str, screen: Screen, deep: u64, layer: str, parent: str) {
     let place = sh.layer_of(layer)
     let before = if layer == "" { "" } else { "$layer." }
     let i: u64 = 0
@@ -98,10 +111,10 @@ fn Sheet.rules_in(mut sh: Sheet, s: str, screen: Screen, deep: u64, layer: str) 
         if s.matches_at(i, "<!--") { i += 4; continue }
         if s.matches_at(i, "-->") { i += 3; continue }
         let at_rule = s.byte(i) == '@'
-        let open = seek(s, i, '{', if at_rule { ';' } else { '{' })
+        let open = seek(s, i, '{', if at_rule || parent != "" { ';' } else { '{' })
         let head = s[i..open].trim()
         if byte(s, open) != '{' {
-            if head.starts_with("@import") { sh.import(head, screen) }
+            if deep == 0 && head.starts_with("@import") { sh.import(head, screen) }
             if head.starts_with("@layer") { let list = head[6..head.len()].clone(); for n in list.split(",") { let _ = sh.layer_of("$before${n.trim()}") } }
             i = open + 1
             continue
@@ -114,26 +127,50 @@ fn Sheet.rules_in(mut sh: Sheet, s: str, screen: Screen, deep: u64, layer: str) 
             let word = std.text.ascii_lower_str(name_at(head, 1).0)
             let rest = head[std.num.min(word.len() + 1, head.len())..head.len()].trim()
             if word == "font-face" { sh.web_font(decls(inside)) }
-            let apply = match word { "media" => media(rest, screen), "supports" => media_one(std.text.ascii_lower_str(rest), screen, true), "layer" => true, _ => false }
+            let apply = match word { "media" => media(rest, screen), "supports" => media_one(std.text.ascii_lower_str(rest), screen, true, 0), "layer" => true, _ => false }
             let inner = inner_layer(layer, word, rest, sh.rules.len())
-            if apply && deep < 20 { sh.rules_in(inside, screen, deep + 1, inner) }
+            if apply && deep < 20 {
+                if parent != "" { sh.rule(parent, inside, sh.layer_of(inner)) }
+                sh.rules_in(inside, screen, deep + 1, inner, parent)
+            }
             continue
         }
-        let sels = selectors(head) catch { Unknown { .. } => continue }
-        let d = decls(inside)
-        if d.len() == 0 { continue }
-        let n = sh.rules.len().to_u32()
-        for k in 0..sels.len() {
-            if hopeless(sels[k]) { continue }
-            let last: view Part = sels[k].parts[sels[k].parts.len() - 1]
-            let key = if last.id != "" { "#${last.id}" } else if last.classes.len() > 0 { ".${last.classes[0]}" } else { last.tag.clone() }
-            let list = sh.found.remove(key) ?? []
-            list.push((n, k.to_u32()))
-            sh.found.insert(move key, move list)
-        }
-        let counts = d.any { x => x.name.starts_with("counter-") }
-        sh.rules.push(Rule { sels, decls: d, counts, layer: place })
+        let whole: str = if parent == "" { head.clone() } else { nested(head, parent) }
+        sh.rule(whole, inside, place)
+        // Rules in it may ask for elements in, or beside, those that fit it.
+        if inside.contains("{") && deep < 20 && whole.len() < 5000 { sh.rules_in(inside, screen, deep + 1, layer, whole) }
     }
+}
+
+/// The selector of a rule inside another: `&` stands for that one, and without it the element is somewhere inside.
+fn nested(head: str, parent: str) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < head.len() {
+        let end = seek(head, i, ',', ',')
+        let own = head[i..end].trim()
+        out.push(if own.contains("&") { own.replace("&", ":is($parent)") } else { ":is($parent) $own" })
+        i = end + 1
+    }
+    std.text.join(out, ",")
+}
+
+/// Adds one rule, unless its selector is not understood.
+fn Sheet.rule(mut sh: Sheet, head: str, inside: str, layer: u64) {
+    let sels = selectors(head) catch { Unknown { .. } => return }
+    let d = decls(inside)
+    if d.len() == 0 { return }
+    let n = sh.rules.len().to_u32()
+    for k in 0..sels.len() {
+        if hopeless(sels[k]) { continue }
+        let last: view Part = sels[k].parts[sels[k].parts.len() - 1]
+        let key = if last.id != "" { "#${last.id}" } else if last.classes.len() > 0 { ".${last.classes[0]}" } else { last.tag.clone() }
+        let list = sh.found.remove(key) ?? []
+        list.push((n, k.to_u32()))
+        sh.found.insert(move key, move list)
+    }
+    let counts = d.any { x => x.name.starts_with("counter-") }
+    sh.rules.push(Rule { sels, decls: d, counts, layer })
 }
 
 /// The layer of the rules inside a block: a new one inside `layer` for `@layer`, with a name of its own when it has none.
@@ -156,11 +193,11 @@ fn covers_letters(x: Decl) -> bool {
 }
 
 fn Sheet.web_font(mut sh: Sheet, list: Vec<Decl>) {
-    let f = WebFont { name: 0, bold: false, italic: false, urls: [] }
+    let f = WebFont { name: 0, weight: 400.0, to: 400.0, italic: false, urls: [] }
     for x in list {
         match x.name {
             "font-family" => { let names = family_names(x.value); if names.len() > 0 { f.name = mark(names[0]) } }
-            "font-weight" => { if x.value.len() == 1 { f.bold = x.value[0] is .Num { v, .. } && v >= 600.0 || word(x.value[0]) == "bold" } }
+            "font-weight" => { let w = dense(x.value); for i in 0..std.num.min(w.len(), 2) { let v = match w[i] { .Num { v, .. } => v, .Word(k) if k == "bold" => 700.0, _ => 400.0 }; if i == 0 { f.weight = v }; f.to = v } }
             "font-style" => { f.italic = x.value.len() > 0 && word(x.value[0]) is "italic" | "oblique" }
             "src" => { f.urls = []; for k in x.value { if k is .Func { name, args } { if name == "url" { let a = bare(args); if !(a.contains(".eot") || a.contains(".svg") || a.ends_with(".otf")) { f.urls.push(a) } } } } }
             // Only the part of a font that covers plain letters is worth fetching.
@@ -178,15 +215,17 @@ fn Sheet.import(mut sh: Sheet, head: str, screen: Screen) {
     let url = match t[0] { .Text(s) => s.clone(), .Func { name, args } if name == "url" => bare(args), _ => return }
     let at = if t[0] is .Text(_) { string_end(s, 0) } else { seek(s, seek(s, 0, '(', '(') + 1, ')', ')') + 1 }
     let rest = s[std.num.min(at, s.len())..s.len()].trim()
+    let layer: str = ""
     // A layer and a question about support may stand before the media query.
     for word in ["layer", "supports"] {
         if !std.text.ascii_lower_str(rest).starts_with(word) { continue }
         let end = word.len()
-        if byte(rest, end) == '(' { end = seek(rest, end + 1, ')', ')'); if word == "supports" && !media_one("(${rest[9..end]})", screen, true) { return }; end += 1 }
+        if word == "layer" { layer = "#${sh.imports.len()}"; if byte(rest, end) == '(' { layer = rest[end + 1..seek(rest, end + 1, ')', ')')].trim() } }
+        if byte(rest, end) == '(' { end = seek(rest, end + 1, ')', ')'); if word == "supports" && !media_one("(${rest[9..end]})", screen, true, 0) { return }; end += 1 }
         rest = rest[std.num.min(end, rest.len())..rest.len()].trim()
     }
     if !media(rest, screen) { return }
-    sh.imports.push(url)
+    sh.imports.push((url, layer))
 }
 
 /// Whether a media query list is true on this screen. What is not understood is false.
@@ -195,14 +234,15 @@ pub fn media(s: str, screen: Screen) -> bool {
     if s.trim() == "" { return true }
     loop {
         let end = seek(s, i, ',', ',')
-        if media_one(std.text.ascii_lower_str(s[i..end].clone()).trim(), screen, false) { return true }
+        if media_one(std.text.ascii_lower_str(s[i..end].clone()).trim(), screen, false, 0) { return true }
         if end >= s.len() { return false }
         i = end + 1
     }
 }
 
 /// One question of `@media`, or of `@supports` when `can` is set.
-fn media_one(s: str, screen: Screen, can: bool) -> bool {
+fn media_one(s: str, screen: Screen, can: bool, deep: u64) -> bool {
+    if deep > 30 { return false }
     let turn = false
     let all = true
     let any = false
@@ -214,7 +254,7 @@ fn media_one(s: str, screen: Screen, can: bool) -> bool {
         if s.byte(i) == '(' {
             let end = seek(s, i + 1, ')', ')')
             let inside = s[i + 1..end].trim()
-            yes = if inside.starts_with("(") || inside.starts_with("not") { media_one(inside, screen, can) } else if can { knows(inside) } else { feature(inside, screen) }
+            yes = if inside.starts_with("(") || inside.starts_with("not") { media_one(inside, screen, can, deep + 1) } else if can { knows(inside) } else { feature(inside, screen) }
             i = end + 1
         } else {
             let (w, end) = name_at(s, i)
@@ -222,7 +262,7 @@ fn media_one(s: str, screen: Screen, can: bool) -> bool {
             if w is "only" | "and" { continue }
             if w == "not" { turn = !turn; continue }
             if w == "or" { either = true; continue }
-            if can { yes = w == "selector"; i = seek(s, i + 1, ')', ')') + 1; all = all && yes; any = any || yes; continue }
+            if can { let close = seek(s, i + 1, ')', ')'); yes = w == "selector" && !(try selectors(s[i + 1..std.num.min(close, s.len())])).is_err(); i = close + 1; all = all && yes; any = any || yes; continue }
             yes = w is "screen" | "all"
         }
         all = all && yes
@@ -233,7 +273,11 @@ fn media_one(s: str, screen: Screen, can: bool) -> bool {
 
 /// Whether a declaration that `@supports` asks about would do something here. The other engines' own names would not.
 fn knows(s: str) -> bool {
-    !(s.starts_with("-webkit-touch-callout") || s.starts_with("-webkit-hyphens") || s.starts_with("-ms-") || s.starts_with("-moz-") || s.starts_with("backdrop-filter") || s.starts_with("-webkit-backdrop-filter") || s.starts_with("animation-timeline")
+    let name = s[0..seek(s, 0, ':', ':')].trim()
+    // Whole families, and single ones.
+    let known = name.starts_with("--") || name.contains("-") && (name[0..name.find("-") ?? 0] is "background" | "border" | "margin" | "padding" | "font" | "text" | "flex" | "grid" | "list" | "overflow" | "min" | "max" | "align" | "justify" | "place" | "inset" | "column" | "row" | "line" | "word" | "white" | "box" | "" | "object" | "table" | "pointer" | "vertical" | "letter" | "z" | "clip" | "counter")
+        || name is "display" | "position" | "float" | "clear" | "width" | "height" | "color" | "background" | "border" | "margin" | "padding" | "font" | "flex" | "grid" | "gap" | "order" | "opacity" | "transform" | "translate" | "scale" | "filter" | "visibility" | "cursor" | "content" | "quotes" | "top" | "left" | "right" | "bottom" | "inset" | "overflow" | "clip" | "all"
+    known && !(s.starts_with("-webkit-touch-callout") || s.starts_with("-webkit-hyphens") || s.starts_with("-ms-") || s.starts_with("-moz-") || s.starts_with("backdrop-filter") || s.starts_with("-webkit-backdrop-filter") || s.starts_with("animation-timeline")
         || s.starts_with("container") || s.starts_with("anchor") || s.starts_with("position-anchor") || s.starts_with("view-transition") || s.contains("subgrid") || s.contains("masonry"))
 }
 
@@ -287,11 +331,14 @@ pub fn for_grid(name: str) -> bool { name.starts_with("grid") && !name.ends_with
 test "sheets and media" {
     let sh = Sheet {}
     sh.add("@charset 'x'; @import url(a.css); a{color:red;b:c !important}/**/ @media (min-width:100px){.x,#y p{d:e;;--Z: 1 ;f:var(--Z)} } @font-face{x:y} u:bad{a:b} i{ j{k:l} m:n} q{}", Screen {})
-    assert sh.rules.len() == 3 && sh.imports.len() == 1 && sh.imports[0] == "a.css"
-    assert sh.rules[0].decls[1].important && sh.rules[1].decls.len() == 3 && sh.rules[1].decls[1].text == "1" && sh.rules[2].decls.len() == 1
+    assert sh.rules.len() == 4 && sh.imports.len() == 1 && sh.imports[0].0 == "a.css"
+    assert sh.rules[0].decls[1].important && sh.rules[1].decls.len() == 3 && sh.rules[1].decls[1].text == "1" && sh.rules[3].decls.len() == 1
     let rows: Vec<(str, bool)> = [
         ("screen", true), ("print", false), ("not print", true), ("only screen and (max-width: 1365px)", false), ("print, (min-width: 10em)", true), ("(400px <= width < 1400px)", true), ("(width > 2000px)", false)
         ("(prefers-color-scheme: dark)", false), ("screen and (min-width:1px) and (max-width:9999px)", true), ("(unheard-of: 1)", false), ("(min-width:1px) or (width<1px)", true), ("not (width<1px)", true)
     ]
+    let n = Sheet {}
+    n.add(".a{color:red;&:hover,& > .b{x:y} .c{x:y} @media (min-width:1px){x:y}} @layer q{} @import url(z)", Screen {})
+    assert n.rules.len() == 4 && n.rules[0].decls.len() == 1 && n.found.contains(".c") && n.imports.len() == 1
     for r in rows { assert "${r.0} ${media(r.0, Screen {})}" == "${r.0} ${r.1}" }
 }

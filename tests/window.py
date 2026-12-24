@@ -99,7 +99,7 @@ def leaves_no_shared_memory():
 def pages(folder):
     """Two pages that lead to each other, and a long one."""
     def write(name, text): open(os.path.join(folder, name), "w").write(text)
-    write("one.html", "<title>One</title><body style='margin:0'><a href=two.html style='display:block;width:300px;height:100px;background:#010203'></a><p>needle <b>Needle</b> hay needle")
+    write("one.html", "<title>One</title><body style='margin:0'><a href=two.html style='display:block;width:300px;height:100px;background:#010203'></a><p>needle <b>Needle</b> hay needle<p>a&nbsp;b hay&nbsp;x<p style='width:40px'>hay hay hay")
     write("two.html", "<title>Two</title><body style='margin:0;background:#040506'><a href='#low'>x</a><div style='height:5000px'></div><div id=low style='height:900px;background:#070809'></div>")
     return os.path.join(folder, "one.html")
 
@@ -124,7 +124,9 @@ def keeps_tabs():
 def finds_words():
     with tempfile.TemporaryDirectory() as d, Server() as s:
         b = Browser(s, page=pages(d)); b.shows("One"); until(lambda: b.color(20, 100) == (1, 2, 3));
-        before = b.c.pixels(b.win, 600, 300)[600 * 185 * 4:]; b.c.key("ctrl+f"); b.c.type("needle")
+        before = b.c.pixels(b.win, 600, 300)[600 * 185 * 4:]; b.c.key("ctrl+f")
+        # Words with a space at the end, before one that holds words together, and over the end of a line.
+        for w in ("a b", "hay ", "needle"): b.c.key("ctrl+a"); b.c.type(w); time.sleep(.05)
         until(lambda: b.c.pixels(b.win, 600, 300)[600 * 185 * 4:] != before); b.c.key("esc"); until(lambda: b.c.pixels(b.win, 600, 300)[600 * 185 * 4:] == before)
         b.c.close(b.win); assert b.end() == (0, "")
 
@@ -137,7 +139,7 @@ class Site(ThreadingHTTPServer):
             def do_GET(me):
                 self.asked.append(me.path); page = pages.get(me.path)
                 if callable(page): page = page(self)
-                if page is None: me.send_error(404); return
+                if page is None: me.send_error(404, explain="<style>*{margin:0}body{background:#ff0000}</style>"); return
                 body = page if isinstance(page, bytes) else page.encode(); me.send_response(200)
                 me.send_header("Content-Type", "image/svg+xml" if me.path.endswith(".svg") else "text/css" if me.path.endswith(".css") else "text/html"); me.send_header("Content-Length", str(len(body))); me.end_headers(); me.wfile.write(body)
             def log_message(*_): pass
@@ -157,9 +159,9 @@ def opens_pages_from_the_web():
         b = Browser(s, page=web.at + "/"); b.shows("Home"); until(lambda: b.color(700, 220) == (10, 11, 12) and b.color(700, 320) == (13, 14, 15))
         b.c.click(20, 100); b.shows("Two"); until(lambda: b.color(700, 600) == (7, 8, 9))
         # Pictures that never come do not keep pages from coming, and neither do pages that never come.
-        for _ in range(3): b.c.click(20, 100, 2)
+        for _ in range(8): b.c.click(20, 100, 2)
         b.c.key("ctrl+l"); b.c.type(web.at + "/three"); b.c.key("enter"); b.shows("Three")
-        b.c.key("alt+left"); b.shows("Two"); b.c.click(20, 100); until(lambda: web.asked.count("/never") >= 3); time.sleep(.1)
+        b.c.key("alt+left"); b.shows("Two"); b.c.click(20, 100); until(lambda: web.asked.count("/never") >= 8); time.sleep(.1)
         # Stopping leaves the page as it was, with its own address.
         b.c.click(86, 54); b.c.key("ctrl+l"); b.c.key("ctrl+c"); until(lambda: b.c.clipboard().decode() == web.at + "/two")
         b.c.close(b.win); assert b.end() == (0, "")
@@ -187,6 +189,28 @@ def keeps_its_place():
         n = len(web.asked); b.c.click(700, 600); until(lambda: b.color(20, 100) == (255, 0, 0)); assert len(web.asked) == n
         b.c.close(b.win); assert b.end() == (0, "")
 
+def keeps_what_is_selected():
+    """Lines that break elsewhere must not lead past the end of a text."""
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        open(d + "/a.html", "w").write("<title>A</title><p>" + "some words of a text that is long enough " * 7)
+        b = Browser(s, page=d + "/a.html"); b.shows("A"); b.c.resize(b.win, 900, 500); time.sleep(.1); b.c.key("ctrl+a")
+        for w in range(900, 1000, 5): b.c.resize(b.win, w, 500); time.sleep(.01)
+        b.c.key("ctrl+c"); time.sleep(.1); b.c.close(b.win); assert b.end() == (0, "")
+
+def knows_other_keyboards():
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        subprocess.run(["setxkbmap", "ru"], env=s.env, check=True); b = Browser(s, page=pages(d)); b.shows("One")
+        b.c.press(()); b.c.codes = {0x74: (28, 0), 0x77: (25, 0), 0xffe3: (37, 0)}  # The keys of T and W, which have Russian letters here.
+        b.c.press(["ctrl", "t"]); b.c.press(["ctrl", "t"], 3); b.shows("bloodbrowser"); b.c.press(["ctrl", "w"]); b.c.press(["ctrl", "w"], 3); b.shows("One")
+        b.c.close(b.win); assert b.end() == (0, "")
+
+def reads_sheets_as_they_are():
+    with Site({"/": "<title>Home</title><link rel=stylesheet href=gone.css><link rel=stylesheet href=bom.css><link rel=stylesheet href=quote.css><style>@import url(in.css) layer(low);" + "".join(f"@import '/slow{i}.css';" for i in range(30)) + "body{margin:0}</style><div></div><p></p><h1></h1>",
+               "/bom.css": b"\xef\xbb\xbfdiv{height:100px;background:#010203}", "/quote.css": "p{margin:0;height:100px;background:#040506 url('a (1).svg')}h1{margin:0;height:100px;background:#070809}", "/in.css": "div{background:#ff0000}h1{color:red}",
+               "/a%20(1).svg": SVG % (900, 300, "#0a0b0c"), **{f"/slow{i}.css": lambda s: (s.go.wait(30), "")[1] for i in range(30)}}) as web, Server() as s:
+        b = Browser(s, page=web.at + "/"); until(lambda: b.name() == "Home", 15)
+        until(lambda: [b.color(700, y) for y in (100, 200, 300)] == [(1, 2, 3), (10, 11, 12), (7, 8, 9)]); b.c.close(b.win); assert b.end() == (0, "")
+
 def works_with_tabs_behind():
     with tempfile.TemporaryDirectory() as d, Server() as s:
         b = Browser(s, page=pages(d)); b.shows("One"); until(lambda: b.color(20, 100) == (1, 2, 3))
@@ -194,6 +218,7 @@ def works_with_tabs_behind():
         b.c.key("ctrl+l"); b.c.type("half an address"); b.c.key("ctrl+a"); b.c.key("ctrl+c"); until(lambda: b.c.clipboard() == b"half an address")
         time.sleep(.3); b.c.key("ctrl+pagedown"); b.c.move(300, 300); b.c.key("ctrl+a"); b.c.click(400, 400); b.c.key("ctrl+f"); b.c.type("x"); b.shows("Two"); b.c.key("ctrl+pageup"); b.shows("One")
         b.c.key("ctrl+pageup"); b.shows("Two")  # The last of all tabs.
+        b.c.click(2, 10); time.sleep(.05); assert b.name() == "Two"  # Nothing is in the corner.
         b.c.close(b.win); assert b.end() == (0, "")
 
 def copies_long_texts():
@@ -207,7 +232,7 @@ def run(f):
     except Exception: return f.__name__, traceback.format_exc(limit=-3)
 
 if __name__ == "__main__":
-    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, keeps_web_pages_out_of_files, keeps_its_place, works_with_tabs_behind, copies_long_texts, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
+    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, keeps_web_pages_out_of_files, keeps_its_place, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
     with ThreadPoolExecutor(4) as ex: res = list(ex.map(run, tests))
     for name, why in res: print("FAIL" if why else "ok  ", name, why)
     sys.exit(any(why for _, why in res))
