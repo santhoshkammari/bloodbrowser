@@ -1,0 +1,149 @@
+/// A page that is open: its document and sheets, its pictures, and its boxes for one window size.
+namespace app
+
+pub struct View {
+    pub url: str
+    pub base: str
+    pub title: str
+    pub d: html.Doc
+    sheets: Vec<web.Sheet>
+    pub pics: Vec<gfx.Picture> = []
+    /// Which picture an element shows.
+    shown: Map<u32, layout.Shown> = Map.new()
+    /// Addresses of pictures still to come, with the elements that wait for them.
+    waits: Map<str, Vec<u32>> = Map.new()
+    pub page: layout.Page
+    /// How high the page is, and the window it was laid out for, in CSS pixels.
+    pub high: f64 = 0.0
+    wide: f64 = 0.0
+    tall: f64 = 0.0
+}
+
+pub fn View.of(move l: web.Loaded) -> View {
+    let base = web.base_of(l.doc, l.url)
+    let web.Loaded { url, doc, sheets } = move l
+    let title = title_of(doc)
+    View { title: if title == "" { url.clone() } else { title }, url, base, d: move doc, sheets: move sheets, page: layout.Page { boxes: [], styles: [], fonts: font.Fonts {}, w: 0.0, h: 0.0 } }
+}
+
+fn title_of(d: html.Doc) -> str {
+    let n = d.after(0, 0)
+    while n != 0 {
+        if d.at(n).name == "title" && d.at(n).ns == .Html {
+            let k = d.at(n).first
+            return if k == 0 { "" } else { std.text.join(d.at(k).text.replace("\n", " ").replace("\t", " ").split(" ").filter({ w => w != "" }), " ") }
+        }
+        if d.at(n).name == "body" { break }
+        n = d.after(n, 0)
+    }
+    ""
+}
+
+/// Styles and lays out the page for a window of this size. `fonts` are borrowed for the time it takes.
+pub fn View.lay(mut v: View, mut fonts: font.Fonts, w: f64, h: f64) needs { std.sys.Fs } {
+    v.wide = w
+    v.tall = h
+    let screen = css.Screen { w, h }
+    let sh = css.Sheet.new(screen)
+    for s in v.sheets { if css.media(v.d.attr_or(s.node, "media"), screen) { sh.add(s.text, screen) } }
+    let l = sh.look(v.d, screen)
+    v.drawings(l)
+    for s in l.of { if s.display != .None { fonts.ready(font.kind(s.family, s.bold(), s.italic, s.size)) } }
+    for x in l.extras { fonts.ready(font.kind(x.style.family, x.style.bold(), x.style.italic, x.style.size)) }
+    let top = v.page.top
+    v.page = layout.build(v.d, l, v.shown.clone(), std.mem.take(mut fonts), w, h)
+    v.high = v.page.layout()
+    if v.page.fonts.spare() { v.page.forget(); v.high = v.page.layout() }
+    fonts = std.mem.take(mut v.page.fonts)
+    v.scroll(top)
+}
+
+pub fn View.fits(v: View, w: f64, h: f64) -> bool { v.wide == w && v.tall == h }
+
+/// Scrolls to `top`, as far as the page goes.
+pub fn View.scroll(mut v: View, top: f64) { v.page.top = std.f64.clamp(top, 0.0, std.f64.max(v.high - v.tall, 0.0)) }
+
+pub fn View.paint(mut v: View, mut fonts: font.Fonts, mut c: gfx.Canvas, k: f64, y: i64) {
+    v.page.fonts = std.mem.take(mut fonts)
+    let top = v.page.top
+    v.page.paint(mut c, mut v.pics, k, y, top)
+    fonts = std.mem.take(mut v.page.fonts)
+}
+
+/// The addresses of the pictures to fetch.
+pub fn View.wanted(mut v: View) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in web.pictures(v.d, v.base) { out.push(p.0.clone()); v.waits.insert(p.0.clone(), p.1.clone()) }
+    out
+}
+
+/// Takes in a picture that has come. True when the page must be laid out again.
+pub fn View.take(mut v: View, url: str, move p: Option<gfx.Picture>) -> bool {
+    let list = v.waits.remove(url) ?? []
+    if move p is .Some(q) {
+        let s = layout.Shown { pic: (v.pics.len() + 1).to_u32(), w: q.w, h: q.h }
+        v.pics.push(move q)
+        for n in list { v.shown.insert(n, s) }
+        return list.len() > 0
+    }
+    false
+}
+
+/// Turns the `<svg>` elements of the page into pictures.
+fn View.drawings(mut v: View, l: css.Look) {
+    let n = v.d.after(0, 0)
+    while n != 0 {
+        if v.d.at(n).ns == .Svg && v.d.at(n).name == "svg" && v.shown.lookup(n) is .None && l.of[n.to_u64()].display != .None && v.d.at(v.d.at(n).up).ns != .Svg {
+            let out: str = ""
+            write(v.d, l, n, true, mut out)
+            let _ = v.waits.insert("", [n])
+            let _ = v.take("", gfx.Picture.of(std.bytes.of_str(out)))
+        }
+        n = v.d.after(n, 0)
+    }
+}
+
+/// Writes an `<svg>` element back as text, with the colour that `currentColor` stands for.
+fn write(d: html.Doc, l: css.Look, n: u32, top: bool, mut out: str) {
+    let e: view html.Node = d.at(n)
+    if e.kind == .Text { out.push(web.plain(e.text)); return }
+    if e.kind != .Element || out.len() > 1_000_000 || l.of[n.to_u64()].display == .None { return }
+    let color = "#${hex(l.of[n.to_u64()].color)}"
+    out.push("<${e.name}")
+    if top { out.push(" xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'") }
+    for a in e.attrs { if !a.name.starts_with("xmlns") && !(a.name is "class" | "style") { out.push(" ${a.name}='${web.plain(a.value.replace("currentColor", color).replace("currentcolor", color))}'") } }
+    out.push(">")
+    let k = e.first
+    while k != 0 { write(d, l, k, false, mut out); k = d.at(k).next }
+    out.push("</${e.name}>")
+}
+
+fn hex(c: u32) -> str {
+    let out: str = ""
+    for i in 0..6u32 { let v = (c >> (20 - i * 4)) & 15; out.push_scalar(if v < 10 { 48 + v } else { 87 + v }) }
+    out
+}
+
+/// Asks for a new layout the next time the page is shown.
+pub fn View.old(mut v: View) { v.wide = -1.0 }
+
+/// How far down the element with this `id`, or the link with this name, stands.
+pub fn View.place_of(v: View, name: str) -> Option<f64> {
+    if name is "" | "top" { return .Some(0.0) }
+    let n = v.d.after(0, 0)
+    while n != 0 {
+        if v.d.at(n).kind == .Element && (v.d.attr_or(n, "id") == name || v.d.at(n).name == "a" && v.d.attr_or(n, "name") == name) { return v.page.top_of(n) }
+        n = v.d.after(n, 0)
+    }
+    .None
+}
+
+/// The address that an element leads to, when it is in a link.
+pub fn View.link(v: View, n: u32) -> str {
+    let k = n
+    while k != 0 {
+        if v.d.at(k).name is "a" | "area" && v.d.attr(k, "href") is .Some(h) { return web.join(v.base, h) }
+        k = v.d.at(k).up
+    }
+    ""
+}

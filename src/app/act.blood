@@ -1,0 +1,123 @@
+/// Keys and pointer: what each does.
+namespace app
+
+pub fn App.event(mut a: App, move e: x11.Event) needs { std.sys.Fs } {
+    match move e {
+        .Resize { .. } | .Expose => { a.stale = true }
+        .Shown => {}
+        .Close => { a.done = true }
+        .Key { sym, ch, mods } => a.key(sym, ch, mods)
+        .Press { x, y, button, mods, .. } => a.press(x.to_f64() / a.k, y.to_f64() / a.k, button, mods)
+        .Release { .. } => { if a.grip is .Some(_) { a.grip = .None; a.stale = true } }
+        .Motion { x, y, held } => a.moved(x.to_f64() / a.k, y.to_f64() / a.k, held)
+        .Paste { text } => { if a.focus == .Bar { a.bar.put(text.trim()); a.stale = true } }
+    }
+}
+
+/// The keypad sends keys of its own for what the others do.
+fn plain_key(sym: u32) -> u32 { match sym { 0xff8d => 0xff0d, 0xff95 => 0xff50, 0xff96 => 0xff51, 0xff97 => 0xff52, 0xff98 => 0xff53, 0xff99 => 0xff54, 0xff9a => 0xff55, 0xff9b => 0xff56, 0xff9c => 0xff57, 0xff9f => 0xffff, _ => sym } }
+
+fn App.key(mut a: App, raw: u32, ch: u32, m: x11.Mods) needs { std.sys.Fs } {
+    let sym = plain_key(raw)
+    if sym >= 0xffe1 && sym <= 0xffee { return }
+    a.stale = true
+    let low = if sym >= 65 && sym <= 90 { sym + 32 } else { sym }
+    if m.ctrl {
+        match low.to_u8() {
+            'l' if sym < 256 => { a.focus = .Bar; a.bar.all(); return }
+            't' if sym < 256 => { a.open("about:blank", true); return }
+            'w' if sym < 256 => { let i = a.now; a.close(i); return }
+            'r' if sym < 256 => { a.reload(); return }
+            'q' if sym < 256 => { a.done = true; return }
+            '+' | '=' if sym < 256 => { a.zoom(1); return }
+            '-' if sym < 256 => { a.zoom(-1); return }
+            '0' if sym < 256 => { a.zoom(0); return }
+            'v' if sym < 256 => { if a.focus == .Bar { a.w.ask_paste() }; return }
+            'c' | 'x' if sym < 256 => { if a.focus == .Bar { let s = a.bar.chosen(); if s != "" { a.w.offer(s); if low == 120 { a.bar.put("") } } }; return }
+            _ => {}
+        }
+        if sym is 0xff09 | 0xfe20 | 0xff55 | 0xff56 {
+            let n = a.tabs.len()
+            a.now = if m.shift || sym == 0xff55 { (a.now + n - 1) % n } else { (a.now + 1) % n }
+            a.picked()
+            return
+        }
+    }
+    if m.alt && sym is 0xff51 | 0xff53 { a.step(sym == 0xff51); return }
+    if sym == 0xffc2 { a.reload(); return }
+    if a.focus == .Bar {
+        if sym == 0xff0d { let to = web.typed(a.bar.text); a.go(to); return }
+        if sym == 0xff1b { let url: str = a.tabs[a.now].url.clone(); a.bar.set(url); a.focus = .Page; return }
+        let _ = a.bar.key(sym, ch, m)
+        return
+    }
+    let (_, h) = a.room()
+    let page = h.to_f64() / a.k / a.tabs[a.now].zoom - 40.0
+    match sym {
+        0xff52 => a.scroll(-48.0)
+        0xff54 => a.scroll(48.0)
+        0xff55 => a.scroll(-page)
+        0xff56 => a.scroll(page)
+        32 => a.scroll(if m.shift { -page } else { page })
+        0xff50 => a.scroll_to(0.0)
+        0xff57 => a.scroll_to(1.0e9)
+        0xff08 => a.step(true)
+        _ => {}
+    }
+}
+
+fn App.press(mut a: App, x: f64, y: f64, button: u8, m: x11.Mods) needs { std.sys.Fs } {
+    if button is 4 | 5 { a.scroll(if button == 4 { -90.0 } else { 90.0 }); return }
+    if button is 8 | 9 { a.step(button == 8); return }
+    if !(button is 1 | 2) { return }
+    a.stale = true
+    let part = a.part(x, y)
+    if part != .Bar && a.focus == .Bar { a.focus = .Page }
+    match part {
+        .Tab(i) => { if button == 2 { a.close(i) } else { a.now = i; a.picked() } }
+        .Shut(i) => a.close(i)
+        .New => a.open("about:blank", true)
+        .Back => a.step(true)
+        .Fore => a.step(false)
+        .Again => { if a.tabs[a.now].loading { a.tabs[a.now].loading = false; a.tabs[a.now].load = 0 } else { a.reload() } }
+        .Bar => {
+            // The first press picks the whole address, the next one a place in it.
+            if a.focus != .Bar { a.focus = .Bar; a.bar.all() } else { a.bar.at = a.bar_at(x); if !m.shift { a.bar.from = a.bar.at } }
+        }
+        .Slide => {
+            let (top, high) = a.grip_at()
+            let at = y - STRIP - BAR
+            a.grip = .Some(if at >= top && at < top + high { at - top } else { high / 2.0 })
+            a.moved(x, y, true)
+        }
+        .Page => {
+            let to = a.link_at(x, y)
+            if to == "" { return }
+            if web.scheme(to) is "http" | "https" | "file" | "data" | "about" { if button == 2 || m.ctrl { a.open(to, false) } else { a.go(to) } }
+        }
+        .None => {}
+    }
+}
+
+/// The address of the link at a point of the window.
+fn App.link_at(a: App, x: f64, y: f64) -> str {
+    let z = a.tabs[a.now].zoom
+    if a.tabs[a.now].view.len() > 0 { let v: view View = a.tabs[a.now].view[0]; v.link(v.page.hit(x / z, (y - STRIP - BAR) / z)) } else { "" }
+}
+
+fn App.moved(mut a: App, x: f64, y: f64, held: bool) needs { std.sys.Fs } {
+    if a.grip is .Some(from) {
+        if !held { a.grip = .None; return }
+        let (_, size) = a.grip_at()
+        let (_, h) = a.room()
+        let room = h.to_f64() / a.k - size
+        if a.tabs[a.now].view.len() > 0 { let more = a.tabs[a.now].view[0].high - a.tabs[a.now].view[0].tall; a.scroll_to((y - STRIP - BAR - from) / std.f64.max(room, 1.0) * more) }
+        a.stale = true
+        return
+    }
+    let part = a.part(x, y)
+    if part == .Bar && held && a.focus == .Bar { a.bar.at = a.bar_at(x); a.stale = true }
+    let link = if part == .Page { a.link_at(x, y) } else { "" }
+    a.w.pointer(if link != "" { 4 } else if part == .Bar { 3 } else { 0 })
+    if link != a.over { a.over = link; a.stale = true }
+}

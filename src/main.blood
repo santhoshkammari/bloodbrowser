@@ -2,7 +2,7 @@
 namespace bloodbrowser
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, os.C } {
+    provide { http.Client.Host, http.Client.Decompress(100_000_000), std.Unsafe, os.C } {
         try { run()? } catch {
             x11.NoDisplay { why } => { std.sys.Stdio.eprintln("bloodbrowser: $why"); return 1 }
         }
@@ -10,42 +10,66 @@ pub fn main() -> u8 {
     0
 }
 
-fn run() needs { os.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { x11.NoDisplay } {
+/// How many pages and pictures are fetched at the same time.
+const LOADERS: u64 = 6
+
+fn run() needs { os.C, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { x11.NoDisplay } {
     let home = std.sys.Env.var("HOME") ?? ""
     let auth = std.sys.Fs.read(std.sys.Env.var("XAUTHORITY") ?? "$home/.Xauthority") catch { std.sys.IoError { .. } => Vec<u8>.new() }
     let w = x11.Window.open(std.sys.Env.var("DISPLAY") ?? "", auth, "bloodbrowser", 1366, 700)?
-    // For bench/start.py and tests: say when the first frame is on screen, then end.
-    let once = std.sys.Env.var("BLOODBROWSER_ONCE") is .Some(_)
-    let args = std.os.args()
-    let bytes: Vec<u8> = if args.len() > 0 { std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => fail x11.NoDisplay { why: "cannot read ${args[0]}" } } } else { [] }
-    let folder = if args.len() > 0 { let end = args[0].rfind("/") ?? 0; if end > 0 { args[0][0..end].clone() } else { "." } } else { "." }
     let k = x11.scale(w.screen_h)
     let c = gfx.screen(w.w, w.h)
-    let page: Option<layout.Page> = .None
-    if bytes.len() > 0 { page = .Some(open.page(bytes, folder, w.w.to_f64() / k, w.h.to_f64() / k)) }
-    let stale = true
+    let a = app.App.new(move w, move c, k)
+    let args = std.os.args()
+    a.open(if args.len() > 0 { place(args[0]) } else { "about:blank" }, true)
+    let asks = std.sync.Channel.unbounded<app.Ask>()
+    let gots = std.sync.Channel.unbounded<app.Got>()
+    let ended: Result<(), x11.NoDisplay> = .Ok(())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..LOADERS { tasks.push_linear(fork { loader(asks, gots) }) }
+        ended = try window(mut a, asks, gots)
+        std.sync.Channel.close(asks)
+        // Nothing is worth waiting for once the window is closed.
+        if ended is .Ok(_) { let _ = os.C.exit(0) }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move gots)
+    ended?
+}
+
+/// The address for the program's argument: a file next to where it was started, or whatever may be typed.
+fn place(arg: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if web.scheme(arg) == "" && (std.sys.Fs.exists(arg) ?? false) { return web.typed(if arg.starts_with("/") { arg.clone() } else { "${std.sys.Env.var("PWD") ?? ""}/$arg" }) }
+    web.typed(arg)
+}
+
+/// Fetches what it is asked for, until there is nothing more to ask.
+fn loader(asks: std.sync.Channel<app.Ask>, gots: std.sync.Channel<app.Got>) needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
     loop {
-        if stale && !w.busy() {
-            if c.w != w.w || c.h != w.h {
-                c = gfx.screen(w.w, w.h)
-                if bytes.len() > 0 { page = .Some(open.page(bytes, folder, w.w.to_f64() / k, w.h.to_f64() / k)) }
-            }
-            if std.mem.take(mut page) is .Some(p) {
-                let shown = move p
-                shown.paint(mut c, k, 0.0)
-                page = .Some(move shown)
-            }
-            w.present(c)?
-            stale = false
+        let ask = asks.recv() catch { _ => break }
+        let got: app.Got = match move ask {
+            .Page { load, url } => .Page { load, page: web.load(url) }
+            .Picture { load, url } => .Picture { load, url: url.clone(), picture: web.picture(url) }
         }
-        match w.next(-1)? {
-            .Some(e) => match e {
-                .Resize { .. } => { stale = true }
-                .Expose => { stale = true }
-                .Shown => { if once { std.sys.Stdio.write_out("shown\n") catch { std.sys.IoError { .. } => fail x11.NoDisplay { why: "cannot write to standard output" } }; return } }
-                .Close => return
-                _ => {}
-            }
+        let _ = gots.try_send(move got)
+    }
+}
+
+fn window(mut a: app.App, asks: std.sync.Channel<app.Ask>, gots: std.sync.Channel<app.Got>) needs { os.C, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { x11.NoDisplay } {
+    // For bench/start.py and tests: say when the first frame is on screen, then end.
+    let once = std.sys.Env.var("BLOODBROWSER_ONCE") is .Some(_)
+    while !a.done {
+        a.asks.reverse()
+        while a.asks.len() > 0 { let _ = asks.try_send(a.asks.pop() ?? break) }
+        loop { let .Ok(g) = gots.try_recv() else { break }; a.take(move g) }
+        if a.stale && !a.w.busy() { a.show()? }
+        a.w.flush()
+        // Answers of the loaders do not wake the window, so it looks for them while some are due.
+        match a.w.next(if a.waiting > 0 { 10 } else { -1 })? {
+            .Some(.Shown) => { if once { std.sys.Stdio.write_out("shown\n") catch { std.sys.IoError { .. } => fail x11.NoDisplay { why: "cannot write to standard output" } }; return } }
+            .Some(e) => a.event(move e)
             .None => {}
         }
     }
