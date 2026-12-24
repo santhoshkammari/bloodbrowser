@@ -1,0 +1,268 @@
+/// The tree builder: tokens in, a document out, by the rules of the HTML standard.
+/// This file holds its state and what every part uses; the rules are in head, body, table and foreign.
+namespace html
+
+/// Where in the page the builder is; the standard calls it the insertion mode.
+@derive(Copy, Eq)
+enum At {
+    Initial, BeforeHtml, BeforeHead, InHead, InNoscript, AfterHead, InBody, Text
+    InTable, TableText, InCaption, InColumns, InRows, InRow, InCell, InTemplate
+    AfterBody, InFrameset, AfterFrameset, AfterHtml, AfterFramesetHtml
+}
+
+/// A page can open elements without end. Past this depth, which is Chrome's, they become siblings.
+const DEEPEST: u64 = 512
+
+struct Builder {
+    d: Doc
+    t: Tokenizer
+    at: At = .Initial
+    /// Where to go back to after text or table text.
+    back: At = .Initial
+    /// The elements that are open, outermost first.
+    open: Vec<u32> = []
+    /// Formatting elements to open again after they are cut off; 0 is a marker.
+    marks: Vec<u32> = []
+    templates: Vec<At> = []
+    head: u32 = 0
+    form: u32 = 0
+    frames_ok: bool = true
+    foster: bool = false
+    /// Drop a line break right after `<pre>` or `<textarea>`.
+    skip_break: bool = false
+    held: str = ""
+    /// The element that a fragment is parsed for.
+    around: u32 = 0
+    scripts: bool
+}
+
+/// A whole page. `scripts` says whether `<noscript>` is hidden.
+pub fn parse(page: [u8], scripts: bool) -> Doc {
+    let b = Builder { d: Doc.new(), t: Tokenizer.new(page), scripts }
+    b.run()
+    std.mem.replace(mut b.d, Doc.new())
+}
+
+/// A piece of a page, as if it were written inside an element. The result is under node 1.
+pub fn parse_fragment(page: [u8], ns: Ns, name: str, scripts: bool) -> Doc {
+    let b = Builder { d: Doc.new(), t: Tokenizer.new(page), scripts }
+    let root = b.d.add(Node { kind: .Element, name: "html" })
+    b.d.put(root, 0, 0)
+    b.around = b.d.add(Node { kind: .Element, name: name.clone(), ns })
+    b.open.push(root)
+    if ns == .Html {
+        b.t.mode = match name {
+            "title" | "textarea" => .Rcdata
+            "style" | "xmp" | "iframe" | "noembed" | "noframes" => .Rawtext
+            "script" => .Script
+            "noscript" if scripts => .Rawtext
+            "plaintext" => .Plain
+            _ => .Data
+        }
+        if name == "template" { b.templates.push(.InTemplate) }
+        if name == "form" { b.form = b.around }
+    }
+    b.reset()
+    b.run()
+    std.mem.replace(mut b.d, Doc.new())
+}
+
+fn Builder.run(mut b: Builder) {
+    loop {
+        b.t.foreign = b.open.len() > 0 && b.d.at(b.adjusted()).ns != .Html
+        let k = b.t.next()
+        if k is .Text(s) {
+            let from: u64 = if b.skip_break && s.byte(0) == '\n' { 1 } else { 0 }
+            b.skip_break = false
+            // Most places treat spaces and words apart, so they arrive as separate runs.
+            while from < s.len() {
+                let to = s.len()
+                if !(b.at is .InBody | .Text | .InCell | .InCaption) {
+                    let blank = space(s.byte(from))
+                    to = from + 1
+                    while to < s.len() && space(s.byte(to)) == blank { to += 1 }
+                }
+                b.feed(.Text(std.text.from_utf8_lossy(std.bytes.of_str(s)[from..to])))
+                from = to
+            }
+            continue
+        }
+        b.skip_break = false
+        let last = k == .Eof
+        b.feed(k)
+        if last { b.d.show_selected(); return }
+    }
+}
+
+/// Gives a token to the rules of the place it is in, again and again until one has used it.
+fn Builder.feed(mut b: Builder, k: Token) {
+    while if b.is_foreign(k) { b.in_foreign(k) } else { b.again_here(k) } {}
+}
+
+/// Follows the rules of `at`. True when the token must be looked at again, in the new place.
+fn Builder.rules(mut b: Builder, at: At, k: Token) -> bool {
+    match at {
+        .Initial | .BeforeHtml | .BeforeHead | .AfterHead => b.before_body(at, k)
+        .InHead | .InNoscript => b.in_head(at, k)
+        .InBody => b.in_body(k)
+        .Text => b.in_text(k)
+        .InTable | .TableText | .InCaption | .InColumns | .InRows | .InRow | .InCell => b.in_table(at, k)
+        .InTemplate => b.in_template(k)
+        .AfterBody | .AfterHtml => b.after_body(at, k)
+        .InFrameset | .AfterFrameset | .AfterFramesetHtml => b.in_frameset(at, k)
+    }
+}
+
+/// The innermost open element.
+@inline fn Builder.now(b: Builder) -> u32 { if b.open.len() == 0 { 0 } else { b.open[b.open.len() - 1] } }
+
+/// Like `now`, but for the outermost element of a fragment it is what the fragment is written in.
+fn Builder.adjusted(b: Builder) -> u32 { if b.around != 0 && b.open.len() == 1 { b.around } else { b.now() } }
+
+/// Whether a node is the HTML element `name`.
+@inline fn Builder.is(b: Builder, n: u32, name: str) -> bool { b.d.at(n).ns == .Html && b.d.at(n).name == name }
+
+/// Whether the innermost element is one of these HTML elements.
+fn Builder.now_in(b: Builder, names: [str]) -> bool { b.one_of(b.now(), names) }
+
+fn Builder.one_of(b: Builder, n: u32, names: [str]) -> bool {
+    if b.d.at(n).ns != .Html { return false }
+    for s in names { if b.d.at(n).name == s { return true } }
+    false
+}
+
+fn Builder.has_open(b: Builder, name: str) -> bool {
+    for n in b.open { if b.is(n, name) { return true } }
+    false
+}
+
+/// What a search through the open elements stops at.
+@derive(Copy, Eq)
+enum Scope { Any, List, Button, Table }
+
+/// Whether one of these HTML elements is open, with no wall in between.
+fn Builder.within(b: Builder, names: [str], scope: Scope) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let n = b.open[i]
+        if b.one_of(n, names) { return true }
+        if b.wall(n, scope) { return false }
+    }
+    false
+}
+
+fn Builder.wall(b: Builder, n: u32, scope: Scope) -> bool {
+    let name: str = b.d.at(n).name
+    match b.d.at(n).ns {
+        .Html if scope == .Table => name is "html" | "table" | "template"
+        .Html => name is "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "select" | "template"
+            || (scope == .List && name is "ol" | "ul") || (scope == .Button && name == "button")
+        .Svg => scope != .Table && name is "foreignObject" | "desc" | "title"
+        _ => scope != .Table && name is "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"
+    }
+}
+
+/// Where a new node goes: a parent, and the child to put it before. `up` is 0 for the usual place.
+fn Builder.place(b: Builder, up: u32) -> (u32, u32) {
+    let to = if up != 0 { up } else { b.now() }
+    if b.foster && b.one_of(to, ["table", "tbody", "tfoot", "thead", "tr"]) {
+        // What does not belong in a table goes in front of it.
+        let i = b.open.len()
+        while i > 0 {
+            i -= 1
+            let n = b.open[i]
+            if b.is(n, "template") { return (b.d.at(n).content, 0) }
+            if b.is(n, "table") {
+                if b.d.at(n).up != 0 { return (b.d.at(n).up, n) }
+                return (b.open[i - 1], 0)
+            }
+        }
+        return (b.open[0], 0)
+    }
+    if b.is(to, "template") { (b.d.at(to).content, 0) } else { (to, 0) }
+}
+
+/// Makes an element, puts it in the page and leaves it open.
+fn Builder.insert(mut b: Builder, name: str, attrs: Vec<Attr>, ns: Ns) -> u32 {
+    if b.open.len() > DEEPEST { b.pop() }
+    let to = b.place(0)
+    let n = b.d.add(Node { kind: .Element, name: name.clone(), attrs: attrs.clone(), ns })
+    if ns == .Html && name == "template" { let c = b.d.add(Node { kind: .Fragment }); b.d.nodes[n.to_u64()].content = c }
+    b.d.put(n, to.0, to.1)
+    b.open.push(n)
+    n
+}
+
+fn Builder.text(mut b: Builder, s: str) {
+    if s.len() == 0 { return }
+    let to = b.place(0)
+    if to.0 != 0 { b.d.put_text(s, to.0, to.1) }
+}
+
+/// Adds a comment or an instruction to `up`, or to the usual place when that is 0.
+fn Builder.remark(mut b: Builder, k: Token, up: Option<u32>) {
+    let to = match up { .Some(n) => (n, 0u32), .None => b.place(0) }
+    let n = match k {
+        .Comment(s) => b.d.add(Node { kind: .Comment, text: s.clone() })
+        .Instruction { target, data } => b.d.add(Node { kind: .Instruction, name: target.clone(), text: data.clone() })
+        _ => return
+    }
+    b.d.put(n, to.0, to.1)
+}
+
+fn Builder.pop(mut b: Builder) { let _ = b.open.pop() ?? 0 }
+
+/// Closes elements up to and including the first of these.
+fn Builder.pop_to(mut b: Builder, names: [str]) {
+    while b.open.len() > 0 {
+        let done = b.now_in(names)
+        b.pop()
+        if done { return }
+    }
+}
+
+/// Closes elements until the innermost is one of these, or the page itself.
+fn Builder.pop_until(mut b: Builder, names: [str]) {
+    while b.open.len() > 1 && !b.now_in(names) && !b.now_in(["html", "template"]) { b.pop() }
+}
+
+/// Closes the elements whose end tag may be left out, except `keep`.
+fn Builder.imply(mut b: Builder, keep: str) {
+    while b.now_in(["dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc"]) && !b.is(b.now(), keep) { b.pop() }
+}
+
+/// Reads what follows as text up to the end tag of the element just opened.
+fn Builder.raw(mut b: Builder, mode: Mode) {
+    b.t.mode = mode
+    b.back = b.at
+    b.at = .Text
+}
+
+/// Finds out where the builder is from the elements that are open.
+fn Builder.reset(mut b: Builder) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let last = i == 0
+        let n = if last && b.around != 0 { b.around } else { b.open[i] }
+        if b.d.at(n).ns != .Html { if last { break } else { continue } }
+        let name: str = b.d.at(n).name
+        let to: Option<At> = match name {
+            "td" | "th" if !last => .Some(.InCell)
+            "tr" => .Some(.InRow)
+            "tbody" | "thead" | "tfoot" => .Some(.InRows)
+            "caption" => .Some(.InCaption)
+            "colgroup" => .Some(.InColumns)
+            "table" => .Some(.InTable)
+            "template" => .Some(b.templates[b.templates.len() - 1])
+            "head" if !last => .Some(.InHead)
+            "body" => .Some(.InBody)
+            "frameset" => .Some(.InFrameset)
+            "html" => .Some(if b.head == 0 { .BeforeHead } else { .AfterHead })
+            _ => .None
+        }
+        if to is .Some(at) { b.at = at; return }
+    }
+    b.at = .InBody
+}
