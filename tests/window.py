@@ -59,25 +59,40 @@ def fits_a_small_screen():
 
 def shows_its_cookie():
     key = bytes(range(16))
-    with tempfile.NamedTemporaryFile() as f:
-        f.write(b"\xff\xff\0\0\0\0\0\x12MIT-MAGIC-COOKIE-1\0\x10" + key); f.flush()
-        with Server("1366x768x24", "-auth", f.name, env={"XAUTHORITY": f.name}) as s: b = Browser(s, key); b.c.close(b.win); assert b.end() == (0, "")
+    with tempfile.NamedTemporaryFile() as f, tempfile.NamedTemporaryFile() as own:
+        # First an old one, from when the machine had another name.
+        for host, k in ((b"old", bytes(16)), (b"", key)): f.write((b"\1\0" if host else b"\xff\xff") + bytes([0, len(host)]) + host + b"\0\0\0\x12MIT-MAGIC-COOKIE-1\0\x10" + k)
+        f.flush()
+        own.write(b"\xff\xff\0\0\0\0\0\x12MIT-MAGIC-COOKIE-1\0\x10" + key); own.flush()
+        with Server("1366x768x24", "-auth", own.name, env={"XAUTHORITY": f.name}) as s: b = Browser(s, key); b.c.close(b.win); assert b.end() == (0, "")
 
 def says_why_it_cannot_start():
     def run(env): r = subprocess.run([BIN], env=env, capture_output=True, text=True, timeout=5); return r.returncode, r.stderr
     bare = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
     assert run(bare) == (1, "bloodbrowser: DISPLAY is not set\n")
     assert run({**bare, "DISPLAY": ":59999"}) == (1, "bloodbrowser: cannot connect to X display :59999\n")
+    assert run({**bare, "DISPLAY": "elsewhere:0"}) == (1, "bloodbrowser: only displays of this machine can be used, not elsewhere:0\n")
     with Server("800x600x16") as s: assert run(s.env) == (1, "bloodbrowser: the screen has 16 bits of colour; 24 are needed\n")
 
 def ends_when_the_server_dies():
     with Server() as s: b = Browser(s); s.p.kill(); assert b.end() == (1, "bloodbrowser: the X server closed the connection\n")
 
+def segments(pid): return [l.split() for l in open("/proc/sysvipc/shm").read().splitlines()[1:] if int(l.split()[4]) == pid]
+
+def ends_whenever_the_server_dies():
+    """At any moment of the start: with a message and an exit code, and with nothing left behind."""
+    for i in range(24):
+        with Server() as s:
+            p = subprocess.Popen([BIN], env=s.env, stderr=subprocess.PIPE, text=True); time.sleep(i / 2500); s.p.kill(); s.p.wait()
+            why = p.communicate(timeout=5)[1]; assert p.returncode == 1 and why.startswith("bloodbrowser: "), (i, p.returncode, why)
+            until(lambda: not segments(p.pid))
+
 def leaves_no_shared_memory():
     with Server() as s:
-        b = Browser(s); pid = b.p.pid
-        mine = [l.split() for l in open("/proc/sysvipc/shm").read().splitlines()[1:] if int(l.split()[4]) == pid]
+        b = Browser(s); mine = segments(b.p.pid)
         assert len(mine) == 1 and int(mine[0][2], 8) & 0o1000, f"not marked for removal: {mine}"
+        # A window larger than the screen gets another one, and the first goes away.
+        b.c.resize(b.win, 1800, 900); until(lambda: len(mine := segments(b.p.pid)) == 1 and int(mine[0][3]) >= 1800 * 900 * 4 and int(mine[0][2], 8) & 0o1000)
         b.p.kill(); b.end()
 
 def pages(folder):
@@ -117,7 +132,7 @@ def run(f):
     except Exception: return f.__name__, traceback.format_exc(limit=-3)
 
 if __name__ == "__main__":
-    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, ends_when_the_server_dies, leaves_no_shared_memory]
+    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
     with ThreadPoolExecutor(4) as ex: res = list(ex.map(run, tests))
     for name, why in res: print("FAIL" if why else "ok  ", name, why)
     sys.exit(any(why for _, why in res))

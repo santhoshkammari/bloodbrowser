@@ -7,7 +7,7 @@ Updated 2026-12-24. Agents rewrite this file; `goal.html` says how they work.
 ## v0.1 pass rules
 | Rule | State |
 |---|---|
-| Window under 10 ms | 5 to 6 ms on a private X server, 7 ms with an idle CPU (cloud machine). Not measured on a real GNOME desktop |
+| Window under 10 ms | 6 to 9 ms on a private X server, 8 to 11 ms with an idle CPU (cloud machine). Not measured on a real GNOME desktop |
 | Page speed, Memory, Looks right | Not started; the 20 pages are not chosen |
 | Parses right | Not started |
 | Holds up, Safe, Released | Not started |

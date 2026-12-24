@@ -42,6 +42,8 @@ pub struct Window {
     shm_px: u64 = 0
     shm_new: bool = false
     waiting: bool = false
+    /// The number of the request whose answer means that a frame without shared memory is drawn.
+    sync: u16 = 0
     next_id: u32 = 16
     i: Input = Input {}
     pub w: i64
@@ -54,26 +56,28 @@ const GC: u32 = 2
 @inline fn u16_le(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
 @inline fn u32_le(b: [u8], at: u64) -> u32 { u16_le(b, at).to_u32() | (u16_le(b, at + 2).to_u32() << 16) }
 
-/// The MIT-MAGIC-COOKIE-1 for a display number, or nothing.
-fn cookie(auth: [u8], number: str) -> Vec<u8> {
+/// Every MIT-MAGIC-COOKIE-1 for a display number. There can be some for other machines, or from before this one was renamed.
+fn cookies(auth: [u8], number: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
     let at: u64 = 0
     while at + 2 < auth.len() {
         at += 2
         let parts: Vec<(u64, u64)> = []
         for _ in 0..4 {
-            if at + 2 > auth.len() { return [] }
+            if at + 2 > auth.len() { return out }
             let n = (auth[at].to_u64() << 8) | auth[at + 1].to_u64()
-            if at + 2 + n > auth.len() { return [] }
+            if at + 2 + n > auth.len() { return out }
             parts.push((at + 2, at + 2 + n))
             at += 2 + n
         }
         let num = auth[parts[1].0..parts[1].1]
         let want: [u8] = number
         if (num.len() == 0 || num.eq(want)) && auth[parts[2].0..parts[2].1].eq(b"MIT-MAGIC-COOKIE-1") {
-            return auth[parts[3].0..parts[3].1].to_vec()
+            let key = auth[parts[3].0..parts[3].1].to_vec()
+            if !out.contains(key) { out.push(move key) }
         }
     }
-    []
+    out
 }
 
 fn pad(mut b: Vec<u8>) { while b.len() % 4 != 0 { b.push(0) } }
@@ -82,37 +86,25 @@ fn pad(mut b: Vec<u8>) { while b.len() % 4 != 0 { b.push(0) } }
 pub fn scale(screen_h: i64) -> f64 { if screen_h < 900 { 1.0 } else if screen_h < 1300 { 1.25 } else { 2.0 } }
 
 pub fn Window.open(display: str, auth: [u8], title: str, w: i64, h: i64) -> Window needs { os.C } fails { NoDisplay } {
-    let colon = display.rfind(":") catch { _ => fail NoDisplay { why: "DISPLAY is not set" } }
+    if display == "" { fail NoDisplay { why: "DISPLAY is not set" } }
+    let colon = display.rfind(":") catch { _ => fail NoDisplay { why: "DISPLAY has no display number: $display" } }
+    if !(display[0..colon] is "" | "unix") { fail NoDisplay { why: "only displays of this machine can be used, not $display" } }
     let tail: view str = display[colon + 1..display.len]
     let dot = tail.find(".") ?? tail.len
     let number = tail[0..dot].clone()
-    let fd = os.C.socket(1, 0x80001, 0)
-    let addr: Vec<u8> = [1, 0]
-    addr.push_str("/tmp/.X11-unix/X$number")
-    addr.push(0)
-    if os.C.connect(fd, addr.view_of(), addr.len().to_u32()) < 0 { fail NoDisplay { why: "cannot connect to X display $display" } }
-    let key = cookie(auth, number)
-    let hello: Vec<u8> = [0x6c, 0, 11, 0, 0, 0]
-    hello.push_u16_le(if key.len() > 0 { 18 } else { 0 })
-    hello.push_u16_le(key.len().to_u16())
-    hello.push_u16_le(0)
-    if key.len() > 0 {
-        hello.push_str("MIT-MAGIC-COOKIE-1")
-        pad(mut hello)
-        hello.push_bytes(key.view_of())
-        pad(mut hello)
-    }
-    let x = Window { fd, out: move hello, base: 0, root: 0, visual: 0, depth: 0, screen_w: 0, screen_h: 0, max_req: 0, w, h }
-    x.flush()
-    x.fill(8)?
+    let keys = cookies(auth, number)
+    if keys.len() == 0 { keys.push([]) }
+    let x = Window { fd: -1, base: 0, root: 0, visual: 0, depth: 0, screen_w: 0, screen_h: 0, max_req: 0, w, h }
+    for key in keys { x.greet(display, number, key)?; if x.inbox[0] == 1 { break } }
     if x.inbox[0] != 1 { fail NoDisplay { why: "the X server refused the connection" } }
     let n = 8 + u16_le(x.inbox, 6).to_u64() * 4
     x.fill(n)?
     let s = x.inbox.view_of()[0..n].to_vec()
     x.inbox.consume(n)
+    if n < 40 || n < 80 + (u16_le(s, 24).to_u64() + 3) / 4 * 4 + s[29].to_u64() * 8 { fail NoDisplay { why: "the X server's answer is too short" } }
     let screen = 40 + (u16_le(s, 24).to_u64() + 3) / 4 * 4 + s[29].to_u64() * 8
     x.base = u32_le(s, 12)
-    x.max_req = u16_le(s, 26).to_u64() * 4
+    x.max_req = std.num.max(u16_le(s, 26).to_u64(), 4096) * 4
     x.root = u32_le(s, screen)
     x.screen_w = u16_le(s, screen + 20).to_i64()
     x.screen_h = u16_le(s, screen + 22).to_i64()
@@ -122,10 +114,33 @@ pub fn Window.open(display: str, auth: [u8], title: str, w: i64, h: i64) -> Wind
     x.i.max_code = s[35]
     if x.depth != 24 && x.depth != 32 { fail NoDisplay { why: "the screen has ${x.depth} bits of colour; 24 are needed" } }
     let k = scale(x.screen_h)
-    x.w = std.num.min((w.to_f64() * k).to_i64(), x.screen_w)
-    x.h = std.num.min((h.to_f64() * k).to_i64(), x.screen_h)
+    x.w = std.num.min((w.to_f64() * k).to_i64(), std.num.max(x.screen_w, 1))
+    x.h = std.num.min((h.to_f64() * k).to_i64(), std.num.max(x.screen_h, 1))
     x.start(title)?
     x
+}
+
+/// Connects and says hello; the first 8 bytes of the answer are then in the inbox.
+fn Window.greet(mut x: Window, display: str, number: str, key: Vec<u8>) needs { os.C } fails { NoDisplay } {
+    if x.fd >= 0 { let _ = os.C.close(x.fd) }
+    x.fd = os.C.socket(1, 0x80001, 0)
+    let addr: Vec<u8> = [1, 0]
+    addr.push_str("/tmp/.X11-unix/X$number")
+    addr.push(0)
+    if os.C.connect(x.fd, addr.view_of(), addr.len().to_u32()) < 0 { fail NoDisplay { why: "cannot connect to X display $display" } }
+    x.inbox = []
+    x.out = [0x6c, 0, 11, 0, 0, 0]
+    x.out.push_u16_le(if key.len() > 0 { 18 } else { 0 })
+    x.out.push_u16_le(key.len().to_u16())
+    x.out.push_u16_le(0)
+    if key.len() > 0 {
+        x.out.push_str("MIT-MAGIC-COOKIE-1")
+        pad(mut x.out)
+        x.out.push_bytes(key.view_of())
+        pad(mut x.out)
+    }
+    x.flush()
+    x.fill(8)?
 }
 
 /// Begins a request; `len` is the whole request in bytes.
@@ -156,7 +171,8 @@ fn Window.property_of(mut x: Window, win: u32, name: u32, kind: u32, bits: u32, 
 pub fn Window.flush(mut x: Window) needs { os.C } {
     let at: u64 = 0
     while at < x.out.len() {
-        let k = os.C.write(x.fd, x.out.view_of()[at..x.out.len()])
+        // Without a signal when the server is gone; the next read says so.
+        let k = os.C.send(x.fd, x.out.view_of()[at..x.out.len()], 0x4000)
         if k <= 0 { break }
         at += k.to_u64()
     }
@@ -180,6 +196,7 @@ fn Window.packet(mut x: Window) -> Vec<u8> needs { os.C } fails { NoDisplay } {
     let n: u64 = 32
     let kind = x.inbox[0] & 0x7f
     if kind == 1 || kind == 35 { n += u32_le(x.inbox, 4).to_u64() * 4 }
+    if n > 0x10000000 { fail NoDisplay { why: "the X server sent something damaged" } }
     x.fill(n)?
     let p = x.inbox.view_of()[0..n].to_vec()
     x.inbox.consume(n)
@@ -224,7 +241,11 @@ fn Window.start(mut x: Window, title: str) needs { os.C } fails { NoDisplay } {
     if x.shm_op != 0 { x.attach((x.w * x.h).to_u64()); x.flush() }
 }
 
-pub fn Window.title(mut x: Window, s: str) {
+pub fn Window.title(mut x: Window, title: str) {
+    // A request cannot hold any length, and nobody reads that far.
+    let end = title.len()
+    if end > 1000 { end = 1000; while !title.is_char_boundary(end) { end -= 1 } }
+    let s = title[0..end].clone()
     x.property(39, 31, 8, s)
     x.property(x.atoms[2], x.atoms[3], 8, s)
 }
@@ -242,6 +263,9 @@ fn Window.attach(mut x: Window, px: u64) needs { os.C } {
     x.shm_id = os.C.shmget(0, size * 4, 0x380)
     if x.shm_id < 0 { x.shm_op = 0; return }
     x.shm_at = os.C.shmat(x.shm_id, 0, 0)
+    // Marked for removal at once, so that nothing stays behind however this program ends. Linux lets the server attach all the same.
+    let _ = os.C.shmctl(x.shm_id, 0, 0)
+    if x.shm_at == u64.MAX { x.shm_at = 0; x.shm_op = 0; return }
     x.shm_px = size
     os.big_pages(x.shm_at, px * 4)
     x.next_id += 1
@@ -251,9 +275,8 @@ fn Window.attach(mut x: Window, px: u64) needs { os.C } {
     x.shm_new = true
 }
 
-/// Waits until the server has attached, so that the segment can be marked for removal.
+/// Waits until the server has attached, or has refused to.
 fn Window.attached(mut x: Window) needs { os.C } fails { NoDisplay } {
-    defer { let _ = os.C.shmctl(x.shm_id, 0, 0) }
     x.shm_new = false
     x.req(43, 0, 4)
     x.flush()
@@ -295,20 +318,27 @@ pub fn Window.present(mut x: Window, c: gfx.Canvas) needs { os.C } fails { NoDis
         y += k
     }
     x.req(43, 0, 4)
+    x.sync = x.seq
     x.flush()
 }
 
 /// True from `present` until `Shown`.
 pub fn Window.busy(x: Window) -> bool { x.waiting }
 
+/// Whether a packet says that the frame waited for is on the screen.
+fn Window.drawn(x: Window, p: [u8]) -> bool {
+    let kind = p[0] & 0x7f
+    x.waiting && if x.shm_op == 0 { kind == 1 && u16_le(p, 2) == x.sync } else { kind == x.shm_event }
+}
+
 fn Window.take(mut x: Window, p: [u8]) {
     let kind = p[0] & 0x7f
-    if kind is 2 | 4 | 5 | 6 | 28 | 29 | 30 | 31 | 34 || (kind == 1 && p[1] != 0) { x.take_input(p) }
+    if kind is 2 | 4 | 5 | 6 | 28 | 29 | 30 | 31 | 34 || (kind == 1 && p[1] != 0 && !x.drawn(p)) { x.take_input(p) }
     else if kind == 12 {
         x.events.push_back(.Expose)
     } else if kind == 22 {
-        let w = u16_le(p, 20).to_i64()
-        let h = u16_le(p, 22).to_i64()
+        let w = std.num.clamp(u16_le(p, 20).to_i64(), 1, 32767)
+        let h = std.num.clamp(u16_le(p, 22).to_i64(), 1, 32767)
         if w != x.w || h != x.h {
             x.w = w
             x.h = h
@@ -316,7 +346,12 @@ fn Window.take(mut x: Window, p: [u8]) {
         }
     } else if kind == 33 {
         if u32_le(p, 12) == x.atoms[1] { x.events.push_back(.Close) }
-    } else if x.waiting && (kind == 1 && x.shm_op == 0 || (x.shm_op != 0 && kind == x.shm_event)) {
+    } else if kind == 17 {
+        if u32_le(p, 8) == x.base + WIN { x.events.push_back(.Close) }
+    } else if kind == 0 {
+        // A frame that was refused is not waited for. Without shared memory the next one may do better.
+        if x.waiting && x.shm_op != 0 && p[10] == x.shm_op { x.shm_op = 0; x.waiting = false; x.events.push_back(.Expose) }
+    } else if x.drawn(p) {
         x.waiting = false
         x.events.push_back(.Shown)
     }
@@ -343,9 +378,13 @@ test "the cookie for a display is found, and damage is no harm" {
     let auth: Vec<u8> = [1, 0, 0, 1, 104, 0, 1, 55, 0, 18]
     auth.push_str("MIT-MAGIC-COOKIE-1")
     auth.push_bytes([0, 3, 7, 8, 9])
-    assert cookie(auth, "7") == [7u8, 8, 9]
-    assert cookie(auth, "8").len() == 0
-    for n in 0..auth.len() { assert cookie(auth.view_of()[0..n], "7").len() == 0 }
+    assert cookies(auth, "7") == [[7u8, 8, 9]]
+    assert cookies(auth, "8").len() == 0
+    for n in 0..auth.len() { assert cookies(auth.view_of()[0..n], "7").len() == 0 }
+    let both = auth.clone()
+    both.push_bytes(auth.view_of())
+    both[both.len() - 1] = 5
+    assert cookies(both, "7") == [[7u8, 8, 9], [7u8, 8, 5]]
 }
 
 test "packets become events" {
@@ -368,4 +407,24 @@ test "packets become events" {
     assert x.events.pop_front() == .Some(.Shown)
     assert x.events.pop_front() == .None
     assert !x.busy() && x.w == 44
+}
+
+test "a frame that the server refuses is not waited for" {
+    let x = Window { fd: -1, base: 0, root: 0, visual: 0, depth: 24, screen_w: 9, screen_h: 9, max_req: 0, atoms: [5, 6, 7, 8], shm_op: 130, shm_event: 65, w: 30, h: 20, waiting: true }
+    let p: Vec<u8> = Vec.filled(32, 0)
+    p[10] = 130
+    x.take(p)
+    assert !x.busy() && x.shm_op == 0 && x.events.pop_front() == .Some(.Expose)
+    // Without shared memory only the answer to the last request counts.
+    x.waiting = true
+    x.sync = 7
+    p[0] = 1
+    x.take(p)
+    assert x.busy()
+    p[2] = 7
+    x.take(p)
+    assert !x.busy() && x.events.pop_front() == .Some(.Shown)
+    p[0] = 17; p[8] = 1; p[10] = 0
+    x.take(p)
+    assert x.events.pop_front() == .Some(.Close)
 }
