@@ -1,0 +1,188 @@
+/// The cascade: which rules win for each element, from the top of the page down.
+namespace css
+
+/// Text that a style sheet puts before or after what an element holds.
+pub struct Extra { pub node: u32, pub after: bool, pub style: Style, pub text: str }
+
+pub struct Look {
+    /// The style of each node; text has that of what it stands in.
+    pub of: Vec<Style>
+    pub extras: Vec<Extra> = []
+    /// Custom properties. Many elements share one set.
+    vars: Vec<Map<str, str>> = [Map.new()]
+    vars_of: Vec<u32>
+}
+
+@derive(Copy)
+struct Hit { rank: u64, rule: u32 }
+
+fn Sheet.gather(sh: Sheet, d: html.Doc, n: u32, key: str, mut hits: Vec<(Hit, Piece)>) {
+    let .Some(list) = sh.found.get_view(key) else { return }
+    for i in 0..list.len() {
+        let e = list[i]
+        let sel: view Selector = sh.rules[e.0.to_u64()].sels[e.1.to_u64()]
+        if !sel.fits(d, n) { continue }
+        // Page over browser, then weight, then order.
+        let page: u64 = if e.0.to_u64() >= sh.own { 1 } else { 0 }
+        hits.push((Hit { rank: page << 62 | sel.weight.to_u64() << 32 | e.0.to_u64(), rule: e.0 }, match sel.piece { .Element => .Element, .Before => .Before, .After => .After, .Marker => .Marker }))
+    }
+}
+
+fn Sheet.hits(sh: Sheet, d: html.Doc, n: u32) -> Vec<(Hit, Piece)> {
+    let out: Vec<(Hit, Piece)> = []
+    sh.gather(d, n, "", mut out)
+    sh.gather(d, n, std.text.ascii_lower_str(d.at(n).name), mut out)
+    if d.attr(n, "id") is .Some(id) { sh.gather(d, n, "#$id", mut out) }
+    let names = d.attr_or(n, "class")
+    for c in names.replace("\n", " ").replace("\t", " ").split(" ") { if c.len() > 0 { sh.gather(d, n, ".$c", mut out) } }
+    out.sort_by { a, b => a.0.rank.cmp(b.0.rank) }
+    out
+}
+
+/// Works out how every element looks.
+pub fn Sheet.look(sh: Sheet, d: html.Doc, screen: Screen) -> Look {
+    let l = Look { of: Vec.filled(d.nodes.len(), Style {}), vars_of: Vec.filled(d.nodes.len(), 0) }
+    let root: f64 = 16.0
+    let n = d.after(0, 0)
+    while n != 0 {
+        let up = d.at(n).up
+        let parent = l.of[up.to_u64()]
+        let vars = l.vars_of[up.to_u64()]
+        if d.at(n).kind == .Element {
+            let hits = sh.hits(d, n)
+            let around = Around { parent, root, screen }
+            let normal: Vec<Decl> = hints(d, n)
+            let inline: Vec<Decl> = decls(strip(d.attr_or(n, "style")))
+            let s = parent.child()
+            vars = sh.dress(mut s, mut l.vars, vars, hits, 0, normal, inline, around)
+            if d.at(n).ns != .Html && d.at(n).name != "svg" { s.display = .None }
+            if up == 0 { root = s.size }
+            if s.float != .None || s.out_of_flow() || up == 0 { s.display = on_its_own(s.display) }
+            else if parent.display is .Flex | .InlineFlex { s.display = on_its_own(s.display); s.float = .None }
+            l.of[n.to_u64()] = s
+            if s.display != .None { sh.extras(d, n, mut l, vars, hits, Around { parent: s, root, screen }) }
+        } else { l.of[n.to_u64()] = parent }
+        l.vars_of[n.to_u64()] = vars
+        n = d.after(n, 0)
+    }
+    l
+}
+
+/// What `display` becomes for floats, flex items and the like, which never stand in a line of text.
+fn on_its_own(d: Display) -> Display { match d { .Inline | .InlineBlock => .Block, .InlineFlex => .Flex, .InlineTable => .Table, .Rows | .Row | .Cell | .Caption | .Columns => .Block, k => k } }
+
+/// Applies every declaration for one element, weakest first. Returns the number of its custom properties.
+fn Sheet.dress(sh: Sheet, mut s: Style, mut all: Vec<Map<str, str>>, vars: u32, hits: Vec<(Hit, Piece)>, piece: u8, hint: Vec<Decl>, inline: Vec<Decl>, a: Around) -> u32 {
+    let mine: Vec<u32> = []
+    for h in hits { if number(h.1) == piece { mine.push(h.0.rule) } }
+    // The number of rules of the browser itself, which attributes win over.
+    let own: u64 = 0
+    for r in mine { if r.to_u64() < sh.own { own += 1 } }
+    let set = vars
+    for round in 0..3u8 {
+        for important in [false, true] {
+            for i in 0..=mine.len() {
+                if i == own && !important { for x in hint { s.use_one(x, round, a, all[set.to_u64()]) } }
+                if i == mine.len() { break }
+                for x in sh.rules[mine[i].to_u64()].decls {
+                    if x.important != important { continue }
+                    if round == 0 { if x.name.starts_with("--") { set = keep(mut all, vars, set, x) } } else { s.use_one(x, round, a, all[set.to_u64()]) }
+                }
+            }
+            for x in inline {
+                if x.important != important { continue }
+                if round == 0 { if x.name.starts_with("--") { set = keep(mut all, vars, set, x) } } else { s.use_one(x, round, a, all[set.to_u64()]) }
+            }
+        }
+    }
+    set
+}
+
+fn number(p: Piece) -> u8 { match p { .Element => 0, .Before => 1, .After => 2, .Marker => 3 } }
+
+/// Sets a custom property, in a set of the element's own.
+fn keep(mut all: Vec<Map<str, str>>, parent: u32, set: u32, x: Decl) -> u32 {
+    let at = set
+    if set == parent { all.push(all[parent.to_u64()].clone()); at = (all.len() - 1).to_u32() }
+    all[at.to_u64()].insert(x.name.clone(), x.text.clone())
+    at
+}
+
+fn Style.use_one(mut s: Style, x: Decl, round: u8, a: Around, vars: Map<str, str>) {
+    if round == 0 || x.name.starts_with("--") || comes_first(x.name) != (round == 1) { return }
+    if x.text == "" { s.apply(x.name, x.value, a); return }
+    if fill(x.text, vars, 0) is .Some(text) { s.apply(x.name, pieces(text), a) }
+}
+
+/// A value with each `var(...)` replaced; nothing when one has no value.
+fn fill(text: str, vars: Map<str, str>, deep: u64) -> Option<str> {
+    let out: str = ""
+    let i: u64 = 0
+    loop {
+        let at = text.find_from("var(", i) ?? text.len()
+        out.push(own(std.bytes.of_str(text)[i..at]))
+        if at >= text.len() { return .Some(move out) }
+        let end = seek(text, at + 4, ')', ')')
+        let inside = own(std.bytes.of_str(text)[at + 4..end])
+        let comma = seek(inside, 0, ',', ',')
+        let name = own(std.bytes.of_str(inside)[0..comma]).trim()
+        // Values that name each other, or grow without end, count as missing.
+        if deep > 20 || out.len() > 20000 { return .None }
+        let value = if vars.lookup(name) is .Some(v) { fill(v, vars, deep + 1) } else if comma < inside.len() { fill(own(std.bytes.of_str(inside)[comma + 1..inside.len()]), vars, deep + 1) } else { return .None }
+        let .Some(v) = value else { return .None }
+        out.push(v)
+        i = std.num.min(end + 1, text.len())
+    }
+}
+
+/// `::before` and `::after`, when the page gives them text.
+fn Sheet.extras(sh: Sheet, d: html.Doc, n: u32, mut l: Look, vars: u32, hits: Vec<(Hit, Piece)>, a: Around) {
+    for piece in 1..3u8 {
+        let content: Option<Vec<Tok>> = .None
+        for h in hits {
+            if number(h.1) != piece { continue }
+            for x in sh.rules[h.0.rule.to_u64()].decls { if x.name == "content" { content = .Some(if x.text == "" { x.value.clone() } else { pieces(fill(x.text, l.vars[vars.to_u64()], 0) ?? "") }) } }
+        }
+        let .Some(c) = content else { continue }
+        let text: Option<str> = .None
+        for t in c {
+            let more = match t {
+                .Text(s) => s.clone()
+                .Func { name, args } => if name == "attr" { d.attr_or(n, args.trim()) } else { "" }
+                .Word(w) if w is "none" | "normal" => { text = .None; break }
+                _ => continue
+            }
+            text = .Some("${text ?? ""}$more")
+        }
+        let .Some(own_text) = text else { continue }
+        let s = a.parent.child()
+        let _ = sh.dress(mut s, mut l.vars, vars, hits, piece, [], [], a)
+        if s.float != .None || s.out_of_flow() || a.parent.display is .Flex | .InlineFlex { s.display = on_its_own(s.display) }
+        if s.display != .None { l.extras.push(Extra { node: n, after: piece == 2, style: s, text: own_text }) }
+    }
+}
+
+/// The browser's own rules, ready for those of a page.
+pub fn Sheet.new(screen: Screen) -> Sheet {
+    let sh = Sheet {}
+    sh.add(OWN, screen)
+    sh.own = sh.rules.len()
+    sh
+}
+
+test "the cascade" {
+    let page: str = "<style></style><body class=b><p id=p style='margin:3px 4px; --in: 2em'>x<b>y</b><i style='color:inherit;width:var(--in, 1px);height:var(--no, 7px);left:var(--no)'>z</i></p><table border cellpadding=5><td bgcolor=red width=50%>c</table><span class=f>s</span><h1>t</h1><q>u"
+    let d = html.parse(page, false)
+    let sh = Sheet.new(Screen {})
+    sh.add(".b p{color:red!important;padding:1px} #p{color:blue;padding:2px;font:italic bold 20px/1.5 Arial} body{--c:#00f;color:var(--c)} b{font-size:.5em} td{padding:9px} .f{float:left} q::before{content:'<' attr(x) '>'} q::after{content:none}", Screen {})
+    let l = sh.look(d, Screen {})
+    let by = [Style {}, Style {}, Style {}, Style {}, Style {}, Style {}, Style {}]
+    for i in 1..d.nodes.len() { let k = match d.nodes[i].name { "p" => 0u64, "b" => 1, "i" => 2, "td" => 3, "span" => 4, "h1" => 5, "body" => 6, _ => continue }; by[k] = l.of[i] }
+    let (p, b, i, td, f, h1, body) = (by[0], by[1], by[2], by[3], by[4], by[5], by[6])
+    assert p.color == 0xffff0000 && p.padding[0].px == 2.0 && p.margin[0].px == 3.0 && p.margin[3].px == 4.0 && p.size == 20.0 && p.line == 1.5 && p.family == .Sans && p.italic
+    assert b.size == 10.0 && b.bold() && b.color == p.color && b.display == .Inline
+    assert i.width.px == 40.0 && i.height.px == 7.0 && i.at[3].auto
+    assert td.back == 0xffff0000 && td.width.pct == 0.5 && td.padding[1].px == 9.0 && td.border(0) == 1.0 && td.color == 0xff0000ff
+    assert f.display == .Block && h1.size == 32.0 && h1.margin[0].px == 32.0 * 0.67 && body.margin[2].px == 8.0
+    assert l.extras.len() == 1 && l.extras[0].text == "<>"
+}
