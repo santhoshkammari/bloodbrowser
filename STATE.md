@@ -23,6 +23,10 @@ Updated 2026-12-25. Agents rewrite this file; `goal.html` says how they work.
 - `!important` inside `@layer`, `display: revert`, tab stops, `safe` alignment; opacity counts for each box and not for the group
 - One process per tab, locked down; a memory cache; TLS 1.2 (sites with only that do not open)
 
+## Where the work stands (paused 2026-12-25, 06:30 IST)
+- `main` holds the window and the HTML parser (PRs 1 to 9). Styles, layout, drawing, web loading and the window's tabs are on branch `layout`, not in `main` yet
+- To merge them: a second review of the fixes since bf6926c, then small PRs in the order css, draw, layout, web, app, tests, docs
+
 ## Next, in the order of `goal.html`
 1. The 20 pages, the side-by-side checker, and Chrome's numbers at every tab count
 2. One process per tab
