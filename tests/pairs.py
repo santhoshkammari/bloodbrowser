@@ -14,6 +14,10 @@ PAIRS = {
     # Styles
     "font-inherit": (rule("h1,em,th,button{font:inherit}", "<h1>a</h1><em>b</em>"), rule("h1{font-size:16px;font-weight:400}em{font-style:normal}", "<h1>a</h1><em>b</em>")),
     "font-over-weight": (rule(".x{font-weight:bold;font:20px/20px serif}"), rule(".x{font-size:20px;font-family:serif}")),
+    "container-min-width": (
+        rule("@container (min-width: 250px){.x{height:20px;background:red}}", "<div style='container-type:inline-size;width:300px'><div class=x></div></div>"),
+        "<div style='width:300px'><div style='height:20px;background:red'></div></div>",
+    ),
     "calc-in-calc": (rule(".x{margin-left:calc(100px * calc(1 - 0.5))}"), rule(".x{margin-left:50px}")),
     "variable-of-before": (rule(".x::before{--t:'HELLO';content:var(--t)}"), "<div>HELLOx</div>"),
     "corner-inherit": (rule(".p{border:9px solid red}.x{border-top-left-radius:inherit}", "<div class=p><div class=x>x</div></div>"), rule(".p{border:9px solid red}", "<div class=p>x</div>")),

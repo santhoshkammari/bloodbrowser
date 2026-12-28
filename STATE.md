@@ -1,6 +1,6 @@
 # State
 
-Updated 2026-12-25. Agents rewrite this file; `goal.html` says how they work.
+Updated 2026-12-28. Agents rewrite this file; `goal.html` says how they work.
 
 **Agent loop: off.** It starts only when the user says so, on the GPU4 OpenCode server.
 
@@ -16,7 +16,7 @@ Updated 2026-12-25. Agents rewrite this file; `goal.html` says how they work.
 | Released | No. A public release waits for the user's yes |
 
 ## Done
-- HTML parser; styles (cascade, layers, variables, nesting); block, inline, float, position, flexbox, grid and table layout; pictures, gradients, SVG, web fonts; system Droid Sans Fallback for Chinese and Japanese glyphs; HTTP and HTTPS; tabs, address bar, find, selection, clipboard
+- HTML parser; styles (cascade, layers, variables, nesting, `@container` width queries); block, inline, float, position, flexbox, grid and table layout; pictures, gradients, SVG, web fonts; system Droid Sans Fallback for Chinese and Japanese glyphs; HTTP and HTTPS; tabs, address bar, find, selection, clipboard
 
 ## Not done
 - Known gaps, in the order in which people would notice: JavaScript, forms, joined scripts such as Telugu and Hindi, right-to-left text, `position: sticky`, scrolling inside a box, different roundness for each corner, more than one background picture, `outline`, animations, `@container`, subgrid.
