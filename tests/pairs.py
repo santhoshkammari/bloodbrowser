@@ -39,6 +39,8 @@ PAIRS = {
     "cell-box": (box("display:table-cell;height:100px;width:50px;vertical-align:middle", box(RED)), at(0, 40, 50, 20, "red")),
     "rows-share": ("<table cellspacing=0 cellpadding=0 style='height:100px;width:50px'><tr style='height:20px;background:red'><td><tr style='background:blue'><td></table>", at(0, 0, 50, 20, "red") + at(0, 20, 50, 80, "blue")),
     "ratio": (box("width:160px;aspect-ratio:16/9;background:red"), at(0, 0, 160, 90, "red")),
+    "ratio-padding": (box("width:200px;aspect-ratio:2/1;padding:20px;background:red"), at(0, 0, 240, 140, "red")),
+    "ratio-border-box": (box("width:200px;aspect-ratio:2/1;padding:20px;border:5px solid red;box-sizing:border-box;background:red"), at(0, 0, 200, 100, "red")),
     "in-picture": ("<p style='margin:0;padding:20px'><span style='position:relative'><i style='display:inline-block;width:50px;height:50px;background:red'></i><b style='position:absolute;left:0;top:0;width:9px;height:9px;background:blue'></b></span>", at(20, 20, 50, 50, "red") + at(20, 20, 9, 9, "blue")),
     "grid-pinned": (box("display:grid;place-items:center;position:relative;height:100px", "<b style='position:absolute;width:20px;height:20px;background:red'></b>"), at(190, 40, 20, 20, "red")),
     # Safe alignment: when the content is wider or taller than the box, `safe` falls back to start.
