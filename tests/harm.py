@@ -45,14 +45,28 @@ PAGES = {
     "masks": "<svg>" + "<g mask='url(#z)'><path d='M0 0h9'/></g>" * 30000, "uses": "".join("<svg><use href='#a9'/></svg>" for _ in range(3000)) + "<p>x" * 20000 + "<svg><symbol id=a9><path d='M0 0h9'/></symbol></svg>", "large-svgs": "<svg width=8000 height=8000><path d='M0 0h9'/></svg>" * 60,
 }
 
+# Keep each input bounded; vary shape and size instead of copying one stress case.
+for i in range(87):
+    n = 40 + i * 3
+    PAGES[f"deep-nest-{i:02}"] = "<div>" * n + "x" + "</div>" * n
+    PAGES[f"huge-attr-{i:02}"] = "<p data-x='" + "x" * (256 + i * 256) + "'>text</p>"
+    PAGES[f"bad-encoding-{i:02}"] = b"<meta charset=utf-8><p>before" + b"\xff\xfe" * (16 + i * 4) + b"after</p>"
+    depth = 2 + i % 20
+    PAGES[f"css-hostile-{i:02}"] = css("p" + ":not(" * depth + "*)" * depth + "{color:red}" + f"p{{--v:{'var(--missing,' * (1 + i % 12)}x{')' * (1 + i % 12)};width:calc({i + 1}px * 999)}}")
+    size = ["0.001px", "1px", "1e6px", "100000px"][i % 4]
+    image = data("image/png", png(9, 9))
+    PAGES[f"size-refs-{i:02}"] = f"<style>p{{font-size:{size}}}</style><p>" + (f"<img src='{image}' width=1000000 height=1000000>" * (1 + i % 8))
+
+
 def limits(): resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30)); resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
 
 def draw(shoot, folder, name):
-    p = os.path.join(folder, name + ".html"); open(p, "w").write("<!doctype html>" + PAGES[name]); t = time.time()
+    p = os.path.join(folder, name + ".html"); page = PAGES[name]; open(p, "wb").write(b"<!doctype html>" + (page if isinstance(page, bytes) else page.encode())); t = time.time()
     r = subprocess.run([shoot, "800", "600", p, "-"], capture_output=True, text=True, preexec_fn=limits)
     return name, r.returncode, time.time() - t, r.stderr.strip().split("\n")[0][:150]
 
 if __name__ == "__main__":
+    assert len(PAGES) == 500, f"expected 500 hurtful pages, got {len(PAGES)}"
     want = [n for n in PAGES if len(sys.argv) < 3 or sys.argv[2] in n]
     with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(max(os.cpu_count() // 2, 1)) as ex: got = list(ex.map(lambda n: draw(os.path.abspath(sys.argv[1]), d, n), want))
     bad = [g for g in got if g[1] or g[2] > 3]
