@@ -39,3 +39,4 @@ One line for each bug that reached main, or that a reviewer had to find, on how 
 - A limit on one table, picture or glyph is no limit when a page has 400 of them: count for the page
 - Read a whole declaration before changing the style; one part that is not understood spoils all of it
 - A test must stand on both sides of a limit: with 4 loaders, a test with 3 slow pages shows nothing
+- A merge can pass its own checks and still break public rendering: subgrid (#18) made 10 WPT grid tests come out wrong; run `tests/layout.py` against a WPT clone before merging a layout change, and fix the source before merging again
