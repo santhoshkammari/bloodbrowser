@@ -15,6 +15,7 @@ step python3 tests/html.py build/dump
 step python3 tests/window.py ./bloodbrowser
 step python3 tests/cert.py ./bloodbrowser
 step python3 tests/pairs.py build/shoot
+step python3 tests/cjk.py build/shoot
 step python3 tests/harm.py build/shoot
 if [ "${1:-}" = full ]; then
     step python3 bench/start.py ./bloodbrowser --under 10
