@@ -27,6 +27,7 @@ PAIRS = {
     "zero-stop": (box("height:50px;background:linear-gradient(to right,red 50%,blue 0)"), at(0, 0, 200, 50, "red") + at(200, 0, 200, 50, "blue")),
     "round-over-color": (box("height:50px;background:radial-gradient(transparent,transparent),#0f0"), box("height:50px;background:#0f0")),
     "opacity-group": (box("width:100px;height:100px;background:blue;opacity:.5", box("width:100px;height:100px;background:red;opacity:.5")), box("width:100px;height:100px;background:#800080;opacity:.5")),
+    "multiple-background-images": (box("width:4px;height:4px;background-color:green;background-image:url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc0JyBoZWlnaHQ9JzQnPjxyZWN0IHdpZHRoPScyJyBoZWlnaHQ9JzInIGZpbGw9J3JlZCcvPjwvc3ZnPg==),url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc0JyBoZWlnaHQ9JzQnPjxyZWN0IHdpZHRoPSc0JyBoZWlnaHQ9JzInIGZpbGw9J2JsdWUnLz48L3N2Zz4=);background-repeat:no-repeat"), at(0, 0, 2, 2, "red") + at(2, 0, 2, 2, "blue") + at(0, 2, 4, 2, "green")),
     # Layout
     "clear-empty": (FLOAT + box("clear:both") + box(BLUE), at(0, 0, 50, 50, "red") + at(0, 50, 400, 20, "blue")),
     "clearfix": (rule(".c::after{content:'';display:block;clear:both}", f"<div class=c>{FLOAT}</div>" + box(BLUE)), at(0, 0, 50, 50, "red") + at(0, 50, 400, 20, "blue")),
