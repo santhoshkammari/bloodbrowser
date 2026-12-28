@@ -189,6 +189,17 @@ def keeps_its_place():
         n = len(web.asked); b.c.click(700, 600); until(lambda: b.color(20, 100) == (255, 0, 0)); assert len(web.asked) == n
         b.c.close(b.win); assert b.end() == (0, "")
 
+def scrolls_inside_a_box():
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        page = os.path.join(d, "scroll.html")
+        open(page, "w").write("<title>Scroll</title><body style='margin:0'><div style='height:40px;background:lime'></div><div style='width:300px;height:100px;overflow:auto'><div style='height:100px;background:red'></div><div style='height:100px;background:blue'></div><div style='height:100px;background:yellow'></div></div><div style='height:3000px'></div>")
+        b = Browser(s, page=page); b.shows("Scroll")
+        until(lambda: b.color(20, 180) == (255, 0, 0))
+        b.c.click(100, 200, 5)
+        until(lambda: b.color(20, 180) == (0, 0, 255))
+        assert b.color(20, 110) == (0, 255, 0), "wheel also moved the page"
+        b.c.close(b.win); assert b.end() == (0, "")
+
 def keeps_what_is_selected():
     """Lines that break elsewhere must not lead past the end of a text."""
     with tempfile.TemporaryDirectory() as d, Server() as s:
@@ -232,7 +243,7 @@ def run(f):
     except Exception: return f.__name__, traceback.format_exc(limit=-3)
 
 if __name__ == "__main__":
-    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, keeps_web_pages_out_of_files, keeps_its_place, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
+    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
     with ThreadPoolExecutor(4) as ex: res = list(ex.map(run, tests))
     for name, why in res: print("FAIL" if why else "ok  ", name, why)
     sys.exit(any(why for _, why in res))
