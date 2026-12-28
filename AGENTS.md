@@ -1,6 +1,6 @@
 # Working on bloodbrowser
 
-A web browser for Linux with its own engine, in [Blood](https://github.com/anomalyco/blood) 0.0.22 (pinned in `package.blood`). It speaks X11 over the socket and draws into shared memory: no toolkit, no GPU, no other libraries. `goal.html` holds the goal, the pass rules and how agents work. `STATE.md` holds what is done and what is next.
+A web browser for Linux in [Blood](https://github.com/anomalyco/blood) 0.0.22 (pinned in `package.blood`). It speaks X11 over the socket and draws into shared memory: no toolkit, no GPU, no other libraries. Pages run in `bloodengine`, one process per tab, when that program is there; else in the small engine in `src`. Everything is Blood: no JavaScript of ours, no web page as user interface. `goal.html` holds the goal, the pass rules and how agents work. `STATE.md` holds what is done and what is next.
 
 ## Commands
 - Fast set, for every change: `./check.sh` (check, lint, unit tests, build, parser, window, pairs and harm tests; about 40 seconds today, 60 at most)
@@ -9,7 +9,11 @@ A web browser for Linux with its own engine, in [Blood](https://github.com/anoma
 
 Needs Blood 0.0.22, Clang 16 or newer, Python 3 and Xvfb. No Python packages.
 
+- The page engine: `engine/build.sh` makes `./bloodengine` once (minutes, up to 21 GB of memory, so better on a big machine; Blood 0.0.21 comes by itself). `BLOODBROWSER_ENGINE=PATH` takes another one, and `BLOODBROWSER_ENGINE=` none
+
 ## Where things are
+- `src/shell`: the window over `bloodengine`. `shell` (tabs, and what engines say), `engine` (one engine: start, messages, end), `keys` (keys as the engine wants them), `bars` (drawing), `act` (keys, pointer, menus), `main` (start and loop)
+- `engine`: what we add to github.com/context-dot-dev/blood-browser: `engine.patch`, and the new files under `pkg`. `pkg/app/desktop.blood` holds the other end of the messages. A length, a kind and a window number, then JSON, over a socket pair; pictures go through shared memory, one at a time
 - `src/main.blood`: start, event loop, and the loaders that fetch beside it
 - `src/x11.blood`: the window, its events and showing a frame. `src/input.blood`: keys, pointer, clipboard. `src/os.blood`: the libc calls
 - `src/html`: the parser. `token` (the tokenizer), `dom` (the document), `build` (the tree builder's state and shared steps) and its rules in `head`, `body`, `format` (`<b>`, `<a>`), `table`, `foreign` (SVG, MathML, framesets). `entity_table` is made by `tools/entities.py`, do not edit it
@@ -19,7 +23,7 @@ Needs Blood 0.0.22, Clang 16 or newer, Python 3 and Xvfb. No Python packages.
 - `src/web`: `url`, `get` (one fetch), `charset` (`letters` is made by `tools/charsets.py`), `load` (a page with its sheets), `drawing` (`<svg>` in a page)
 - `src/app`: `app` (tabs, history, loads), `view` (one page), `act` (keys and pointer), `top` (the bars), `pick` (selection and find), `edit` (a line that is typed in)
 - `src/dump.blood` and `src/shoot.blood`: programs for the tests. `dump` writes what the parser makes of small pages; `shoot` draws a page into a PNG, or compares two
-- `tests/html.py`: the public parser tests (`html.py build/dump NAME` shows what fails in one file; data in `tests/data`). `tests/layout.py`: the public layout tests, from a clone of web-platform-tests; `tests/data/layout-wrong.txt` lists those known to be wrong, and `--keep` rewrites it. `tests/pairs.py`: small pages that must look like simpler ones. `tests/harm.py`: pages made to hurt. `tests/window.py`: the real program on private X servers, with `tests/x.py` as the X client
+- `tests/html.py`: the public parser tests (`html.py build/dump NAME` shows what fails in one file; data in `tests/data`). `tests/layout.py`: the public layout tests, from a clone of web-platform-tests; `tests/data/layout-wrong.txt` lists those known to be wrong, and `--keep` rewrites it. `tests/pairs.py`: small pages that must look like simpler ones. `tests/harm.py`: pages made to hurt. `tests/window.py`: the real program with the small engine on private X servers, with `tests/x.py` as the X client. `tests/shell.py`: the same with `bloodengine`
 - `tools/save.py`: saves a web page to a folder, to open it without the web
 
 ## Rules
@@ -29,7 +33,7 @@ Needs Blood 0.0.22, Clang 16 or newer, Python 3 and Xvfb. No Python packages.
 - Never print to standard output: `BLOODBROWSER_ONCE=1` prints `shown` there after the first frame, and the benchmark waits for it
 - Start-up is counted in microseconds. Run `bench/start.py` before and after touching `main`, `x11`, `gfx` or `font`
 - Bytes from the web may say anything. Every loop over them needs an end, every list a limit, and every index a check: a Blood trap closes the whole browser
-- No file may be read for a page from the web (`web.may_read`)
+- No file may be read for a page from the web (`web.may_read`). In the shell only `Shell.go` starts an engine that may read files: never hand it an address that a page chose without looking at its scheme
 
 ## Learned
 One line for each bug that reached main, or that a reviewer had to find, on how to avoid it.
