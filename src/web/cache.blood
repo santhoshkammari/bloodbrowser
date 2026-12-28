@@ -1,0 +1,115 @@
+/// The memory cache: answers already fetched, kept by address so a page visited again is not fetched again.
+namespace web
+
+/// How many bytes the cache may hold before the oldest answers go.
+pub const BUDGET: u64 = 64_000_000
+
+/// A place that keeps what was fetched, so that asking again costs nothing.
+pub service MemCache default MemCache.None {
+    /// What was kept for this address, if anything.
+    fn take(url: str) -> Option<Kept>;
+    /// Keeps what came back for this address.
+    fn keep(url: str, g: Got);
+}
+
+/// A cache that keeps nothing.
+pub layer web.MemCache.None: MemCache {
+    fn take(_url: str) -> Option<Kept> { .None }
+    fn keep(_url: str, _g: Got) { }
+}
+
+/// The real cache: one room of bytes that many tasks share; the oldest answers go first.
+pub layer web.MemCache.Locked: MemCache {
+    let room: std.sync.Mutex<Cache> = std.sync.Mutex.new<Cache>(Cache.new(BUDGET))
+    fn take(url: str) -> Option<Kept> {
+        std.sync.Mutex.with<Cache, Option<Kept>>(room, |mut c: Cache| -> Option<Kept> { Cache.take(c, url) })
+    }
+    fn keep(url: str, g: Got) {
+        std.sync.Mutex.with<Cache, ()>(room, |mut c: Cache| { Cache.keep(mut c, url, g) })
+    }
+}
+
+/// What was kept for one address: what came back, and where it ended up after redirects.
+pub struct Kept { pub url: str, pub kind: str, pub charset: str, pub body: Vec<u8> }
+
+/// Answers kept by address, and the addresses in the order they went in.
+pub struct Cache {
+    kept: Map<str, Kept> = Map.new(),
+    order: Vec<str> = [],
+    bytes: u64 = 0,
+    budget: u64 = BUDGET,
+}
+
+pub fn Cache.new(budget: u64) -> Cache { Cache { budget: budget } }
+
+/// How many bytes are kept, and how many answers.
+priv fn Cache.used(c: view Cache) -> (u64, u64) { (c.bytes, c.kept.len()) }
+
+/// What was kept for this address, if anything.
+pub fn Cache.take(c: view Cache, url: str) -> Option<Kept> {
+    match c.kept.get_view_str(url) {
+        .Some(k) => .Some(Kept { url: k.url.clone(), kind: k.kind.clone(), charset: k.charset.clone(), body: k.body.clone() }),
+        .None => .None,
+    }
+}
+
+/// Keeps what came back for this address, making room by letting the oldest answers go first.
+/// An answer too large to ever fit is not kept.
+pub fn Cache.keep(mut c: Cache, url: str, g: Got) {
+    let size = g.body.len()
+    if size > c.budget { return }
+    // Kept once before: the old answer makes room before the new one goes in.
+    if c.kept.contains_str(url) {
+        let old = c.kept.remove(url)
+        if old is .Some(o) { c.bytes -= o.body.len() }
+        let at = c.order.index_of(url) ?? c.order.len()
+        if at < c.order.len() { let _ = c.order.remove(at) ?? "" }
+    }
+    // The oldest answers go until the new one fits; the line is cut once, not element by element.
+    let at: u64 = 0
+    while c.bytes + size > c.budget && at < c.order.len() {
+        let f = c.order.get_cloned(at) ?? ""
+        if c.kept.contains_str(f) { let old = c.kept.remove(f); if old is .Some(o) { c.bytes -= o.body.len() } }
+        at = at + 1
+    }
+    if at > 0 { let rest = c.order.slice(at, c.order.len()); c.order = rest }
+    c.kept.insert(url.clone(), Kept { url: g.url.clone(), kind: g.kind.clone(), charset: g.charset.clone(), body: g.body.clone() })
+    c.order.push(url.clone())
+    c.bytes += size
+}
+
+priv fn fill(n: u64) -> Vec<u8> { std.bytes.of_str("X".repeat(n)) }
+
+priv fn got(url: str, move body: Vec<u8>) -> Got { Got { url: url.clone(), kind: "", charset: "", body } }
+
+test "what is kept comes back, and the oldest goes when the room runs out" {
+    let c = Cache.new(100)
+    assert Cache.take(c, "http://a.org/one") is .None
+    Cache.keep(mut c, "http://a.org/one", got("http://a.org/one", std.bytes.of_str("hello")))
+    assert Cache.take(c, "http://a.org/one") is .Some(_)
+    let (bytes, n) = Cache.used(c)
+    assert bytes == 5 && n == 1
+    Cache.keep(mut c, "http://a.org/two", got("http://a.org/two", std.bytes.of_str("12345")))
+    Cache.keep(mut c, "http://a.org/three", got("http://a.org/three", fill(10)))
+    // 5 + 5 + 10 = 20, all fit. Now one that does not fit with the rest.
+    Cache.keep(mut c, "http://a.org/four", got("http://a.org/four", fill(90)))
+    let (_, n) = Cache.used(c)
+    assert n == 2 && Cache.take(c, "http://a.org/one") is .None && Cache.take(c, "http://a.org/two") is .None
+    assert Cache.take(c, "http://a.org/three") is .Some(_) && Cache.take(c, "http://a.org/four") is .Some(_)
+    let (bytes, _) = Cache.used(c)
+    assert bytes == 100
+    // An answer too large for the whole cache is not kept at all.
+    Cache.keep(mut c, "http://a.org/huge", got("http://a.org/huge", fill(101)))
+    let (bytes, n) = Cache.used(c)
+    assert bytes == 100 && n == 2 && Cache.take(c, "http://a.org/huge") is .None
+    // Kept again: the new answer takes the place of the old, and goes to the back of the line.
+    Cache.keep(mut c, "http://a.org/three", got("http://elsewhere.org/", std.bytes.of_str("Z")))
+    let (_, n) = Cache.used(c)
+    let kept = Cache.take(c, "http://a.org/three")
+    assert n == 2 && kept is .Some(k) && k.url == "http://elsewhere.org/"
+    Cache.keep(mut c, "http://a.org/five", got("http://a.org/five", fill(95)))
+    // 91 + 95 does not fit: four (the oldest) goes, 96 fits, three stays.
+    assert Cache.take(c, "http://a.org/four") is .None && Cache.take(c, "http://a.org/three") is .Some(_)
+    let (bytes, n) = Cache.used(c)
+    assert bytes == 96 && n == 2 && Cache.take(c, "http://a.org/five") is .Some(_)
+}

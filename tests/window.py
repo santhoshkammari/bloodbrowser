@@ -225,6 +225,18 @@ def knows_other_keyboards():
         b.c.press(["ctrl", "t"]); b.c.press(["ctrl", "t"], 3); b.shows("bloodbrowser"); b.c.press(["ctrl", "w"]); b.c.press(["ctrl", "w"], 3); b.shows("One")
         b.c.close(b.win); assert b.end() == (0, "")
 
+def asks_once_for_what_it_has_seen():
+    """A page and its sheets that came before come from the memory cache: the site is not asked again."""
+    with Site({"/": plain("Home", "#040506", block("/two", "<link rel=stylesheet href=a.css><link rel=stylesheet href=b.css><p class=a>x<p class=b>y")),
+               "/a.css": ".a{height:100px;margin:0;background:#0a0b0c}", "/b.css": ".b{height:100px;margin:0;background:#0d0e0f}",
+               "/two": plain("Two", "#070809")}) as web, Server() as s:
+        b = Browser(s, page=web.at + "/"); b.shows("Home"); until(lambda: b.color(700, 220) == (10, 11, 12) and b.color(700, 320) == (13, 14, 15))
+        b.c.click(20, 100); b.shows("Two"); until(lambda: b.color(700, 600) == (7, 8, 9))
+        b.c.key("alt+left"); b.shows("Home"); until(lambda: b.color(700, 220) == (10, 11, 12) and b.color(700, 320) == (13, 14, 15))
+        time.sleep(.2)
+        assert web.asked.count("/") == 1 and web.asked.count("/a.css") == 1 and web.asked.count("/b.css") == 1, web.asked
+        b.c.close(b.win); assert b.end() == (0, "")
+
 def reads_sheets_as_they_are():
     with Site({"/": "<title>Home</title><link rel=stylesheet href=gone.css><link rel=stylesheet href=bom.css><link rel=stylesheet href=quote.css><style>@import url(in.css) layer(low);" + "".join(f"@import '/slow{i}.css';" for i in range(30)) + "body{margin:0}</style><div></div><p></p><h1></h1>",
                "/bom.css": b"\xef\xbb\xbfdiv{height:100px;background:#010203}", "/quote.css": "p{margin:0;height:100px;background:#040506 url('a (1).svg')}h1{margin:0;height:100px;background:#070809}", "/in.css": "div{background:#ff0000}h1{color:red}",
@@ -264,7 +276,7 @@ def run(f):
     except Exception: return f.__name__, traceback.format_exc(limit=-3)
 
 if __name__ == "__main__":
-    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, sticks_until_its_container_ends, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
+    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, asks_once_for_what_it_has_seen, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, sticks_until_its_container_ends, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
     with ThreadPoolExecutor(4) as ex: res = list(ex.map(run, tests))
     for name, why in res: print("FAIL" if why else "ok  ", name, why)
     sys.exit(any(why for _, why in res))
