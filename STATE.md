@@ -12,7 +12,7 @@ Updated 2026-12-25. Agents rewrite this file; `goal.html` says how they work.
 | Looks right | Not measured: the 20 pages are not chosen, and there is no Chrome here to compare with. 6466 of 8732 public layout tests come out right (CSS2, flexbox, grid, tables; `tests/layout.py`). About 40 saved pages look right to the eye |
 | Page speed, Memory | Not measured against Chrome. Saved pages take 10 to 70 ms from file to pixels. An empty window takes 10 MB, one with a page 21 to 50 MB |
 | Holds up | 65 pages made to hurt end in 3 s and 2 GB (`tests/harm.py`), damaged HTML too. No run of 500 pages, and no one process per tab yet |
-| Safe | Pages from the web cannot read files. A site with a bad certificate is refused by Blood's TLS, but we have no test of our own for that |
+| Safe | Pages from the web cannot read files. A site with a bad certificate is refused by Blood's TLS, and `tests/cert.py` checks that the engine refuses it, and that the check fails when a page does load |
 | Released | No. A public release waits for the user's yes |
 
 ## Done
@@ -30,7 +30,7 @@ Updated 2026-12-25. Agents rewrite this file; `goal.html` says how they work.
 ## Next, in the order of `goal.html`
 1. The 20 pages, the side-by-side checker, and Chrome's numbers at every tab count
 2. One process per tab
-3. Tests of our own for refused certificates; 500 pages; benchmarks
+3. 500 pages; benchmarks
 
 ## Choices made on the way
 - Search goes to DuckDuckGo's page for browsers without JavaScript
