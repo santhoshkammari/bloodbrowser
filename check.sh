@@ -12,7 +12,10 @@ step blood build --opt 3 -o bloodbrowser
 step blood build dump.main --opt 3 -o build/dump
 step blood build shoot.main --opt 3 -o build/shoot
 step python3 tests/html.py build/dump
-step python3 tests/window.py ./bloodbrowser
+# The small engine in here, as when there is no engine beside the program; then the desktop browser with its engine.
+step env BLOODBROWSER_ENGINE= python3 tests/window.py ./bloodbrowser
+[ -x bloodengine ] || { echo "no ./bloodengine: make it with engine/build.sh (up to 21 GB of memory)"; exit 1; }
+step python3 tests/shell.py ./bloodbrowser ./bloodengine
 step python3 tests/pairs.py build/shoot
 step python3 tests/harm.py build/shoot
 if [ "${1:-}" = full ]; then
