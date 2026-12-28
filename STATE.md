@@ -7,8 +7,9 @@ Updated 2026-12-28. Agents rewrite this file; `goal.html` says how they work.
 ## The desktop browser (branch `desktop`, 2026-12-28)
 The user's word: a browser to use every day in place of Chrome, with Chrome's feel, very fast, and only Blood. The window (`src/shell`) is ours; pages run in `bloodengine`, the engine of context-dot-dev/blood-browser at a6a2956 with our addition in `engine/`.
 - Works: tabs (open, close, drag, reopen, middle click), address bar with suggestions, back and forward, find, zoom, menus, forms, lists, clipboard, downloads, cookies shared by the tabs, a page that stopped leaves the others alone. `tests/shell.py`, 15 tests
-- Measured from key to pixels on a private X server, medians: new tab 3.7 ms, close 2.4, switch 2.0, wheel 7.4, a letter in a page 7.9. The window is there 6.3 to 7.0 ms after the start (`main` before: 6.5 to 6.7), and 6.7 ms on a real GNOME desktop (15 runs). One Wikipedia article takes 57 MB in all: window 15, page 31, the engine kept ready 11
+- Measured from key to pixels on a private X server, medians: new tab 3.7 ms, close 2.4, switch 2.0, wheel 7.4, a letter in a page 7.9. The window is there 6.3 to 7.0 ms after the start (`main` before: 6.5 to 6.7), and 6.7 ms on a real GNOME desktop (15 runs). One Wikipedia article takes 152 MB in all: window 18, page 121, the engine kept ready 13
 - Seen by eye, once each: BBC, DuckDuckGo, GitHub, Google, Hacker News, MDN, Wikipedia, YouTube's front page. No run over many sites. The layout tests were not run again: nothing under `src/layout`, `src/css` or `src/draw` changed
+- Six sites loaded again and again with a cold name cache: 1 of 156 failed (python.org, cause not found). Before the fix to the engine's name lookup, 3 of 36: it gave up on IPv4 when the IPv6 answer came first
 - Not there: video and sound, choosing a file to upload, `alert` and `confirm` boxes, real site icons (letters stand in), history and cookies kept after closing, printing. A letter added in find goes to the next match
 - **Its TLS is unaudited too**: no passwords or payments
 

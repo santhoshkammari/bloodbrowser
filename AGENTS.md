@@ -42,3 +42,4 @@ One line for each bug that reached main, or that a reviewer had to find, on how 
 - A limit on one table, picture or glyph is no limit when a page has 400 of them: count for the page
 - Read a whole declaration before changing the style; one part that is not understood spoils all of it
 - A test must stand on both sides of a limit: with 4 loaders, a test with 3 slow pages shows nothing
+- A picture of an error page also has a size and a speed: look at the page before writing down a number about it
