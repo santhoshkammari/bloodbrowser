@@ -16,10 +16,10 @@ Updated 2026-12-25. Agents rewrite this file; `goal.html` says how they work.
 | Released | No. A public release waits for the user's yes |
 
 ## Done
-- HTML parser; styles (cascade, layers, variables, nesting); block, inline, float, position, flexbox, grid and table layout; pictures, gradients, SVG, web fonts; HTTP and HTTPS; tabs, address bar, find, selection, clipboard
+- HTML parser; styles (cascade, layers, variables, nesting); block, inline, float, position, flexbox, grid and table layout; pictures, gradients, SVG, web fonts; system Droid Sans Fallback for Chinese and Japanese glyphs; HTTP and HTTPS; tabs, address bar, find, selection, clipboard
 
 ## Not done
-- Known gaps, in the order in which people would notice: JavaScript, forms, Chinese and Japanese characters (the engine reads TrueType outlines only), joined scripts such as Telugu and Hindi, right-to-left text, `position: sticky`, scrolling inside a box, different roundness for each corner, more than one background picture, `outline`, animations, `@container`, subgrid
+- Known gaps, in the order in which people would notice: JavaScript, forms, joined scripts such as Telugu and Hindi, right-to-left text, `position: sticky`, scrolling inside a box, different roundness for each corner, more than one background picture, `outline`, animations, `@container`, subgrid.
 - `!important` inside `@layer`, `display: revert`, tab stops, `safe` alignment; opacity counts for each box and not for the group
 - One process per tab, locked down; a memory cache; TLS 1.2 (sites with only that do not open; cannot be fixed here, Blood's `tls` package is TLS 1.3 only — see `TLS12-FINDINGS.md`)
 
