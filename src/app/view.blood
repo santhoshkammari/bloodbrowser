@@ -1,0 +1,220 @@
+/// A page that is open: its document and sheets, its pictures, and its boxes for one window size.
+namespace app
+
+/// What is selected, and what was searched for.
+pub struct Picked {
+    words: layout.Words = layout.Words {}
+    known: bool = false
+    /// Where the selection starts and where the pointer went.
+    from: Option<layout.Mark> = .None
+    to: Option<layout.Mark> = .None
+    /// The text of the page and where the ends of the selection stand in it, taken before a new layout.
+    text: str = ""
+    a: u64 = 0
+    b: u64 = 0
+    found: Vec<(layout.Mark, layout.Mark)> = []
+    /// Which of those is shown.
+    pub now: u64 = 0
+}
+
+pub struct View {
+    /// The number of the load that brought it.
+    pub load: u64 = 0
+    pub url: str
+    pub base: str
+    pub title: str
+    pub d: html.Doc
+    sheets: Vec<web.Sheet>
+    /// The rules in them, read for the window size `read_w` by `read_h`; none at first.
+    rules: Vec<css.Sheet> = []
+    read_w: f64 = 0.0
+    read_h: f64 = 0.0
+    pub pics: Vec<gfx.Picture> = []
+    /// Which picture an element shows.
+    shown: Map<u32, layout.Shown> = Map.new()
+    /// Pictures of backgrounds by the number of their address, and those that have been asked for.
+    backs: Map<u64, u32> = Map.new()
+    behind: Map<str, u64> = Map.new()
+    new: Vec<str> = []
+    /// Fonts that the page brings: the face for each name and style, and the addresses still to fetch.
+    web: Map<u64, u64> = Map.new()
+    new_fonts: Vec<str> = []
+    asked: Set<str> = Set.new()
+    /// Addresses of pictures still to come, with the elements that wait for them.
+    waits: Map<str, Vec<u32>> = Map.new()
+    pub page: layout.Page
+    /// How high the page is, and the window it was laid out for, in CSS pixels.
+    pub high: f64 = 0.0
+    wide: f64 = 0.0
+    tall: f64 = 0.0
+    /// How far down it should be, though it may not reach that far yet, and the name of the element that should be at the top.
+    pub want: f64 = 0.0
+    pub aim: str = ""
+    picked: Picked = Picked {}
+}
+
+pub fn View.of(move l: web.Loaded) -> View {
+    let base = web.base_of(l.doc, l.url)
+    let web.Loaded { url, doc, sheets } = move l
+    let title = title_of(doc)
+    View { title: if title == "" { url.clone() } else { title }, url, base, d: move doc, sheets: move sheets, page: layout.Page { boxes: [], styles: [], fonts: font.Fonts {}, w: 0.0, h: 0.0 } }
+}
+
+fn title_of(d: html.Doc) -> str {
+    let n = d.after(0, 0)
+    while n != 0 {
+        if d.at(n).name == "title" && d.at(n).ns == .Html {
+            let k = d.at(n).first
+            return if k == 0 { "" } else { std.text.join(d.at(k).text.replace("\n", " ").replace("\t", " ").split(" ").filter({ w => w != "" }), " ") }
+        }
+        if d.at(n).name == "body" { break }
+        n = d.after(n, 0)
+    }
+    ""
+}
+
+/// Styles and lays out the page for a window of this size. `fonts` are borrowed for the time it takes.
+pub fn View.lay(mut v: View, mut fonts: font.Fonts, w: f64, h: f64) needs { std.sys.Fs } {
+    v.wide = w
+    v.tall = h
+    v.kept()
+    let screen = css.Screen { w, h }
+    if v.rules.len() == 0 || v.read_w != w || v.read_h != h {
+        let sh = css.Sheet.new(screen, v.d.quirks)
+        for s in v.sheets { if css.media(v.d.attr_or(s.node, "media"), screen) { sh.add_in(s.text, screen, s.layer) } }
+        v.rules = [move sh]
+        v.read_w = w
+        v.read_h = h
+    }
+    let kept = std.mem.take(mut v.rules)
+    let sh: view css.Sheet = kept[0]
+    let l = sh.look(v.d, screen)
+    v.drawings(sh, l)
+    let urls = sh.urls(v.d, l)
+    for k in urls.keys_view() {
+        let url = web.join(v.base, urls.lookup(k) ?? "")
+        if v.behind.lookup(url) is .None { v.behind.insert(url.clone(), k); v.new.push(url) }
+    }
+    v.web_fonts(sh, l, fonts)
+    fonts.web = v.web.clone()
+    for s in l.styles[2..l.styles.len()] { if s.display != .None { fonts.ready(font.kind(s.family, s.bold(), s.italic, s.size)) } }
+    v.page = layout.build(v.d, l, v.shown.clone(), std.mem.take(mut fonts), w, h)
+    v.page.backs = v.backs.clone()
+    v.high = v.page.layout()
+    if v.page.fonts.spare() { v.page.forget(); v.high = v.page.layout() }
+    fonts = std.mem.take(mut v.page.fonts)
+    // The page may have grown above the place that is shown.
+    if v.aim != "" { if v.place_of(v.aim) is .Some(y) { v.want = y } }
+    v.page.top = std.f64.clamp(v.want, 0.0, std.f64.max(v.high - v.tall, 0.0))
+    v.keep_picked()
+    v.rules = move kept
+}
+
+pub fn View.fits(v: View, w: f64, h: f64) -> bool { v.wide == w && v.tall == h }
+
+/// Scrolls to `top`, as far as the page goes.
+pub fn View.scroll(mut v: View, top: f64) { v.page.top = std.f64.clamp(top, 0.0, std.f64.max(v.high - v.tall, 0.0)); v.want = v.page.top; v.aim = "" }
+/// Scrolls to the element with this name, now and after pictures have moved it.
+pub fn View.jump(mut v: View, name: str) { if v.place_of(name) is .Some(y) { v.scroll(y); v.aim = name.clone() } }
+
+pub fn View.paint(mut v: View, mut fonts: font.Fonts, mut c: gfx.Canvas, k: f64, y: i64) {
+    v.page.fonts = std.mem.take(mut fonts)
+    v.page.fonts.web = v.web.clone()
+    let top = v.page.top
+    v.page.paint(mut c, mut v.pics, k, y, top)
+    fonts = std.mem.take(mut v.page.fonts)
+}
+
+/// The addresses of the pictures to fetch.
+pub fn View.wanted(mut v: View) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in web.pictures(v.d, v.base) { out.push(p.0.clone()); v.waits.insert(p.0.clone(), p.1.clone()) }
+    out
+}
+
+/// Finds the fonts of the page that are used, and those that must be fetched first.
+fn View.web_fonts(mut v: View, sh: css.Sheet, l: css.Look, fonts: font.Fonts) {
+    v.web = Map.new()
+    if sh.faces.len() == 0 { return }
+    let used: Set<u64> = Set.new()
+    for s in l.styles { if s.display != .None && s.named[0] != 0 { for n in s.named { let _ = used.insert(n) } } }
+    let best: Map<u64, f64> = Map.new()
+    for f in sh.faces {
+        if !used.contains(f.name) { continue }
+        // The next address counts when the one before gave nothing.
+        for u in f.urls {
+            let url = web.join(v.base, u)
+            let known = fonts.known(url)
+            if known is .None { if v.asked.insert(url.clone()) { v.new_fonts.push(url) }; break }
+            if known == .Some(0) { continue }
+            // For plain and for bold text, the font whose weight is nearest.
+            for bold in [false, true] {
+                let want: f64 = if bold { 700.0 } else { 400.0 }
+                if (f.weight >= 600.0) != bold && !(f.weight <= want && f.to >= want) { continue }
+                let off = std.f64.max(std.f64.max(f.weight - want, want - f.to), 0.0)
+                let key = font.web_key(f.name, bold, f.italic)
+                if best.lookup(key) is .Some(o) { if o < off { continue } }
+                best.insert(key, off)
+                v.web.insert(key, known ?? 0)
+            }
+            break
+        }
+    }
+}
+
+pub fn View.more_fonts(mut v: View) -> Vec<str> { std.mem.take(mut v.new_fonts) }
+
+/// The addresses that the last layout found in style sheets, to fetch as well.
+pub fn View.more(mut v: View) -> Vec<str> { std.mem.take(mut v.new) }
+
+/// Takes in a picture that has come. True when the page must be laid out again.
+pub fn View.take(mut v: View, url: str, move p: Option<gfx.Picture>) -> bool {
+    let list = v.waits.remove(url) ?? []
+    let back = v.behind.lookup(url)
+    if move p is .Some(q) {
+        if back is .Some(k) { v.backs.insert(k, v.pics.len().to_u32()); v.page.backs.insert(k, v.pics.len().to_u32()) }
+        let s = layout.Shown { pic: (v.pics.len() + 1).to_u32(), w: q.w, h: q.h }
+        v.pics.push(move q)
+        for n in list { v.shown.insert(n, s) }
+        return list.len() > 0
+    }
+    false
+}
+
+/// Turns the `<svg>` elements of the page into pictures.
+fn View.drawings(mut v: View, sh: css.Sheet, l: css.Look) {
+    let names = web.names(v.d)
+    let n = v.d.after(0, 0)
+    while n != 0 {
+        if v.d.at(n).ns == .Svg && v.d.at(n).name == "svg" && v.shown.lookup(n) is .None && l.at(n).display != .None && v.d.at(v.d.at(n).up).ns != .Svg {
+            let out = web.drawing(v.d, names, sh, l, n)
+            let _ = v.waits.insert("", [n])
+            let _ = v.take("", gfx.Picture.of(std.bytes.of_str(out)))
+        }
+        n = v.d.after(n, 0)
+    }
+}
+
+/// Asks for a new layout the next time the page is shown.
+pub fn View.old(mut v: View) { v.wide = -1.0 }
+
+/// How far down the element with this `id`, or the link with this name, stands.
+pub fn View.place_of(v: View, name: str) -> Option<f64> {
+    if name is "" | "top" { return .Some(0.0) }
+    let n = v.d.after(0, 0)
+    while n != 0 {
+        if v.d.at(n).kind == .Element && (v.d.attr_or(n, "id") == name || v.d.at(n).name == "a" && v.d.attr_or(n, "name") == name) { return v.page.top_of(n) }
+        n = v.d.after(n, 0)
+    }
+    .None
+}
+
+/// The address that an element leads to, when it is in a link.
+pub fn View.link(v: View, n: u32) -> str {
+    let k = n
+    while k != 0 {
+        if v.d.at(k).name is "a" | "area" { if v.d.attr(k, "href") is .Some(h) { return web.join(v.base, h) } }
+        k = v.d.at(k).up
+    }
+    ""
+}
