@@ -75,6 +75,14 @@ PAIRS = {
     "line-clamp": ("<p style='margin:0;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;width:60px'>one <b>two</b> three four", box("width:60px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis", "one <b>two</b>…")),
     "ellipsis": (box("width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis", "one two three four five six"), box("white-space:nowrap", "one two thr…")),
     "reversed": ("<ol reversed><li>a<li>b</ol>", "<ol><li value=2>a<li value=1>b</ol>"),
+    # Outline: the ring is where the bars are drawn by hand, and the box stays put
+    "outline-ring": (box("margin:20px;width:100px;height:40px;outline:3px solid red;outline-offset:5px"), box("margin:20px;width:100px;height:40px") + at(12, 12, 116, 3, "red") + at(12, 65, 116, 3, "red") + at(12, 15, 3, 50, "red") + at(125, 15, 3, 50, "red")),
+    "outline-longhands": (box("margin:20px;width:100px;height:40px;outline-width:3px;outline-style:solid;outline-color:red;outline-offset:5px"), box("margin:20px;width:100px;height:40px;outline:3px solid red;outline-offset:5px")),
+    "outline-overflow": (box("margin:20px;width:60px;height:30px;overflow:hidden;outline:2px solid blue", "<div style='width:100px;height:10px;background:lime'></div>"), box("margin:20px;width:60px;height:30px;overflow:hidden", "<div style='width:100px;height:10px;background:lime'></div>") + at(18, 18, 64, 2, "blue") + at(18, 50, 64, 2, "blue") + at(18, 20, 2, 30, "blue") + at(80, 20, 2, 30, "blue")),
+    # A replaced element keeps its own box even as a column, so its outline has a box to stand on
+    "outline-replaced-column": ("<div style='margin:20px;display:table'><img style='display:table-column-group;width:30px;height:20px;outline:3px solid red'></div>", "<div style='margin:20px;display:table'></div>" + at(17, 17, 36, 3, "red") + at(17, 40, 36, 3, "red") + at(17, 20, 3, 20, "red") + at(50, 20, 3, 20, "red")),
+    # An inline element with an outline gets the ring around its text box, and nothing else moves
+    "outline-inline": ("<div style='margin:20px'><span style='outline:3px solid red'>x</span></div>", "<div style='margin:20px'>x</div>" + at(17, 19, 14, 3, "red") + at(17, 39, 14, 3, "red") + at(17, 22, 3, 17, "red") + at(28, 22, 3, 17, "red")),
 }
 
 def same(shoot, folder, name):
