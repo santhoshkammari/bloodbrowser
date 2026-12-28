@@ -1,0 +1,195 @@
+/// Web fonts: takes WOFF and WOFF2 files apart into the TrueType file inside.
+namespace font
+
+pub struct BadFont { why: str }
+
+/// Bytes of a font, which may come from any site: what lies outside the file reads as zero.
+@inline fn u8_at(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+
+@inline fn u16_at(d: [u8], at: u64) -> u64 { if at + 1 < d.len() { (d[at].to_u64() << 8) | d[at + 1].to_u64() } else { 0 } }
+@inline fn u32_at(d: [u8], at: u64) -> u64 { (u16_at(d, at) << 16) | u16_at(d, at + 2) }
+
+/// The TrueType file in a font file from the web.
+fn unpack(move d: Vec<u8>) -> Vec<u8> fails { BadFont } {
+    match u32_at(d, 0) { 0x774f4646 => woff(d)?, 0x774f4632 => woff2(d)?, _ => d }
+}
+
+const MOST_FONT: u64 = 40_000_000
+/// Fonts have about 20 tables.
+const MOST_TABLES: u64 = 64
+struct Part { tag: Vec<u8>, data: Vec<u8> }
+
+/// Puts tables together into one file.
+fn joined(parts: Vec<Part>) -> Vec<u8> {
+    let out: Vec<u8> = [0, 1, 0, 0]
+    out.push_u16_be(parts.len().to_u16())
+    for _ in 0..3u8 { out.push_u16_be(0) }
+    let at = 12 + parts.len() * 16
+    for p in parts {
+        out.push_bytes(p.tag)
+        out.push_u32_be(0)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(p.data.len().to_u32())
+        at += (p.data.len() + 3) / 4 * 4
+    }
+    for p in parts { out.push_bytes(p.data); while out.len() % 4 != 0 { out.push(0) } }
+    out
+}
+
+fn piece(d: [u8], at: u64, n: u64) -> [u8] from { d } fails { BadFont } { if at + n > d.len() { fail BadFont { why: "short file" } }; d[at..at + n] }
+
+fn woff(d: [u8]) -> Vec<u8> fails { BadFont } {
+    let parts: Vec<Part> = []
+    let total: u64 = 0
+    if u16_at(d, 12) > MOST_TABLES { fail BadFont { why: "too many tables" } }
+    for i in 0..u16_at(d, 12) {
+        let e = 44 + i * 20
+        let (at, small, full) = (u32_at(d, e + 4), u32_at(d, e + 8), u32_at(d, e + 12))
+        total += full
+        if total > MOST_FONT || small > full { fail BadFont { why: "damaged table" } }
+        let raw = piece(d, at, small)?
+        let data = if small == full { raw.to_vec() } else { std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options { max_out: full }) catch { _ => fail BadFont { why: "damaged table" } } }
+        parts.push(Part { tag: piece(d, e, 4)?.to_vec(), data })
+    }
+    joined(parts)
+}
+
+/// The tags that WOFF2 writes as a number.
+const TAGS: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgaspHDMXkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+/// Reads numbers from a list of bytes; past the end they are zero.
+struct Reader { d: Vec<u8>, at: u64 = 0 }
+
+fn Reader.byte(mut r: Reader) -> u64 { let v = u8_at(r.d, r.at); r.at += 1; v }
+fn Reader.two(mut r: Reader) -> u64 { let v = u16_at(r.d, r.at); r.at += 2; v }
+fn Reader.four(mut r: Reader) -> u64 { let v = u32_at(r.d, r.at); r.at += 4; v }
+
+/// A number in as few bytes as it takes, seven bits in each.
+fn Reader.varied(mut r: Reader) -> u64 { let v: u64 = 0; for _ in 0..5u8 { let b = r.byte(); v = v << 7 | b & 127; if b < 128 { break } }; v }
+
+/// A number up to 65535 in one to three bytes.
+fn Reader.short(mut r: Reader) -> u64 { match r.byte() { 253 => r.two(), 254 => r.byte() + 506, 255 => r.byte() + 253, v => v } }
+
+fn woff2(d: [u8]) -> Vec<u8> fails { BadFont } {
+    let count = u16_at(d, 12)
+    let r = Reader { d: d.to_vec(), at: 48 }
+    // Each table: its tag, its size, and whether it was written in another form.
+    let list: Vec<(Vec<u8>, u64, bool)> = []
+    let total: u64 = 0
+    if count > MOST_TABLES { fail BadFont { why: "too many tables" } }
+    for _ in 0..count {
+        let f = r.byte()
+        let k = f & 63
+        let tag: Vec<u8> = []
+        if k == 63 { for _i in 0..4u8 { tag.push(r.byte().to_u8()) } } else { for i in 0..4u64 { tag.push(TAGS.byte(k * 4 + i)) } }
+        let size = r.varied()
+        let turned = if tag.view_of().eq(b"glyf") || tag.view_of().eq(b"loca") { f >> 6 == 0 } else { f >> 6 != 0 }
+        if turned { size = r.varied() }
+        if list.any({ t => t.0.view_of().eq(tag) }) { fail BadFont { why: "one table twice" } }
+        total += size
+        list.push((tag, size, turned))
+    }
+    if total > MOST_FONT || u32_at(d, 4) == 0x74746366 { fail BadFont { why: "too large, or a collection" } }
+    let all = brotli.decompress(piece(d, r.at, u32_at(d, 20))?, total) catch { _ => fail BadFont { why: "damaged data" } }
+    let parts: Vec<Part> = []
+    let at: u64 = 0
+    for t in list {
+        let raw = piece(all, at, t.1)?
+        at += t.1
+        if t.0.view_of().eq(b"glyf") && t.2 {
+            let (glyf, loca) = glyphs(raw)?
+            parts.push(Part { tag: t.0.clone(), data: glyf })
+            parts.push(Part { tag: b"loca".to_vec(), data: loca })
+        } else if t.0.view_of().eq(b"loca") && t.2 { continue }
+        else if t.0.view_of().eq(b"hmtx") && t.2 { parts.push(Part { tag: t.0.clone(), data: raw[std.num.min(1, raw.len())..raw.len()].to_vec() }) }
+        else { parts.push(Part { tag: t.0.clone(), data: raw.to_vec() }) }
+    }
+    // The places of glyphs are written with four bytes here, so the head must say so; and widths stand alone, four bytes apart.
+    for i in 0..parts.len() {
+        if parts[i].tag.view_of().eq(b"head") && parts[i].data.len() > 51 { parts[i].data[50] = 0; parts[i].data[51] = 1 }
+        if parts[i].tag.view_of().eq(b"hmtx") { for t in list { if t.0.view_of().eq(b"hmtx") && t.2 { let wide: Vec<u8> = []; for b in 0..parts[i].data.len() / 2 { wide.push_bytes([parts[i].data[b * 2], parts[i].data[b * 2 + 1], 0, 0]) }; parts[i].data = wide } } }
+    }
+    joined(parts)
+}
+
+/// Turns glyphs from the form they have in WOFF2 back into `glyf` and `loca`.
+fn glyphs(d: [u8]) -> (Vec<u8>, Vec<u8>) fails { BadFont } {
+    let n = u16_at(d, 4)
+    let at: u64 = 36
+    let own: Vec<Reader> = []
+    // Contours, points, flags, coordinates, composites, boxes, instructions.
+    for i in 0..7u64 { let size = u32_at(d, 8 + i * 4); own.push(Reader { d: piece(d, at, size)?.to_vec() }); at += size }
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    let given = (n + 31) / 32 * 4
+    let boxes = Reader { d: own[5].d.clone(), at: given }
+    for g in 0..n {
+        loca.push_u32_be(glyf.len().to_u32())
+        if glyf.len() > MOST_FONT { fail BadFont { why: "too large" } }
+        let c = own[0].two()
+        let boxed = u8_at(own[5].d, g / 8) >> (7 - g % 8) & 1 != 0
+        if c == 0 { continue }
+        if c == 0xffff {
+            glyf.push_u16_be(0xffff)
+            for _ in 0..4u8 { glyf.push_u16_be(boxes.two().to_u16()) }
+            let steps = false
+            for _part in 0..256u64 {
+                let flags = own[4].two()
+                glyf.push_u16_be(flags.to_u16())
+                let size: u64 = 2 + (if flags & 1 != 0 { 4 } else { 2 }) + if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 }
+                for _i in 0..size { glyf.push(own[4].byte().to_u8()) }
+                steps = steps || flags & 0x100 != 0
+                if flags & 0x20 == 0 { break }
+            }
+            if steps { let k = own[3].short(); glyf.push_u16_be(k.to_u16()); for _i in 0..k { glyf.push(own[6].byte().to_u8()) } }
+            while glyf.len() % 4 != 0 { glyf.push(0) }
+            continue
+        }
+        let ends: Vec<u64> = []
+        let points: u64 = 0
+        for _ in 0..c { points += own[1].short(); ends.push(points) }
+        if points > 65535 { fail BadFont { why: "damaged glyph" } }
+        let (x, y): (i64, i64) = (0, 0)
+        let spots: Vec<(i64, i64, bool)> = []
+        for _ in 0..points {
+            let f = own[2].byte()
+            let (dx, dy) = own[3].move_by(f & 127)
+            x += dx
+            y += dy
+            spots.push((x, y, f < 128))
+        }
+        let k = own[3].short()
+        glyf.push_u16_be(c.to_u16())
+        if boxed { for _ in 0..4u8 { glyf.push_u16_be(boxes.two().to_u16()) } } else {
+            let (x0, y0, x1, y1): (i64, i64, i64, i64) = (32767, 32767, -32768, -32768)
+            for s in spots { x0 = std.num.min(x0, s.0); y0 = std.num.min(y0, s.1); x1 = std.num.max(x1, s.0); y1 = std.num.max(y1, s.1) }
+            for v in [x0, y0, x1, y1] { signed(mut glyf, v) }
+        }
+        for e in ends { glyf.push_u16_be(e.saturating_sub(1).to_u16()) }
+        glyf.push_u16_be(k.to_u16())
+        for _i in 0..k { glyf.push(own[6].byte().to_u8()) }
+        // Every step is written in two bytes, which any reader takes.
+        for s in spots { glyf.push(if s.2 { 1 } else { 0 }) }
+        let last: i64 = 0
+        for s in spots { signed(mut glyf, s.0 - last); last = s.0 }
+        last = 0
+        for s in spots { signed(mut glyf, s.1 - last); last = s.1 }
+        while glyf.len() % 4 != 0 { glyf.push(0) }
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+    (glyf, loca)
+}
+
+fn signed(mut out: Vec<u8>, v: i64) { out.push_u16_be((v & 0xffff).to_u16()) }
+fn put(v: u64, bit: u64) -> i64 { if bit & 1 != 0 { v.to_i64() } else { -v.to_i64() } }
+
+/// How far to the next point, packed as the seven bits of `f` say.
+fn Reader.move_by(mut r: Reader, f: u64) -> (i64, i64) {
+    if f < 10 { return (0, put(((f & 14) << 7) + r.byte(), f)) }
+    if f < 20 { return (put(((f - 10 & 14) << 7) + r.byte(), f), 0) }
+    if f < 84 { let (b, k) = (f - 20, r.byte()); return (put(1 + (b & 48) + (k >> 4), f), put(1 + ((b & 12) << 2) + (k & 15), f >> 1)) }
+    if f < 120 { let b = f - 84; let (p, q) = (r.byte(), r.byte()); return (put(1 + (b / 12 << 8) + p, f), put(1 + (b % 12 >> 2 << 8) + q, f >> 1)) }
+    if f < 124 { let (p, q, s) = (r.byte(), r.byte(), r.byte()); return (put((p << 4) + (q >> 4), f), put(((q & 15) << 8) + s, f >> 1)) }
+    let (p, q, s, t) = (r.byte(), r.byte(), r.byte(), r.byte())
+    (put((p << 8) + q, f), put((s << 8) + t, f >> 1))
+}
