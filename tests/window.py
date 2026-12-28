@@ -123,11 +123,18 @@ def keeps_tabs():
 
 def finds_words():
     with tempfile.TemporaryDirectory() as d, Server() as s:
-        b = Browser(s, page=pages(d)); b.shows("One"); until(lambda: b.color(20, 100) == (1, 2, 3));
-        before = b.c.pixels(b.win, 600, 300)[600 * 185 * 4:]; b.c.key("ctrl+f")
+        b = Browser(s, page=pages(d)); b.shows("One"); until(lambda: b.color(20, 100) == (1, 2, 3))
+        before = b.c.pixels(b.win, 600, 300)[600 * 185 * 4:]
+        b.c.key("ctrl+f"); time.sleep(.1)
+        below = b.c.pixels(b.win, 600, 300)[600 * 185 * 4:]  # The page with the bar open; the bar stands above row 185.
         # Words with a space at the end, before one that holds words together, and over the end of a line.
-        for w in ("a b", "hay ", "needle"): b.c.key("ctrl+a"); b.c.type(w); time.sleep(.05)
-        until(lambda: b.c.pixels(b.win, 600, 300)[600 * 185 * 4:] != before); b.c.key("esc"); until(lambda: b.c.pixels(b.win, 600, 300)[600 * 185 * 4:] == before)
+        for w in ("a b", "hay ", "needle"):
+            b.c.key("ctrl+a"); b.c.type(w); time.sleep(.05)
+            until(lambda: b.c.pixels(b.win, 600, 300)[600 * 185 * 4:] != below)
+        # A query that matches nothing leaves the page below the bar as it was.
+        b.c.key("ctrl+a"); b.c.type("zzz qqq"); time.sleep(.05)
+        until(lambda: b.c.pixels(b.win, 600, 300)[600 * 185 * 4:] == below)
+        b.c.key("esc"); until(lambda: b.c.pixels(b.win, 600, 300)[600 * 185 * 4:] == before)
         b.c.close(b.win); assert b.end() == (0, "")
 
 class Site(ThreadingHTTPServer):
