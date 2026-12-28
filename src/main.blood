@@ -14,13 +14,16 @@ pub fn main() -> u8 {
 const PAGES: u64 = 16
 
 fn run() needs { os.C, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, web.MemCache } fails { x11.NoDisplay } {
+    let args = std.os.args()
+    if args.len() >= 3 && args[0] == "--tab" {
+        let _ = os.C.quiet(); tab_serve((std.num.parse_i64(args[2]) ?? -1).to_i32(), args[1]); os.C.exit(0)
+    }
     let home = std.sys.Env.var("HOME") ?? ""
     let auth = std.sys.Fs.read(std.sys.Env.var("XAUTHORITY") ?? "$home/.Xauthority") catch { std.sys.IoError { .. } => Vec<u8>.new() }
     let w = x11.Window.open(std.sys.Env.var("DISPLAY") ?? "", auth, "bloodbrowser", 1366, 700)?
     let k = x11.scale(w.screen_h)
     let c = gfx.screen(w.w, w.h)
     let a = app.App.new(move w, move c, k)
-    let args = std.os.args()
     a.open(if args.len() > 0 { place(args[0]) } else { "about:blank" }, true)
     // The first frame goes out before the loaders start, so that nothing keeps it waiting.
     a.show()?
@@ -31,8 +34,10 @@ fn run() needs { os.C, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.
     let ended: Result<(), x11.NoDisplay> = .Ok(())
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..PAGES { tasks.push_linear(fork { loader(pages, gots) }) }
-        for _ in 0..app.LOADERS { tasks.push_linear(fork { loader(asks, gots) }) }
+        // How long a page's loader may take, read here where the machine's environment is allowed.
+        let tabwait = std.num.clamp(std.num.parse_i64(std.sys.Env.var("BLOODBROWSER_TABWAIT") ?? "") ?? TAB_WAIT, 0, 3_600_000)
+        for _ in 0..PAGES { tasks.push_linear(fork { loader(pages, gots, tabwait) }) }
+        for _ in 0..app.LOADERS { tasks.push_linear(fork { loader(asks, gots, tabwait) }) }
         ended = try window(mut a, pages, asks, gots)
         std.sync.Channel.close(pages)
         std.sync.Channel.close(asks)
@@ -54,11 +59,11 @@ fn place(arg: str) -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Fetches what it is asked for, until there is nothing more to ask.
-fn loader(asks: std.sync.Channel<app.Ask>, gots: std.sync.Channel<app.Got>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, web.MemCache } {
+fn loader(asks: std.sync.Channel<app.Ask>, gots: std.sync.Channel<app.Got>, tabwait: i64) needs { os.C, http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, web.MemCache } {
     loop {
         let ask = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
         let got: app.Got = match move ask {
-            .Page { load, url } => .Page { load, page: web.load(url) }
+            .Page { load, url } => .Page { load, page: tab_fetch(url, tabwait) },
             .Font { load, url, from } => .Font { load, url: url.clone(), data: web.font(url, from) }
             .Picture { load, url, from } => .Picture { load, url: url.clone(), picture: web.picture(url, from) }
         }
@@ -82,4 +87,178 @@ fn window(mut a: app.App, pages: std.sync.Channel<app.Ask>, asks: std.sync.Chann
             .None => { if a.moving() { a.stale = true } }
         }
     }
+}
+
+/// How long a loader may take, in milliseconds; how much a page and a frame may hold, in bytes.
+const TAB_WAIT: i64 = 120_000
+const TAB_FRAME: u64 = 1_000_000_000
+const TAB_NODES: u64 = 32_000_000
+const TAB_SHEETS: u64 = 4096
+
+/// Fetches a page in a loader of its own, so that a page that crashes, sends damage, or hangs costs only its own tab.
+fn tab_fetch(url: str, tabwait: i64) -> web.Loaded needs { os.C, http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let fds: Vec<i32> = [0, 0]
+    if os.C.pipe2(mut fds.slice_mut(0, 2)) != 0 { return web.failed(url, "the page cannot be loaded here") }
+    let ub: Vec<u8> = []; ub.push_str(url)
+    let pid = os.C.spawn(ub.view_of(), ub.len(), fds[1])
+    os.C.close(fds[1])
+    if pid < 0 { os.C.close(fds[0]); return web.failed(url, "the page cannot be loaded here") }
+    let frame: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let watch: Vec<u8> = []; watch.push_u32_le(fds[0].to_u32()); watch.push_u32_le(1)
+    let end = std.sys.Clock.now() + tabwait.to_u64() * 1_000_000
+    let hurt = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { hurt = true; break }
+        let ms = (end - now + 999_999) / 1_000_000
+        if os.C.poll(mut watch.slice_mut(0, 8), 1, ms.to_i32()) > 0 {
+            let n = os.C.read(fds[0], mut chunk.slice_mut(0, 65536))
+            if n > 0 {
+                frame.push_bytes(chunk.view_of()[0..n.to_u64()])
+                if frame.len() > TAB_FRAME { hurt = true; break }
+            } else if n < 0 { hurt = true; break }
+            else { break }
+        }
+    }
+    if hurt { os.C.kill(pid) }
+    os.C.wait(pid)
+    os.C.close(fds[0])
+    if hurt { return web.failed(url, "the page's loader could not bring the page") }
+    match tab_decode(move frame) {
+        .Some((at, doc, sheets)) => web.arrived(move at, move doc, move sheets),
+        .None => web.failed(url, "the page's loader sent something damaged")
+    }
+}
+
+/// The loader of one page: it parses the page it was started for, writes it to the pipe it was given, and ends.
+fn tab_serve(fd: i32, url: str) needs { os.C, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, web.MemCache } {
+    // Faults for the tests: BLOODBROWSER_TABFAULT names the fault, then a colon and a part of the url.
+    let fault = std.sys.Env.var("BLOODBROWSER_TABFAULT") ?? ""
+    let cut = fault.find_from(":", 0) ?? fault.len()
+    let what = fault[0..cut].clone(); let into = if cut < fault.len() { fault[cut + 1..fault.len()].clone() } else { "" }
+    if what != "" && (into == "" || url.contains(into)) {
+        if what == "crash" { os.C.abort() }
+        if what == "garbage" { tab_write(fd, Vec.filled<u8>(65536, 0xa5)); os.C.exit(1) }
+        if what == "hang" { loop { os.C.sleep(1000) } }
+    }
+    let page = web.load(url)
+    let out: Vec<u8> = Vec.with_capacity<u8>(65536)
+    tab_put_text(mut out, "BBT1")
+    tab_put_text(mut out, page.url)
+    out.push(if page.doc.quirks { 1 } else { 0 })
+    out.push_u32_le(page.doc.nodes.len().to_u32())
+    for i in 0..page.doc.nodes.len() {
+        let n = page.doc.nodes[i]
+        out.push(match n.kind { .Document => 0, .Fragment => 1, .Element => 2, .Text => 3, .Comment => 4, .Instruction => 5, .Doctype => 6 })
+        tab_put_text(mut out, n.name.clone())
+        out.push(match n.ns { .Html => 0, .Svg => 1, .Math => 2, .Xlink => 3, .Xml => 4, .Xmlns => 5 })
+        tab_put_text(mut out, n.text.clone())
+        out.push_u32_le(n.up)
+        out.push_u32_le(n.first)
+        out.push_u32_le(n.last)
+        out.push_u32_le(n.prev)
+        out.push_u32_le(n.next)
+        out.push_u32_le(n.content)
+        out.push_u32_le(n.attrs.len().to_u32())
+        for a in n.attrs {
+            tab_put_text(mut out, a.name.clone())
+            tab_put_text(mut out, a.value.clone())
+            out.push(match a.ns { .Html => 0, .Svg => 1, .Math => 2, .Xlink => 3, .Xml => 4, .Xmlns => 5 })
+        }
+    }
+    out.push_u32_le(page.sheets.len().to_u32())
+    for s in page.sheets {
+        out.push_u32_le(s.node)
+        tab_put_text(mut out, s.url.clone())
+        tab_put_text(mut out, s.text.clone())
+        tab_put_text(mut out, s.layer.clone())
+    }
+    tab_write(fd, out)
+    let _ = os.C.exit(0)
+}
+
+/// Writes all of a page to a pipe, however much the pipe takes at once.
+fn tab_write(fd: i32, b: Vec<u8>) needs { os.C } { let at: u64 = 0; while at < b.len() { let n = os.C.write(fd, b.view_of()[at..b.len()]); if n <= 0 { return }; at += n.to_u64() } }
+
+/// A text with its length in front.
+fn tab_put_text(mut out: Vec<u8>, s: str) { out.push_u32_le(s.len().to_u32()); out.push_str(s) }
+
+/// What a loader sent, read with an end on every read.
+struct tab_read {
+    raw: Vec<u8>
+    at: u64 = 0
+}
+
+fn tab_byte(mut r: tab_read) -> Option<u8> {
+    if r.at + 1 > r.raw.len() { return .None }
+    let b = r.raw[r.at]
+    r.at += 1
+    .Some(b)
+}
+
+fn tab_word(mut r: tab_read) -> Option<u32> {
+    if r.at + 4 > r.raw.len() { return .None }
+    let b = r.raw.view_of()[r.at..r.at + 4]
+    r.at += 4
+    .Some((b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24).to_u32())
+}
+
+fn tab_text(mut r: tab_read) -> Option<str> {
+    let n = tab_word(mut r)?.to_u64()
+    if n > r.raw.len() - r.at { return .None }
+    let s = std.text.from_utf8_lossy(r.raw.view_of()[r.at..r.at + n])
+    r.at += n
+    .Some(s)
+}
+
+fn tab_node(mut r: tab_read) -> Option<html.Node> {
+    let kind = html.kind_of(tab_byte(mut r)?)?
+    let name = tab_text(mut r)?
+    let ns = tab_byte(mut r)?
+    let text = tab_text(mut r)?
+    let up = tab_word(mut r)?
+    let first = tab_word(mut r)?
+    let last = tab_word(mut r)?
+    let prev = tab_word(mut r)?
+    let next = tab_word(mut r)?
+    let content = tab_word(mut r)?
+    let attrs = tab_word(mut r)?
+    if attrs > 65_536 || attrs.to_u64() > r.raw.len() - r.at { return .None }
+    let list: Vec<html.Attr> = []
+    for _ in 0..attrs {
+        let an = tab_text(mut r)?
+        let av = tab_text(mut r)?
+        let ac = tab_byte(mut r)?
+        list.push(html.Attr { name: an, value: av, ns: html.ns_of(ac) })
+    }
+    .Some(html.Node { kind, name, ns: html.ns_of(ns), attrs: list, text, up, first, last, prev, next, content })
+}
+
+/// Takes apart what a loader sent. Nothing when it is damaged, too big, or points past itself.
+fn tab_decode(move raw: Vec<u8>) -> Option<(str, html.Doc, Vec<web.Sheet>)> {
+    let r = tab_read { raw }
+    let magic = tab_text(mut r)?
+    if magic != "BBT1" { return .None }
+    let url = tab_text(mut r)?
+    let quirks = tab_byte(mut r)? != 0
+    let many = tab_word(mut r)?
+    if many.to_u64() > TAB_NODES || many.to_u64() > r.raw.len() - r.at { return .None }
+    let nodes: Vec<html.Node> = []
+    for _ in 0..many { nodes.push(tab_node(mut r)?) }
+    for n in nodes {
+        for f in [n.up, n.first, n.last, n.prev, n.next, n.content] { if f.to_u64() >= nodes.len() { return .None } }
+    }
+    let sheets = tab_word(mut r)?
+    if sheets.to_u64() > TAB_SHEETS || sheets.to_u64() > r.raw.len() - r.at { return .None }
+    let list: Vec<web.Sheet> = []
+    for _ in 0..sheets {
+        let node = tab_word(mut r)?
+        let su = tab_text(mut r)?
+        let st = tab_text(mut r)?
+        let sl = tab_text(mut r)?
+        if node.to_u64() >= nodes.len() { return .None }
+        list.push(web.Sheet { node, url: su, text: st, layer: sl })
+    }
+    .Some((url, html.Doc { nodes, quirks }, list))
 }
