@@ -1,0 +1,252 @@
+/// Draws a laid out page on a canvas.
+namespace layout
+
+/// Draws the part of the page from `top` down into the open part of the canvas, whose corner is at (0, y).
+/// `k` is how many pixels a CSS pixel is.
+pub fn Page.paint(mut p: Page, mut c: gfx.Canvas, mut pics: Vec<gfx.Picture>, k: f64, y: i64, top: f64) {
+    let b = Brush { c: std.mem.replace(mut c, gfx.Canvas.new(1, 1)), pics: std.mem.take(mut pics), k, backs: std.mem.take(mut p.backs) }
+    p.top = top
+    b.c.rect(0, y, b.c.w, b.c.h, 0xffffffff)
+    let root = p.at(0).first
+    if root != 0 { p.behind(y.to_f64() / k - top, mut b) }
+    p.draw(0, 0.0, y.to_f64() / k - top, true, mut b)
+    c = std.mem.replace(mut b.c, gfx.Canvas.new(1, 1))
+    pics = std.mem.take(mut b.pics)
+    p.backs = std.mem.take(mut b.backs)
+}
+
+/// Draws the background of the page, which has its corner at the first element but goes on to all sides.
+fn Page.behind(p: Page, top: f64, mut u: Brush) {
+    let s = p.back
+    if s.see_through() { return }
+    u.c.rect(0, u.c.y0, u.c.w, u.c.h, s.back)
+    let root = p.at(0).first
+    let (x, y, w, h) = (p.at(root).x, top + p.at(root).y, p.at(root).w, p.at(root).h)
+    if s.pic.n > 0 { u.wash(s, 0, u.px(std.f64.min(top, y)), u.c.w, u.px(std.f64.max(h, p.h)), 0, 1.0) }
+    if s.pic.url != 0 { backdrop(s, x, y, w, h, 0, true, mut u) }
+}
+
+/// A box that is drawn after the rest, or only the borders that its cells share: how far up, where the corner of its parent is, and what of it can be seen, in pixels of the canvas.
+@derive(Copy)
+struct Above { z: f64, b: u32, x: f64, y: f64, see: Cut, rim: bool = false }
+
+/// Draws a box and everything in it, with the corner of its parent at (x, y). When it is not `whole`, the positioned
+/// boxes in it are left to the box around it, because nothing keeps them together.
+fn Page.draw(mut p: Page, b: u32, x: f64, y: f64, whole: bool, mut u: Brush) {
+    let s = p.style(b)
+    let left = x + p.at(b).x
+    // What is fixed stays where it is when the page scrolls.
+    let top = y + p.at(b).y + if s.position == .Fixed { p.top } else { 0.0 }
+    if s.opacity <= 0.0 && !u.asks { return }
+    let see = u.see
+    let size = u.k
+    let old = u.seen()
+    u.see *= std.f64.min(s.opacity, 1.0)
+    if s.cut && s.out_of_flow() { u.cut(Cut { x0: u.px(left + s.window[3]), y0: u.px(top + s.window[0]), x1: u.px(left + s.window[1]), y1: u.px(top + s.window[2]) }) }
+    if s.moved() {
+        let (w, h) = (p.at(b).w, p.at(b).h)
+        left += s.move_x.of(w)
+        top += s.move_y.of(h)
+        // Everything in it is drawn with larger pixels, from where its middle stays.
+        u.k *= s.scale
+        if u.k < 0.0001 || u.k > 10000.0 { u.see = see; u.k = size; u.set_seen(old); return }
+        left = (left + w / 2.0) / s.scale - w / 2.0
+        top = (top + h / 2.0) / s.scale - h / 2.0
+    }
+    p.shell(b, left, top, mut u)
+    if s.clip && b != 0 { u.cut(p.window(b, left, top, u)) }
+    let over: Vec<Above> = []
+    if whole {
+        p.positioned(b, left, top, Cut {}, Cut {}, mut over, u)
+        over.sort_by { m, n => if m.z < n.z { .Less } else if m.z > n.z { .Greater } else { .Equal } }
+    }
+    for o in over { if o.z < 0.0 { p.draw_above(o, mut u) } }
+    p.layers(b, left, top, mut u)
+    for o in over { if o.z >= 0.0 { p.draw_above(o, mut u) } }
+    u.set_seen(old)
+    u.see = see
+    u.k = size
+}
+
+/// Whether a box is a cell or a row of this table, and not something in one.
+fn Page.part_of(p: Page, b: u32, table: u32) -> bool {
+    let n = b
+    while p.at(n).kind == .Block && p.styles[p.at(n).style.to_u64()].display is .Rows | .Row | .Cell { n = p.at(n).up }
+    n == table && b != table
+}
+
+fn Page.draw_above(mut p: Page, o: Above, mut u: Brush) {
+    let old = u.seen()
+    u.cut(o.see)
+    if !o.rim { p.draw(o.b, o.x, o.y, p.holds_together(o.b), mut u) } else if !u.asks { p.draw_shared(o.b, o.x, o.y, mut u) }
+    u.set_seen(old)
+}
+
+/// The boxes inside `b` that are drawn after the rest. `now` is what the boxes on the way leave to see, and `far` the
+/// same for boxes with `position: absolute`, which only the box that they are placed against can hide.
+fn Page.positioned(p: Page, b: u32, x: f64, y: f64, now: Cut, far: Cut, mut out: Vec<Above>, u: Brush) {
+    let k = p.at(b).first
+    while k != 0 {
+        let e: view Box = p.boxes[k.to_u64()]
+        if e.kind is .Block | .Image | .Inline {
+            let s: view css.Style = p.styles[e.style.to_u64()]
+            let inline = e.kind == .Inline
+            let (left, top) = if inline { (x, y) } else { (x + e.x, y + e.y) }
+            let mine = if s.position == .Fixed { Cut {} } else if s.position == .Absolute { far } else { now }
+            let layered = !inline && p.layered(k)
+            if layered { out.push(Above { z: if s.level { s.z } else { 0.0 }, b: k, x, y, see: mine }) }
+            if !layered || !p.holds_together(k) {
+                let inner = if s.clip && !inline { mine.with(p.window(k, left, top, u)) } else { mine }
+                let n = out.len()
+                p.positioned(k, left, top, inner, if s.position == .Static { far } else { inner }, mut out, u)
+                // Cells that are drawn later must not hide the borders they share.
+                if p.folds.contains(k) { for i in n..out.len() { if p.part_of(out[i].b, k) { out.push(Above { z: 0.0, b: k, x: left, y: top, see: inner, rim: true }); break } } }
+            }
+        }
+        k = e.next
+    }
+}
+
+/// Whether a box is drawn after the rest, in the order of its `z-index`.
+fn Page.layered(p: Page, b: u32) -> bool {
+    let s: view css.Style = p.styles[p.at(b).style.to_u64()]
+    s.position != .Static || s.moved() || s.opacity < 1.0 || s.level && p.styles[p.at(p.at(b).up).style.to_u64()].holds_items()
+}
+
+/// Whether nothing else can come between the boxes inside a layered one.
+fn Page.holds_together(p: Page, b: u32) -> bool {
+    let s: view css.Style = p.styles[p.at(b).style.to_u64()]
+    s.level || s.position is .Fixed | .Sticky || s.moved() || s.opacity < 1.0
+}
+
+/// What is drawn first, then over that, and last: the backgrounds of blocks, floats, and text with the small blocks in it.
+@derive(Copy, Eq)
+enum Turn { Backs, Floats, Text }
+
+fn Page.layers(mut p: Page, b: u32, x: f64, y: f64, mut u: Brush) { for turn in [Turn.Backs, .Floats, .Text] { p.inside(b, x, y, turn, mut u) } }
+
+/// Goes through what stands in the flow of a box whose corner is at (x, y).
+fn Page.inside(mut p: Page, b: u32, x: f64, y: f64, turn: Turn, mut u: Brush) {
+    let items = p.styles[p.at(b).style.to_u64()].holds_items()
+    let k = p.at(b).first
+    while k != 0 {
+        let e: view Box = p.boxes[k.to_u64()]
+        let next = e.next
+        if e.kind == .Inline { p.inside(k, x, y, turn, mut u) }
+        else if e.kind is .Block | .Image && !p.layered(k) {
+            let s: view css.Style = p.styles[e.style.to_u64()]
+            let (left, top) = (x + e.x, y + e.y)
+            // Floats, small blocks in a line and the items of rows are drawn in one go.
+            let turn_of: Turn = if s.float != .None { .Floats } else if items || s.in_line() { .Text } else { .Backs }
+            if turn_of != .Backs { if turn == turn_of { p.draw(k, x, y, false, mut u) } } else {
+                let clip = s.clip
+                let old = u.seen()
+                if turn == .Backs { p.shell(k, left, top, mut u) }
+                if clip { u.cut(p.window(k, left, top, u)) }
+                p.inside(k, left, top, turn, mut u)
+                if clip { u.set_seen(old) }
+            }
+        }
+        k = next
+    }
+    if turn == .Backs && p.folds.contains(b) && !u.asks { p.draw_shared(b, x, y, mut u) }
+    if turn == .Text && p.at(b).frags.len() > 0 { p.words_in(b, x, y, mut u) }
+}
+
+/// The lines of a block.
+fn Page.words_in(mut p: Page, b: u32, x: f64, y: f64, mut u: Brush) {
+    // The style of the block itself, whose opacity is counted already.
+    let home = b
+    while home != 0 && p.at(home).node == 0 { home = p.at(home).up }
+    let own = p.at(home).style
+    let frags = std.mem.take(mut p.boxes[b.to_u64()].frags)
+    let see = u.see
+    for f in frags {
+        let far = std.f64.max(f.h * 2.0, 0.0)
+        if (y + f.y + f.h) * u.k < u.c.y0.to_f64() || (y + f.y - far) * u.k > u.c.y1.to_f64() { continue }
+        let s = p.styles[f.style.to_u64()]
+        if !s.visible { continue }
+        if u.asks {
+            if !s.ghost { if f.back { u.ask(f.node, x + f.x, y + f.y, f.w, f.h) } else { u.ask(f.node, x + f.x, y + f.y - f.h * 0.8, f.w, f.h * 1.05) } }
+            continue
+        }
+        u.see = if f.style != own { see * s.opacity } else { see }
+        if f.back { frame(s, x + f.x, y + f.y, f.w, f.h, mut u) } else { p.text(f, s, x + f.x, y + f.y, mut u) }
+    }
+    u.see = see
+    p.boxes[b.to_u64()].frags = move frags
+}
+
+/// The background, border and bullet of a box.
+fn Page.shell(mut p: Page, b: u32, x: f64, y: f64, mut u: Brush) {
+    let (w, h) = (p.at(b).w, p.at(b).h)
+    if y * u.k >= u.c.y1.to_f64() || (y + h) * u.k <= u.c.y0.to_f64() && p.at(b).text == "" { return }
+    let s = p.style(b)
+    if !s.visible { return }
+    if u.asks { if !s.ghost { u.ask(p.at(b).node, x, y, w, h) }; return }
+    if s.display is .Row | .Rows { s.edge = [0.0, 0.0, 0.0, 0.0] }
+    if s.bare && !s.collapse && s.display == .Cell && p.at(b).first == 0 { return }
+    frame(s, x, y + p.at(b).head, w, h - p.at(b).head - p.at(b).foot, mut u)
+    if p.at(b).kind == .Image {
+        let pic = p.at(b).pic
+        if pic == 0 { return }
+        let (l, t) = (x + p.edge(b, 3), y + p.edge(b, 0))
+        let (wide, high) = (u.px(l + w - p.edges(b, true)) - u.px(l), u.px(t + h - p.edges(b, false)) - u.px(t))
+        let i = (pic - 1).to_u64()
+        let round = u.px(p.rounded(b))
+        if s.fill == .Set { u.show(i, u.px(l), u.px(t), wide, high, round); return }
+        // It keeps its shape: what does not fit is cut off, what is left over stays empty.
+        let (own_w, own_h) = (std.f64.max(u.pics[i].w, 1.0), std.f64.max(u.pics[i].h, 1.0))
+        let (a, z) = (wide.to_f64() / own_w, high.to_f64() / own_h)
+        let k = match s.fill { .Cover => std.f64.max(a, z), .Contain => std.f64.min(a, z), _ => u.k }
+        let (pw, ph) = ((own_w * k).round().to_i64(), (own_h * k).round().to_i64())
+        let old = u.seen()
+        u.cut(Cut { x0: u.px(l), y0: u.px(t), x1: u.px(l) + wide, y1: u.px(t) + high })
+        u.show(i, u.px(l) + (wide - pw) / 2, u.px(t) + (high - ph) / 2, pw, ph, if pw == wide && ph == high { round } else { 0 })
+        u.set_seen(old)
+    } else if p.at(b).text.len() > 0 && p.at(b).base >= 0.0 {
+        let t = p.fonts.pick(s, s.size * u.k)
+        let mark = p.at(b).text.clone()
+        let w = p.fonts.width(t, mark)
+        p.fonts.draw(mut u.c, t, (x + p.edge(b, 3)) * u.k - w - s.size * 0.45 * u.k, u.px(y + p.at(b).base), mark, u.ink(s.color), 0.0)
+    }
+}
+
+/// How round the corners of a picture are: by its own style, or by that of a box that it fills and that cuts it off.
+fn Page.rounded(p: Page, b: u32) -> f64 {
+    let e: view Box = p.boxes[b.to_u64()]
+    let s: view css.Style = p.styles[e.style.to_u64()]
+    let r = s.radius.of(e.w)
+    let up: view Box = p.boxes[e.up.to_u64()]
+    let o: view css.Style = p.styles[up.style.to_u64()]
+    if r == 0.0 && o.clip && up.kind == .Block && e.x.abs() < 1.5 && e.y.abs() < 1.5 && (e.w - up.w).abs() < 3.0 && (e.h - up.h).abs() < 3.0 { r = o.radius.of(up.w) }
+    std.f64.max(std.f64.min(r, std.f64.min(e.w, e.h) / 2.0), 0.0)
+}
+
+fn frame(style: css.Style, x: f64, y: f64, w: f64, h: f64, mut u: Brush) {
+    let s = style
+    if s.through { s.back = 0; s.pic = css.Back {} }
+    let (a, b, c, d) = (u.px(x), u.px(y), u.px(x + w), u.px(y + h))
+    let r = u.px(std.f64.max(std.f64.min(s.radius.of(w), std.f64.min(w, h) / 2.0), 0.0))
+    if s.back >> 24 != 0 && !s.hazy { if r > 0 { u.c.round(a, b, c - a, d - b, r, u.ink(s.back)) } else { u.c.rect(a, b, c - a, d - b, u.ink(s.back)) } }
+    if s.pic.url != 0 && !s.pic.under { backdrop(s, x, y, w, h, r, false, mut u) }
+    if s.pic.n > 0 && !s.hazy { { let see = u.see; u.wash(s, a, b, c - a, d - b, r, see) } }
+    if s.pic.url != 0 && s.pic.under { backdrop(s, x, y, w, h, r, false, mut u) }
+    let e: [i64; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 { let v = s.border(i); e[i] = if v > 0.0 { std.num.max(u.px(v), 1) } else { 0 } }
+    let even = e[0] == e[1] && e[0] == e[2] && e[0] == e[3]
+    if r > 0 && e[0] > 0 && even && !s.edge_line.any({ l => l is .Dashed | .Dotted }) { u.c.ring(a, b, c - a, d - b, r, e[0], [u.ink(s.border_color(0)), u.ink(s.border_color(1)), u.ink(s.border_color(2)), u.ink(s.border_color(3))]); return }
+    sides(s, a, b, c, d, e, mut u)
+}
+
+fn Page.text(mut p: Page, f: Frag, s: css.Style, x: f64, y: f64, mut u: Brush) {
+    let t = p.fonts.pick(s, s.size * u.k)
+    let base = u.px(y)
+    let color = u.ink(if s.through && s.color >> 24 == 0 && s.pic.n > 0 { s.pic.colors[0] } else { s.color })
+    p.fonts.draw(mut u.c, t, x * u.k, base, f.text, color, s.letter * u.k)
+    let thick = std.num.max(u.px(s.size / 16.0), 1)
+    let (a, w) = (u.px(x), u.px(x + f.w) - u.px(x))
+    if s.under { u.c.rect(a, base + std.num.max(u.px(s.size * 0.1), 1), w, thick, color) }
+    if s.strike { u.c.rect(a, base - u.px(s.size * 0.27), w, thick, color) }
+    if s.over { u.c.rect(a, base - u.px(s.size * 0.9), w, thick, color) }
+}
