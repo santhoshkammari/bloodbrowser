@@ -1,0 +1,69 @@
+"""Draws small pages that must look the same as others that say it more simply. Usage: pairs.py SHOOT [NAME]
+
+Each stands for something that ordinary sites do and that was wrong once."""
+import os, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+def at(x, y, w, h, color): return f"<b style='position:absolute;left:{x}px;top:{y}px;width:{w}px;height:{h}px;background:{color}'></b>"
+def box(style, inside=""): return f"<div style='{style}'>{inside}</div>"
+def rule(sheet, body="<div class=x>x</div>"): return f"<style>{sheet}</style>{body}"
+RED, BLUE = "height:20px;background:red", "height:20px;background:blue"
+FLOAT = box("float:left;width:50px;height:50px;background:red")
+
+PAIRS = {
+    # Styles
+    "font-inherit": (rule("h1,em,th,button{font:inherit}", "<h1>a</h1><em>b</em>"), rule("h1{font-size:16px;font-weight:400}em{font-style:normal}", "<h1>a</h1><em>b</em>")),
+    "font-over-weight": (rule(".x{font-weight:bold;font:20px/20px serif}"), rule(".x{font-size:20px;font-family:serif}")),
+    "calc-in-calc": (rule(".x{margin-left:calc(100px * calc(1 - 0.5))}"), rule(".x{margin-left:50px}")),
+    "variable-of-before": (rule(".x::before{--t:'HELLO';content:var(--t)}"), "<div>HELLOx</div>"),
+    "corner-inherit": (rule(".p{border:9px solid red}.x{border-top-left-radius:inherit}", "<div class=p><div class=x>x</div></div>"), rule(".p{border:9px solid red}", "<div class=p>x</div>")),
+    "has-child": (rule(".x:has(> i){color:red}", "<div class=x><p><i>a</i></p></div><div class=x><i>b</i></div>"), "<div><p><i>a</i></p></div><div style='color:red'><i>b</i></div>"),
+    "has-next": (rule(".x:has(+ p){color:red}", "<div class=x>q</div><p>a</p>"), "<div style='color:red'>q</div><p>a</p>"),
+    "bad-values": (rule(".x{color:red;color:rgb(from blue r g b);background:lime;background:foo;margin:20px;margin:5px foo;border:5px solid;border:1px solid foo(3);visibility:foo;width:50px;width:80px 90px}"), rule(".x{color:red;background:lime;margin:20px;border:5px solid;width:50px}")),
+    "nested": (rule(".x{color:blue;&.y{color:red} .z{color:lime} @media (min-width:1px){background:gold}}", "<div class='x y'>a<i class=z>b</i></div>"), "<div style='color:red;background:gold'>a<i style='color:lime'>b</i></div>"),
+    "initial": (rule(".x{display:flex;flex-direction:column;flex-direction:initial;padding-inline:9px;padding-inline:unset}", "<div class=x><i>a</i><i>b</i></div>"), "<i>a</i><i>b</i>"),
+    "hidden-line": (rule(".x{position:relative}.x::after{content:'';position:absolute;left:0;bottom:0;width:100%;height:2px;background:red;transform:scaleX(0)}"), "<div>x</div>"),
+    "hard-stops": (box("height:50px;background:linear-gradient(red 10px,blue 10px)"), box("height:10px;background:red") + box("height:40px;background:blue")),
+    "zero-stop": (box("height:50px;background:linear-gradient(to right,red 50%,blue 0)"), at(0, 0, 200, 50, "red") + at(200, 0, 200, 50, "blue")),
+    "round-over-color": (box("height:50px;background:radial-gradient(transparent,transparent),#0f0"), box("height:50px;background:#0f0")),
+    "gradient-closest-side": (box("width:200px;height:100px;background:radial-gradient(closest-side at 20px 30px,red,blue)"), box("width:200px;height:100px;background:radial-gradient(20px 30px at 20px 30px,red,blue)")),
+    "gradient-closest-side-circle": (box("width:200px;height:100px;background:radial-gradient(circle closest-side at 20px 30px,red,blue)"), box("width:200px;height:100px;background:radial-gradient(20px 20px at 20px 30px,red,blue)")),
+    # Layout
+    "clear-empty": (FLOAT + box("clear:both") + box(BLUE), at(0, 0, 50, 50, "red") + at(0, 50, 400, 20, "blue")),
+    "clearfix": (rule(".c::after{content:'';display:block;clear:both}", f"<div class=c>{FLOAT}</div>" + box(BLUE)), at(0, 0, 50, 50, "red") + at(0, 50, 400, 20, "blue")),
+    "clear-margin": (box("background:gold", FLOAT + box("clear:both;margin-top:20px;" + BLUE)), at(0, 0, 400, 70, "gold") + at(0, 0, 50, 50, "red") + at(0, 50, 400, 20, "blue")),
+    "least-height": (box("min-height:100px", box("margin:0 0 20px;" + RED)) + box(BLUE), at(0, 0, 400, 20, "red") + at(0, 100, 400, 20, "blue")),
+    "float-limit": (box("overflow:hidden;max-height:20px", FLOAT) + box(BLUE), at(0, 0, 50, 20, "red") + at(0, 20, 400, 20, "blue")),
+    "flex-shrink": (box("display:flex;width:300px", box("width:200px;" + RED) + box("width:200px;" + BLUE)), at(0, 0, 150, 20, "red") + at(150, 0, 150, 20, "blue")),
+    "column-shrink": (box("display:flex;flex-direction:column;height:100px", box("height:100px;background:red") + box("height:100px;background:blue")), at(0, 0, 400, 50, "red") + at(0, 50, 400, 50, "blue")),
+    "cell-middle": ("<table cellspacing=0 cellpadding=0><tr><td height=100 width=50>" + box(RED) + "<td valign=bottom width=50>" + box(BLUE) + "</table>", at(0, 40, 50, 20, "red") + at(50, 80, 50, 20, "blue")),
+    "cell-box": (box("display:table-cell;height:100px;width:50px;vertical-align:middle", box(RED)), at(0, 40, 50, 20, "red")),
+    "rows-share": ("<table cellspacing=0 cellpadding=0 style='height:100px;width:50px'><tr style='height:20px;background:red'><td><tr style='background:blue'><td></table>", at(0, 0, 50, 20, "red") + at(0, 20, 50, 80, "blue")),
+    "ratio": (box("width:160px;aspect-ratio:16/9;background:red"), at(0, 0, 160, 90, "red")),
+    "ratio-padding": (box("width:200px;aspect-ratio:2/1;padding:20px;background:red"), at(0, 0, 240, 140, "red")),
+    "ratio-border-box": (box("width:200px;aspect-ratio:2/1;padding:20px;border:5px solid red;box-sizing:border-box;background:red"), at(0, 0, 200, 100, "red")),
+    "in-picture": ("<p style='margin:0;padding:20px'><span style='position:relative'><i style='display:inline-block;width:50px;height:50px;background:red'></i><b style='position:absolute;left:0;top:0;width:9px;height:9px;background:blue'></b></span>", at(20, 20, 50, 50, "red") + at(20, 20, 9, 9, "blue")),
+    "grid-pinned": (box("display:grid;place-items:center;position:relative;height:100px", "<b style='position:absolute;width:20px;height:20px;background:red'></b>"), at(190, 40, 20, 20, "red")),
+    # Text
+    "soft-hyphen": (box("width:60px", "Donau&shy;dampf"), box("width:60px", "Donau-<br>dampf")),
+    "soft-hyphen-close": (box("width:30px;font:16px monospace", "<span>ab&shy;</span>cd"), box("width:30px;font:16px monospace", "ab-<br>cd")),
+    "soft-hyphen-prewrap": (box("width:30px;white-space:pre-wrap;font:16px monospace", "<span>ab&shy;</span>cd"), box("width:30px;white-space:pre-wrap;font:16px monospace", "ab-<br>cd")),
+    "break-inline": (box("width:60px", "<code style='word-break:break-all'>abcdefghijklmn</code>"), box("width:60px;word-break:break-all", "<code>abcdefghijklmn</code>")),
+    "dash": (box("width:60px", "one—two"), box("width:60px", "one—<br>two")),
+    "line-clamp": ("<p style='margin:0;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;width:60px'>one <b>two</b> three four", box("width:60px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis", "one <b>two</b>…")),
+    "ellipsis": (box("width:100px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis", "one two three four five six"), box("white-space:nowrap", "one two thr…")),
+    "reversed": ("<ol reversed><li>a<li>b</ol>", "<ol><li value=2>a<li value=1>b</ol>"),
+}
+
+def same(shoot, folder, name):
+    files = []
+    for i, page in enumerate(PAIRS[name]):
+        files.append(os.path.join(folder, f"{name}-{i}.html")); open(files[i], "w").write("<!doctype html><style>body{margin:0;font:16px/20px sans-serif}</style>" + page)
+    out = subprocess.run([shoot, "same", "400", "300", *files], capture_output=True, text=True); return name, out.stdout.split()[-1] if out.stdout else out.stderr[:200]
+
+if __name__ == "__main__":
+    want = [n for n in PAIRS if len(sys.argv) < 3 or sys.argv[2] in n]
+    with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(os.cpu_count()) as ex: got = list(ex.map(lambda n: same(os.path.abspath(sys.argv[1]), d, n), want))
+    bad = [g for g in got if g[1] != "0"]
+    for name, off in bad: print(f"{name}: {off} pixels differ")
+    print(f"pairs of pages: {len(got) - len(bad)} of {len(got)} look the same"); sys.exit(bool(bad))
