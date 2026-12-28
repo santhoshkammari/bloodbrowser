@@ -1,0 +1,106 @@
+/// Pictures: kept as they came, and decoded at the size they are drawn in.
+namespace gfx
+
+pub struct Picture {
+    /// Its own size, in CSS pixels.
+    pub w: f64
+    pub h: f64
+    pub data: Vec<u8>
+    pub svg: bool = false
+    /// The sizes it was drawn in of late.
+    sizes: Vec<Drawn> = []
+}
+
+/// A picture in one size, 0xAARRGGBB; without pixels when it could not be decoded.
+struct Drawn { w: i64, h: i64, px: Vec<u32> = [] }
+
+/// The most pixels that a picture is decoded in; one that is drawn larger is stretched from these.
+const LARGEST: f64 = 8000000.0
+
+/// The size that a picture is decoded in to be drawn `w` by `h`.
+fn kept_size(w: i64, h: i64) -> (i64, i64) {
+    let all = w.to_f64() * h.to_f64()
+    if all <= LARGEST { return (w, h) }
+    let k = (LARGEST / all).sqrt()
+    (std.num.max((w.to_f64() * k).to_i64(), 1), std.num.max((h.to_f64() * k).to_i64(), 1))
+}
+
+/// How many pixels must be decoded before it can be drawn in this size.
+pub fn Picture.needs(p: Picture, w: i64, h: i64) -> u64 { let q = kept_size(w, h); if p.sizes.any({ s => s.w == q.0 && s.h == q.1 }) { 0 } else { (q.0 * q.1).to_u64() } }
+
+/// How many pixels are kept for it.
+pub fn Picture.kept(p: Picture) -> u64 { let n: u64 = 0; for s in p.sizes { n += s.px.len() }; n }
+/// Forgets the pixels; they are decoded again when they are needed.
+pub fn Picture.forget(mut p: Picture) { p.sizes = [] }
+
+/// Reads the size of a picture. Nothing when it is none that can be drawn.
+pub fn Picture.of(move data: Vec<u8>) -> Option<Picture> {
+    if image.probe(data, image.Caps.default()) is .Some(h) { return .Some(Picture { w: h.w.to_f64(), h: h.h.to_f64(), data }) }
+    let head = std.text.from_utf8_lossy(data.view_of()[0..std.num.min(data.len(), 4096)])
+    if !head.contains("<svg") { return .None }
+    let v = svg.probe_svg_viewport(data, 0, 0) catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
+    .Some(Picture { w: v.width.to_f64(), h: v.height.to_f64(), data, svg: true })
+}
+
+/// Decodes it for this size, unless that was done before, and says which of its sizes that is.
+fn Picture.fit(mut p: Picture, w: i64, h: i64) -> u64 {
+    for i in 0..p.sizes.len() { if p.sizes[i].w == w && p.sizes[i].h == h { return i } }
+    // One picture may stand on a page in a few sizes, but one that grows step by step must not keep them all.
+    if p.sizes.len() >= 4 { let _ = p.sizes.remove(0) ?? Drawn { w: 0, h: 0 } }
+    let d = Drawn { w, h }
+    p.decode(mut d)
+    p.sizes.push(move d)
+    p.sizes.len() - 1
+}
+
+fn Picture.decode(p: Picture, mut d: Drawn) {
+    let (w, h) = (d.w, d.h)
+    let raw: Vec<u8> = if p.svg {
+        let s = svg.render(p.data, w.to_u64(), h.to_u64()) catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return }
+        if s.width != w.to_u64() || s.height != h.to_u64() { return }
+        let svg.Surface { pixels, .. } = move s
+        pixels
+    } else {
+        let read = try image.decode(p.data, image.Caps.default())
+        let .Ok(full) = move read else { return }
+        let fits = if full.w.to_i64() == w && full.h.to_i64() == h { full } else { let small = try image.resample(full, w.to_u32(), h.to_u32(), .Bilinear); if move small is .Ok(i) { i } else { return } }
+        let image.Image { pixels, .. } = move fits
+        pixels
+    }
+    if raw.len() < (w * h * 4).to_u64() { return }
+    d.px = Vec.with_capacity<u32>((w * h).to_u64())
+    for i in 0..(w * h).to_u64() { d.px.push(raw[i * 4 + 3].to_u32() << 24 | raw[i * 4].to_u32() << 16 | raw[i * 4 + 1].to_u32() << 8 | raw[i * 4 + 2].to_u32()) }
+}
+
+/// Draws a picture into a rectangle with round corners, with `see` of its strength.
+pub fn Canvas.picture(mut c: Canvas, mut p: Picture, x: i64, y: i64, w: i64, h: i64, r: i64, see: f64) {
+    if w <= 0 || h <= 0 || w > 1000000 || h > 1000000 || x >= c.x1 || y >= c.y1 || x + w <= c.x0 || y + h <= c.y0 { return }
+    let (pw, ph) = kept_size(w, h)
+    let n = p.fit(pw, ph)
+    let px: [u32] = p.sizes[n].px
+    if px.len() == 0 { return }
+    let whole = see >= 1.0 && r == 0
+    for row in std.num.max(y, c.y0)..std.num.min(y + h, c.y1) {
+        let to = (row * c.w).to_u64()
+        let from = ((row - y) * ph / h * pw).to_u64()
+        for col in std.num.max(x, c.x0)..std.num.min(x + w, c.x1) {
+            let v = px[from + (if pw == w { col - x } else { (col - x) * pw / w }).to_u64()]
+            let a = if whole { v >> 24 } else { ((v >> 24).to_f64() * see).to_u32() * inside(col - x, row - y, w, h, r) >> 8 }
+            if a == 0 { continue }
+            let i = to + col.to_u64()
+            c.px[i] = if a >= 255 { v & 0xffffff } else { mix(c.px[i], v & 0xffffff, a + (a >> 7)) }
+        }
+    }
+}
+
+test "a picture is decoded and drawn" {
+    let dot = Picture.of(std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'><rect width='4' height='2' fill='#ff0000'/></svg>")) ?? fail std.NotFound {}
+    assert dot.w == 4.0 && dot.h == 2.0
+    let c = Canvas.new(10, 6)
+    c.picture(mut dot, 1, 1, 8, 4, 0, 1.0)
+    c.picture(mut dot, 20, 1, 8, 4, 0, 1.0)
+    assert c.px[11] == 0xff0000 && c.px[18] == 0xff0000 && c.px[0] == 0xffffff && c.px[19] == 0xffffff && c.px[45] == 0xff0000 && c.px[51] == 0xffffff
+    let (w, h) = kept_size(8000, 4000)
+    assert w == 4000 && h == 2000 && dot.needs(8, 4) == 0 && dot.needs(9, 4) == 36
+    assert Picture.of(std.bytes.of_str("hello")) is .None
+}
