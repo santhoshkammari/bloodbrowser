@@ -295,12 +295,47 @@ def edits_page_controls():
         until(lambda: b.c.pixels(b.win, *b.size()) != before)
         b.c.close(b.win); assert b.end() == (0, "")
 
+def kids(pid):
+    """The living children of a process, from /proc."""
+    out = set()
+    for t in os.listdir(f"/proc/{pid}/task"):
+        try: out.update(int(c) for c in open(f"/proc/{pid}/task/{t}/children").read().split())
+        except OSError: pass
+    return out
+
+def a_dead_tab_leaves_the_browser():
+    """Every page is loaded by its own process: when that process dies the tab shows the error page and the browser goes on."""
+    with Site({"/": plain("Home", "#040506", block("/two")), "/two": plain("Two", "#070809")}) as web, Server() as s:
+        s.env["BLOODBROWSER_TABFAULT"] = "crash:/two"
+        b = Browser(s, page=web.at + "/")
+        b.shows("Home"); until(lambda: b.color(20, 100) == (1, 2, 3))
+        assert not kids(b.p.pid), "the child that loaded the page is left behind"
+        b.c.click(20, 100)
+        b.shows("Cannot open this page")
+        assert b.p.poll() is None, "the browser died with the tab"
+        assert not kids(b.p.pid), "the crashed child is left behind"
+        b.c.key("alt+left"); b.shows("Home")
+        b.c.close(b.win); assert b.end() == (0, "")
+
+def garbage_and_a_hang_are_contained():
+    """A loader that sends damage or nothing at all costs only its own tab."""
+    for fault in ("garbage", "hang"):
+        with Site({"/": plain("Home", "#040506", block("/two")), "/two": plain("Two", "#070809")}) as web, Server() as s:
+            s.env["BLOODBROWSER_TABFAULT"] = f"{fault}:/two"; s.env["BLOODBROWSER_TABWAIT"] = "500"
+            b = Browser(s, page=web.at + "/")
+            b.shows("Home")
+            b.c.click(20, 100); b.shows("Cannot open this page")
+            time.sleep(.2)
+            assert b.p.poll() is None, f"the browser died with the {fault} tab"
+            assert not kids(b.p.pid), f"the {fault} child is left behind"
+            b.c.close(b.win); assert b.end() == (0, "")
+
 def run(f):
     try: f(); return f.__name__, ""
     except Exception: return f.__name__, traceback.format_exc(limit=-3)
 
 if __name__ == "__main__":
-    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, asks_once_for_what_it_has_seen, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, sticks_until_its_container_ends, edits_page_controls, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
+    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, asks_once_for_what_it_has_seen, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, a_dead_tab_leaves_the_browser, garbage_and_a_hang_are_contained, sticks_until_its_container_ends, edits_page_controls, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
     with ThreadPoolExecutor(4) as ex: res = list(ex.map(run, tests))
     for name, why in res: print("FAIL" if why else "ok  ", name, why)
     sys.exit(any(why for _, why in res))
