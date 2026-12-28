@@ -26,6 +26,7 @@ PAIRS = {
     "hard-stops": (box("height:50px;background:linear-gradient(red 10px,blue 10px)"), box("height:10px;background:red") + box("height:40px;background:blue")),
     "zero-stop": (box("height:50px;background:linear-gradient(to right,red 50%,blue 0)"), at(0, 0, 200, 50, "red") + at(200, 0, 200, 50, "blue")),
     "round-over-color": (box("height:50px;background:radial-gradient(transparent,transparent),#0f0"), box("height:50px;background:#0f0")),
+    "opacity-group": (box("width:100px;height:100px;background:blue;opacity:.5", box("width:100px;height:100px;background:red;opacity:.5")), box("width:100px;height:100px;background:#800080;opacity:.5")),
     # Layout
     "clear-empty": (FLOAT + box("clear:both") + box(BLUE), at(0, 0, 50, 50, "red") + at(0, 50, 400, 20, "blue")),
     "clearfix": (rule(".c::after{content:'';display:block;clear:both}", f"<div class=c>{FLOAT}</div>" + box(BLUE)), at(0, 0, 50, 50, "red") + at(0, 50, 400, 20, "blue")),
