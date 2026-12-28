@@ -1,0 +1,532 @@
+/// The browser around the pages: its tabs, the engine that each uses, and what the engines say.
+namespace shell
+
+/// A picture of the page: which half of the surface, its size, how far down it is and how high the whole page is, in pixels.
+@derive(Copy)
+struct Frame { buf: u64, w: i64, h: i64, top: f64, high: f64, caret: Option<(f64, f64, f64)> }
+
+pub struct Tab {
+    id: u64
+    /// The process that has the page, 0 for none yet, and the page's number there.
+    engine: u64 = 0
+    win: u32 = 0
+    url: str = ""
+    title: str = ""
+    /// The address on its way, and the one that could not be reached with the reason.
+    going: str = ""
+    lost: str = ""
+    why: str = ""
+    /// A page that was asked for here is tried twice: a line may drop once.
+    again: bool = false
+    busy: bool = false
+    back: bool = false
+    fore: bool = false
+    /// Opened empty, for an address to be typed.
+    fresh: bool = false
+    /// Its process ended by itself.
+    dead: bool = false
+    surface: Option<x11.Surface> = .None
+    frame: Option<Frame> = .None
+    zoom: f64 = 1.0
+    /// What the engine was last told: whether to draw, and the size, and when.
+    on: bool = true
+    size: Option<(i64, i64, f64)> = .None
+    sized: u64 = 0
+    /// The link under the pointer, and the pointer's shape there.
+    over: str = ""
+    shape: u8 = 0
+    /// When the page got a move that it has not answered yet, and what waits until then.
+    asked: u64 = 0
+    move_next: Option<(f64, f64, bool, u32)> = .None
+    wheel: Option<(f64, f64, f64, f64, u32)> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Focus { Page, Bar, Find }
+
+/// What a line of a menu does.
+@derive(Eq)
+pub enum Act { Pick(u64), Back, Fore, Again, Copy, Paste, Open(str), Link(str), Go(str), Nothing }
+pub struct Item { text: str, side: str = "", off: bool = false, on: bool = false, act: Act }
+@derive(Copy, Eq)
+pub enum Kind { List, Context, Suggest }
+/// A menu over the page, in CSS pixels of the window. `first` is the first line that is shown.
+pub struct Menu { kind: Kind, x: f64, y: f64, w: f64, items: Vec<Item>, at: Option<u64> = .None, first: u64 = 0, rows: u64 = 0 }
+
+/// A page visited since the start.
+struct Past { url: str, title: str, times: u64 }
+
+pub struct Shell {
+    pub w: x11.Window
+    c: gfx.Canvas
+    fonts: font.Fonts
+    /// How many pixels a CSS pixel is, before zoom.
+    pub k: f64
+    /// The engine's program, the environment it gets, and the home folder.
+    program: str
+    env: Vec<str>
+    home: str
+    engines: Vec<Engine> = []
+    /// An engine that is ready for the next page.
+    spare: u64 = 0
+    count: u64 = 0
+    /// Cookies and storage as last heard, for engines that start later. They are never written to disk.
+    cookies: str = ""
+    storage: Map<str, str> = Map.new()
+    pub tabs: Vec<Tab> = []
+    pub now: u64 = 0
+    shut: Vec<str> = []
+    past: Vec<Past> = []
+    pub bar: app.Edit = app.Edit {}
+    pub focus: Focus = .Page
+    find: app.Edit = app.Edit {}
+    finding: bool = false
+    missed: bool = false
+    menu: Option<Menu> = .None
+    /// A line at the bottom, and until when.
+    note: str = ""
+    note_ends: u64 = 0
+    downs: Vec<(str, str)> = []
+    /// What must be drawn again.
+    stale_bars: bool = true
+    stale_page: bool = true
+    caret_on: bool = true
+    blink: u64 = 0
+    spun: u64 = 0
+    pub done: bool = false
+    // The pointer.
+    hot: Part = .None
+    grip: Option<f64> = .None
+    /// The tab being dragged, how far into it the pointer is, and where the pointer is now.
+    drag: Option<(u64, f64)> = .None
+    drag_x: f64 = 0.0
+    dragging: bool = false
+    /// The width that tabs keep while they are being closed with the pointer.
+    kept: Option<f64> = .None
+    down: bool = false
+    pressed: u32 = 0
+    press_at: Option<(f64, f64)> = .None
+    presses: u64 = 0
+}
+
+pub const STRIP: f64 = 38.0
+pub const BAR: f64 = 42.0
+pub const SLIDE: f64 = 12.0
+const MANY_TABS: u64 = 200
+const MOST_STORED: u64 = 400
+
+pub fn Shell.new(move w: x11.Window, move c: gfx.Canvas, k: f64, move program: str, move env: Vec<str>, move home: str) -> Shell { Shell { w, c, fonts: font.Fonts {}, k, program, env, home } }
+
+@inline fn Shell.px(s: Shell, v: f64) -> i64 { (v * s.k).round().to_i64() }
+fn Shell.head(s: Shell) -> i64 { s.px(STRIP + BAR) }
+/// The size of the page's part of the window, in pixels.
+fn Shell.room(s: Shell) -> (i64, i64) { (std.num.max(s.w.w - s.px(SLIDE), 1), std.num.max(s.w.h - s.head(), 1)) }
+fn Shell.scale(s: Shell, t: u64) -> f64 { s.k * s.tabs[t].zoom }
+
+fn Shell.engine_at(s: Shell, id: u64) -> Option<u64> { for i in 0..s.engines.len() { if s.engines[i].id == id { return .Some(i) } }; .None }
+fn Shell.tab_of(s: Shell, engine: u64, win: u32) -> Option<u64> { for i in 0..s.tabs.len() { if s.tabs[i].engine == engine && s.tabs[i].win == win { return .Some(i) } }; .None }
+
+/// Tells the page of a tab something.
+fn Shell.tell(mut s: Shell, t: u64, body: str) { if s.engine_at(s.tabs[t].engine) is .Some(i) { let win = s.tabs[t].win; s.engines[i].say(win, body) } }
+
+/// Starts an engine. It gets the cookies that the others have.
+fn Shell.begin(mut s: Shell, files: bool) -> u64 needs { os.C, std.os.Libc, std.sys.ProcSys } {
+    s.count += 1
+    let id = s.count
+    let e = start(s.program, s.env.clone(), id, files) catch { std.os.Errno { .. } => return 0 }
+    let (w, h) = s.room()
+    e.open((w.to_f64() / s.k).to_i64(), (h.to_f64() / s.k).to_i64())
+    if s.cookies != "" { e.say(0, s.cookies) }
+    for b in s.storage.values() { e.say(0, b) }
+    s.engines.push(move e)
+    id
+}
+
+/// Has an engine ready, so that the next page need not wait for one.
+pub fn Shell.prepare(mut s: Shell) needs { os.C, std.os.Libc, std.sys.ProcSys } { if s.spare == 0 { s.spare = s.begin(false) } }
+
+/// Takes the page from a tab. Its engine ends with its last page.
+fn Shell.leave(mut s: Shell, t: u64) needs { os.C, std.sys.ProcSys } {
+    let id = s.tabs[t].engine
+    let shared = false
+    for i in 0..s.tabs.len() { if i != t && s.tabs[i].engine == id { shared = true } }
+    if shared { s.tell(t, "{\"op\":\"close_window\"}") } else if s.engine_at(id) is .Some(i) { s.finish(i) }
+    s.tabs[t].engine = 0
+    s.tabs[t].win = 0
+    s.tabs[t].frame = .None
+    s.tabs[t].size = .None
+    if s.tabs[t].surface is .Some(f) { s.w.drop(f) }
+    s.tabs[t].surface = .None
+}
+
+fn Shell.finish(mut s: Shell, i: u64) needs { os.C, std.sys.ProcSys } {
+    let e = s.engines.remove(i) catch { std.NotFound { .. } => return }
+    e.end()
+}
+
+/// Opens a tab beside the current one, or at the end.
+pub fn Shell.open(mut s: Shell, url: str, show: bool) needs { os.C, std.os.Libc, std.sys.ProcSys } {
+    if s.tabs.len() >= MANY_TABS { s.tell_user("There are too many tabs"); return }
+    let at = if url == "" || s.tabs.len() == 0 { s.tabs.len() } else { s.now + 1 }
+    // Pages opened behind this one stand in the order in which they were opened.
+    if !show { while at < s.tabs.len() && s.tabs[at].engine != 0 && !s.tabs[at].on && s.tabs[at].id > s.tabs[s.now].id { at += 1 } }
+    s.insert(at, Tab { id: 0, fresh: url == "" }, show)
+    if url != "" { s.go(at, url) }
+    if show { s.picked() }
+}
+
+fn Shell.insert(mut s: Shell, at: u64, move t: Tab, show: bool) {
+    s.count += 1
+    t.id = s.count
+    s.tabs.insert(at, move t) catch { std.NotFound { .. } => return }
+    if show { s.now = at } else if s.now >= at && s.tabs.len() > 1 { s.now += 1 }
+    s.kept = .None
+    s.stale_bars = true
+}
+
+pub fn Shell.close(mut s: Shell, t: u64) needs { os.C, std.sys.ProcSys } {
+    if t >= s.tabs.len() { return }
+    let url = s.address(t)
+    if url != "" { s.shut.push(url); if s.shut.len() > 50 { let _old = s.shut.remove(0) catch { std.NotFound { .. } => return } } }
+    s.leave(t)
+    if s.tabs.len() == 1 { s.done = true; return }
+    let _gone = s.tabs.remove(t) catch { std.NotFound { .. } => return }
+    let shown = s.now == t
+    if s.now > t || s.now >= s.tabs.len() { s.now -= 1 }
+    s.drag = .None
+    s.stale_bars = true
+    if shown { s.picked() }
+}
+
+pub fn Shell.reopen(mut s: Shell) needs { os.C, std.os.Libc, std.sys.ProcSys } { let url = s.shut.pop() catch { std.NotFound { .. } => return }; s.open(url, true) }
+
+/// Brings the current tab to the front.
+pub fn Shell.picked(mut s: Shell) {
+    let t = s.now
+    s.menu = .None
+    s.missed = false
+    s.focus = if s.empty(t) { .Bar } else { .Page }
+    let url = s.address(t)
+    s.bar.set(url)
+    s.name()
+    s.stale_bars = true
+    s.stale_page = true
+}
+
+pub fn Shell.pick(mut s: Shell, t: u64) { if t < s.tabs.len() && t != s.now { s.now = t; s.picked() } }
+
+/// Whether a tab shows the page for new tabs.
+fn Shell.empty(s: Shell, t: u64) -> bool { s.tabs[t].fresh && s.tabs[t].frame is .None && s.tabs[t].lost == "" && !s.tabs[t].dead }
+/// Whether a tab shows a page of its engine.
+fn Shell.live(s: Shell, t: u64) -> bool { s.tabs[t].frame is .Some(_) && s.tabs[t].surface is .Some(_) && s.tabs[t].lost == "" && !s.tabs[t].dead }
+
+/// The address that belongs in the bar.
+fn Shell.address(s: Shell, t: u64) -> str {
+    let tab: view Tab = s.tabs[t]
+    let url: str = if tab.going != "" { tab.going.clone() } else if tab.lost != "" { tab.lost.clone() } else { tab.url.clone() }
+    if url == "about:blank" { "" } else { url }
+}
+
+fn Shell.caption(s: Shell, t: u64) -> str {
+    let tab: view Tab = s.tabs[t]
+    if tab.lost == "" && tab.title != "" { return tab.title.clone() }
+    let url = s.address(t)
+    if url == "" { "New tab" } else { bare(url) }
+}
+
+fn Shell.name(mut s: Shell) { let t = s.now; let name = if s.empty(t) { "bloodbrowser" } else { "${s.caption(t)} - bloodbrowser" }; s.w.title(name) }
+
+/// An address without what nobody reads.
+fn bare(url: str) -> str {
+    let s: str = if url.starts_with("https://") { url[8..url.len()].clone() } else { url.clone() }
+    if s.starts_with("www.") { s = s[4..s.len()].clone() }
+    if s.ends_with("/") && (s.find("/") ?? 0) == s.len() - 1 { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+/// Goes to an address in a tab.
+pub fn Shell.go(mut s: Shell, t: u64, url: str) needs { os.C, std.os.Libc, std.sys.ProcSys } {
+    if url == "" || url == "about:blank" { return }
+    // Only an engine of its own may read files, and it shows nothing else.
+    let files = web.scheme(url) == "file"
+    let fits = if s.engine_at(s.tabs[t].engine) is .Some(i) { s.engines[i].files == files && !s.engines[i].gone } else { false }
+    if !fits {
+        s.leave(t)
+        let id = if files { s.begin(true) } else if s.spare != 0 { std.mem.replace(mut s.spare, 0) } else { s.begin(false) }
+        s.tabs[t].engine = id
+        s.tabs[t].dead = id == 0
+        s.lend(t)
+    }
+    s.tabs[t].again = s.tabs[t].lost != url
+    s.tabs[t].going = url.clone()
+    s.tabs[t].busy = true
+    s.tabs[t].lost = ""
+    s.tell(t, "{\"op\":\"go\",\"url\":${quote(url)}}")
+    s.stale_bars = true
+    if t == s.now { let a = s.address(t); s.bar.set(a); s.stale_page = true }
+}
+
+/// Lends the engine of a tab the memory for its pictures.
+fn Shell.lend(mut s: Shell, t: u64) needs { os.C } {
+    let (w, h) = s.room()
+    let old = s.tabs[t].surface
+    s.tabs[t].frame = .None
+    s.tabs[t].surface = s.w.surface((w * h).to_u64())
+    if old is .Some(f) { s.w.drop(f) }
+    if s.tabs[t].surface is .Some(f) {
+        let scale = s.scale(t)
+        s.tabs[t].size = .Some((w, h, scale))
+        s.tell(t, "{\"op\":\"surface\",\"id\":${f.id},\"room\":${f.room},\"w\":$w,\"h\":$h,\"scale\":$scale}")
+    }
+}
+
+pub fn Shell.reload(mut s: Shell, hard: bool) needs { os.C, std.os.Libc, std.sys.ProcSys } {
+    let t = s.now
+    if s.tabs[t].dead { let url = s.address(t); s.tabs[t].dead = false; s.go(t, url); return }
+    s.tell(t, "{\"op\":\"reload\",\"hard\":$hard}")
+}
+
+pub fn Shell.step(mut s: Shell, by: i64) { let t = s.now; s.tell(t, "{\"op\":\"step\",\"by\":$by}") }
+
+pub fn Shell.zoom(mut s: Shell, by: i64) {
+    let t = s.now
+    let steps: [f64; 15] = [0.3, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0]
+    let at: i64 = 6
+    for i in 0..15u64 { if (steps[i] - s.tabs[t].zoom).abs() < 0.01 { at = i.to_i64() } }
+    s.tabs[t].zoom = if by == 0 { 1.0 } else { steps[std.num.clamp(at + by, 0, 14).to_u64()] }
+    s.tell_user("Zoom ${(s.tabs[t].zoom * 100.0).round().to_i64()}%")
+}
+
+/// Says something at the bottom of the window for a while.
+fn Shell.tell_user(mut s: Shell, text: str) { s.note = text.clone(); s.note_ends = std.perf.now_ns() + 4_000_000_000; s.stale_page = true }
+
+/// Keeps the engines told: who is seen, and how large the window is. Says when to look again.
+fn Shell.tune(mut s: Shell, time: u64) -> u64 needs { os.C } {
+    let (w, h) = s.room()
+    let again = std.u64.MAX
+    for t in 0..s.tabs.len() {
+        if s.tabs[t].engine == 0 { continue }
+        // A page behind the others is drawn once, so that it is there when it is wanted.
+        let on = t == s.now || s.tabs[t].busy || s.tabs[t].frame is .None
+        if on != s.tabs[t].on { s.tabs[t].on = on; s.tell(t, "{\"op\":\"show\",\"on\":$on}") }
+        let size = (w, h, s.scale(t))
+        if !on || s.tabs[t].size == .Some(size) { continue }
+        // While the window is being pulled larger, a page lays itself out at most this often.
+        if time < s.tabs[t].sized + 40_000_000 { again = std.num.min(again, s.tabs[t].sized + 40_000_000); continue }
+        s.tabs[t].sized = time
+        if s.tabs[t].surface is .Some(f) { if (w * h).to_u64() > f.room { s.lend(t); continue } }
+        s.tabs[t].size = .Some(size)
+        s.tell(t, "{\"op\":\"size\",\"w\":$w,\"h\":$h,\"scale\":${size.2}}")
+    }
+    again
+}
+
+/// Everything an engine said since the last time.
+pub fn Shell.hear(mut s: Shell, id: u64) needs { os.C, std.os.Libc, std.sys.ProcSys, std.sys.Fs } fails { x11.NoDisplay } {
+    loop {
+        let i = s.engine_at(id) ?? return
+        let .Some(m) = s.engines[i].next() else { break }
+        s.heard(id, m.win, m.body)?
+    }
+    let i = s.engine_at(id) ?? return
+    if !s.engines[i].gone { return }
+    s.finish(i)
+    if s.spare == id { s.spare = 0; return }
+    for t in 0..s.tabs.len() {
+        if s.tabs[t].engine != id { continue }
+        let url = s.address(t)
+        s.leave(t)
+        s.tabs[t].going = ""
+        s.tabs[t].url = url
+        s.tabs[t].dead = true
+        s.tabs[t].busy = false
+        s.stale_bars = true
+        s.stale_page = true
+    }
+}
+
+fn Shell.heard(mut s: Shell, id: u64, win: u32, body: Vec<u8>) needs { os.C, std.os.Libc, std.sys.ProcSys, std.sys.Fs } fails { x11.NoDisplay } {
+    let v = std.json.decode_value_bytes(body, 32) catch { std.json.Bad { .. } => return }
+    let op = text_of(v, "op")
+    // What one page stores, the others see.
+    if op is "cookies" | "storage" | "storage_change" | "database" {
+        let text: str = (try std.bytes.to_str(body)).ok() ?? return
+        for e in mut s.engines { if e.id != id { e.say(0, text) } }
+        if op == "cookies" { s.cookies = text } else if op == "storage" { let o = text_of(v, "origin"); if s.storage.len() < MOST_STORED || s.storage.contains(o) { s.storage.insert(o, text) } }
+        return
+    }
+    if op == "download" { s.downs.push((text_of(v, "guid"), text_of(v, "name"))); s.tell_user("Downloading ${text_of(v, "name")}"); return }
+    if op == "downloaded" { s.save(v); return }
+    if op == "window" {
+        let after = s.tab_of(id, 0) ?? s.now
+        if s.tabs.len() >= MANY_TABS { return }
+        s.insert(after + 1, Tab { id: 0, engine: id, win }, true)
+        s.lend(after + 1)
+        s.tell(after + 1, "{\"op\":\"run\"}")
+        s.picked()
+        return
+    }
+    let t = s.tab_of(id, win) ?? return
+    let here = t == s.now
+    match op {
+        "frame" => s.framed(t, v)?
+        "state" => {
+            s.tabs[t].busy = flag_of(v, "busy")
+            s.tabs[t].back = flag_of(v, "back")
+            s.tabs[t].fore = flag_of(v, "fore")
+            s.tabs[t].going = if s.tabs[t].busy { let g = text_of(v, "going"); if g == "" && s.tabs[t].url == "" { s.tabs[t].going.clone() } else { g } } else { "" }
+            let lost = text_of(v, "lost")
+            // A page may not lead to the files here. It was stopped, and the page that tried it stays.
+            let files = if s.engine_at(id) is .Some(i) { s.engines[i].files } else { false }
+            if !files && web.scheme(s.tabs[t].going) == "file" { s.tabs[t].going = "" }
+            if !files && web.scheme(lost) == "file" { lost = "" }
+            if lost != "" && s.tabs[t].again && text_of(v, "why").contains("CONNECTION") { s.tabs[t].lost = lost.clone(); s.go(t, lost); return }
+            if lost != s.tabs[t].lost && here { s.stale_page = true }
+            s.tabs[t].lost = lost
+            s.tabs[t].why = text_of(v, "why")
+            s.changed(t)
+        }
+        "info" => {
+            let url = text_of(v, "url")
+            s.tabs[t].title = text_of(v, "title")
+            s.tabs[t].url = url.clone()
+            let title: str = s.tabs[t].title.clone()
+            s.remember(url, title)
+            s.changed(t)
+            // A page from the web does not stay in an engine that may read files.
+            if s.engine_at(id) is .Some(i) { if s.engines[i].files && web.scheme(url) is "http" | "https" { s.go(t, url) } }
+        }
+        "over" => {
+            let link = text_of(v, "link")
+            if here && link != s.tabs[t].over { s.stale_page = true }
+            s.tabs[t].over = link
+            s.tabs[t].shape = shape_of(text_of(v, "shape"))
+            if here && s.hot == .Page { let shape = s.tabs[t].shape; s.w.pointer(shape) }
+        }
+        "did" => { s.tabs[t].asked = 0; s.send_moves(t) }
+        "found" => { let missed = !flag_of(v, "yes"); if missed != s.missed { s.missed = missed; s.stale_page = true } }
+        "clip" => s.w.offer(text_of(v, "text"))
+        "list" => { if here { s.choices(v) } }
+        "popup" => {
+            let url = text_of(v, "url")
+            if web.scheme(url) is "http" | "https" | "data" || web.scheme(url) == "file" && web.scheme(s.tabs[t].url) == "file" { s.open(url, true) }
+        }
+        "close" => s.close(t)
+        _ => {}
+    }
+}
+
+/// A tab's address, name or state is another one.
+fn Shell.changed(mut s: Shell, t: u64) {
+    s.stale_bars = true
+    if t != s.now { return }
+    if s.focus != .Bar { let a = s.address(t); s.bar.set(a) }
+    s.name()
+}
+
+fn Shell.framed(mut s: Shell, t: u64, v: std.json.Value) needs { os.C, std.sys.Fs } fails { x11.NoDisplay } {
+    let f = Frame { buf: number_of(v, "buf").to_u64(), w: number_of(v, "w").to_i64(), h: number_of(v, "h").to_i64(), top: number_of(v, "top"), high: number_of(v, "high"), caret: .None }
+    let .Some(room) = s.tabs[t].surface else { return }
+    if v.get_view("caret") is .Some(c) { if c.len() == 3 { f.caret = .Some((spot(c, 0), spot(c, 1), spot(c, 2))) } }
+    if f.buf > 1 || f.w < 1 || f.h < 1 || f.w > 32767 || f.h > 32767 || (f.w * f.h).to_u64() > room.room { s.tell(t, "{\"op\":\"taken\"}"); return }
+    let was = s.tabs[t].frame
+    s.tabs[t].frame = .Some(f)
+    s.tabs[t].fresh = false
+    if t != s.now || !s.live(t) { s.tell(t, "{\"op\":\"taken\"}"); return }
+    if was is .Some(w) { if w.top != f.top || w.high != f.high || w.h != f.h { s.slide(true)? } } else { s.stale_page = true }
+    s.put_page(true)
+}
+
+fn spot(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(x) { std.f64.clamp(x.as_f64() ?? 0.0, -1.0e6, 1.0e6) } else { 0.0 } }
+
+/// The screen has a picture: its engine may draw the next one.
+pub fn Shell.given(mut s: Shell, seg: u32) {
+    for t in 0..s.tabs.len() { if s.tabs[t].surface is .Some(f) { if f.seg == seg { s.tell(t, "{\"op\":\"taken\"}"); return } } }
+}
+
+/// Sends the last move and the turns of the wheel that came while the page was still at the one before.
+fn Shell.send_moves(mut s: Shell, t: u64) {
+    if s.tabs[t].asked != 0 && std.perf.now_ns() < s.tabs[t].asked + 1_000_000_000 { return }
+    let k = s.scale(t)
+    let head = s.head().to_f64()
+    if s.tabs[t].wheel is .Some(m) {
+        s.tabs[t].wheel = .None
+        s.tell(t, "{\"op\":\"mouse\",\"type\":\"mouseWheel\",\"x\":${m.0 / k},\"y\":${(m.1 - head) / k},\"deltaX\":${m.2},\"deltaY\":${m.3},\"modifiers\":${m.4}}")
+    } else if s.tabs[t].move_next is .Some(m) {
+        s.tabs[t].move_next = .None
+        s.tell(t, "{\"op\":\"mouse\",\"type\":\"mouseMoved\",\"x\":${m.0 / k},\"y\":${(m.1 - head) / k},${if m.2 { "\"button\":\"left\",\"buttons\":1," } else { "" }}\"modifiers\":${m.3}}")
+    } else { return }
+    s.tabs[t].asked = std.perf.now_ns()
+}
+
+fn Shell.remember(mut s: Shell, url: str, title: str) {
+    if !(web.scheme(url) is "http" | "https" | "file") { return }
+    for p in mut s.past { if p.url == url { if title != "" { p.title = title.clone() }; p.times += 1; return } }
+    if s.past.len() >= 2000 { let _gone = s.past.remove(0) catch { std.NotFound { .. } => return } }
+    s.past.push(Past { url: url.clone(), title: title.clone(), times: 1 })
+}
+
+/// The pages visited that go with some words, best first.
+fn Shell.known(s: Shell, words: str, most: u64) -> Vec<(str, str)> {
+    let want = upper(words.trim())
+    let found: Vec<(u64, u64)> = []
+    for i in 0..s.past.len() {
+        let p: view Past = s.past[i]
+        let start = upper(bare(p.url)).starts_with(want)
+        if start || upper(p.url).contains(want) || upper(p.title).contains(want) { found.push((std.num.min(p.times, 1000) + if start && want != "" { 10000 } else { 0 }, i)) }
+    }
+    let out: Vec<(str, str)> = []
+    while out.len() < most && found.len() > 0 {
+        let best: u64 = 0
+        for i in 1..found.len() { if found[i].0 >= found[best].0 { best = i } }
+        out.push((s.past[found[best].1].url.clone(), s.past[found[best].1].title.clone()))
+        let _gone = found.swap_remove(best) catch { std.NotFound { .. } => return out }
+    }
+    out
+}
+
+/// Keeps a finished download in the folder for them, under a name that is free.
+fn Shell.save(mut s: Shell, v: std.json.Value) needs { std.sys.Fs } {
+    let guid = text_of(v, "guid")
+    let name = "download"
+    for i in 0..s.downs.len() { if s.downs[i].0 == guid { name = safe(s.downs[i].1); let _ = s.downs.remove(i) catch { std.NotFound { .. } => break }; break } }
+    if flag_of(v, "failed") || s.home == "" { s.tell_user("$name could not be downloaded"); return }
+    let data = std.enc.base64_decode_vec(std.bytes.of_str(text_of(v, "data")), .Standard) catch { std.Malformed { .. } => { s.tell_user("$name could not be downloaded"); return } }
+    let folder = "${s.home}/Downloads"
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => { s.tell_user("$name could not be saved"); return } }
+    for n in 0..1000u64 {
+        let path = "$folder/${numbered(name, n)}"
+        let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => continue }
+        let kept = (try std.sys.Fs.write_all(fd, data)) is .Ok(_)
+        // Some disks only say at the close that a file did not fit.
+        kept = (try std.sys.Fs.close(move fd)) is .Ok(_) && kept
+        s.tell_user(if kept { "Saved in Downloads: ${numbered(name, n)}" } else { "$name could not be saved" })
+        return
+    }
+    s.tell_user("$name could not be saved")
+}
+
+/// A file name that stays in its folder and is not hidden.
+fn safe(name: str) -> str {
+    let out: str = ""
+    for c in name.chars() { if out.len() >= 200 { break }; if c < 32 || c == '/' || c == 92 || c == 127 || c == '.' && out == "" { out.push("_") } else { out.push_scalar(c) } }
+    let t: str = out.trim().clone()
+    if t == "" { "download" } else { t }
+}
+
+fn numbered(name: str, n: u64) -> str {
+    if n == 0 { return name.clone() }
+    let dot = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { dot = i } }
+    "${name[0..dot]} ($n)${name[dot..name.len()]}"
+}
+
+test "names of downloads" {
+    assert safe("../../.bashrc") == "_._.._.bashrc" || !safe("../../.bashrc").contains("/")
+    assert !safe(".bashrc").starts_with(".") && safe("") == "download" && safe("a b.pdf") == "a b.pdf"
+    assert numbered("a.b.pdf", 2) == "a.b (2).pdf" && numbered("a", 1) == "a (1)" && numbered("a.pdf", 0) == "a.pdf"
+}
+
+test "addresses as people read them" {
+    assert bare("https://www.a.org/") == "a.org" && bare("https://a.org/b/") == "a.org/b/" && bare("http://a.org/") == "http://a.org/"
+}

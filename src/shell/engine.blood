@@ -1,0 +1,126 @@
+/// The processes that hold the pages, one for each tab: starting them, and what is said to and by them.
+/// They run the engine of blood-browser with `engine/desktop.blood`; each message is a number of bytes, a kind,
+/// the window within the process, and JSON.
+namespace shell
+
+pub struct Engine {
+    /// The number that tabs know it by.
+    id: u64
+    pid: i32
+    fd: i32
+    /// It may read files of this machine, because the user opened one.
+    files: bool
+    gone: bool = false
+    out: Vec<u8> = []
+    got: Vec<u8> = []
+}
+
+pub struct Said { win: u32, body: Vec<u8> }
+
+/// The longest message: a finished download comes in one.
+const LONGEST: u64 = 0x30000000
+const AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 blood-browser/0.1"
+
+/// `s` as a JSON string, quotes included.
+pub fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+pub fn flag_of(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+pub fn number_of(v: std.json.Value, key: str) -> f64 { if v.get_view(key) is .Some(x) { let n = x.as_f64() ?? 0.0; if n.is_finite() { std.f64.clamp(n, -1.0e9, 1.0e9) } else { 0.0 } } else { 0.0 } }
+
+/// Starts the engine with one end of a socket pair as its standard input.
+pub fn start(program: str, env: Vec<str>, id: u64, files: bool) -> Engine needs { os.C, std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let (ours, theirs) = std.os.unix_pair()?
+    let fd = std.os.into_raw(move ours)
+    let other = std.os.into_raw(move theirs)
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc = std.sys.ProcSys.actions_init(mut actions)
+    if rc == 0 {
+        rc = std.sys.ProcSys.actions_dup(mut actions, other, 0)
+        if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0) }
+        if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) }
+        if rc == 0 { rc = try { std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .None, ["bloodengine", "__cdp-page"], env)? } catch { std.os.Errno { code } => code } }
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    }
+    let _ = os.C.close(other)
+    if rc != 0 { let _ = os.C.close(fd); fail std.os.Errno { code: rc } }
+    Engine { id, pid: pid.value, fd, files }
+}
+
+/// The first message, which makes its first page.
+pub fn Engine.open(mut e: Engine, w: i64, h: i64) {
+    let name = "${100000000000 + e.id}"
+    e.say(0, "{\"op\":\"open\",\"id\":\"00000000000000000000$name\",\"context\":\"00000000000000000000000000000001\",\"url\":\"\",\"config\":{\"history_cache\":true,\"width\":$w,\"height\":$h,\"user_agent\":${quote(AGENT)},\"files\":${e.files}},\"cookies\":[],\"storage\":[],\"downloads\":{\"behavior\":\"allow\"},\"grants\":[]}")
+}
+
+pub fn Engine.say(mut e: Engine, win: u32, body: str) {
+    if e.gone { return }
+    e.out.push_u32_le((body.len() + 5).to_u32())
+    e.out.push(2)
+    e.out.push_u32_le(win)
+    e.out.push_str(body)
+}
+
+/// Sends what can be sent without waiting.
+pub fn Engine.flush(mut e: Engine) needs { os.C } {
+    let at: u64 = 0
+    while !e.gone && at < e.out.len() {
+        let k = os.C.send(e.fd, e.out.view_of()[at..e.out.len()], 0x4040)
+        if k <= 0 { break }
+        at += k.to_u64()
+    }
+    if at == e.out.len() { e.out.clear() } else { e.out.consume(at) }
+}
+
+/// Reads once, when there is something to read.
+pub fn Engine.hear(mut e: Engine) needs { os.C } {
+    if e.gone { return }
+    let at = e.got.len()
+    e.got.resize_u8(at + 262144, 0)
+    let k = os.C.read(e.fd, mut e.got.slice_mut(at, at + 262144))
+    e.got.truncate(at + std.num.max(k, 0).to_u64())
+    if k <= 0 { e.gone = true }
+}
+
+/// The next whole message about a page.
+pub fn Engine.next(mut e: Engine) -> Option<Said> {
+    loop {
+        if e.got.len() < 9 { return .None }
+        let n = x11.u32_le(e.got, 0).to_u64()
+        if n < 5 || n > LONGEST { e.gone = true; e.got.clear(); return .None }
+        if e.got.len() < n + 4 { return .None }
+        let (kind, win) = (e.got[4], x11.u32_le(e.got, 5))
+        let body = e.got.view_of()[9..n + 4].to_vec()
+        e.got.consume(n + 4)
+        if kind == 2 { return .Some(Said { win, body }) }
+    }
+}
+
+/// Ends the process at once: whatever it was doing, a closed tab is closed.
+pub fn Engine.end(mut e: Engine) needs { os.C, std.sys.ProcSys } {
+    let _ = os.C.close(e.fd)
+    let _ = std.sys.ProcSys.kill(e.pid, 9)
+    let how = std.sys.SpawnStatus { value: 0 }
+    let _ = try { std.sys.ProcSys.wait(e.pid, mut how, 0)? } catch { std.os.Errno { .. } => 0 }
+    e.gone = true
+}
+
+test "messages come whole, and damage ends the engine" {
+    let e = Engine { id: 1, pid: 0, fd: -1, files: false }
+    e.say(3, "{\"op\":\"a\"}")
+    e.say(0, "{}")
+    let all = std.mem.take(mut e.out)
+    for i in 0..all.len() {
+        e.got.push(all[i])
+        if i == 17 { assert e.next() is .None }
+        if i == 18 { let m = e.next(); assert m is .Some(Said { win: 3, .. }) }
+    }
+    assert e.next() is .Some(_) && e.next() is .None && !e.gone
+    e.got.push_bytes([1, 0, 0, 0, 2, 0, 0, 0, 0])
+    assert e.next() is .None && e.gone
+}

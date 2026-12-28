@@ -1,0 +1,345 @@
+/// Keys and pointer: what each does.
+namespace shell
+
+pub fn Shell.event(mut s: Shell, move e: x11.Event) needs { os.C, std.os.Libc, std.sys.ProcSys, std.sys.Fs } fails { x11.NoDisplay } {
+    match move e {
+        .Resize { .. } => { s.menu = .None; s.kept = .None; s.stale_bars = true; s.stale_page = true }
+        .Expose => { s.stale_bars = true; s.stale_page = true }
+        .Shown => {}
+        .Given { seg } => s.given(seg)
+        .Close => { s.done = true }
+        .Key { sym, ch, mods } => s.key(app.plain_key(sym), ch, mods)
+        .Press { x, y, button, mods, time } => {
+            if button is 1 | 2 | 3 {
+                // Presses count together when they come fast and at one place.
+                let (px, py) = (x.to_f64(), y.to_f64())
+                let near = if s.press_at is .Some(q) { (px - q.0).abs() < 5.0 * s.k && (py - q.1).abs() < 5.0 * s.k } else { false }
+                s.presses = if near && time.wrapping_sub(s.pressed) < 400 { s.presses + 1 } else { 1 }
+                s.pressed = time
+                s.press_at = .Some((px, py))
+            }
+            s.press(x.to_f64(), y.to_f64(), button, mods)
+        }
+        .Release { x, y, button } => s.release(x.to_f64(), y.to_f64(), button)
+        .Motion { x, y, held } => s.moved(x.to_f64(), y.to_f64(), held)?
+        .Paste { text } => {
+            match s.focus {
+                .Bar => { s.bar.put(text.trim()); s.stale_bars = true; s.suggest() }
+                .Find => { s.find.put(text.trim()); s.seek(false) }
+                .Page => { let t = s.now; s.tell(t, "{\"op\":\"paste\",\"text\":${quote(text)}}") }
+            }
+        }
+    }
+}
+
+fn Shell.to_bar(mut s: Shell) { s.focus = .Bar; s.bar.all(); s.wake_caret(); s.stale_bars = true; s.stale_page = true }
+/// The cursor is seen for a while after everything that moves it.
+fn Shell.wake_caret(mut s: Shell) { s.caret_on = true; s.blink = std.perf.now_ns() + 530_000_000 }
+
+fn Shell.stop_finding(mut s: Shell) { s.finding = false; s.focus = .Page; s.stale_page = true }
+
+fn Shell.seek(mut s: Shell, back: bool) {
+    let t = s.now
+    s.stale_page = true
+    if s.find.text == "" { s.missed = false; return }
+    let text: str = s.find.text.clone()
+    s.tell(t, "{\"op\":\"find\",\"text\":${quote(text)},\"back\":$back}")
+}
+
+/// The pages visited that go with what is typed.
+fn Shell.suggest(mut s: Shell) {
+    s.menu = .None
+    s.stale_page = true
+    let words: str = s.bar.text.clone()
+    if words.trim() == "" { return }
+    let items: Vec<Item> = []
+    for p in s.known(words, 7) { items.push(Item { text: if p.1 == "" { bare(p.0) } else { p.1.clone() }, side: p.0.clone(), act: .Go(p.0.clone()) }) }
+    let w = s.wide() - FIELD - 12.0
+    s.put_up(Menu { kind: .Suggest, x: FIELD, y: STRIP + BAR - 2.0, w, items }, 0.0)
+}
+
+/// A drop-down list of the page.
+fn Shell.choices(mut s: Shell, v: std.json.Value) {
+    let items: Vec<Item> = []
+    let at: Option<u64> = .None
+    if v.get_view("items") is .Some(all) {
+        for i in 0..std.num.min(all.len(), 5000) {
+            if all.at_view(i) is .Some(it) { if flag_of(it, "on") { at = .Some(i) }; items.push(Item { text: text_of(it, "text"), off: flag_of(it, "off"), act: .Pick(i) }) }
+        }
+    }
+    let high = number_of(v, "h") / s.k
+    s.put_up(Menu { kind: .List, x: number_of(v, "x") / s.k, y: number_of(v, "y") / s.k + STRIP + BAR + high, w: std.f64.max(number_of(v, "w") / s.k, 120.0), items, at }, high)
+}
+
+/// Takes the menu away; with `pick` it does what its line says.
+fn Shell.dismiss(mut s: Shell, pick: Option<u64>) needs { os.C, std.os.Libc, std.sys.ProcSys } {
+    let .Some(m) = std.mem.take(mut s.menu) else { return }
+    s.stale_page = true
+    let t = s.now
+    let act: Act = .Nothing
+    if pick is .Some(i) { if i < m.items.len() { if m.items[i].off { s.menu = .Some(move m); return }; act = m.items[i].act.clone() } }
+    if m.kind == .List && act == .Nothing { s.tell(t, "{\"op\":\"pick\",\"at\":1e9}") }
+    match act {
+        .Pick(i) => s.tell(t, "{\"op\":\"pick\",\"at\":$i}")
+        .Back => s.step(-1)
+        .Fore => s.step(1)
+        .Again => s.reload(false)
+        .Copy => { for b in key_messages('c', 'c', x11.Mods { ctrl: true }) { s.tell(t, b) } }
+        .Paste => s.w.ask_paste()
+        .Open(url) => s.open(url, false)
+        .Link(url) => s.w.offer(url)
+        .Go(url) => { s.focus = .Page; s.go(t, url) }
+        .Nothing => {}
+    }
+}
+
+/// Moves the mark in a menu to the next line that can be picked.
+fn Shell.mark(mut s: Shell, by: i64) {
+    if s.menu is .Some(m) {
+        let n = m.items.len().to_i64()
+        let at = if m.at is .Some(i) { i.to_i64() } else if by > 0 { -1 } else { n }
+        let next = at + by
+        while next >= 0 && next < n && m.items[next.to_u64()].off { next += by }
+        if next < 0 || next >= n { return }
+        let i = next.to_u64()
+        s.menu = .Some(Menu { at: .Some(i), first: if i < m.first { i } else if i >= m.first + m.rows { i + 1 - m.rows } else { m.first }, kind: m.kind, x: m.x, y: m.y, w: m.w, rows: m.rows, items: m.items.clone() })
+        s.stale_page = true
+    }
+}
+
+fn Shell.key(mut s: Shell, sym: u32, ch: u32, m: x11.Mods) needs { os.C, std.os.Libc, std.sys.ProcSys } {
+    let t = s.now
+    let low = if sym >= 65 && sym <= 90 { sym + 32 } else { sym }
+    s.wake_caret()
+    if s.menu is .Some(menu) {
+        let (kind, at) = (menu.kind, menu.at)
+        if sym is 0xff52 | 0xff54 { s.mark(if sym == 0xff52 { -1 } else { 1 }); return }
+        if sym == 0xff1b { s.dismiss(.None); return }
+        if sym == 0xff0d && at is .Some(_) { s.dismiss(at); return }
+        if kind != .Suggest { if sym < 0xffe1 || sym > 0xffee { s.dismiss(.None) }; return }
+    }
+    if m.ctrl && !m.alt {
+        if low < 256 { match low.to_u8() {
+            'l' => { s.to_bar(); return }
+            't' => { if m.shift { s.reopen() } else { s.open("", true) }; return }
+            'w' => { if m.shift { s.done = true } else { s.close(t) }; return }
+            'q' => { s.done = true; return }
+            'n' => { s.open("", true); return }
+            'r' => { s.reload(m.shift); return }
+            '+' | '=' => { s.zoom(1); return }
+            '-' => { s.zoom(-1); return }
+            '0' => { s.zoom(0); return }
+            'v' => { s.w.ask_paste(); return }
+            'f' => { if s.live(t) { s.finding = true; s.focus = .Find; s.find.all(); s.missed = false; s.stale_page = true; s.stale_bars = true }; return }
+            'g' => { if s.find.text != "" && s.live(t) { s.finding = true; s.seek(m.shift) }; return }
+            'c' | 'x' if s.focus != .Page => { s.clip_line(low == 120); return }
+            _ => { if low >= '1' && low <= '9' { s.pick(if low == '9' { s.tabs.len() - 1 } else { (low - '1').to_u64() }); return } }
+        } }
+        if sym is 0xff09 | 0xfe20 | 0xff55 | 0xff56 {
+            let n = s.tabs.len()
+            s.pick(if (m.shift && sym != 0xff56) || sym == 0xff55 || sym == 0xfe20 { (t + n - 1) % n } else { (t + 1) % n })
+            return
+        }
+    }
+    if m.alt && sym is 0xff51 | 0xff53 { s.step(if sym == 0xff51 { -1 } else { 1 }); return }
+    if sym == 0xffc2 { s.reload(m.ctrl || m.shift); return }
+    if sym == 0xffc3 || m.alt && low == 'd' { s.to_bar(); return }
+    if sym == 0xffc0 && s.find.text != "" { s.seek(m.shift); return }
+    match s.focus {
+        .Bar => {
+            s.stale_bars = true
+            if sym == 0xff0d {
+                let words: str = s.bar.text.clone()
+                if words.trim() == "" { return }
+                s.menu = .None
+                s.focus = .Page
+                let to = web.typed(words)
+                if m.alt { s.open(to, true) } else { s.go(t, to) }
+                return
+            }
+            if sym == 0xff1b { let a = s.address(t); s.bar.set(a); s.bar.all(); if !s.empty(t) { s.focus = .Page; s.stale_page = true }; return }
+            let old: str = s.bar.text.clone()
+            let _ = s.bar.key(sym, ch, m)
+            if s.bar.text != old { s.suggest() }
+        }
+        .Find => {
+            s.stale_page = true
+            if sym == 0xff1b { s.stop_finding(); return }
+            if sym is 0xff0d | 0xff52 | 0xff54 { s.seek(m.shift || sym == 0xff52); return }
+            let old: str = s.find.text.clone()
+            let _ = s.find.key(sym, ch, m)
+            if s.find.text != old { s.seek(false) }
+        }
+        .Page => {
+            if sym == 0xff1b { if s.tabs[t].busy { s.tell(t, "{\"op\":\"halt\"}") }; if s.finding { s.stop_finding(); return } }
+            for b in key_messages(sym, ch, m) { s.tell(t, b) }
+        }
+    }
+}
+
+/// Puts what is selected in a line of the browser on the clipboard.
+fn Shell.clip_line(mut s: Shell, away: bool) {
+    let text = if s.focus == .Bar { s.bar.chosen() } else { s.find.chosen() }
+    if text == "" { return }
+    s.w.offer(text)
+    if away && s.focus == .Bar { s.bar.put(""); s.stale_bars = true }
+    if away && s.focus == .Find { s.find.put(""); s.seek(false) }
+}
+
+fn Shell.press(mut s: Shell, px: f64, py: f64, button: u8, m: x11.Mods) needs { os.C, std.os.Libc, std.sys.ProcSys, std.sys.Fs } {
+    let (x, y) = (px / s.k, py / s.k)
+    let t = s.now
+    let part = s.part(x, y)
+    if button is 4 | 5 | 6 | 7 { s.turn(part, px, py, button, m); return }
+    if button is 8 | 9 { s.step(if button == 8 { -1 } else { 1 }); return }
+    if !(button is 1 | 2 | 3) { return }
+    if part == .Menu { return }
+    if s.menu is .Some(menu) { let kind = menu.kind; s.dismiss(.None); if kind != .Suggest { return } }
+    if !(part is .Bar | .Find | .Earlier | .Later) && s.focus != .Page { s.focus = .Page; let a = s.address(t); s.bar.set(a); s.stale_bars = true; s.stale_page = true }
+    match part {
+        .Tab(i) => { if button == 2 { s.close_with_pointer(i) } else if button == 1 { let at = s.tab_x(i); s.pick(i); s.drag = .Some((i, x - at)); s.drag_x = x; s.dragging = false } }
+        .Shut(i) => { if button != 3 { s.close_with_pointer(i) } }
+        .New => { if button == 1 { s.open("", true) } }
+        .Back => s.step(-1)
+        .Fore => s.step(1)
+        .Again => { if s.tabs[t].busy { s.tell(t, "{\"op\":\"halt\"}") } else { s.reload(m.shift) } }
+        .Bar => {
+            // The first press picks the whole address, the next one a place in it.
+            if s.focus != .Bar { s.to_bar() } else { s.bar.at = s.bar_at(x); if !m.shift { s.bar.from = s.bar.at }; if s.presses == 2 { s.bar.all() }; s.wake_caret(); s.stale_bars = true }
+        }
+        .Slide => { let (top, high) = s.grip_at(); let at = py - s.head().to_f64(); if high > 0.0 && button == 1 { s.grip = .Some(if at >= top && at < top + high { at - top } else { high / 2.0 }); s.pull(py) } }
+        .Find => { s.focus = .Find; s.stale_page = true; s.stale_bars = true }
+        .Earlier => s.seek(true)
+        .Later => s.seek(false)
+        .Unfind => s.stop_finding()
+        .Tile(i) => { let all = s.known("", 8); if i < all.len() { if button == 2 || m.ctrl { s.open(all[i].0, false) } else { s.go(t, all[i].0) } } }
+        .Retry => s.reload(false)
+        .Page => {
+            let link: str = s.tabs[t].over.clone()
+            let known = web.scheme(link) is "http" | "https" || web.scheme(link) == "file" && web.scheme(s.tabs[t].url) == "file"
+            if button == 3 { s.context(x, y, if known { link } else { "" }); return }
+            if known && (button == 2 || m.ctrl) { s.open(link, m.shift); return }
+            s.wake_caret()
+            s.tabs[t].move_next = .None
+            s.down = button == 1
+            s.button("mousePressed", px, py, button, m)
+        }
+        .Menu | .None => {}
+    }
+}
+
+fn Shell.button(mut s: Shell, kind: str, px: f64, py: f64, button: u8, m: x11.Mods) {
+    let t = s.now
+    let k = s.scale(t)
+    let held: u32 = if kind == "mouseReleased" { 0 } else if button == 1 { 1 } else { 4 }
+    s.tell(t, "{\"op\":\"mouse\",\"type\":\"$kind\",\"x\":${px / k},\"y\":${(py - s.head().to_f64()) / k},\"button\":\"${if button == 1 { "left" } else { "middle" }}\",\"buttons\":$held,\"clickCount\":${s.presses},\"modifiers\":${mods_number(m)}}")
+}
+
+/// The tabs keep their width until the pointer leaves them, so that the next cross comes under it.
+fn Shell.close_with_pointer(mut s: Shell, i: u64) needs { os.C, std.sys.ProcSys } {
+    let w = s.tab_width()
+    let last = i + 1 == s.tabs.len()
+    s.close(i)
+    s.kept = if last { .None } else { .Some(w) }
+}
+
+/// The menu of the right button.
+fn Shell.context(mut s: Shell, x: f64, y: f64, link: str) {
+    let t = s.now
+    let items: Vec<Item> = []
+    if link != "" {
+        items.push(Item { text: "Open link in new tab", act: .Open(link.clone()) })
+        items.push(Item { text: "Copy link address", act: .Link(link.clone()) })
+    }
+    items.push(Item { text: "Back", side: "Alt+Left", off: !s.tabs[t].back, act: .Back })
+    items.push(Item { text: "Forward", side: "Alt+Right", off: !s.tabs[t].fore, act: .Fore })
+    items.push(Item { text: "Reload", side: "Ctrl+R", act: .Again })
+    items.push(Item { text: "Copy", side: "Ctrl+C", act: .Copy })
+    items.push(Item { text: "Paste", side: "Ctrl+V", act: .Paste })
+    s.put_up(Menu { kind: .Context, x, y, w: 240.0, items }, 0.0)
+}
+
+fn Shell.turn(mut s: Shell, part: Part, px: f64, py: f64, button: u8, m: x11.Mods) {
+    let t = s.now
+    if part == .Menu { if s.menu is .Some(menu) {
+        let most = menu.items.len() - menu.rows
+        let first = if button == 4 { menu.first.saturating_sub(3) } else { std.num.min(menu.first + 3, most) }
+        s.menu = .Some(Menu { first, kind: menu.kind, x: menu.x, y: menu.y, w: menu.w, rows: menu.rows, at: menu.at, items: menu.items.clone() })
+        s.stale_page = true
+    }; return }
+    if part is .Tab(_) | .Shut(_) { return }
+    if m.ctrl { if button is 4 | 5 { s.zoom(if button == 4 { 1 } else { -1 }) }; return }
+    if !(part is .Page | .Slide) { return }
+    let by: f64 = if button is 4 | 6 { -100.0 } else { 100.0 }
+    let side = button is 6 | 7 || m.shift
+    let old = s.tabs[t].wheel ?? (px, py, 0.0, 0.0, 0)
+    s.tabs[t].wheel = .Some((px, py, old.2 + if side { by } else { 0.0 }, old.3 + if side { 0.0 } else { by }, if side { 0 } else { mods_number(m) }))
+    s.send_moves(t)
+}
+
+/// The grip of the scroll bar follows the pointer.
+fn Shell.pull(mut s: Shell, py: f64) {
+    let t = s.now
+    let (_, size) = s.grip_at()
+    if s.grip is .Some(from) { if s.tabs[t].frame is .Some(f) {
+        let part = (py - s.head().to_f64() - from) / std.f64.max(s.room().1.to_f64() - size, 1.0)
+        let y = std.f64.clamp(part, 0.0, 1.0) * (f.high - f.h.to_f64())
+        s.tell(t, "{\"op\":\"scroll\",\"y\":$y}")
+    } }
+}
+
+fn Shell.release(mut s: Shell, px: f64, py: f64, button: u8) needs { os.C, std.os.Libc, std.sys.ProcSys } {
+    if button == 1 && s.dragging { s.stale_bars = true }
+    if button == 1 { s.drag = .None; s.dragging = false; if s.grip is .Some(_) { s.grip = .None; s.stale_page = true; return } }
+    if s.part(px / s.k, py / s.k) == .Menu && button == 1 { let at = s.row_at(py / s.k); if at is .Some(_) { s.dismiss(at) }; return }
+    if button == 1 && s.down || button == 2 && s.hot == .Page { s.down = false; s.button("mouseReleased", px, py, button, x11.Mods {}) }
+}
+
+fn Shell.row_at(s: Shell, y: f64) -> Option<u64> {
+    if s.menu is .Some(m) { let i = ((y - m.y - 4.0) / ROW).floor(); if i >= 0.0 && i < m.rows.to_f64() { return .Some(m.first + i.to_u64()) } }
+    .None
+}
+
+fn Shell.moved(mut s: Shell, px: f64, py: f64, held: bool) needs { os.C, std.sys.Fs } fails { x11.NoDisplay } {
+    let (x, y) = (px / s.k, py / s.k)
+    let t = s.now
+    if s.grip is .Some(_) { if held { s.pull(py) } else { s.grip = .None; s.stale_page = true }; return }
+    if s.drag is .Some(d) {
+        if !held { s.drag = .None; s.dragging = false; s.stale_bars = true; return }
+        if !s.dragging && (x - s.drag_x).abs() < 5.0 { return }
+        s.dragging = true
+        s.drag_x = x
+        // The tab changes places once its middle is over another one.
+        let w = s.tab_width()
+        let to = std.num.min((std.f64.max((x - d.1 + w / 2.0 - LEFT) / w, 0.0)).to_u64() + s.first_tab(), s.tabs.len() - 1)
+        if to != d.0 && s.first_tab() == 0 {
+            let tab = s.tabs.remove(d.0) catch { std.NotFound { .. } => return }
+            s.tabs.insert(to, move tab) catch { std.NotFound { .. } => return }
+            s.now = to
+            s.drag = .Some((to, d.1))
+        }
+        s.stale_bars = true
+        return
+    }
+    if !(s.down && held) {
+        let part = s.part(x, y)
+        if part == .Bar && held && s.focus == .Bar { s.bar.at = s.bar_at(x); s.stale_bars = true }
+        if part == .Menu {
+            let at = s.row_at(y)
+            if s.menu is .Some(m) { if at is .Some(_) && at != m.at { s.menu = .Some(Menu { at, first: m.first, kind: m.kind, x: m.x, y: m.y, w: m.w, rows: m.rows, items: m.items.clone() }); s.stale_page = true } }
+        }
+        if part != s.hot {
+            if s.hot == .Slide || part == .Slide { s.hot = part; if s.live(t) { s.slide(true)? } }
+            if part is .Find | .Earlier | .Later | .Unfind | .Tile(_) | .Retry || s.hot is .Find | .Earlier | .Later | .Unfind | .Tile(_) | .Retry { s.stale_page = true }
+            s.hot = part
+            s.stale_bars = true
+            let shape: u8 = match part { .Page => s.tabs[t].shape, .Bar | .Find => 3, .Tile(_) | .Retry => 4, _ => 0 }
+            s.w.pointer(shape)
+            if s.tabs[t].over != "" { s.stale_page = true }
+        }
+        if y > STRIP && s.kept is .Some(_) { s.kept = .None; s.stale_bars = true }
+        if part != .Page { return }
+    }
+    s.tabs[t].move_next = .Some((px, py, s.down && held, 0))
+    s.send_moves(t)
+}
