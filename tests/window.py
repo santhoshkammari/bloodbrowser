@@ -201,12 +201,15 @@ def scrolls_inside_a_box():
         b.c.close(b.win); assert b.end() == (0, "")
 
 def keeps_what_is_selected():
-    """Lines that break elsewhere must not lead past the end of a text."""
+    """Lines that break elsewhere must not lead past the end of a text, and must keep the selection: the copy is the whole text."""
     with tempfile.TemporaryDirectory() as d, Server() as s:
-        open(d + "/a.html", "w").write("<title>A</title><p>" + "some words of a text that is long enough " * 7)
+        words = "some words of a text that is long enough " * 7
+        open(d + "/a.html", "w").write("<title>A</title><p>" + words)
         b = Browser(s, page=d + "/a.html"); b.shows("A"); b.c.resize(b.win, 900, 500); time.sleep(.1); b.c.key("ctrl+a")
         for w in range(900, 1000, 5): b.c.resize(b.win, w, 500); time.sleep(.01)
-        b.c.key("ctrl+c"); time.sleep(.1); b.c.close(b.win); assert b.end() == (0, "")
+        b.c.key("ctrl+c")
+        until(lambda: b.c.clipboard().decode().split() == words.split())
+        b.c.close(b.win); assert b.end() == (0, "")
 
 def knows_other_keyboards():
     with tempfile.TemporaryDirectory() as d, Server() as s:
