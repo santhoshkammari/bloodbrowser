@@ -1,0 +1,223 @@
+/// A software canvas: 0xRRGGBB pixels.
+namespace gfx
+
+pub struct Canvas {
+    px: Vec<u32>
+    w: i64
+    h: i64
+    /// Nothing is drawn outside this part.
+    x0: i64 = 0
+    y0: i64 = 0
+    x1: i64
+    y1: i64
+}
+
+/// A white canvas on big pages, for the window.
+pub fn screen(w: i64, h: i64) -> Canvas needs { os.C } {
+    let n = (w * h).to_u64()
+    let px: Vec<u32> = Vec.with_capacity<u32>(n)
+    let row: Vec<u32> = Vec.filled(w.to_u64(), 0xffffff)
+    px.append_copy(row)
+    os.big_pages(os.C.address(px.view_of(), px.view_of(), 0), n * 4)
+    for _ in 1..h { px.append_copy(row) }
+    Canvas { px, w, h, x1: w, y1: h }
+}
+
+pub fn Canvas.new(w: i64, h: i64) -> Canvas { Canvas { px: Vec.filled((w * h).to_u64(), 0xffffff), w, h, x1: w, y1: h } }
+
+/// Draws only inside this rectangle from now on.
+pub fn Canvas.clip(mut c: Canvas, x: i64, y: i64, w: i64, h: i64) {
+    c.x0 = std.num.clamp(x, 0, c.w)
+    c.y0 = std.num.clamp(y, 0, c.h)
+    c.x1 = std.num.clamp(x + w, c.x0, c.w)
+    c.y1 = std.num.clamp(y + h, c.y0, c.h)
+}
+
+/// `under` with `a` 256ths of `over` on top.
+@inline @overflow(wrap)
+fn mix(under: u32, over: u32, a: u32) -> u32 {
+    let na: u32 = 256 - a
+    let rb = ((under & 0xff00ff) * na + (over & 0xff00ff) * a) >> 8
+    let g = ((under & 0x00ff00) * na + (over & 0x00ff00) * a) >> 8
+    (rb & 0xff00ff) | (g & 0x00ff00)
+}
+
+@inline fn part(v: u32) -> u32 { v + (v >> 7) }
+
+/// Fills a rectangle with a colour, 0xAARRGGBB.
+pub fn Canvas.rect(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, color: u32) {
+    let a = std.num.max(x, c.x0)
+    let b = std.num.min(x + w, c.x1)
+    let see = part(color >> 24)
+    if a >= b || see == 0 { return }
+    for row in std.num.max(y, c.y0)..std.num.min(y + h, c.y1) {
+        for i in (row * c.w + a).to_u64()..(row * c.w + b).to_u64() { c.px[i] = if see == 256 { color & 0xffffff } else { mix(c.px[i], color, see) } }
+    }
+}
+
+/// Draws an 8-bit coverage mask in one colour.
+pub fn Canvas.mask(mut c: Canvas, m: [u8], x: i64, y: i64, w: i64, h: i64, color: u32) {
+    let a = std.num.max(x, c.x0)
+    let b = std.num.min(x + w, c.x1)
+    let see = part(color >> 24)
+    for row in std.num.max(y, c.y0)..std.num.min(y + h, c.y1) {
+        for col in a..b {
+            let v = m[((row - y) * w + col - x).to_u64()].to_u32()
+            if v > 0 {
+                let i = (row * c.w + col).to_u64()
+                c.px[i] = mix(c.px[i], color, part(v) * see >> 8)
+            }
+        }
+    }
+}
+
+/// A border of `t` pixels along the inside of a rectangle with round corners, in the colours of its top, right, bottom and left.
+pub fn Canvas.ring(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, r: i64, t: i64, colors: [u32; 4]) {
+    c.rect(x + r, y, w - 2 * r, t, colors[0])
+    c.rect(x + r, y + h - t, w - 2 * r, t, colors[2])
+    c.rect(x, y + r, t, h - 2 * r, colors[3])
+    c.rect(x + w - t, y + r, t, h - 2 * r, colors[1])
+    c.corners(x, y, w, h, r, t, colors)
+}
+
+/// The four corners of a round shape; with `t`, only their outer `t` pixels.
+fn Canvas.corners(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, r: i64, t: i64, colors: [u32; 4]) {
+    let rf = r.to_f64()
+    for low in [false, true] {
+        for right in [false, true] {
+            // The square of this corner, as far as it can be seen.
+            let (cx, cy) = (if right { x + w - r } else { x }, if low { y + h - r } else { y })
+            for row in std.num.max(cy, c.y0)..std.num.min(cy + r, c.y1) {
+                let j = if low { cy + r - 1 - row } else { row - cy }
+                let dy = rf - j.to_f64() - 0.5
+                for col in std.num.max(cx, c.x0)..std.num.min(cx + r, c.x1) {
+                    let i = if right { cx + r - 1 - col } else { col - cx }
+                    let dx = rf - i.to_f64() - 0.5
+                    let d = rf - (dx * dx + dy * dy).sqrt() + 0.5
+                    let cover = std.f64.clamp(d, 0.0, 1.0)
+                    if t > 0 { cover -= std.f64.clamp(d - t.to_f64(), 0.0, 1.0) }
+                    if cover <= 0.0 { continue }
+                    let color = colors[if j < i { if low { 2 } else { 0 } } else { if right { 1 } else { 3 } }]
+                    c.rect(col, row, 1, 1, (cover * (color >> 24).to_f64()).round().to_u32() << 24 | color & 0xffffff)
+                }
+            }
+        }
+    }
+}
+
+/// How much of a pixel is inside round corners of radius `r`, in 256ths.
+fn inside(col: i64, row: i64, w: i64, h: i64, r: i64) -> u32 {
+    let dx = if col < r { r - col } else if col >= w - r { col - (w - r) + 1 } else { return 256 }
+    let dy = if row < r { r - row } else if row >= h - r { row - (h - r) + 1 } else { return 256 }
+    let (x, y) = (dx.to_f64() - 0.5, dy.to_f64() - 0.5)
+    (std.f64.clamp(r.to_f64() - (x * x + y * y).sqrt() + 0.5, 0.0, 1.0) * 256.0).to_u32()
+}
+
+/// A gradient: its colours, and where they stand along the way, as a part of it and pixels more. A straight one goes in
+/// the direction `turn`, in degrees, 0 is up; a round one starts at (`x`, `y`) in the box and reaches `rx` and `ry` far.
+pub struct Wash { pub colors: Vec<u32>, pub stops: Vec<f64>, pub more: Vec<f64>, pub turn: f64 = 0.0, pub round: bool = false, pub x: f64 = 0.0, pub y: f64 = 0.0, pub rx: f64 = 0.0, pub ry: f64 = 0.0 }
+
+/// Where the colours stand on a way of this length, from 0 to 1. Those without a place share out the room between others.
+fn Wash.places(g: Wash, long: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = g.colors.len()
+    let known: Vec<u64> = []
+    let least: f64 = -1000.0
+    for i in 0..n {
+        let v = if g.stops[i] > -1000.0 { g.stops[i] + g.more[i] / long } else if i == 0 { 0.0 } else if i + 1 == n { 1.0 } else { out.push(0.0); continue }
+        // None stands before the one in front of it.
+        least = std.f64.max(least, v)
+        out.push(least)
+        known.push(i)
+    }
+    for k in 1..known.len() {
+        let (a, b) = (known[k - 1], known[k])
+        for i in a + 1..b { out[i] = out[a] + (out[b] - out[a]) * (i - a).to_f64() / (b - a).to_f64() }
+    }
+    out
+}
+
+/// The colours along the way in `steps` steps.
+fn Wash.table(g: Wash, long: f64, steps: i64, see: f64) -> Vec<u32> {
+    let stops = g.places(long)
+    let out: Vec<u32> = Vec.with_capacity<u32>(steps.to_u64() + 1)
+    let k: u64 = 1
+    for i in 0..=steps {
+        let t = std.f64.min((i.to_f64() + 0.5) / steps.to_f64(), 1.0)
+        while k + 1 < stops.len() && t > stops[k] { k += 1 }
+        let part = std.f64.clamp((t - stops[k - 1]) / std.f64.max(stops[k] - stops[k - 1], 0.0001), 0.0, 1.0)
+        let (from, to) = (g.colors[k - 1], g.colors[k])
+        let (a, b) = ((from >> 24).to_f64() * (1.0 - part), (to >> 24).to_f64() * part)
+        let own: u32 = ((a + b) * see).round().to_u32()
+        // A colour counts for as much as can be seen of it.
+        for s in [16u32, 8, 0] { own = own << 8 | (if a + b > 0.0 { ((from >> s & 255).to_f64() * a + (to >> s & 255).to_f64() * b) / (a + b) } else { 0.0 }).round().to_u32() }
+        out.push(own)
+    }
+    out
+}
+
+/// Fills a rectangle with round corners with a gradient.
+pub fn Canvas.gradient(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, r: i64, g: Wash, see: f64) {
+    let a = g.turn / 57.29578
+    let (dx, dy) = (a.sin(), -a.cos())
+    let long = if g.round { g.rx } else { (w.to_f64() * dx).abs() + (h.to_f64() * dy).abs() }
+    if long <= 0.0 || g.round && g.ry <= 0.0 || g.colors.len() < 2 { return }
+    // The colours along the way are worked out once, close enough together for a screen.
+    let steps = std.num.clamp(long.ceil().to_i64(), if g.round { 256 } else { 2 }, 4096)
+    let table = g.table(long, steps, see)
+    // Each pixel is a fixed step further along a straight one; 16 bits hold the part between two places.
+    let scale = steps.to_f64() / long
+    let step = (dx * scale * 65536.0).round().to_i64()
+    let most = steps << 16
+    let from = std.num.max(x, c.x0)
+    let to = std.num.min(x + w, c.x1)
+    for row in std.num.max(y, c.y0)..std.num.min(y + h, c.y1) {
+        let (px, py) = ((from - x).to_f64() + 0.5, (row - y).to_f64() + 0.5)
+        let at = if g.round { 0.0 } else { (((px - w.to_f64() / 2.0) * dx + (py - h.to_f64() / 2.0) * dy) * scale + steps.to_f64() / 2.0) * 65536.0 }.to_i64()
+        let v = (py - g.y) / g.ry
+        let i = (row * c.w + from).to_u64()
+        for col in from..to {
+            if g.round { let q = (px - g.x) / g.rx; at = (std.f64.min((q * q + v * v).sqrt(), 1.0) * most.to_f64()).to_i64(); px += 1.0 }
+            let own = table[(std.num.clamp(at, 0, most) >> 16).to_u64()]
+            let alpha = own >> 24
+            if r > 0 { alpha = alpha * inside(col - x, row - y, w, h, r) >> 8 }
+            if alpha >= 255 { c.px[i] = own & 0xffffff } else if alpha > 0 { c.px[i] = mix(c.px[i], own & 0xffffff, alpha + (alpha >> 7)) }
+            if !g.round { at += step }
+            i += 1
+        }
+    }
+}
+
+test "gradients" {
+    let g = Wash { colors: [0xffff0000, 0xff0000ff, 0xff00ff00], stops: [0.5, -1000000.0, 0.0], more: [0.0, 0.0, 9.0], turn: 90.0 }
+    let p = g.places(10.0)
+    assert p[0] == 0.5 && p[1] == 0.7 && p[2] == 0.9
+    let c = Canvas.new(10, 10)
+    c.gradient(0, 0, 10, 2, 0, g, 1.0)
+    assert c.px[0] == 0xff0000 && c.px[9] == 0x00ff00
+    let o = Wash { colors: [0xff000000, 0x00000000], stops: [0.0, 0.0], more: [2.0, 2.0], round: true, x: 5.0, y: 7.0, rx: 10.0, ry: 10.0 }
+    c.gradient(0, 0, 10, 10, 0, o, 1.0)
+    assert c.px[75] == 0 && c.px[99] == 0xffffff
+}
+
+/// A filled rectangle with round corners.
+pub fn Canvas.round(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32) {
+    c.rect(x, y + r, w, h - 2 * r, color)
+    c.rect(x + r, y, w - 2 * r, r, color)
+    c.rect(x + r, y + h - r, w - 2 * r, r, color)
+    c.corners(x, y, w, h, r, 0, [color, color, color, color])
+}
+
+test "drawing stays inside the clip" {
+    let c = Canvas.new(10, 10)
+    c.clip(2, 2, 3, 3)
+    c.rect(-5, -5, 50, 50, 0xff000000)
+    c.mask([255, 128], 4, 9, 2, 1, 0xffff0000)
+    let n: u64 = 0
+    for p in c.px { if p == 0 { n += 1 } }
+    assert n == 9
+    c.clip(0, 0, 10, 10)
+    c.mask([255, 128], 0, 9, 2, 1, 0xffff0000)
+    c.rect(0, 8, 1, 1, 0x80000000)
+    assert c.px[90] == 0xff0000 && c.px[91] == 0xff7e7e && c.px[80] == 0x7e7e7e
+}
