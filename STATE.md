@@ -14,6 +14,7 @@ Updated 2026-12-28. Agents rewrite this file; `goal.html` says how they work.
 
 ## Done
 - Project setup, `check.sh`, start-time benchmark, empty window; HTML tokenizer, character references and the tree builder (PRs 1 to 9); the whole css engine (PR 35)
+- PR sweep 2026-12-28: #10 to #15 merged after full checks and the speed gate; #16 to #41 merged by the merge-lead sweep (#18 subgrid reverted there); #29 skipped - red window test `asks_once_for_what_it_has_seen`, the fix needs a cache that crosses processes, and it would pass the 300-code-line cap (283 now)
 
 ## Running
 - Nothing
