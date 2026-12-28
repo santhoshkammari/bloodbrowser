@@ -248,12 +248,23 @@ def copies_long_texts():
         b = Browser(s, page=d + "/long.html"); b.shows("Long"); b.c.key("ctrl+a"); b.c.key("ctrl+c"); until(lambda: b.c.clipboard().decode().split() == words.split())
         b.c.close(b.win); assert b.end() == (0, "")
 
+def sticks_until_its_container_ends():
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        page = "<title>Sticky</title><body style='margin:0'><main style='height:1800px;background:#0000ff'><header style='position:sticky;top:0;height:60px;background:#ff0000'></header><div style='height:1740px'></div></main><div style='height:1200px;background:#00ff00'></div>"
+        open(d + "/sticky.html", "w").write(page)
+        b = Browser(s, page=d + "/sticky.html"); b.shows("Sticky")
+        until(lambda: b.color(700, 100) == (255, 0, 0))
+        b.c.key("pagedown"); time.sleep(.15); assert b.color(700, 100) == (255, 0, 0), b.color(700, 100)
+        b.c.key("pagedown"); time.sleep(.15); assert b.color(700, 100) == (255, 0, 0), b.color(700, 100)
+        b.c.key("end"); time.sleep(.15); assert b.color(700, 100) == (0, 255, 0), b.color(700, 100)
+        b.c.close(b.win); assert b.end() == (0, "")
+
 def run(f):
     try: f(); return f.__name__, ""
     except Exception: return f.__name__, traceback.format_exc(limit=-3)
 
 if __name__ == "__main__":
-    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
+    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, sticks_until_its_container_ends, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
     with ThreadPoolExecutor(4) as ex: res = list(ex.map(run, tests))
     for name, why in res: print("FAIL" if why else "ok  ", name, why)
     sys.exit(any(why for _, why in res))
