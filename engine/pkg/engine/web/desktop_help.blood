@@ -1,0 +1,170 @@
+/// What a window around the page must know to be used by a person: where the caret is, what the pointer
+/// is over, and the choices of a drop-down list.
+namespace web
+
+pub struct Caret {
+    /// In the document's viewport. Without width.
+    pub at: base.Rect
+    /// Selected text of a control, which nothing else paints.
+    pub picked: Vec<base.Rect> = []
+}
+
+/// The caret of the document that has the keys, if a person can type there.
+pub fn caret_of(mut rt: js.Runtime) -> Option<Caret> {
+    let n = input_focused(rt.host)
+    if n.is_none() { return .None }
+    if is_field(rt.host.doc, n) { return field_caret(mut rt, n) }
+    if !ElementContentEditable_is_content_editable(rt.host.doc, n) { return .None }
+    let r = rt.host.dom.selection.range
+    if r.is_none() { return .None }
+    let place = range_at(rt, r)
+    if place.start != place.end { return .None }
+    let at = range_rects(mut rt, r)
+    if !at.is_empty() { return .Some(Caret { at: at[0] }) }
+    // An empty line has no text to stand in.
+    let up = place.start.node
+    if up.is_some() && !(rt.host.doc.at(up).kind is .Element) { up = rt.host.doc.at(up).parent }
+    if up.is_none() { return .None }
+    let box = bounding_rect(mut rt.host, up)
+    .Some(Caret { at: base.Rect { x: box.x, y: box.y, w: 0.0, h: std.f32.min(box.h, 20.0) } })
+}
+
+priv fn field_caret(mut rt: js.Runtime, n: base.NodeId) -> Option<Caret> {
+    let area = html_tag(rt.host.doc, n) == "textarea"
+    let typ = if area { "" } else { input_type(rt.host.doc, n) }
+    if !area && !(typ is "text" | "password" | "search" | "url" | "email" | "tel" | "number") { return .None }
+    let b = fresh_box(mut rt.host, n)
+    if b == layout.NONE { return .None }
+    let r = bounding_rect(mut rt.host, n)
+    let bx = rt.host.view.tree.boxes[b]
+    if bx.style >= rt.host.view.styles.pool.len() { return .None }
+    let text = rt.host.view.styles.pool[bx.style].text
+    if text >= rt.host.view.styles.texts.len() { return .None }
+    let ts = rt.host.view.styles.texts[text].clone()
+    let value = edit_value(rt, n)
+    // One line longer than this is not measured again for each frame.
+    if value.len() > 1048576 { return .None }
+    let i = field_ix(mut rt.host, n)
+    let from = unit_to_byte(value, std.num.min(rt.host.html_api.data[i].start, rt.host.html_api.data[i].end))
+    let to = unit_to_byte(value, std.num.max(rt.host.html_api.data[i].start, rt.host.html_api.data[i].end))
+    let back = rt.host.html_api.data[i].direction == "backward"
+    let left = r.x + bx.border.l + bx.padding.l - bx.scroll_x
+    let top = r.y + bx.border.t + bx.padding.t - bx.scroll_y
+    let width = r.w - bx.padding.l - bx.padding.r - bx.border.l - bx.border.r
+    let inner = base.Rect { x: r.x + bx.border.l, y: r.y + bx.border.t, w: r.w - bx.border.l - bx.border.r, h: r.h - bx.border.t - bx.border.b }
+    if !area {
+        if typ == "password" {
+            let dots = ""
+            for _c in value.chars() { dots.push("\u{2022}") }
+            from = 3 * letters_before(value, from)
+            to = 3 * letters_before(value, to)
+            value = move dots
+        }
+        let a = left + paint.text_advance(mut rt.host.db, ts, value, from)
+        let z = if from == to { a } else { left + paint.text_advance(mut rt.host.db, ts, value, to) }
+        let high = r.h - bx.padding.t - bx.padding.b - bx.border.t - bx.border.b
+        let tall = std.f32.min(std.f32.max(high, ts.size), ts.size * 1.3)
+        let y = top + (high - tall) * 0.5
+        let out = Caret { at: base.Rect { x: std.f32.min(if back { a } else { z }, inner.right() - 1.0), y, w: 0.0, h: tall } }
+        if z > a { push_inside(mut out.picked, base.Rect { x: a, y, w: z - a, h: tall }, inner) }
+        return .Some(move out)
+    }
+    let wrap = lower(ha(rt.host.doc, n, "wrap")) != "off"
+    let a = paint.editor_spot(mut rt.host.db, ts, value, width, wrap, from)
+    let z = if from == to { a } else { paint.editor_spot(mut rt.host.db, ts, value, width, wrap, to) }
+    let end = if back { a } else { z }
+    let out = Caret { at: base.Rect { x: left + end.x, y: top + end.y, w: 0.0, h: end.h } }
+    if from != to {
+        let y = a.y
+        for _row in 0..512 {
+            let x = if y == a.y { a.x } else { 0.0 }
+            let right = if y >= z.y { z.x } else { width }
+            push_inside(mut out.picked, base.Rect { x: left + x, y: top + y, w: right - x, h: a.h }, inner)
+            if y >= z.y { break }
+            y += a.h
+        }
+    }
+    if out.at.y + out.at.h * 0.5 < inner.y || out.at.y + out.at.h * 0.5 > inner.bottom() { out.at.h = 0.0 }
+    .Some(move out)
+}
+
+/// How many characters start before a byte.
+priv fn letters_before(s: str, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(at, s.len()) { if s.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+priv fn push_inside(mut all: Vec<base.Rect>, r: base.Rect, clip: base.Rect) {
+    let x = std.f32.max(r.x, clip.x)
+    let y = std.f32.max(r.y, clip.y)
+    let w = std.f32.min(r.right(), clip.right()) - x
+    let h = std.f32.min(r.bottom(), clip.bottom()) - y
+    if w > 0.0 && h > 0.0 { all.push(base.Rect { x, y, w, h }) }
+}
+
+/// The address of the link around a node, and the pointer's shape over it.
+pub fn under_pointer(mut rt: js.Runtime, n: base.NodeId) -> (str, str) {
+    if n.is_none() || n.ix >= rt.host.doc.nodes.len() { return ("", "default") }
+    let link = ""
+    let at = n
+    for _i in 0..512 {
+        if at.is_none() { break }
+        if html_tag(rt.host.doc, at) is "a" | "area" && has_html(rt.host.doc, at, "href") { link = HTMLHyperlinkElementUtils_href(mut rt, at); break }
+        at = rt.host.doc.at(at).parent
+    }
+    let up = if rt.host.doc.at(n).kind is .Element { n } else { rt.host.doc.at(n).parent }
+    let shape = if up.is_some() { css.computed_text(rt.host.view.styles, up, .None, "cursor") } else { "auto" }
+    if shape is "auto" | "" {
+        shape = if link != "" { "pointer" } else if rt.host.doc.at(n).kind is .Text { "text" } else if up.is_none() { "default" }
+            else {
+                let tag = html_tag(rt.host.doc, up)
+                if tag == "textarea" || tag == "input" && input_scrolls(rt.host.doc, up) || ElementContentEditable_is_content_editable(rt.host.doc, up) { "text" } else { "default" }
+            }
+    }
+    (link, shape)
+}
+
+/// What is selected, in the document's viewport.
+pub fn selection_rect(mut rt: js.Runtime) -> Option<base.Rect> {
+    let r = rt.host.dom.selection.range
+    if r.is_none() { return .None }
+    let all = range_rects(mut rt, r)
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+pub struct Choice { pub text: str, pub off: bool, pub on: bool }
+
+/// The drop-down list at a node, and what it offers.
+pub fn choices_at(h: Host, n: base.NodeId) -> Option<(base.NodeId, Vec<Choice>)> {
+    let at = n
+    for _i in 0..8 {
+        if at.is_none() { return .None }
+        if h.doc.is_element(at, base.atom.SELECT) { break }
+        at = h.doc.at(at).parent
+    }
+    if at.is_none() || !h.doc.is_element(at, base.atom.SELECT) || has_html(h.doc, at, "multiple") || control_disabled(h.doc, at) { return .None }
+    if (std.num.parse_u64(ha(h.doc, at, "size")) ?? 0) > 1 { return .None }
+    let out: Vec<Choice> = []
+    for o in select_items(h.doc, at) {
+        if out.len() >= 2000 { break }
+        out.push(Choice { text: HTMLOptionElement_label(h.doc, o), off: option_disabled(h.doc, o), on: HTMLOptionElement_selected(h.doc, o) })
+    }
+    .Some((at, move out))
+}
+
+/// A person took one of them.
+pub fn choose(mut rt: js.Runtime, n: base.NodeId, k: u64) {
+    if n.ix >= rt.host.doc.nodes.len() || !connected(rt.host.doc, n) || !rt.host.doc.is_element(n, base.atom.SELECT) { return }
+    let all = select_items(rt.host.doc, n)
+    if k >= all.len() || option_disabled(rt.host.doc, all[k]) || HTMLOptionElement_selected(rt.host.doc, all[k]) { return }
+    select_only(mut rt.host.doc, n, all[k])
+    input_changed(mut rt, n)
+}
+
+/// The text that Ctrl+C took, and what Ctrl+V is to give.
+pub fn clip_text(h: Host) -> str { h.platform.realm.clipboard.clone() }
+pub fn set_clip_text(mut rt: js.Runtime, text: str) {
+    clipboard_clear(mut rt)
+    rt.host.platform.realm.clipboard = base.own(text)
+}

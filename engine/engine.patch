@@ -1,0 +1,113 @@
+diff --git a/pkg/app/cdp_cycle.blood b/pkg/app/cdp_cycle.blood
+index fced0c7..ee329f5 100644
+--- a/pkg/app/cdp_cycle.blood
++++ b/pkg/app/cdp_cycle.blood
+@@ -5,6 +5,9 @@ namespace app
+ 
+ priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
+     fn send(bytes: [u8]) -> bool { write_full(bytes) }
++    fn map(id: i32) -> u64 { let at = Sys.shmat(id, 0, 0); if at == std.u64.MAX { 0 } else { at } }
++    fn unmap(at: u64) { let _ = Sys.shmdt(at) }
++    fn show(to: u64, px: [u32]) { let _ = Sys.put_pixels(to, px, px.len() * 4) }
+     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) { line_read(mut line, rest, mut wire) }
+     fn wait(mut line: Line, rest: std.sync.Channel<Vec<u8>>, io: net.Handle, until: u64, mut wire: Vec<Vec<u8>>) {
+         line.events.clear()
+diff --git a/pkg/app/cdp_nav.blood b/pkg/app/cdp_nav.blood
+index 9070f31..89519a3 100644
+--- a/pkg/app/cdp_nav.blood
++++ b/pkg/app/cdp_nav.blood
+@@ -266,6 +266,7 @@ priv fn nav_failed(mut c: Cdp, mut p: web.Page, error: str) {
+     let .Some(nav) = c.nav.clone() else { return }
+     c.nav = .None
+     c.opening = false
++    c.desk.failed = base.own(error)
+     if error != "net::ERR_ABORTED" && !c.nav_file { c.unreached = nav.url.clone() }
+     let fid = c.frames[0].id.clone()
+     if nav.session != 0 { c.answer(nav.session, nav.cmd, .Ok("{\"frameId\":\"$fid\",\"loaderId\":\"${nav.loader}\",\"errorText\":${q(error)}${if c.nav_file { ",\"isDownload\":true" } else { "" }}}")) }
+diff --git a/pkg/app/cdp_page.blood b/pkg/app/cdp_page.blood
+index 8ab41cb..fe09f7e 100644
+--- a/pkg/app/cdp_page.blood
++++ b/pkg/app/cdp_page.blood
+@@ -95,6 +95,7 @@ pub struct Cdp {
+     /// Its blank document is committed once clients are through.
+     lands: bool = false
+     downloads: Vec<Download> = []
++    desk: Desk = Desk {}
+     /// The navigation that is failing became a download.
+     nav_file: bool = false
+     /// Someone clicked or typed: `beforeunload` counts from then on.
+@@ -297,6 +298,10 @@ priv fn wire_writer(out: std.sync.Channel<Vec<u8>>) needs { Sys } {
+ /// No general syscall or file descriptor authority enters the page loop.
+ priv service Replies {
+     fn send(bytes: [u8]) -> bool;
++    /// Shared memory that a window lends (`desktop.blood`).
++    fn map(id: i32) -> u64;
++    fn unmap(at: u64);
++    fn show(to: u64, px: [u32]);
+     /// Take the commands that have come.
+     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>);
+     /// Wait until `until` for a command, which goes to `wire`, or for something on `io`'s channel.
+@@ -413,6 +418,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
+             if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
+             look = std.num.min(look, next_look(tabs[k], page))
+             look = std.num.min(look, cast_tick(mut tabs[k], mut page))
++            look = std.num.min(look, desk_tick(mut tabs[k], mut page))
+             send_reply(mut tabs[k], page.host.tools)
+             k += 1
+         }
+@@ -595,7 +601,7 @@ priv fn new_windows(mut tabs: Vec<Cdp>, mut p: web.Page) -> bool {
+     any
+ }
+ 
+-priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks } {
++priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks, Replies } {
+     if f.len() < 5 { return }
+     let session = f[1].to_u32() | (f[2].to_u32() << 8) | (f[3].to_u32() << 16) | (f[4].to_u32() << 24)
+     let v = std.json.decode_value_bytes(f[5..], 512) catch { std.json.Bad { .. } => { c.damaged = true; return } }
+@@ -656,7 +662,7 @@ priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks
+     }
+ }
+ 
+-priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) {
++priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) needs { Replies } {
+     match j_str(v, "op") {
+         "desktop" => apply_desktop(mut c,mut p,v)
+         "inspectorInfo" => p.inspector_info(j_str(v,"url"),j_str(v,"title"))
+@@ -716,6 +722,6 @@ priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value)
+         "permissions" => load_grants(mut p, v)
+         "storage" => load_storage(mut p, j_str(v, "origin"), j_at(v, "items"))
+         "storage_change" => p.host.receive_storage_change(j_str(v,"origin"),storage_change_value(j_at(v,"key")),storage_change_value(j_at(v,"old")),storage_change_value(j_at(v,"value")),j_str(v,"url"))
+-        _ => {}
++        _ => desk_says(mut c, mut p, v)
+     }
+ }
+diff --git a/pkg/app/package.blood b/pkg/app/package.blood
+index 1706e17..0fdc952 100644
+--- a/pkg/app/package.blood
++++ b/pkg/app/package.blood
+@@ -4,7 +4,7 @@ Package {
+     version: "0.1.1"
+     entry: "app.main"
+     // The service starts and limits its page processes with system calls `std.sys` doesn't wrap.
+-    ffi: Ffi { symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt"] }
++    ffi: Ffi { symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt", "shmat", "shmdt", "memcpy"] }
+     deps: [
+         Dep { name: "webgl" }, Dep { name: "base" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "engine" }, Dep { name: "net" }
+         Dep { name: "netio", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler] }
+diff --git a/pkg/app/worker.blood b/pkg/app/worker.blood
+index e0a2e92..7d71653 100644
+--- a/pkg/app/worker.blood
++++ b/pkg/app/worker.blood
+@@ -55,6 +55,12 @@ pub shareable extern service Sys {
+     fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+     fn close(fd: i32) -> i32 = "close";
++    @target(os: "linux")
++    fn shmat(id: i32, at: u64, flags: i32) -> u64 = "shmat";
++    @target(os: "linux")
++    fn shmdt(at: u64) -> i32 = "shmdt";
++    @target(os: "linux")
++    fn put_pixels(to: u64, @ptr from: [u32], n: u64) -> u64 = "memcpy";
+ }
+ 
+ @derive(Copy) @repr(C)

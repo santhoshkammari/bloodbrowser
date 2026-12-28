@@ -1,0 +1,302 @@
+/// A page inside a person's window. The window is another process: it lends each page a piece of shared
+/// memory with room for two pictures, the page draws into the one that isn't shown, and says so.
+namespace app
+
+priv struct Desk {
+    /// Where the shared memory is in this process, 0 for none, and the pixels one picture may have.
+    at: u64 = 0
+    room: u64 = 0
+    shown: bool = true
+    /// The picture to draw next, and whether the window has taken the last one.
+    next: u64 = 0
+    taken: bool = true
+    /// Draw even if nothing seems to have changed.
+    dirty: bool = true
+    marks: u64 = 0
+    looked: u64 = 0
+    /// Not before this, unless a person did something.
+    rest: u64 = 0
+    said: str = ""
+    over: str = ""
+    clip: str = ""
+    list: Option<NodeAt> = .None
+    failed: str = ""
+}
+
+/// Drawing on a canvas leaves no trace in the document, so look again this often.
+priv const DESK_LOOK: u64 = 250_000_000
+priv const DESK_GAP: u64 = 16_000_000
+/// The largest picture: 8K.
+priv const DESK_ROOM: u64 = 7680 * 4320
+
+/// Draw what changed. Returns when to look again.
+priv fn desk_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, Replies } {
+    if c.desk.at == 0 { return std.u64.MAX }
+    desk_state(mut c, mut p)
+    if !c.desk.shown || !c.desk.taken || !c.frames[0].seen.commit { return std.u64.MAX }
+    let now = std.perf.now_ns()
+    if !c.desk.dirty {
+        if now < c.desk.rest { return c.desk.rest }
+        // Nothing of a new page is there yet: the old picture is better than a white one.
+        if p.host.view.phase is .Loading && now < c.desk.looked + DESK_GAP { return c.desk.looked + DESK_GAP }
+    }
+    let marks = page_marks(mut p)
+    if !c.desk.dirty && marks == c.desk.marks && now < c.desk.looked + DESK_LOOK { return std.num.max(now + DESK_GAP, c.desk.rest) }
+    c.desk.marks = marks
+    c.desk.looked = now
+    c.desk.dirty = false
+    desk_draw(mut c, mut p, now)
+    let after = std.perf.now_ns()
+    // A page that is slow to draw leaves as much time for its scripts.
+    c.desk.rest = std.num.max(now + DESK_GAP, after + (after - now))
+    c.desk.rest
+}
+
+priv fn desk_draw(mut c: Cdp, mut p: web.Page, began: u64) needs { std.tasks.Tasks, Replies } {
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    let size = p.host.view.size
+    let scale = p.host.o.scale
+    let scroll = p.host.view.scroll
+    let shot = match move (try screenshot(mut p, base.Rect { x: scroll.x, y: scroll.y, w: size.w, h: size.h }, false)) { .Ok(m) => move m, .Err(_) => return }
+    let raster.Bitmap { w, h, px } = move shot
+    let n = w.to_u64() * h.to_u64()
+    if n == 0 || n > c.desk.room || px.len() < n * 4 { return }
+    let caret = desk_caret(mut c, mut p)
+    let out: Vec<u32> = Vec.filled<u32>(n, 0)
+    let bytes: [u8] = px
+    for i in 0..n {
+        let k = i * 4
+        out[i] = 0xff000000 | (bytes[k].to_u32() << 16) | (bytes[k + 1].to_u32() << 8) | bytes[k + 2].to_u32()
+    }
+    let where = "null"
+    if caret is .Some(k) {
+        for r in k.picked { desk_tint(mut out, w, h, r, scale) }
+        if k.at.h > 0.0 { where = "[${num((k.at.x * scale).to_f64())},${num((k.at.y * scale).to_f64())},${num((k.at.h * scale).to_f64())}]" }
+    }
+    let to = c.desk.at + c.desk.next * c.desk.room * 4
+    Replies.show(to, out)
+    p.host.enter(p.top)
+    let page = p.host.view.tree.page
+    c.tell_front("{\"op\":\"frame\",\"buf\":${c.desk.next},\"w\":$w,\"h\":$h,\"top\":${num((scroll.y * scale).to_f64())},\"high\":${num((page.h * scale).to_f64())},\"caret\":$where,\"us\":${(std.perf.now_ns() - began) / 1000}}")
+    c.desk.next = 1 - c.desk.next
+    c.desk.taken = false
+}
+
+/// The selected text of a control, in blue.
+priv fn desk_tint(mut px: Vec<u32>, w: u32, h: u32, r: base.Rect, scale: f32) {
+    let x0 = std.f32.clamp(r.x * scale, 0.0, w.to_f32()).to_u64()
+    let x1 = std.f32.clamp(r.right() * scale, 0.0, w.to_f32()).to_u64()
+    let y0 = std.f32.clamp(r.y * scale, 0.0, h.to_f32()).to_u64()
+    let y1 = std.f32.clamp(r.bottom() * scale, 0.0, h.to_f32()).to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w.to_u64() + x
+            let v = px[i]
+            let red = ((v >> 16) & 255) * 7 / 10 + 0x33 * 3 / 10
+            let green = ((v >> 8) & 255) * 7 / 10 + 0x90 * 3 / 10
+            let blue = (v & 255) * 7 / 10 + 0xff * 3 / 10
+            px[i] = 0xff000000 | (red << 16) | (green << 8) | blue
+        }
+    }
+}
+
+/// The caret in the page's viewport, also when a frame has the keys.
+priv fn desk_caret(mut c: Cdp, mut p: web.Page) -> Option<web.Caret> {
+    let doc = c.key_target(mut p)
+    let h = p.open_heap(doc) ?? return .None
+    let found = web.caret_of(mut p.runtimes[h.ix])
+    p.close_heap(h)
+    let .Some(k) = move found else { return .None }
+    if doc != p.top {
+        let m = doc_offset(mut p, doc)
+        k.at.x += m.x
+        k.at.y += m.y
+        for r in mut k.picked { r.x += m.x; r.y += m.y }
+    }
+    .Some(move k)
+}
+
+priv fn blank_first(urls: Vec<str>) -> u64 { if urls.len() > 0 && urls[0] == "about:blank" { 1 } else { 0 } }
+
+/// What the bars around the page show, whenever it changes.
+priv fn desk_state(mut c: Cdp, mut p: web.Page) {
+    let (urls, at) = p.host.page_history(c.window)
+    // The empty page that every tab begins with is not one to go back to.
+    let first = blank_first(urls)
+    let busy = c.nav.is_some() || c.frames[0].loading || c.opening && c.unreached == ""
+    let going = if c.nav is .Some(n) { n.url.clone() } else { "" }
+    let text = "{\"op\":\"state\",\"busy\":$busy,\"back\":${at > first},\"fore\":${at + 1 < urls.len()},\"going\":${q(going)},\"lost\":${q(c.unreached)},\"why\":${q(if c.unreached == "" { "" } else { c.desk.failed })}}"
+    if text == c.desk.said { return }
+    c.desk.said = text.clone()
+    c.tell_front(text)
+}
+
+priv fn desk_says(mut c: Cdp, mut p: web.Page, v: std.json.Value) needs { Replies } {
+    let op = j_str(v, "op")
+    // What a person did shows at once.
+    match op {
+        "surface" => desk_surface(mut c, mut p, v)
+        "size" => desk_size(mut c, mut p, v)
+        "show" => { c.desk.shown = j_bool(v, "on", true); c.desk.dirty = true; c.desk.said = "" }
+        "taken" => c.desk.taken = true
+        "go" => {
+            c.started = true
+            // Not the `run` of the front process: this one goes into the history.
+            p.host.view_at(c.frames[0].doc) { x => x.arrival = .Auto }
+            let gone = try navigate(mut c, mut p, 0, j_str(v, "url"), "", 0, 0)
+            if gone is .Err(_) { c.unreached = j_str(v, "url"); c.desk.failed = "ERR_INVALID_URL" }
+        }
+        "step" => {
+            let (urls, at) = p.host.page_history(c.window)
+            let to = at.to_i64() + j_num(v, "by", 0.0).to_i64()
+            if to >= blank_first(urls).to_i64() && to < urls.len().to_i64() { let _ = try history_to(mut c, mut p, to.to_u64()) }
+        }
+        "reload" => desk_reload(mut c, mut p, j_bool(v, "hard", false))
+        "halt" => if c.nav is .Some(n) {
+            let raw = n.req
+            abort_control(mut c, mut p, raw)
+            request_failed(mut c, raw, "net::ERR_ABORTED", true)
+            nav_failed(mut c, mut p, "net::ERR_ABORTED")
+        }
+        "mouse" => desk_mouse(mut c, mut p, v)
+        "key" => {
+            key_command(mut c, mut p, v)
+            c.desk.dirty = true
+            desk_clip(mut c, p)
+        }
+        "paste" => {
+            let doc = c.key_target(mut p)
+            if p.open_heap(doc) is .Some(h) {
+                web.set_clip_text(mut p.runtimes[h.ix], j_str(v, "text"))
+                p.close_heap(h)
+            }
+            c.desk.clip = j_str(v, "text")
+            for kind in ["rawKeyDown", "keyUp"] {
+                key_command(mut c, mut p, std.json.Value.parse("{\"type\":\"$kind\",\"key\":\"v\",\"code\":\"KeyV\",\"windowsVirtualKeyCode\":86,\"modifiers\":2}") ?? .Null)
+            }
+            c.desk.dirty = true
+        }
+        "scroll" => {
+            p.host.enter(p.top)
+            let x = p.host.view.scroll.x
+            let _ = web.scroll_to(mut p.host, .Viewport, base.Point { x, y: j_num(v, "y", 0.0).to_f32() / p.host.o.scale })
+            c.desk.dirty = true
+        }
+        "find" => {
+            let found = false
+            if p.open_heap(p.top) is .Some(h) {
+                found = web.Window_find(mut p.runtimes[h.ix], j_str(v, "text"), false, j_bool(v, "back", false), true, false, false, false)
+                p.close_heap(h)
+            }
+            if found { desk_reveal(mut p) }
+            c.desk.dirty = true
+            c.tell_front("{\"op\":\"found\",\"yes\":$found}")
+        }
+        "pick" => if c.desk.list is .Some(a) {
+            c.desk.list = .None
+            if a.doc < p.host.documents() && p.open_heap(a.doc) is .Some(h) {
+                web.choose(mut p.runtimes[h.ix], a.node, j_num(v, "at", 1.0e9).to_u64())
+                p.close_heap(h)
+            }
+            c.desk.dirty = true
+        }
+        _ => {}
+    }
+}
+
+/// Bring what find selected into the middle of the window.
+priv fn desk_reveal(mut p: web.Page) {
+    let h = p.open_heap(p.top) ?? return
+    let at = web.selection_rect(mut p.runtimes[h.ix])
+    p.close_heap(h)
+    let .Some(r) = at else { return }
+    p.host.enter(p.top)
+    let size = p.host.view.size
+    if r.y >= 0.0 && r.bottom() <= size.h { return }
+    let was = p.host.view.scroll
+    let _ = web.scroll_to(mut p.host, .Viewport, base.Point { x: was.x, y: was.y + r.y - size.h * 0.4 })
+}
+
+priv fn desk_surface(mut c: Cdp, mut p: web.Page, v: std.json.Value) needs { Replies } {
+    let room = j_num(v, "room", 0.0).to_u64()
+    if room == 0 || room > DESK_ROOM { return }
+    if c.desk.at != 0 { Replies.unmap(c.desk.at) }
+    c.desk.at = Replies.map(j_num(v, "id", -1.0).to_i32())
+    c.desk.room = room
+    c.desk.next = 0
+    c.desk.taken = true
+    desk_size(mut c, mut p, v)
+}
+
+priv fn desk_size(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let scale = std.f64.clamp(j_num(v, "scale", 1.0), 0.25, 8.0).to_f32()
+    let w = std.f64.clamp(j_num(v, "w", 800.0), 1.0, 7680.0).to_f32() / scale
+    let h = std.f64.clamp(j_num(v, "h", 600.0), 1.0, 4320.0).to_f32() / scale
+    resize(mut c, mut p, w, h, scale)
+    c.desk.dirty = true
+}
+
+priv fn desk_reload(mut c: Cdp, mut p: web.Page, hard: bool) {
+    let url = if c.unreached != "" { c.unreached.clone() } else { c.frames[0].url.clone() }
+    if url == "" { return }
+    c.net.reload = if hard { .NoCache } else { .Default }
+    p.host.view_at(c.frames[0].doc) { x => x.arrival = .Reload }
+    let _ = try navigate(mut c, mut p, 0, url, "", 0, 0, true)
+    c.net.reload = .Default
+}
+
+priv fn desk_mouse(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let kind = j_str(v, "type")
+    let _ = try mouse_command(mut c, mut p, v)
+    let x = j_num(v, "x", 0.0).to_f32()
+    let y = j_num(v, "y", 0.0).to_f32()
+    if kind is "mouseMoved" | "mouseWheel" {
+        let (a, _) = hit_at(mut p, x, y)
+        p.host.enter(a.doc)
+        let link = ""
+        let shape = "default"
+        if p.open_heap(a.doc) is .Some(h) {
+            let (l, s) = web.under_pointer(mut p.runtimes[h.ix], a.node)
+            link = move l
+            shape = move s
+            p.close_heap(h)
+        }
+        p.host.enter(p.top)
+        let text = "{\"op\":\"over\",\"link\":${q(link)},\"shape\":${q(shape)}}"
+        if text != c.desk.over { c.desk.over = text.clone(); c.tell_front(text) }
+        // The window sends the next one when this one is through, so none pile up.
+        c.tell_front("{\"op\":\"did\"}")
+        if kind == "mouseWheel" || j_num(v, "buttons", 0.0) != 0.0 { c.desk.dirty = true }
+        return
+    }
+    c.desk.dirty = true
+    if kind == "mousePressed" && j_str(v, "button") == "left" { desk_list(mut c, mut p, x, y) }
+    desk_clip(mut c, p)
+}
+
+/// A press on a drop-down list: the window shows its choices.
+priv fn desk_list(mut c: Cdp, mut p: web.Page, x: f32, y: f32) {
+    let (a, _) = hit_at(mut p, x, y)
+    p.host.enter(a.doc)
+    let found = web.choices_at(p.host, a.node)
+    p.host.enter(p.top)
+    let .Some((n, all)) = move found else { return }
+    let list = NodeAt { doc: a.doc, node: n }
+    let boxes = node_rects(mut p, list)
+    if boxes.is_empty() { return }
+    let r = boxes[0]
+    let scale = p.host.o.scale
+    let items: Vec<str> = []
+    for o in all { items.push("{\"text\":${q(o.text)},\"off\":${o.off},\"on\":${o.on}}") }
+    c.desk.list = .Some(list)
+    c.tell_front("{\"op\":\"list\",\"x\":${num((r.x * scale).to_f64())},\"y\":${num((r.y * scale).to_f64())},\"w\":${num((r.w * scale).to_f64())},\"h\":${num((r.h * scale).to_f64())},\"items\":[${std.text.join(items, ",")}]}")
+}
+
+/// Text that was copied goes to the rest of the desktop.
+priv fn desk_clip(mut c: Cdp, p: web.Page) {
+    let text = web.clip_text(p.host)
+    if text == c.desk.clip || text.len() > 4194304 { return }
+    c.desk.clip = text.clone()
+    c.tell_front("{\"op\":\"clip\",\"text\":${q(text)}}")
+}
