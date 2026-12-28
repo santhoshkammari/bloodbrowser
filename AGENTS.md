@@ -34,6 +34,7 @@ Needs Blood 0.0.22, Clang 16 or newer, Python 3 and Xvfb. No Python packages.
 ## Learned
 One line for each bug that reached main, or that a reviewer had to find, on how to avoid it.
 - A place in a text (a byte) is only good for the very same text: after a new layout, compare the texts, not their number
+- A style vector taken before the cascade walk is stale: container queries must read the live ancestor styles as they are computed
 - Searching backwards through ancestors inside a search through ancestors is exponential. Return how far a failure holds
 - A limit on one table, picture or glyph is no limit when a page has 400 of them: count for the page
 - Read a whole declaration before changing the style; one part that is not understood spoils all of it
