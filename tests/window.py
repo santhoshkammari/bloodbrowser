@@ -269,6 +269,30 @@ def sticks_until_its_container_ends():
         b.c.key("pagedown"); time.sleep(.15); assert b.color(700, 100) == (255, 0, 0), b.color(700, 100)
         b.c.key("pagedown"); time.sleep(.15); assert b.color(700, 100) == (255, 0, 0), b.color(700, 100)
         b.c.key("end"); time.sleep(.15); assert b.color(700, 100) == (0, 255, 0), b.color(700, 100)
+def edits_page_controls():
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        page = d + "/controls.html"
+        open(page, "w").write("<title>Controls</title><body style='margin:0'><input value='a' style='width:180px;height:30px'><div style='height:35px'><input type=checkbox></div><div style='height:35px'><input type=radio></div><div style='height:60px'><textarea>x</textarea></div>")
+        b = Browser(s, page=page); b.shows("Controls")
+        # A text field takes typing, and gives back what it holds.
+        before = b.c.pixels(b.win, *b.size()); b.c.click(7, 85); b.c.type("z")
+        until(lambda: b.c.pixels(b.win, *b.size()) != before)
+        # The whole shows as selected when ctrl+a is pressed, and the caret moves with the arrow keys.
+        before = b.c.pixels(b.win, *b.size()); b.c.key("ctrl+a")
+        until(lambda: b.c.pixels(b.win, *b.size()) != before)
+        b.c.key("ctrl+c"); until(lambda: b.c.clipboard().decode() == "az")
+        before = b.c.pixels(b.win, *b.size()); b.c.key("left")
+        until(lambda: b.c.pixels(b.win, *b.size()) != before)
+        # A checkbox and a radio mark themselves when clicked.
+        before = b.c.pixels(b.win, *b.size()); b.c.click(10, 115)
+        until(lambda: b.c.pixels(b.win, *b.size()) != before)
+        before = b.c.pixels(b.win, *b.size()); b.c.click(10, 150)
+        until(lambda: b.c.pixels(b.win, *b.size()) != before)
+        # A text area takes typing, and Escape lets go of it.
+        before = b.c.pixels(b.win, *b.size()); b.c.click(10, 185); b.c.type("y")
+        until(lambda: b.c.pixels(b.win, *b.size()) != before)
+        before = b.c.pixels(b.win, *b.size()); b.c.key("esc")
+        until(lambda: b.c.pixels(b.win, *b.size()) != before)
         b.c.close(b.win); assert b.end() == (0, "")
 
 def run(f):
@@ -276,7 +300,7 @@ def run(f):
     except Exception: return f.__name__, traceback.format_exc(limit=-3)
 
 if __name__ == "__main__":
-    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, asks_once_for_what_it_has_seen, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, sticks_until_its_container_ends, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
+    tests = [opens_and_closes, follows_its_size, works_without_shared_memory, grows_on_a_dense_screen, fits_a_small_screen, shows_its_cookie, says_why_it_cannot_start, goes_from_page_to_page, keeps_tabs, finds_words, opens_pages_from_the_web, asks_once_for_what_it_has_seen, keeps_web_pages_out_of_files, keeps_its_place, scrolls_inside_a_box, keeps_what_is_selected, knows_other_keyboards, reads_sheets_as_they_are, works_with_tabs_behind, copies_long_texts, sticks_until_its_container_ends, edits_page_controls, ends_when_the_server_dies, ends_whenever_the_server_dies, leaves_no_shared_memory]
     with ThreadPoolExecutor(4) as ex: res = list(ex.map(run, tests))
     for name, why in res: print("FAIL" if why else "ok  ", name, why)
     sys.exit(any(why for _, why in res))
