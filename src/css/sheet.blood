@@ -9,6 +9,8 @@ pub struct Rule { sels: Vec<Selector>, decls: Vec<Decl>, counts: bool = false, l
 /// Rules outside of any `@layer` win over those in one; a later layer wins over an earlier one.
 const NO_LAYER: u64 = 4095
 const MOST_LAYERS: u64 = 1000
+/// The steps of all the `@keyframes` of a page together, so that a page cannot fill the memory with them.
+const MOST_FRAMES: u64 = 4000
 
 /// The rules of a page, from the browser's own sheet on.
 pub struct Sheet {
@@ -25,10 +27,17 @@ pub struct Sheet {
     order: Vec<u64> = []
     /// Fonts that the page brings along.
     pub faces: Vec<WebFont> = []
+    /// The `@keyframes`, by the number of their name; the steps sorted by where in the animation they stand.
+    pub frames: Map<u64, Vec<Frame>> = Map.new()
+    /// How many steps have been kept for the whole page.
+    frames_used: u64 = 0
 }
 
 /// A font from `@font-face`: the number of its name, its weight (up to `to` when one file has several), and the addresses it can be had at.
 pub struct WebFont { pub name: u64, pub weight: f64, pub to: f64, pub italic: bool, pub urls: Vec<str> }
+
+/// One step of `@keyframes`: where in the animation it stands (0 at the start, 1 at the end), and what it sets.
+pub struct Frame { pub at: f64, pub decls: Vec<Decl> }
 
 /// Reads the inside of a rule, or a `style` attribute.
 pub fn decls(s: str) -> Vec<Decl> {
@@ -127,6 +136,7 @@ fn Sheet.rules_in(mut sh: Sheet, s: str, screen: Screen, deep: u64, layer: str, 
             let word = std.text.ascii_lower_str(name_at(head, 1).0)
             let rest = head[std.num.min(word.len() + 1, head.len())..head.len()].trim()
             if word == "font-face" { sh.web_font(decls(inside)) }
+            if word is "keyframes" | "-webkit-keyframes" { sh.keyframes(rest, inside) }
             let apply = match word { "media" => media(rest, screen), "supports" => media_one(std.text.ascii_lower_str(rest), screen, true, 0), "layer" | "container" => true, _ => false }
             let inner = inner_layer(layer, word, rest, sh.rules.len())
             if apply && deep < 20 {
@@ -209,6 +219,46 @@ fn Sheet.web_font(mut sh: Sheet, list: Vec<Decl>) {
     if f.name != 0 && f.urls.len() > 0 { sh.faces.push(move f) }
 }
 
+/// The steps of one `@keyframes`, kept by the number of its name. A step that says nothing is left out.
+fn Sheet.keyframes(mut sh: Sheet, name: str, body: str) {
+    if name.len() == 0 || name.len() > 256 || body.len() == 0 { return }
+    let steps: Vec<Frame> = []
+    let i: u64 = 0
+    // Each block of the body is one step: its head says where it stands, and its inside what it sets.
+    while i < body.len() && sh.frames_used < MOST_FRAMES && steps.len() < 500 {
+        let open = seek(body, i, '{', '}')
+        if open >= body.len() { break }
+        let head = body[i..open].trim()
+        let close = seek(body, open + 1, '}', '}')
+        i = close + 1
+        let own = decls(body[std.num.min(open + 1, body.len())..close])
+        if own.len() == 0 { continue }
+        for part in head.split(",") {
+            if steps.len() >= 500 || sh.frames_used >= MOST_FRAMES { break }
+            let at = step_at(part)
+            if at is .None { continue }
+            let a = at ?? 0.0
+            // A step in the same place as one already there: the later one wins.
+            if (steps.any { k => k.at == a }) { steps = steps.filter { k => k.at != a } } else { sh.frames_used += 1 }
+            steps.push(Frame { at: a, decls: own.clone() })
+        }
+    }
+    if steps.len() == 0 { return }
+    steps.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    sh.frames.insert(mark(name), steps)
+}
+
+/// Where a step stands: `from` is the start, `to` the end, and a percentage its part of the way; nothing for anything else.
+fn step_at(s: str) -> Option<f64> {
+    let k = s.trim()
+    if k == "from" { return .Some(0.0) }
+    if k == "to" { return .Some(1.0) }
+    if !k.ends_with("%") || k.len() == 1 { return .None }
+    let n = std.num.parse_f64(k[0..k.len() - 1].trim()) ?? -1.0
+    if !(n >= 0.0) { return .None }
+    .Some(std.f64.clamp(n / 100.0, 0.0, 1.0))
+}
+
 fn Sheet.import(mut sh: Sheet, head: str, screen: Screen) {
     let s = head[7..head.len()].trim()
     let t = pieces(s)
@@ -260,4 +310,11 @@ test "sheets" {
     let t2: u32 = 0
     for i in 1..d2.nodes.len() { if d2.attr_or(i.to_u32(), "class") == "x" { t2 = i.to_u32() } }
     assert t2 != 0 && r.look(d2, Screen {}).at(t2).height.px == 20.0
+    // Keyframes are kept by name, with the steps sorted by where in the animation they stand.
+    let k = Sheet {}
+    k.add("@keyframes fade{to{opacity:1}from{opacity:0}25%{color:red}} @keyframes junk{nope} @keyframes{} @keyframes{}", Screen {})
+    assert k.frames.len() == 1
+    let steps = k.frames.lookup(mark("fade")) ?? []
+    assert steps.len() == 3 && steps[0].at == 0.0 && steps[1].at == 0.25 && steps[2].at == 1.0
+    assert steps[0].decls.len() == 1 && steps[0].decls[0].name == "opacity" && steps[1].decls[0].name == "color"
 }
