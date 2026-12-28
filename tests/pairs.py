@@ -53,6 +53,12 @@ PAIRS = {
     "grid-subgrid-cols": (box("display:grid;width:300px;grid-template-columns:80px 120px 100px", box("display:grid;grid-column:1/4;grid-template-columns:subgrid", "<i style='height:20px;background:red'></i><i style='height:20px;background:lime'></i><i style='height:20px;background:blue'></i>")), box("display:grid;width:300px;grid-template-columns:80px 120px 100px", "<i style='height:20px;background:red'></i><i style='height:20px;background:lime'></i><i style='height:20px;background:blue'></i>")),
     "grid-subgrid-rows": (box("display:grid;height:120px;grid-template-rows:30px 50px 40px", box("display:grid;grid-row:1/4;grid-template-rows:subgrid", "<i style='width:20px;background:red'></i><i style='width:20px;background:lime'></i><i style='width:20px;background:blue'></i>")), box("display:grid;height:120px;grid-template-rows:30px 50px 40px", "<i style='width:20px;background:red'></i><i style='width:20px;background:lime'></i><i style='width:20px;background:blue'></i>")),
     # Text
+    "tab-default-stop": ("<pre style='font:16px monospace'>a&#9;b</pre>", "<pre style='font:16px monospace'>a       b</pre>"),
+    "tab-next-stop": ("<pre style='font:16px monospace'>abc&#9;b</pre>", "<pre style='font:16px monospace'>abc     b</pre>"),
+    "tab-size-inherited": ("<pre style='font:16px monospace;tab-size:4'>a<span>&#9;b</span></pre>", "<pre style='font:16px monospace'>a   b</pre>"),
+    "tab-size-length": ("<pre style='font:16px monospace;tab-size:19.2px'>a&#9;b</pre>", "<pre style='font:16px monospace'>a b</pre>"),
+    "tab-size-spacing": ("<pre style='font:16px monospace;letter-spacing:2px;word-spacing:10px'>&#9;a</pre>", "<pre style='font:16px monospace;letter-spacing:2px;word-spacing:10px'>        a</pre>"),
+    "tab-wrap": ("<pre style='font:16px monospace;white-space:pre-wrap;width:30px'>a&#9;b</pre>", "<pre style='font:16px monospace;white-space:pre-wrap;width:30px'>a<br>b</pre>"),
     "soft-hyphen": (box("width:60px", "Donau&shy;dampf"), box("width:60px", "Donau-<br>dampf")),
     "soft-hyphen-close": (box("width:30px;font:16px monospace", "<span>ab&shy;</span>cd"), box("width:30px;font:16px monospace", "ab-<br>cd")),
     "soft-hyphen-prewrap": (box("width:30px;white-space:pre-wrap;font:16px monospace", "<span>ab&shy;</span>cd"), box("width:30px;white-space:pre-wrap;font:16px monospace", "ab-<br>cd")),
