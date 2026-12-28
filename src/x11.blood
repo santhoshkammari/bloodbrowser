@@ -14,6 +14,8 @@ pub enum Event {
     Resize { w: i64, h: i64 }
     Expose
     Shown
+    /// The picture in a surface has been taken over to the screen.
+    Given { seg: u32 }
     Close
 }
 
@@ -351,10 +353,118 @@ fn Window.take(mut x: Window, p: [u8]) {
     } else if kind == 0 {
         // A frame that was refused is not waited for. Without shared memory the next one may do better.
         if x.waiting && x.shm_op != 0 && p[10] == x.shm_op { x.shm_op = 0; x.waiting = false; x.events.push_back(.Expose) }
+    } else if kind == x.shm_event && u32_le(p, 12) != x.shm_seg {
+        x.events.push_back(.Given { seg: u32_le(p, 12) })
     } else if x.drawn(p) {
         x.waiting = false
         x.events.push_back(.Shown)
     }
+}
+
+/// Shared memory that another process draws pages into: room for two pictures, one after the other.
+@derive(Copy)
+pub struct Surface { id: i32, at: u64, seg: u32, room: u64 }
+
+/// A surface with room for this many pixels, or a whole screen of them, in each picture.
+pub fn Window.surface(mut x: Window, px: u64) -> Option<Surface> needs { os.C } {
+    let room = std.num.max(px, (x.screen_w * x.screen_h).to_u64())
+    let id = os.C.shmget(0, room * 8, 0x380)
+    if id < 0 { return .None }
+    let at = os.C.shmat(id, 0, 0)
+    // Goes away with the last process that uses it. Linux lets others attach until then.
+    let _ = os.C.shmctl(id, 0, 0)
+    if at == u64.MAX { return .None }
+    let seg = x.id()
+    if x.shm_op != 0 { x.req(x.shm_op, 1, 16); x.words([seg, id.to_u32(), 0]); x.flush() }
+    .Some(Surface { id, at, seg, room })
+}
+
+pub fn Window.drop(mut x: Window, s: Surface) needs { os.C } {
+    if x.shm_op != 0 { x.req(x.shm_op, 2, 8); x.words([s.seg]) }
+    let _ = os.C.shmdt(s.at)
+}
+
+/// A part of a picture: from where, how large, and to where in the window.
+@derive(Copy)
+pub struct Part { sx: i64, sy: i64, w: i64, h: i64, dx: i64, dy: i64 }
+
+/// Shows a part of picture `buf`, which is `w` by `h`. With `tell`, `Given` arrives once the server has read it.
+pub fn Window.put(mut x: Window, s: Surface, buf: u64, w: i64, h: i64, p: Part, tell: bool) needs { os.C } {
+    if p.w <= 0 || p.h <= 0 || p.sx < 0 || p.sy < 0 || p.sx + p.w > w || p.sy + p.h > h || (w * h).to_u64() > s.room { return }
+    if x.shm_op != 0 { x.shm_put(s.seg, (buf * s.room * 4).to_u32(), w, h, p, tell); return }
+    let px: Vec<u32> = Vec.filled((w * p.h).to_u64(), 0)
+    let n = px.len()
+    let _ = os.C.take_pixels(mut px.slice_mut(0, n), s.at + (buf * s.room + (p.sy * w).to_u64()) * 4, n * 4)
+    x.send_part(px, w, Part { sy: 0, ..p })
+    if tell { x.events.push_back(.Given { seg: s.seg }) }
+}
+
+/// Shows a part of the window's own canvas. After the last one of a frame `Shown` arrives.
+pub fn Window.place(mut x: Window, c: gfx.Canvas, left: i64, top: i64, w: i64, h: i64, last: bool) needs { os.C } fails { NoDisplay } {
+    let n = (c.w * c.h).to_u64()
+    if x.shm_op != 0 && n > x.shm_px { x.attach(n) }
+    if x.shm_new { x.attached()? }
+    let (a, b) = (std.num.max(left, 0), std.num.max(top, 0))
+    let p = Part { sx: a, sy: b, w: std.num.min(left + w, c.w) - a, h: std.num.min(top + h, c.h) - b, dx: a, dy: b }
+    if p.w > 0 && p.h > 0 {
+        if x.shm_op != 0 {
+            let (from, to) = ((p.sy * c.w).to_u64(), ((p.sy + p.h) * c.w).to_u64())
+            let _ = os.C.put_pixels(x.shm_at + from * 4, c.px.view_of()[from..to], (to - from) * 4)
+            x.shm_put(x.shm_seg, 0, c.w, c.h, p, last)
+            if last { x.waiting = true }
+            return
+        }
+        x.send_part(c.px, c.w, p)
+    }
+    if last { x.waiting = true; x.req(43, 0, 4); x.sync = x.seq; if x.shm_op != 0 { x.waiting = false } }
+}
+
+fn Window.shm_put(mut x: Window, seg: u32, at: u32, w: i64, h: i64, p: Part, tell: bool) {
+    x.req(x.shm_op, 3, 40)
+    x.words([x.base + WIN, x.base + GC])
+    x.halves([w, h, p.sx, p.sy, p.w, p.h, p.dx, p.dy])
+    x.out.push_bytes([x.depth, 2, if tell { 1 } else { 0 }, 0])
+    x.words([seg, at])
+}
+
+/// Sends pixels over the socket, in strips that fit a request.
+fn Window.send_part(mut x: Window, px: [u32], wide: i64, p: Part) needs { os.C } {
+    let rows = std.num.max((x.max_req - 64) / (p.w * 4).to_u64(), 1).to_i64()
+    let y: i64 = 0
+    while y < p.h {
+        let k = std.num.min(rows, p.h - y)
+        x.req(72, 2, (24 + p.w * k * 4).to_u64())
+        x.words([x.base + WIN, x.base + GC])
+        x.halves([p.w, k, p.dx, p.dy + y])
+        x.out.push_bytes([0, x.depth, 0, 0])
+        for r in y..y + k { let at = ((p.sy + r) * wide + p.sx).to_u64(); x.words(px[at..at + p.w.to_u64()]) }
+        x.flush()
+        y += k
+    }
+}
+
+/// Fills a small part of the window with one colour, over whatever is there.
+pub fn Window.fill_part(mut x: Window, color: u32, left: i64, top: i64, w: i64, h: i64) {
+    x.req(56, 0, 16)
+    x.words([x.base + GC, 4, color & 0xffffff])
+    x.req(70, 0, 20)
+    x.words([x.base + WIN, x.base + GC])
+    x.halves([left, top, w, h])
+}
+
+/// Waits up to `ms` until there is an event, or one of the other sockets can be read, or written if that is wanted.
+/// Says which of those are ready.
+pub fn Window.wait(mut x: Window, ms: i32, others: [(i32, bool)]) -> Vec<bool> needs { os.C } {
+    x.flush()
+    let fds: Vec<u8> = []
+    fds.push_u32_le(x.fd.to_u32())
+    fds.push_u32_le(1)
+    for o in others { fds.push_u32_le(o.0.to_u32()); fds.push_u32_le(if o.1 { 5 } else { 1 }) }
+    let n = fds.len()
+    let got = os.C.poll(mut fds.slice_mut(0, n), 1 + others.len(), if x.events.len() > 0 || x.inbox.len() >= 32 { 0 } else { ms })
+    let out: Vec<bool> = []
+    for i in 0..others.len() { out.push(got > 0 && u16_le(fds, 8 * (i + 1) + 6) != 0) }
+    out
 }
 
 /// The next event, waiting up to `ms` (-1 waits for ever). `.None` means time ran out.
@@ -400,10 +510,13 @@ test "packets become events" {
     x.take(p)
     p[0] = 65
     x.take(p)
+    p[12] = 0
+    x.take(p)
     x.waiting = true
     x.take(p)
     assert x.events.pop_front() == .Some(.Resize { w: 44, h: 20 })
     assert x.events.pop_front() == .Some(.Close)
+    assert x.events.pop_front() == .Some(.Given { seg: 6 })
     assert x.events.pop_front() == .Some(.Shown)
     assert x.events.pop_front() == .None
     assert !x.busy() && x.w == 44
