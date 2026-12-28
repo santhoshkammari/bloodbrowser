@@ -16,10 +16,10 @@ Updated 2026-12-28. Agents rewrite this file; `goal.html` says how they work.
 | Released | No. A public release waits for the user's yes |
 
 ## Done
-- HTML parser; styles (cascade, layers, variables, nesting, `@container` width queries, `outline`); block, inline, float, position, flexbox, grid and table layout; pictures, gradients, SVG, web fonts; system Droid Sans Fallback for Chinese and Japanese glyphs; HTTP and HTTPS; tabs, address bar, find, selection, clipboard; basic form controls (text fields, checkboxes, radios, textareas) with a caret and selection; subgrid, tab stops, stacked background images, `position: sticky`, scrolling inside a box, `safe` alignment, CSS `@keyframes` animations, opacity as a group, `direction: rtl`; a 64 MB memory cache keyed by address
+- HTML parser; styles (cascade, layers, variables, nesting, `@container` width queries, `outline`); block, inline, float, position, flexbox, grid and table layout; pictures, gradients, SVG, web fonts; system Droid Sans Fallback for Chinese and Japanese glyphs; HTTP and HTTPS; tabs, address bar, find, selection, clipboard; basic form controls (text fields, checkboxes, radios, textareas) with a caret and selection; tab stops, stacked background images, `position: sticky`, scrolling inside a box, `safe` alignment, CSS `@keyframes` animations, opacity as a group, `direction: rtl`; a 64 MB memory cache keyed by address
 
 ## Not done
-- Known gaps, in the order in which people would notice: JavaScript, full form semantics, joined scripts such as Telugu and Hindi
+- Known gaps, in the order in which people would notice: JavaScript, full form semantics, joined scripts such as Telugu and Hindi, subgrid (PR 18 was merged and then reverted: it made 10 public grid-subgrid tests come out wrong; the support has to be fixed, not reverted, before it goes in again)
 - One process per tab (PR 29 is open and not merged: it gives every page a loader process of its own, and the memory cache cannot reach across processes yet — the cache has to move out of the process first); TLS 1.2 (sites with only that do not open; cannot be fixed here, Blood's `tls` package is TLS 1.3 only — see `TLS12-FINDINGS.md`)
 
 ## Where the work stands (sweep of 2026-12-28)
