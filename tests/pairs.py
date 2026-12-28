@@ -41,6 +41,13 @@ PAIRS = {
     "ratio": (box("width:160px;aspect-ratio:16/9;background:red"), at(0, 0, 160, 90, "red")),
     "in-picture": ("<p style='margin:0;padding:20px'><span style='position:relative'><i style='display:inline-block;width:50px;height:50px;background:red'></i><b style='position:absolute;left:0;top:0;width:9px;height:9px;background:blue'></b></span>", at(20, 20, 50, 50, "red") + at(20, 20, 9, 9, "blue")),
     "grid-pinned": (box("display:grid;place-items:center;position:relative;height:100px", "<b style='position:absolute;width:20px;height:20px;background:red'></b>"), at(190, 40, 20, 20, "red")),
+    # Safe alignment: when the content is wider or taller than the box, `safe` falls back to start.
+    "safe-center": (box("display:flex;width:100px;justify-content:safe center", box("width:200px;height:20px;background:red")), box("display:flex;width:100px;justify-content:start", box("width:200px;height:20px;background:red"))),
+    "safe-end": (box("display:flex;width:100px;justify-content:safe end", box("width:200px;height:20px;background:red")), box("display:flex;width:100px;justify-content:start", box("width:200px;height:20px;background:red"))),
+    "safe-center-items": (box("display:flex;height:50px;width:100px;align-items:safe center", box("width:20px;height:100px;background:red")), box("display:flex;height:50px;width:100px;align-items:flex-start", box("width:20px;height:100px;background:red"))),
+    "safe-end-content": (box("display:flex;flex-wrap:wrap;height:50px;width:400px;align-content:safe flex-end", box("width:250px;height:40px;background:red") + box("width:250px;height:40px;background:blue")), box("display:flex;flex-wrap:wrap;height:50px;width:400px;align-content:start", box("width:250px;height:40px;background:red") + box("width:250px;height:40px;background:blue"))),
+    "safe-grid-items": (box("display:grid;grid-template-columns:100px;justify-items:safe center", box("width:200px;height:20px;background:red")), box("display:grid;grid-template-columns:100px;justify-items:start", box("width:200px;height:20px;background:red"))),
+    "safe-grid-self": (box("display:grid;grid-template-rows:50px;align-self:safe center;height:50px", box("height:100px;width:20px;background:red")), box("display:grid;grid-template-rows:50px;align-self:flex-start;height:50px", box("height:100px;width:20px;background:red"))),
     # Text
     "soft-hyphen": (box("width:60px", "Donau&shy;dampf"), box("width:60px", "Donau-<br>dampf")),
     "break-inline": (box("width:60px", "<code style='word-break:break-all'>abcdefghijklmn</code>"), box("width:60px;word-break:break-all", "<code>abcdefghijklmn</code>")),
