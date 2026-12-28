@@ -52,6 +52,8 @@ PAIRS = {
     "safe-grid-self": (box("display:grid;grid-template-rows:50px;align-self:safe center;height:50px", box("height:100px;width:20px;background:red")), box("display:grid;grid-template-rows:50px;align-self:flex-start;height:50px", box("height:100px;width:20px;background:red"))),
     # Text
     "soft-hyphen": (box("width:60px", "Donau&shy;dampf"), box("width:60px", "Donau-<br>dampf")),
+    "soft-hyphen-close": (box("width:30px;font:16px monospace", "<span>ab&shy;</span>cd"), box("width:30px;font:16px monospace", "ab-<br>cd")),
+    "soft-hyphen-prewrap": (box("width:30px;white-space:pre-wrap;font:16px monospace", "<span>ab&shy;</span>cd"), box("width:30px;white-space:pre-wrap;font:16px monospace", "ab-<br>cd")),
     "break-inline": (box("width:60px", "<code style='word-break:break-all'>abcdefghijklmn</code>"), box("width:60px;word-break:break-all", "<code>abcdefghijklmn</code>")),
     "dash": (box("width:60px", "one—two"), box("width:60px", "one—<br>two")),
     "rtl-paragraph": (box("direction:rtl", "שלום עולם"), box("text-align:right", "םלוע םולש")),
