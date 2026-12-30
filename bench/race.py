@@ -211,7 +211,7 @@ def memory(home):
         except PermissionError: raise SystemExit('Only root may read the memory of page processes. Run this with sudo and --user')
         except OSError: continue
         if '--extension-process' in words: continue  # `sleeper`
-        kind = (re.search(r'--type=([\w-]+)', words) or re.search(r' (--(?:page|key|files|share|ways|place|serve))\b', words))
+        kind = (re.search(r'--type=([\w-]+)', words) or re.search(r' (--(?:page(?=s?\b)|key|files|share|ways|place|serve))', words))
         kind = kind.group(1) if kind else 'main'
         numbers = {k: int(v) for k, v in re.findall(r'^(Pss|Pss_Anon|Pss_File|Pss_Shmem|Rss|Private_Dirty|AnonHugePages): +(\d+) kB', text, re.M)}
         for into in (total, kinds[kind]):

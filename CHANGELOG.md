@@ -4,7 +4,7 @@ What is new in each version of bloodbrowser, the newest first. Each part begins 
 
 ## 0.5.0, 2026-12-31
 
-- Many tabs take less memory: the font files of the system are there once for all pages, and not once in each. 100 open tabs take 127 MB less.
+- Many tabs take less memory. The font files of the system are there once for all pages, and not once in each. And from the second page on, a page is a copy of one that is ready, and shares with the others what is the same in all. A tab in the back also gives back what its picture and its boxes took, where up to 2 MB stayed before.
 
 ## 0.4.0, 2026-12-31
 
