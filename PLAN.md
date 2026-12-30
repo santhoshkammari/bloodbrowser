@@ -141,7 +141,7 @@ Looked at on 30 December 2026. Times are over the 28 small programs that bloodjs
 **None of them comes in.**
 
 - As an interpreter ours is as fast as theirs, and as fast as V8's.
-- Machine code would need what the kernel forbids to a page today: memory that is written and then runs. `processes/sandbox.blood` ends a page that asks for it. To allow that is less safe than now, and all of these say that they aren't made for scripts of strangers.
+- Machine code would need what the kernel forbids to a page today: memory that is written and then runs. `processes/sandbox.blood` ends a page that asks for it. To allow that is less safe than now, and the makers of bloodjs and v8-blood themselves say not to give it scripts that nobody trusts.
 - It would help less than it seems. In Speedometer 3.1 the loop of the interpreter takes 28% of the time, everything of the script engine together 51%, memory 12%, styles 7%, painting 6% and layout 6%. If that loop took no time at all the score would go from 10.8 to 15. Six times as fast makes it 14.
 
 **So the time is better spent on the other 72%:** memory for short-lived objects, the collector, and the copies of whole pages when a script goes from one frame to another (`turn_to`, 2.4%).
