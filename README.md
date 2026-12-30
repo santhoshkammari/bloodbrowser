@@ -14,8 +14,8 @@
 | Memory, one page | **46 MB** | 420 MB |
 | Memory, 100 tabs | **826 MB** | 1,478 MB |
 | Open it with Google's front page (1) | **189 ms** | 550 ms |
-| Google results after Enter, as installed (1) | 186 ms | **108 ms** |
-| The same with "Offer words while I type" on (1, 2) | **45 ms** | 108 ms |
+| Google results after Enter (1), words offered as you type (2) | **45 ms** | 108 ms |
+| The same with that turned off | 186 ms | **108 ms** |
 | Speedometer 3.1, scripts and pages, more is better | 11.9 | **23.6** |
 | Size of the program | **38 MB** | 433 MB |
 
@@ -23,7 +23,7 @@ Measured on 2026-12-30 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 
 <!-- end of numbers -->
 
 1. On a simulated Google with 40 ms there and back and 100 ms for a search, as that computer can't reach the real one.
-2. This setting is off when you install it, as Google then hears what you type before Enter. Chrome has it on, and was measured like that in both rows.
+2. The setting "Offer words while I type". It is on from the start since 0.4.0, as in Chrome: Google then hears what you type before you press Enter. Chrome was measured with it on in both rows.
 
 Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
 
@@ -31,7 +31,7 @@ Yours will differ: "Measure it yourself" below runs the same on your computer. [
 |---|---|---|
 | Ads and trackers | Blocked from the start, with a switch for each website | Extensions can |
 | Ads in YouTube's films | Blocked, without an extension. Shorts may still show some | Extensions can |
-| What you type in the address bar | Stays with you until Enter | Goes to Google as you type, unless you turn that off |
+| What you type in the address bar | Goes to Google as you type, unless you turn that off | Goes to Google as you type, unless you turn that off |
 | Window | One slim bar, tabs below it, everything else behind one button. Light, dark, or dark for all websites | Tabs, toolbar and side panel |
 | Search | Google | Any engine |
 | Private windows, passwords, passkeys, history, bookmarks, downloads, find, print, PDF | Yes | Yes |
@@ -67,7 +67,7 @@ It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line wit
 Next to your Chrome, with searches on the real Google. It needs `xvfb` and `xdotool`:
 
     sudo apt install xvfb xdotool
-    sudo python3 /usr/share/doc/bloodbrowser/race.py --user $USER --only start,search --settle 6 --guess --out race hemo=/usr/bin/hemo chrome=/usr/bin/google-chrome
+    sudo python3 /usr/share/doc/bloodbrowser/race.py --user $USER --only start,search --settle 6 --out race hemo=/usr/bin/hemo chrome=/usr/bin/google-chrome
 
 ## Build
 
@@ -92,7 +92,7 @@ The code that bloodbrowser had before is on the branch `old-main`, and its fulle
 - Films on YouTube come without ads: `adblock/films.blood`. Its answers name the ads of a film in a few fields of JSON, and those get another name on their way to the page. The [lists of uBlock Origin](https://github.com/uBlockOrigin/uAssets), which Brave builds on, showed which ones; no code or list of theirs is in here.
 - Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push. The one that makes releases runs only for a tag or when somebody presses its button.
 - It never offers an update, and asks nobody for one. Hemoglobin's own releases would have taken the place of this program. Once bloodbrowser has releases, `RELEASES` and `RELEASE_KEYS` in `browser/newer.blood` say where they are and who signs them.
-- Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Nothing you type goes there before Enter, unless you turn on "Offer words while I type" in the settings: then Google hears what you type, as in Chrome, and when what you typed is a likely search, its results are there before you press Enter. A private window connects only when you search.
+- Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Google hears what you type before you press Enter, as in Chrome, and when that is a likely search, its results are there by then. Addresses don't go there. "Offer words while I type" in the settings turns that off, and a private window connects only when you search.
 - "Report" on a page that crashed opens the issues of bloodbrowser, not those of Hemoglobin.
 
 ## License
