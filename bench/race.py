@@ -401,10 +401,14 @@ def race_search(browsers, screen, base, args, out):
         for i in range(-1, args.runs):
             for b in browsers:
                 home = Home(b.user)
-                if b.kind == 'hemo' and args.engine != 'https://www.google.com':
+                if b.kind == 'hemo':
                     folder = home.path + '/.local/share/hemo/default'
                     os.makedirs(folder)
-                    with open(folder + '/search', 'w') as f: f.write(search + '\n')
+                    if args.engine != 'https://www.google.com':
+                        with open(folder + '/search', 'w') as f: f.write(search + '\n')
+                    # "Offer words while I type", which Chrome does unless told not to.
+                    if args.guess:
+                        with open(folder + '/guess', 'w') as f: f.write('on\n')
                     for at, _, files in os.walk(home.path + '/.local'):
                         for x in [at, *(os.path.join(at, y) for y in files)]: os.chown(x, b.user.pw_uid, b.user.pw_gid)
                 time.sleep(args.gap)
@@ -466,6 +470,7 @@ def main():
     p.add_argument('--speedometer', help='its folder, for --only scripts')
     p.add_argument('--engine', default='https://www.google.com')
     p.add_argument('--pause', type=float, default=0.3, help='seconds between the last letter of a search and Enter')
+    p.add_argument('--guess', action='store_true', help='bloodbrowser hears words from the search engine while somebody types, as Chrome does')
     p.add_argument('--front', default='4285f4')
     p.add_argument('--hit', default='1a0dab')
     p.add_argument('--searches', default='front,new,again')
