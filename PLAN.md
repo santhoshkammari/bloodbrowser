@@ -121,7 +121,7 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | 7 | Always there | A small process without a window waits and opens one at once. The user can switch it off | 1 MB of its own while it waits, `drawn` in 5 ms |
 | 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays unless a way with machine code is judged no less safe | Speedometer 3.1: 20 |
 | 9 | Others' Blood code | "chekc for blood based anyone did for us". JavaScript engines and other parts written in Blood by others: each is measured here against ours, with its licence and how safe it is. Only what wins on real pages and passes the tests comes in, with credit | Beside our own number for each, in this file |
-| 10 | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's. The real test is on a laptop |
+| 10 (done on stand-in pages, 0.3.0) | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's. The real test is on a laptop |
 | 11 | Only what everyday browsing needs | Features that nobody misses leave, those first that cost start time or memory. Gone with 0.3.0: the toolbar as a website, the developer tools | Numbers with each version in `CHANGELOG.md` |
 
 ## Only Blood
