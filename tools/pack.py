@@ -340,6 +340,9 @@ def fill(app, hemo):
     (app / 'usr/bin/hemo').chmod(0o755)
     for path, name in LICENCES:
         put(SHARE / path, (HERE / name).read_bytes())
+    # The GNU GPL wants with the program: that it is a changed one, since when, and where its source is. That is in the README. And the race is for whoever wants to see the numbers.
+    for name in 'README.md', 'HEMOGLOBIN.md', 'bench/race.py':
+        put(SHARE / 'doc/hemoglobin' / pathlib.Path(name).name, (HERE / name).read_bytes())
     for size in 16, 24, 32, 48, 64, 128, 256, 512:
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
     for path, name in [
@@ -383,7 +386,7 @@ def main():
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
-    archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
+    archive, image = out / f'bloodbrowser-linux-{CPU}.tar.gz', out / f'bloodbrowser-{CPU}.AppImage'
     head = runtime()
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
