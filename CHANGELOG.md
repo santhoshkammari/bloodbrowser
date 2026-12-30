@@ -6,6 +6,7 @@ What is new in each version of bloodbrowser, the newest first. Each part begins 
 
 - "Offer words while I type" is on from the start: Google offers words, and likely results are there before you press Enter. Google then hears what you type into the address bar before Enter, but no addresses, and nothing in a private window. If you had turned it off yourself, it stays off. The switch is in the settings, under "New tab and search".
 - A second search on Google takes a third fewer bytes: the results before it stand for what both have in common, as in Chrome. That helps most on a slow line.
+- Less memory with one page or an empty tab: the parts of the program that seldom run stay on the disk more, a process for the next page waits only while you use the window, and the window's first picture is given back once it is shown.
 
 ## 0.3.0, 2026-12-31
 
