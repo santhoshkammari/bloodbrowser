@@ -52,7 +52,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.3.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.4.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 
