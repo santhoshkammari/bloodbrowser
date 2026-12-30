@@ -1,0 +1,922 @@
+namespace css
+
+/// What new styles mean for the picture.
+@derive(Copy, Eq, Ord)
+pub enum Effect {
+    /// Everything looks as before.
+    None
+    /// Boxes stay where they are, but look different: colours, shadows, decoration, opacity and the
+    /// like. Whoever keeps numbers of styles has to take them anew from `of_node` and `of_pseudo`.
+    Paint
+    /// Boxes come, go or move, or what is in them changed.
+    Layout
+}
+
+/// What the user pointed at and so on: an element and everything around it, from the inside out.
+pub struct Pointed {
+    hover: Vec<dom.NodeId>
+    active: Vec<dom.NodeId>
+    focus: Vec<dom.NodeId>
+    /// `Dom.focus_inside`
+    within: Vec<dom.NodeId>
+    focus_visible: bool
+    target: dom.NodeId
+    floating: dom.NodeId
+    /// What shows above the page.
+    top: Vec<dom.Top>
+}
+
+pub fn Pointed.none() -> Pointed { Pointed { hover: [], active: [], focus: [], within: [], focus_visible: false, target: dom.NONE, floating: dom.NONE, top: [] } }
+
+/// What has to happen to the children of an element.
+@derive(Copy, Eq, Ord)
+priv enum Force {
+    None
+    /// The style around them is another.
+    Inherit
+    /// Other rules may match them. If that changes what they decide for others, it goes on from there.
+    Places
+    /// Something that every style depends on is another, here and further inside.
+    Redo
+    /// Other rules may match, here and further inside.
+    Match
+}
+
+priv fn Force.and(a: Force, b: Force) -> Force {
+    if a == .Places && b == .Redo || a == .Redo && b == .Places { .Match } else { std.num.max(a, b) }
+}
+
+/// What the mark on an element means for its children, but for those of `Frame.moved`.
+priv fn Cascade.force_of(k: Cascade, d: dom.Dom, n: dom.NodeId, dirty: dom.Dirty) -> Force {
+    if dirty >= .Moved { return .Match }
+    // What `Row.place` doesn't know about.
+    let counts = k.letters || k.leads || k.scratch.counts || k.has_slotted && d.nodes[n.i].shadow.is_some() || d.nodes[n.i].tag is .Picture | .Select | .Optgroup
+    if dirty == .Children && counts { .Places } else { .None }
+}
+
+/// The children of an element, being visited.
+@derive(Copy)
+pub struct Frame {
+    first: dom.NodeId
+    next: dom.NodeId
+    /// The style around them, and what it would be if nothing moved.
+    style: u32
+    calm: u32
+    force: Force
+    names: Around
+    /// Which tree they are in, and its host if that is a shadow tree.
+    tree: u32
+    host: dom.NodeId
+    /// They are children of a host, and inherit from the slots of its shadow tree.
+    light: bool
+    /// They came into the document, or back, with something around them.
+    fresh: bool
+    /// Something around them has no box, and so they have none either.
+    hidden: bool
+    /// Or something around them skips what is in it.
+    skipped: bool = false
+    /// That is new, or isn't so any more, and whatever moves in them ends or starts over.
+    turns: bool
+    /// The nearest container around them.
+    container: dom.NodeId
+    /// The style around them in the first line of a block with `::first-line`, or 0.
+    led: u32 = 0
+    /// The last of them that something changed in, if there are rules with `:has()` that look at siblings.
+    stirs: dom.NodeId = dom.NONE
+    /// Other rules may match those of them, and further inside, that have something of `Cascade.wants[wanted]`. 0 is for none.
+    wanted: u32 = 0
+    /// Some of them came, went or moved, so other rules may match those whose place matters. Whether that was right before the next one, or
+    /// anywhere before it.
+    moved: bool = false
+    is_beside: bool = false
+    is_behind: bool = false
+}
+
+/// How many entries tables may have beyond four times those of a fresh start.
+priv const SPARE: u64 = 20_000
+
+/// How many entries the tables have that grow with every new style.
+fn Cascade.size(k: Cascade, c: Css) -> u64 {
+    c.styles.len() + c.known.len() + k.made.len() + k.lists.len() + k.attr_blocks.len() + k.vars.values.len() + k.vars.sets.len()
+}
+
+/// Forgets all styles and what they are made of. A script that animates something leaves a style behind
+/// in every step. Boxes know their styles by number, so nobody may ask for one before the next layout.
+pub fn Cascade.start_over(mut k: Cascade, mut c: Css) {
+    k.unhinge(c)
+    let old = std.mem.replace(mut c, Css.new())
+    c.now = old.now
+    c.still = old.still
+    c.restarts = old.restarts.wrapping_add(1)
+    c.words = std.mem.replace(mut old.words, dom.Words.new())
+    c.base = old.base.clone()
+    c.page = old.page.clone()
+    c.paints = old.paints
+    c.has_painted = old.has_painted
+    c.fills_by_vars = old.fills_by_vars
+    c.queries = std.mem.replace(mut old.queries, Selectors.new())
+    c.known_queries = std.mem.take(mut old.known_queries)
+    c.known_images = std.mem.take(mut old.known_images)
+    c.outside = std.mem.take(mut old.outside)
+    c.named_by = std.mem.take(mut old.named_by)
+    // Animations of scripts go on, with the timing functions they have.
+    c.slopes = std.mem.take(mut old.slopes)
+    for i in 1..c.slopes.len() { c.known.insert((SLOPES, c.slopes[i].hash()), i.to_u32()) }
+    k.sheets[ATTRS] = Sheet.new(c.base)
+    // It refers to the tables, too.
+    let (quirks, counts, quotes, reverts) = (k.scratch.quirks, k.scratch.counts, k.scratch.quotes, k.scratch.reverts)
+    k.scratch = Cx.new(Style.initial(), k.scratch.view)
+    k.scratch.quirks = quirks
+    // But the declarations stay.
+    k.scratch.counts = counts
+    k.scratch.quotes = quotes
+    k.scratch.reverts = reverts
+    k.attr_blocks = []
+    k.known_attrs = Map.new()
+    k.known_styles = Map.new()
+    k.ranks = []
+    k.lists = []
+    k.measuring = false
+    k.known_lists = Map.new()
+    k.made = Map.new()
+    k.made_poses = Map.new()
+    k.rows = []
+    k.fitting = Map.new()
+    k.seen = []
+    k.vars = Vars.new()
+    k.built = Built.new()
+    k.stood = []
+    k.fresh_size = 0
+    k.changed = true
+}
+
+/// Whether fonts came since the last update and some style measures their letters.
+pub fn Cascade.minds_fonts(k: Cascade, fonts: font.Fonts) -> bool { k.fonts != fonts.version && k.by_font }
+
+/// Brings the styles of the document up to date.
+pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: font.Fonts, view: Viewport) -> Effect {
+    k.start(mut c, mut d)
+    k.sel.sync(mut d)
+    k.known_lit = Map.new()
+    let notes = std.mem.replace(mut k.m.notes, Notes.new())
+    k.m = Matcher.new()
+    k.guesses = []
+    // Whether attributes changed that aren't about styles.
+    let content = k.content_version != d.content_version
+    k.effect = if content || k.tree_version != d.tree_version { .Layout } else { .None }
+    k.noted = [(0, 0); 64]
+    k.tree_version = d.tree_version
+    k.content_version = d.content_version
+
+    if k.sel.scrolls && k.sheets[SCROLLS].rules.is_empty() { k.sheets[SCROLLS] = k.read_sheet(mut c, mut d, SCROLL_SHEET, "") }
+    let was = k.view ?? Viewport { width: -1.0, ..view }
+    let resized = was.width != view.width || was.height != view.height
+    let moved = resized || was.scale != view.scale || was.fine != view.fine || was.dark != view.dark || was.reduced_motion != view.reduced_motion || was.contrast != view.contrast || was.forced != view.forced
+        || was.touch != view.touch || was.fingers != view.fingers || was.print != view.print || was.paper != view.paper || was.screen_width != view.screen_width || was.screen_height != view.screen_height
+    let again = moved || k.changed
+    // Only what changed at the elements that brought sheets can turn those on or off.
+    let news = (again || content && k.owned.any({ o => d.nodes[o.node.i].dirty != .Clean })) && k.check_owners(mut c, d, view, again)
+    if again && k.check_view(mut c, view) { news = true }
+    k.view = .Some(view)
+    k.aside = view.print || was.print || view.aside || was.aside
+    let force = Force.None
+    if moved || news || k.changed { k.vars.made = Map.new() }
+    if news || k.changed {
+        let outlooks = k.outlooks.clone()
+        // A page that only got more sheets needs all that it has.
+        if k.sel.size > k.fresh_selectors * 4 + SPARE { k.fresh_selectors = k.selectors_in_use() }
+        if k.sel.size > k.fresh_selectors * 4 + SPARE {
+            k.read_selectors(c, mut d)
+        }
+        let types = k.built.types
+        let more: Option<bool> = if moved { .None } else { k.build_more(mut c, mut d, mut fonts) }
+        let keeps = if more is .Some(x) { x } else {
+            let old = std.mem.replace(mut k.built, Built { types, ..Built.new() })
+            k.build(mut c, d, mut fonts)
+            !moved && k.keep_matches(c, mut d, old)
+        }
+        k.changed = false
+        notes = Notes.new()
+        if !keeps {
+            k.ranks = []
+            k.lists = []
+            k.measuring = false
+            k.known_lists = Map.new()
+            k.made = Map.new()
+            k.made_poses = Map.new()
+            // Whatever is another one now goes there from the style that it had.
+            for row in mut k.rows { row = Row { list: 0, from: NOTHING, calm: NOTHING, base: row.base, marks: NO_MARKS } }
+            k.fitting = Map.new()
+            force = .Match
+        } else if k.minds_fonts(fonts) || types != k.built.types {
+            // Some measured the letters of another font, before theirs was declared, or custom properties have other types.
+            k.redo()
+            // A rule may ask for one.
+            force = if types != k.built.types && k.containers.styled { .Match } else { .Redo }
+        }
+        if keeps { for x in k.outlooks { if !outlooks.any({ y => y.1 == x.1 }) { k.mark_around(d, x) } } }
+    }
+    let links = link_hints(d)
+    let recolored = links != c.links
+    c.links = links
+    // A sheet that only declares a font leaves the matches as they are, but not what is measured in letters.
+    if force == .None && (recolored || was.dark != view.dark || was.forced != view.forced || was.scale != view.scale || resized && k.sheets.any({ s => s.uses_view }) || k.minds_fonts(fonts)) {
+        k.redo()
+        force = .Redo
+    }
+    if force == .Redo && k.containers.measured { force = .Match }
+    k.fonts = fonts.version
+    k.wants = [Wanted { bits: NOBODY }]
+    if k.lists.is_empty() { k.lists.push(Matched { at: [0; 27], flags: 0 }) }
+    k.make_room(mut c, d)
+    k.check_notes(d, move notes)
+    k.mark_pointed(mut d)
+    k.play_drawings(mut c, mut d, fonts)
+    k.wake(c, mut d)
+    let news = d.nodes[dom.DOCUMENT.i].dirty
+    force = force.and(k.force_of(d, dom.DOCUMENT, news))
+    d.nodes[dom.DOCUMENT.i].dirty = .Clean
+
+    let html = d.html()
+    let first = d.nodes[dom.DOCUMENT.i].first
+    let frames: Vec<Frame> = [Frame {
+        first, next: first, style: 0, calm: 0, force, names: NOBODY, tree: 0, host: dom.NONE, light: false,
+        fresh: false, hidden: false, turns: false, container: dom.NONE, stirs: k.last_stirred(d, first), moved: news == .Children,
+    }]
+    // Whether anything might, so that they all have to be looked at.
+    let has_motion = c.animations.len() > 1 || k.uses_starts || !k.movers.is_empty()
+    while !frames.is_empty() {
+        let top = frames.len() - 1
+        let n = frames[top].next
+        if n.is_none() {
+            frames.truncate(top)
+            continue
+        }
+        frames[top].next = d.nodes[n.i].next
+        let dirty = d.nodes[n.i].dirty
+        let is_placed = frames[top].moved && k.stands_elsewhere(d, n, mut frames[top])
+        let ends = frames[top].turns && has_motion
+        let is_calm = dirty == .Clean && !is_placed && frames[top].force == .None && frames[top].wanted == 0 && !frames[top].light && !ends
+        if is_calm && k.beside_has.is_empty() { continue }
+        let at = frames[top]
+        if !d.is_element(n) {
+            d.nodes[n.i].dirty = .Clean
+            c.of_node[n.i] = 0
+            c.note_restyled(n)
+            // An element may have had this number, and one may get it again.
+            k.rows[n.i].from = NOTHING
+            continue
+        }
+        k.m.host = at.host
+        let own = dirty >= .Own || is_placed || (dirty >= .Inside || at.stirs.is_some() && d.nodes[at.stirs.i].dirty >= .Inside) && k.looks_inside(d, n, dirty)
+        if is_calm && !own { continue }
+        let says = d.nodes[n.i].flags & dom.RESAID != 0
+        d.nodes[n.i].flags &= ~dom.RESAID
+        d.nodes[n.i].dirty = .Clean
+        if at.light {
+            let slot = d.slot_of(n)
+            if slot.is_none() || k.rows[slot.i].from == NOTHING {
+                // Nothing shows it, or not the slot.
+                c.of_node[n.i] = 0
+                c.note_restyled(n)
+                k.rows[n.i].from = NOTHING
+                continue
+            }
+            at.style = c.of_node[slot.i]
+            at.calm = k.rows[slot.i].base
+            at.container = k.container_at(d, slot)
+        }
+        at.fresh = at.fresh || dirty == .All
+        let size = k.root_size
+        let (line, letters) = (k.root_line, k.root_metrics)
+        let was = k.rows[n.i].marks
+        let (was_off, was_back) = (c.styles[c.of_node[n.i]].display == .None, c.styles[c.of_node[n.i]].skips())
+        let is_new = c.of_node[n.i] == 0
+        let inner = k.visit(mut c, d, mut fonts, n, own, says, mut at).and(k.force_of(d, n, dirty))
+        // Marks in a `<symbol>` tell what most see from in there, but a gradient sees more: `Selectors.symbol_around`.
+        if inner != .Match && (dirty >= .Inside || is_placed) && k.sel.symbol_around(d, n) == n { inner = .Match }
+        if (d.is_tag(n, .Select) || at.host.is_some() && d.is_picker(n)) && k.dress(mut c, mut d, n) {
+            let _ = k.visit(mut c, d, mut fonts, n, true, says, mut at)
+            inner = .Match
+        }
+        // `Redo` alone leaves them with the rules they matched.
+        if own && !(at.force is .Places | .Match) && k.rows[n.i].marks.beside != was.beside {
+            // From the first sibling again, since `:nth-last-child()` looks the other way.
+            frames[top].next = at.first
+            frames[top].force = at.force.and(.Places)
+        }
+        if n == html {
+            // An animation of it may just have ended.
+            let s = c.styles[c.of_node[n.i]]
+            k.take_root(s, fonts.metrics(s.standing_font(), s.font_size, false))
+        }
+        if n == html && (k.root_size != size || k.by_font && (k.root_line != line || k.root_metrics.x_height != letters.x_height || k.root_metrics.zero_width != letters.zero_width || k.root_metrics.cap_height != letters.cap_height || k.root_metrics.water_width != letters.water_width)) {
+            // Everything in `rem` changes, or in `rlh` and its kin, but the root itself is done.
+            let row = k.rows[n.i]
+            k.redo()
+            k.rows[n.i] = row
+            inner = inner.and(if k.containers.measured { .Match } else { .Redo })
+        }
+        let shadow = d.nodes[n.i].shadow
+        at.turns = at.turns || !is_new && was_off != (c.styles[c.of_node[n.i]].display == .None)
+        if has_motion && was_back != c.styles[c.of_node[n.i]].skips() && k.stir_inside(mut d, n) { inner = std.num.max(inner, Force.Inherit) }
+        if dirty == .Clean && inner == .None && at.wanted == 0 && !(at.turns && has_motion) && !(at.light && shadow.is_some()) { continue }
+        let names = at.names
+        let e: view dom.Node = d.nodes[n.i]
+        names.add(name_bit(WITH_NAME, k.sel.name_of(d, e)))
+        if e.id != dom.NO_WORD { names.add(name_bit(WITH_ID, k.sel.folded(e.id))) }
+        for w in e.classes { names.add(name_bit(WITH_CLASS, k.sel.folded(w))) }
+        if !k.sel.languages.is_empty() && (n == html || said_language(d, n).is_some()) {
+            for w in k.sel.languages { if k.m.speaks(d, n, w) { names.add(name_bit(WITH_LANGUAGE, w)) } }
+        }
+        if k.containers.stirred.remove(n) { inner = inner.and(.Match) }
+        let style = c.of_node[n.i]
+        let hidden = at.hidden || c.styles[style].display == .None
+        let inside = Frame {
+            first: e.first, next: e.first, style, calm: k.rows[n.i].base, force: inner, names, light: shadow.is_some(), hidden, skipped: at.skipped || c.styles[style].skips(),
+            container: k.container_for(c.styles[style], n, at.container), stirs: if dirty < .Inside { dom.NONE } else { k.last_stirred(d, e.first) }, led: if k.leads { c.of_pseudo.get_cloned((n.i, Pseudo.FirstLine.index().to_u32())) ?? 0 } else { 0 },
+            moved: dirty == .Children, is_beside: false, is_behind: false, ..at
+        }
+        for top in [if n == html { d.curtain } else { dom.NONE }, d.columns.get_cloned(n.i) ?? dom.NONE] {
+            if top.is_none() { continue }
+            let (first, news) = (d.nodes[top.i].first, d.nodes[top.i].dirty)
+            d.nodes[top.i].dirty = .Clean
+            frames.push(Frame { first, next: first, force: if own || news == .All { .Match } else if news == .Children { inner.and(.Places) } else { inner }, tree: CURTAIN, light: false, led: 0, hidden: hidden || top == d.curtain && !d.curtain_shows, ..inside })
+        }
+        if shadow.is_none() {
+            frames.push(inside)
+            continue
+        }
+        // The shadow tree goes first: the children inherit from its slots, and `::slotted()` finds them there.
+        let tree = k.tree_of(shadow)
+        let news = d.nodes[shadow.i].dirty
+        d.nodes[shadow.i].dirty = .Clean
+        if news != .Clean && k.has_slotted { inside.force = inner.and(.Places) }
+        frames.push(inside)
+        let start = d.nodes[shadow.i].first
+        frames.push(Frame { first: start, next: start, force: inner.and(k.force_of(d, shadow, news)), moved: news == .Children, tree, host: n, light: false, stirs: if news == .Clean { dom.NONE } else { k.last_stirred(d, start) }, ..inside })
+    }
+    // The root's letters may be what some length goes by.
+    if k.by_font && html.is_some() { fonts.want(c.styles[c.of_node[html.i]].standing_font(), c.styles[c.of_node[html.i]].font_size) }
+    if k.fresh_size == 0 { k.fresh_size = k.size(c) }
+    if c.shows.len() != d.shows.len() { d.shows = c.shows.clone() }
+    // What is closed goes back to its place in the page, unless a transition keeps it up there.
+    let over = [t.node for t in d.top if t.kind == .Leaving && !c.style(t.node).overlay]
+    // Once more is enough for what `<animate>` started from, and for what a `<use>` shows now or no more.
+    let again = !std.mem.replace(mut k.drawn.again, false) && (k.rouse(c, mut d) || k.drawn_leans())
+    k.drawn.again = again
+    if over.is_empty() && !k.changed && !again { return k.effect }
+    d.top.retain({ t => !over.contains(t.node) })
+    for n in over { d.touch(n, .Own) }
+    let effect = k.effect
+    std.num.max(effect, k.update(mut c, mut d, mut fonts, view))
+}
+
+priv fn Cascade.make_room(mut k: Cascade, mut c: Css, d: dom.Dom) {
+    while c.of_node.len() < d.nodes.len() { c.of_node.push(0) }
+    while k.rows.len() < d.nodes.len() { k.rows.push(Row { list: 0, from: NOTHING, calm: NOTHING, base: NOTHING, marks: NO_MARKS }) }
+}
+
+/// Does what `appearance: base-select` asks for at `n`, a `<select>` or its picker, or takes it back. Answers whether other rules
+/// fit it because of that.
+priv fn Cascade.dress(mut k: Cascade, mut c: Css, mut d: dom.Dom, n: dom.NodeId) -> bool {
+    let (is_select, had) = (d.is_tag(n, .Select), d.nodes[n.i].flags & dom.BASE != 0)
+    let on = c.style(n).appearance == .BaseSelect && (is_select || d.nodes[d.nodes[d.root(n).i].host.i].flags & dom.BASE != 0)
+    let is_wrong = is_select && if d.is_list(n) { d.picker_of(n).is_some() } else { on && d.picker_of(n).is_none() }
+    if on == had && !is_wrong { return false }
+    if on && k.sheets[SELECTS].rules.is_empty() {
+        k.sheets[SELECTS] = k.read_sheet(mut c, mut d, SELECT_SHEET, "")
+        k.changed = true
+    }
+    if on != had { d.nodes[n.i].flags ^= dom.BASE }
+    if is_wrong { if d.is_list(n) { d.drop_picker(n) } else { d.add_picker(n) } }
+    // It closes when it isn't one any more.
+    if !on { for t in mut d.top { if t.node == n { t.kind = .Leaving } } }
+    d.nodes[n.i].dirty = .Clean
+    d.touch_boxes(n)
+    k.make_room(mut c, d)
+    k.tree_version = d.tree_version
+    k.effect = .Layout
+    true
+}
+
+/// Keeps those notes that are still right, now that the tree is another.
+priv fn Cascade.check_notes(mut k: Cascade, d: dom.Dom, move notes: Notes) {
+    // Most are about the same element.
+    let (seen, news): (dom.NodeId, Vec<dom.NodeId>) = (dom.NONE, [])
+    for from in notes.few.keys() {
+        let f = notes.few.remove(from) ?? continue
+        let dirty = d.nodes[f.root.i].dirty
+        if dirty != .Clean {
+            if !d.is_element(f.root) || dirty >= .Moved || !d.is_connected(f.root) { continue }
+            if f.root != seen { news = news_in(d, f.root) }
+            seen = f.root
+            let first = Span { from, to: k.sel.parts.len().to_u32() }
+            for n in news { if f.all.len() <= FEW && k.sel.could_fit(d, first, n) && !f.all.contains(n) { f.all.push(n) } }
+            if f.all.len() > FEW { continue }
+        }
+        k.m.notes.few.insert(from, move f)
+    }
+    k.m.notes.fits = std.mem.replace(mut notes.fits, Map.new())
+}
+
+/// Notes at everything that keeps what it matched whether it fits what a new `:host-context()` asks for. Only its own tree goes by that, which is
+/// matched anyway.
+@overflow(wrap)
+priv fn Cascade.mark_around(mut k: Cascade, d: dom.Dom, x: (u32, u64)) {
+    let n = dom.DOCUMENT
+    loop {
+        n = d.following_deep(n, dom.DOCUMENT)
+        if n.is_none() { return }
+        // What is new is matched anyway.
+        if !d.is_element(n) || n.i >= k.rows.len() { continue }
+        k.turn_to(d, n)
+        let fits = k.sel.any_outside(d, mut k.m, x.0, n)
+        k.rows[n.i].place |= k.m.place
+        if !fits { continue }
+        let was = k.rows[n.i].marks.inside
+        k.rows[n.i].marks.inside = was + x.1
+        if k.fitting.contains(was + x.1) { continue }
+        let all = if was == 0 { [] } else { k.fitting.get_cloned(was) ?? continue }
+        all.push(x.1)
+        k.fitting.insert(was + x.1, move all)
+    }
+}
+
+/// Makes every element take its style anew, with the rules it matched.
+priv fn Cascade.redo(mut k: Cascade) {
+    k.made = Map.new()
+    k.made_poses = Map.new()
+    for row in mut k.rows { row.from = NOTHING }
+}
+
+/// The last of the nodes from `first` on that something changed in, if that can matter to those before it.
+priv fn Cascade.last_stirred(k: Cascade, d: dom.Dom, first: dom.NodeId) -> dom.NodeId {
+    let last = dom.NONE
+    let at = if k.beside_has.is_empty() { dom.NONE } else { first }
+    while at.is_some() {
+        if d.nodes[at.i].dirty >= .Inside { last = at }
+        at = d.nodes[at.i].next
+    }
+    last
+}
+
+/// Whether `n` has to be matched again because of a change further inside, or in a sibling after it.
+priv fn Cascade.looks_inside(k: Cascade, d: dom.Dom, n: dom.NodeId, dirty: dom.Dirty) -> bool {
+    if dirty < .Inside { return k.beside_has.any({ p => k.sel.could_fit(d, p, n) }) }
+    // `form:invalid` is about the controls in it, and `dir=auto` about its text.
+    k.uses_has || d.nodes[n.i].tag is .Form | .Fieldset && (k.mentions(.Valid) || k.mentions(.Invalid)) || goes_by_text(d, n)
+}
+
+/// Whether other rules may match `n` because of what happened around it among the children of `at`. Notes there what that is for the next one.
+priv fn Cascade.stands_elsewhere(k: Cascade, d: dom.Dom, n: dom.NodeId, mut at: Frame) -> bool {
+    let (is_new, is_beside, is_behind) = (d.nodes[n.i].dirty >= .Own, at.is_beside, at.is_behind)
+    at.is_behind = is_behind || is_new
+    if !d.is_element(n) {
+        at.is_beside = is_beside || is_new
+        return false
+    }
+    at.is_beside = is_new
+    let by = k.rows[n.i].place
+    if by & BY_PREV != 0 && is_beside || by & BY_THOSE_BEFORE != 0 && is_behind || by & BY_THOSE_AFTER != 0 { return true }
+    if by & BY_NEXT == 0 { return false }
+    let next = d.nodes[n.i].next
+    while next.is_some() && !d.is_element(next) && d.nodes[next.i].dirty < .Own { next = d.nodes[next.i].next }
+    next.is_some() && d.nodes[next.i].dirty >= .Own
+}
+
+/// Works out the style of `n` where needed, and answers what that means for its children. `own` says that
+/// other rules may match it, and `says` that it is `RESAID`. What the children are looked at for besides is in `at.wanted` then.
+priv fn Cascade.visit(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, own: bool, says: bool, mut at: Frame) -> Force {
+    let row = k.rows[n.i]
+    let old = c.of_node[n.i]
+    k.around = at.container
+    let fresh = own || says && row.place & BY_ITSELF != 0 || at.force is .Places | .Match || old == 0 || k.is_wanted(d, n, at.wanted)
+    let list = if fresh { k.match_node(mut c, d, mut fonts, n, at) } else if says { k.list_with_own(mut c, d, n, row.list) } else { row.list }
+    let (marks, place) = if fresh { (k.marks, k.m.place) } else { (row.marks, row.place) }
+    let from = k.around(mut c, d, n, list, at.style, at.calm)
+    let calm = if at.style == at.calm { from } else { k.around(mut c, d, n, list, at.calm, at.calm) }
+    let inner: Force = if at.force is .Redo | .Match { at.force } else { .None }
+    if fresh && marks.inside != 0 && !k.fitting.contains(marks.inside) { k.fitting.insert(marks.inside, k.fits.clone()) }
+    // Rules in there may ask where this container stands among its siblings, which is another place only if those are others, or for its attributes.
+    if old == 0 || at.force == .Places && k.scratch.counts && k.containers.counts || fresh && k.containers.quotes { inner = .Match } else if marks.inside != row.marks.inside {
+        if k.want(d, n, row.marks.inside, at.wanted) is .Some(i) { at.wanted = i } else { inner = .Match }
+    }
+    // Hints and sizes of containers aren't in the list, so changes to them show only when the style is worked
+    // out again.
+    let sized = fresh && k.lists[list].flags & MEASURES != 0
+    // One that had some may have lost them.
+    let has_hints = if fresh { may_have_hints(d, n) } else { row.hinted }
+    let hinted = sized || fresh && (has_hints || row.hinted)
+    // A name that found nothing may have `@keyframes` now that its shadow tree has other sheets.
+    let moves = k.moves(n) || at.force == .Match && row.from != NOTHING && k.is_animated(c, n)
+    // What comes into the page or to show moves from the start, and so do its pseudo-elements.
+    let begins = (at.fresh || at.turns) && (c.styles[old].animation != 0 || c.styles[old].transition != 0 || k.lists[list].at[1] != k.lists[list].at[LISTS])
+        // Which parts a field has is up to its attributes.
+        || own && d.is_tag(n, .Input) && k.lists[list].at[1] != k.lists[list].at[LISTS]
+    // It came near, or isn't so any more.
+    let shifts = c.styles[old].content_visibility == .Auto && c.styles[old].away == d.is_near(n)
+    let glided = c.styles[old].will & WILL_GLIDE != 0
+    if list == row.list && from == row.from && calm == row.calm && !hinted && !moves && !begins && !shifts && !glided {
+        k.rows[n.i].marks = marks
+        k.rows[n.i].place = place
+        let led = k.leads && k.lead(mut c, d, mut fonts, n, list, old, at.led)
+        let lettered = k.letters && k.letter(mut c, d, mut fonts, n, old)
+        return if led || lettered { std.num.max(inner, Force.Inherit) } else { inner }
+    }
+    c.note_restyled(n)
+    let same = list == row.list && calm == row.calm && row.from != NOTHING && !hinted
+    let base = if same { row.base } else { k.style_for(mut c, d, mut fonts, n, list, .None, calm) }
+    let plain = if from == calm { base } else { k.style_for(mut c, d, mut fonts, n, list, .None, from) }
+    k.rows[n.i] = Row { list, from, calm, base, marks, hinted: has_hints, place }
+    k.stirred = false
+    let style = k.move_on(mut c, d, mut fonts, Spot {
+        n, pseudo: .None, list, from, calm, base, plain, was: row.base, shown: old, fresh: at.fresh || at.turns, hidden: at.hidden, skipped: at.skipped,
+    })
+    if c.styles[style].content_visibility == .Auto {
+        let _ = c.autos.insert(n.i)
+        if c.styles[style].away == d.is_near(n) { style = k.number(mut c, Style { away: !d.is_near(n), ..c.styles[style] }) }
+    }
+    if k.glides(c, d, n, old, style) { style = k.number(mut c, Style { will: c.styles[style].will | WILL_GLIDE, ..c.styles[style] }) }
+    if style != old {
+        if c.styles[style].timelines != 0 { let _ = k.timers.insert(n) }
+        c.of_node[n.i] = style
+        k.note(c, old, style)
+        // A progress bar or a meter that the page gives a border or a background is made of other boxes.
+        if d.nodes[n.i].tag is .Progress | .Meter && c.styles[old].dressed != c.styles[style].dressed { k.effect = .Layout }
+        // Rules for what is inside may ask another container now, or this one something else.
+        if c.styles[old].container != c.styles[style].container || c.styles[old].container_name != c.styles[style].container_name
+            || c.styles[style].container != .Normal && c.styles[old].ways() != c.styles[style].ways()
+            || k.asks_apart(c.styles[old].vars, c.styles[style].vars)
+            || k.containers.measured && !lengths_alike(c.styles[old], c.styles[style]) { inner = .Match }
+    }
+    if k.containers.asker == n {
+        let was = k.containers.outer.contains(n)
+        let _ = k.container_for(c.styles[style], n, at.container)
+        if style != old || k.containers.outer.contains(n) != was {
+            // They asked it as it was before.
+            list = k.match_node(mut c, d, mut fonts, n, at)
+            k.rows[n.i].list = list
+        }
+    }
+    let stirred = k.stirred || style != old
+    let letter = if k.letters { c.pseudo(n, .FirstLetter) } else { Option<u32>.None }
+    // While something around it moves, only what it rests at may have changed, and children go by that, too.
+    if stirred || base != row.base || c.styles[style].display == .Contents { inner = std.num.max(inner, Force.Inherit) }
+    if stirred || moves || sized || list != row.list || at.force == .Redo || begins || row.from == NOTHING {
+        let turns = at.turns || (c.styles[old].display == .None) != (c.styles[style].display == .None)
+        k.put_pseudos(mut c, d, mut fonts, n, list, style, Frame { turns, ..at })
+    }
+    if k.leads && k.lead(mut c, d, mut fonts, n, list, style, at.led) { inner = std.num.max(inner, Force.Inherit) }
+    // It may be inside of an element in here, which takes after both.
+    if k.letters && (k.letter(mut c, d, mut fonts, n, style) || c.pseudo(n, .FirstLetter) != letter) { inner = std.num.max(inner, Force.Inherit) }
+    inner
+}
+
+/// Whether lengths that go by the font, or by how lines run, are the same in both.
+priv fn lengths_alike(a: Style, b: Style) -> bool { a.font_size == b.font_size && a.line_height == b.line_height && a.writing_mode == b.writing_mode && a.font() == b.font() }
+
+/// Works out the style that `n` has in the first line of a block with `::first-line`: for a block what the rules say, its own and those
+/// for blocks around that begin with it, and for inline elements inside what they take from that, in `led`. Answers whether it is
+/// another than before.
+priv fn Cascade.lead(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, list: u32, style: u32, led: u32) -> bool {
+    let (display, made) = (c.styles[style].display, 0u32)
+    let i = Pseudo.FirstLine.index()
+    if display.has_lines() {
+        let from = k.seen_by_children(mut c, style)
+        let owners: Vec<(dom.NodeId, u32)> = []
+        let (at, own) = (n, list)
+        loop {
+            if k.lists[own].at[i] < k.lists[own].at[i + 1] { owners.push((at, own)) }
+            let up = flat_parent(d, at)
+            if up.is_none() || c.pseudo(up, .FirstLine) is .None || !c.style(up).display.has_lines() || c.style(at).display.is_inline() || !c.begins_with(d, up, at) { break }
+            at = up
+            own = k.rows[at.i].list
+        }
+        while owners.try_pop() is .Some((owner, own)) {
+            made = k.style_for(mut c, d, mut fonts, owner, own, .FirstLine, from)
+            from = k.seen_by_children(mut c, made)
+        }
+    } else if led != 0 && display is .Inline | .Contents | .Ruby | .InlineItem {
+        let from = k.seen_by_children(mut c, led)
+        made = k.style_for(mut c, d, mut fonts, n, list, .None, from)
+    }
+    for p in [Pseudo.Before, .After] {
+        let there = if made != 0 && c.pseudo(n, p).is_some() {
+            let from = k.seen_by_children(mut c, made)
+            k.style_for(mut c, d, mut fonts, n, list, p, from)
+        } else { 0 }
+        let _ = k.put_led(mut c, (n.i, LED + p.index().to_u32()), there)
+    }
+    k.put_led(mut c, (n.i, i.to_u32()), made)
+}
+
+/// Notes the style of something in a first line, 0 for none, and answers whether it is another than before.
+priv fn Cascade.put_led(mut k: Cascade, mut c: Css, key: (u32, u32), made: u32) -> bool {
+    let old = c.of_pseudo.get_cloned(key) ?? 0
+    if made == old { return false }
+    if made == 0 { let _ = c.of_pseudo.remove(key) } else { c.of_pseudo.insert(key, made) }
+    c.note_restyled(dom.NodeId { i: key.0 })
+    k.note(c, old, made)
+    true
+}
+
+priv fn Css.note_restyled(mut c: Css, n: dom.NodeId) { if c.restyled.len() <= c.of_node.len() { c.restyled.push(n) } }
+
+/// Works out how the first letter of a block looks when it is in `n`, which that block begins with: then it takes after `n`, as that
+/// looks in the first line. In the block itself that only makes a difference with `::first-line`. Answers whether it is another than
+/// before.
+priv fn Cascade.letter(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, style: u32) -> bool {
+    let key = (n.i, LED + Pseudo.FirstLetter.index().to_u32())
+    let (made, owner, led) = (0u32, flat_parent(d, n), c.pseudo(n, .FirstLine))
+    let own = c.pseudo(n, .FirstLetter).is_some()
+    if own && led.is_some() || !own && owner.is_some() && (c.pseudo(owner, .FirstLetter) is .Some(_) || c.of_pseudo.contains((owner.i, key.1))) && c.begins_with(d, owner, n) {
+        if own { owner = n }
+        while c.pseudo(owner, .FirstLetter) is .None && flat_parent(d, owner).is_some() { owner = flat_parent(d, owner) }
+        let from = k.seen_by_children(mut c, led ?? style)
+        made = k.style_for(mut c, d, mut fonts, owner, k.rows[owner.i].list, .FirstLetter, from)
+    }
+    k.put_led(mut c, key, made)
+}
+
+/// A block's first letter can be in an element that it begins with.
+pub fn Css.first_case(c: Css, d: dom.Dom, up: dom.NodeId, text: dom.NodeId) -> Option<TextTransform> {
+    if !c.cascade.letters || up.is_none() { return .None }
+    let style = c.of_pseudo.get_cloned((up.i, LED + Pseudo.FirstLetter.index().to_u32()))
+    if style.is_none() && c.style(up).display.has_lines() { style = c.pseudo(up, .FirstLetter) }
+    if style is .Some(i) && c.begins_with(d, up, text) { .Some(c.styles[i].text_transform) } else { .None }
+}
+
+/// Whether what a pseudo-element with this style adds to the text begins with words.
+priv fn Css.says_something(c: Css, style: u32) -> bool {
+    let s: view Style = c.styles[style]
+    s.display == .Inline && s.flows() && s.content is .Some(i) && !c.contents[i].is_empty() && c.contents[i][0] is .Text(x) && x.trim() != ""
+}
+
+/// Whether the first line of `up` is that of `n` in it: nothing stands before that.
+priv fn Css.begins_with(c: Css, d: dom.Dom, up: dom.NodeId, n: dom.NodeId) -> bool {
+    if d.is_element(n) && (!(c.style(n).display is .Inline | .Block | .ListItem | .FlowRoot) || !c.style(n).flows()) { return false }
+    if c.pseudo(up, .Before) is .Some(s) && c.styles[s].flows() { return false }
+    let at = d.nodes[n.i].prev
+    while at.is_some() {
+        if d.is_element(at) && c.style(at).flows() || d.kind(at) == .Text && d.nodes[at.i].text.trim() != "" { return false }
+        at = d.nodes[at.i].prev
+    }
+    true
+}
+
+/// The number of the style that `n` takes things from, when the one around it is `style`. `calm` is that
+/// one without motion.
+fn Cascade.around(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, list: u32, style: u32, calm: u32) -> u32 {
+    // What is in `<details>` or a list is in slots there, and so `inherit` finds nothing but what is inherited anyway.
+    let from = if k.lists[list].flags & PEEKS == 0 || d.nodes[d.nodes[n.i].parent.i].tag is .Details | .Select | .Optgroup { k.seen_by_children(mut c, style) } else if style == calm { style } else {
+        // What moves is written over later on.
+        k.number(mut c, c.styles[style])
+    }
+    if c.styles[style].display == .Contents {
+        // The box around it is the one around that element, or slot.
+        let outer = k.rows[flat_parent(d, n).i].from
+        if outer != NOTHING && c.styles[outer].has_items() && !c.styles[outer].old_box {
+            return k.number(mut c, Style { display: .Contents, was_inline: true, ..c.styles[from] })
+        }
+    }
+    // All but the summary is in a block of its own.
+    let up = d.nodes[n.i].parent
+    if d.nodes[up.i].tag == .Details && d.nodes[n.i].tag != .Summary && c.styles[from].has_items() && !(c.pseudo(up, .DetailsContent) is .Some(own) && c.styles[own].has_items()) {
+        return k.number(mut c, Style { display: .Block, ..c.styles[from] })
+    }
+    from
+}
+
+/// Gives `n` the pseudo-elements that its rules make.
+priv fn Cascade.put_pseudos(
+    mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, list: u32, style: u32, at: Frame,
+) {
+    let m = k.lists[list]
+    if c.styles[style].container != .Normal { k.around = n }
+    let around = if m.flags & PEEKS == 0 { k.seen_by_children(mut c, style) } else if style == k.rows[n.i].base { style } else {
+        // What moves is written over later on.
+        k.number(mut c, c.styles[style])
+    }
+    for x in 0..if k.sel.scrolls { STYLED_PSEUDOS.len() } else { COMMON_PSEUDOS } {
+        let p = STYLED_PSEUDOS[x]
+        // These stand beside the element.
+        if x == COMMON_PSEUDOS && n != d.html() { k.around = at.container }
+        let made: u32 = 0
+        let i = p.index()
+        // Markers have a style of their own even if no rule is about them.
+        let numbers = p == .Marker && !(c.styles[style].list_style == .None && c.styles[style].list_image is .None)
+        let named = if p.is_button() { p.by_lines(c.styles[style]).index() } else { i }
+        let fits = (numbers || m.at[i] < m.at[i + 1] || m.at[named] < m.at[named + 1]) && match p {
+            .Marker => c.styles[style].display.is_item()
+            .Placeholder => d.is_text_field(n)
+            .Backdrop => m.flags & ON_TOP != 0
+            .Groove | .Handle => d.is_tag(n, .Progress) || d.is_tag(n, .Meter) || d.is_tag(n, .Input) && (d.input_type(n) is .Range | .Color || d.input_type(n).is_moment())
+            .Button => d.is_tag(n, .Input) && d.input_type(n) is .File | .Number | .Search
+            .Sign => d.is_tag(n, .Details) || if d.is_tag(n, .Input) { d.input_type(n).is_moment() || d.has_suggestions(n) } else { d.is_base(n) && !(d.is_tag(n, .Select) && d.is_list(n)) }
+            .DetailsContent => d.is_tag(n, .Details)
+            .ScrollMarkerGroup => c.scrollings[c.styles[style].scrolling].markers != .None
+            .FirstLetter => c.styles[style].display.has_lines()
+            _ => true
+        }
+        // The first letter can be in `::before`, and takes after that then.
+        let from = if fits && p == .FirstLetter && c.pseudo(n, .Before) is .Some(s) && c.says_something(s) { k.seen_by_children(mut c, s) } else { around }
+        if fits {
+            made = k.style_for(mut c, d, mut fonts, n, list, p, from)
+            if (p is .Before | .After | .ScrollMarker || p.is_button()) && c.styles[made].content.is_none() { made = 0 }
+            if p is .Groove | .Handle { made = k.inner_part(mut c, made, p == .Handle && d.is_tag(n, .Input) && d.input_type(n) == .Range && !(c.styles[style].appearance == .None && c.styles[made].appearance == .None)) }
+            if p == .Handle && d.is_tag(n, .Input) && d.input_type(n) == .Color {
+                let rgb = std.num.parse_u64_radix(d.typed_value(n).trim().replace("#", ""), 16) ?? 0
+                made = k.number(mut c, Style { background_color: Color { rgba: rgb.to_u32() << 8 | 255 }, ..c.styles[made] })
+            }
+            // An empty field has nothing to be cleared.
+            if p == .Button && d.input_type(n) == .Search && d.typed_value(n) == "" { made = k.number(mut c, Style { opacity: 0.0, pointer_events: .None, ..c.styles[made] }) }
+        }
+        let key = (n.i, i.to_u32())
+        let old = if c.of_pseudo.is_empty() { 0 } else { c.of_pseudo.get_cloned(key) ?? 0 }
+        if made == 0 && old == 0 { continue }
+        let hidden = at.hidden || made == 0 || c.styles[style].display == .None
+        // shortcut: what moves around it counts as a change of its own, keep a calm style here too if that shows
+        made = k.move_on(mut c, d, mut fonts, Spot {
+            n, pseudo: p, list, from, calm: from, base: made, plain: made, was: NOTHING, shown: old, fresh: at.fresh || at.turns, hidden, skipped: at.skipped,
+        })
+        if made == 0 { let _ = c.of_pseudo.remove(key) } else { c.of_pseudo.insert(key, made) }
+        if old != made { k.note(c, old, made) }
+        if !(p is .Before | .After | .Sign) { continue }
+        // shortcut: `::before::marker` is no selector here, have rules for these markers once a page uses one
+        let marker = if made != 0 && c.styles[made].display.is_item() {
+            let from = k.seen_by_children(mut c, made)
+            let s = k.compute(mut c, d, mut fonts, dom.NONE, Span { from: 0, to: 0 }, c.styles[from], .Marker, false, 0)
+            k.number(mut c, s)
+        } else { 0 }
+        let _ = k.put_led(mut c, (n.i, MARKED + i.to_u32()), marker)
+    }
+}
+
+/// The style of a part of a slider or a progress bar, which stays inside of what is around it. `is_own`: it is the handle that
+/// the system has, always as large and without a ground.
+priv fn Cascade.inner_part(mut k: Cascade, mut c: Css, made: u32, is_own: bool) -> u32 {
+    let s = c.styles[made]
+    s.float = .None
+    if s.position is .Absolute | .Fixed { s.position = .Relative }
+    if is_own {
+        let side: Size = .Length(px(16.0 * s.zoom))
+        s = Style { appearance: .Auto, width: side, height: side, border: all_edges(0.0), border_style: all_edges(.None), background_color: TRANSPARENT, background: 0, ..s }
+    }
+    k.number(mut c, s)
+}
+
+// --- What a change means ------------------------------------------------------------------------
+
+/// Notes that something has another style now. 0 is for none.
+priv fn Cascade.note(mut k: Cascade, c: Css, old: u32, new: u32) {
+    if k.effect == .Layout { return }
+    // Thousands of elements go from the same few styles to the same few others.
+    let at = new.to_u64() % k.noted.len()
+    if k.noted[at] == (old, new) { return }
+    k.noted[at] = (old, new)
+    k.effect = if old != 0 && new != 0 && looks_only(c.styles[old], c.styles[new]) { .Paint } else { .Layout }
+    if k.effect == .Paint && !finds_same(c.styles[old], c.styles[new]) { k.finds_other = true }
+}
+
+/// Whether two styles that put boxes in the same places leave alone what is under a mouse that rests. As in Chrome only what begins or ends to be a layer
+/// of its own counts. What is hidden, lets the mouse through or gets another transform waits until that moves: a menu that fades out opens no other.
+fn finds_same(a: Style, b: Style) -> bool { a.is_layer() == b.is_layer() }
+
+priv fn Style.is_layer(s: Style) -> bool {
+    s.draws_aside() || s.isolated || s.transform != 0 || s.backdrop_filter != 0 || s.perspective.is_some() || s.will & WILL_STACK != 0 || s.position is .Fixed | .Sticky || s.position != .Static && s.z_index.is_some()
+}
+
+/// Whether two styles put boxes in the same places.
+pub fn looks_only(a: Style, b: Style) -> bool {
+    // A row or column of a table that collapses takes its room along.
+    if a.visibility != b.visibility && (a.visibility == .Collapse || b.visibility == .Collapse) { return false }
+    // Cells paint borders of others when those collapse.
+    if b.border_collapse && a.border_color != b.border_color { return false }
+    // What is placed in a box with a filter stays with it. An inline element around blocks has a box there only for filters and opacity.
+    if (a.filter != 0) != (b.filter != 0) || (a.backdrop_filter != 0) != (b.backdrop_filter != 0) || a.display == .Inline && (a.opacity == 1.0) != (b.opacity == 1.0) { return false }
+    if (a.will ^ b.will) & (WILL_HOLD | WILL_HOLD_ALL | WILL_HOLD_AS_FILTER) != 0 { return false }
+    // Lines go around the shape of a float.
+    if a.shape != b.shape && b.float != .None { return false }
+    // One transform instead of another moves only the picture of a box.
+    let transform = if a.transform != 0 && b.transform != 0 { b.transform } else { a.transform }
+    b == Style {
+        transform, turns: b.turns, offset: b.offset, mask: b.mask, masked: b.masked, clip_path: b.clip_path, clip: b.clip, blend: b.blend, image_rendering: b.image_rendering,
+        origin_x: b.origin_x, origin_y: b.origin_y, origin_z: b.origin_z, transform_box: b.transform_box, eye_x: b.eye_x, eye_y: b.eye_y, color: b.color, text_shadow: b.text_shadow, visibility: b.visibility, cursor: b.cursor, pointer_events: b.pointer_events,
+        user_select: b.user_select, text_fill: b.text_fill, text_stroke: b.text_stroke, text_stroke_width: b.text_stroke_width, accent_color: b.accent_color, caret: b.caret, scheme: b.scheme, fill: b.fill, fill_text: b.fill_text,
+        fill_opacity: b.fill_opacity, fill_even_odd: b.fill_even_odd, stroke: b.stroke, stroke_text: b.stroke_text, stroke_opacity: b.stroke_opacity,
+        stroke_width: b.stroke_width, vars: b.vars, border_color: b.border_color, radius: b.radius, border_image: b.border_image,
+        dressed: b.dressed, own_edges: b.own_edges, outline_width: b.outline_width, outline_style: b.outline_style, outline_color: b.outline_color,
+        outline_offset: b.outline_offset, text_decoration: b.text_decoration, decoration_style: b.decoration_style,
+        decoration_color: b.decoration_color, decoration_thickness: b.decoration_thickness, underline_offset: b.underline_offset,
+        underline_position: b.underline_position, skip_ink: b.skip_ink,
+        background_color: b.background_color, background: b.background, box_shadow: b.box_shadow, opacity: b.opacity,
+        filter: b.filter, backdrop_filter: b.backdrop_filter, will: b.will, object_fit: b.object_fit, object_x: b.object_x,
+        object_y: b.object_y, transition: b.transition, animation: b.animation, timelines: b.timelines, smooth_scroll: b.smooth_scroll, dashes: b.dashes,
+        dash_offset: b.dash_offset, line_ends: b.line_ends, line_corners: b.line_corners, miter_limit: b.miter_limit, clip_even_odd: b.clip_even_odd,
+        text_anchor: b.text_anchor, baseline: b.baseline, marker_start: b.marker_start, marker_mid: b.marker_mid, marker_end: b.marker_end,
+        paint_order: b.paint_order, stop_color: b.stop_color, stop_opacity: b.stop_opacity, shape: b.shape, fixed_stroke: b.fixed_stroke, touch: b.touch,
+        bar_thumb: b.bar_thumb, bar_track: b.bar_track, hides_back: b.hides_back, ..a
+    }
+}
+
+/// Whether a box has another place or size with the other one because that says so itself.
+pub fn Style.is_reshaped(a: Style, b: Style) -> bool {
+    a.position != b.position || a.inset != b.inset || a.margin != b.margin || a.padding != b.padding || a.width != b.width || a.height != b.height || a.min_width != b.min_width
+        || a.min_height != b.min_height || a.max_width != b.max_width || a.max_height != b.max_height || a.transform != b.transform || a.turns != b.turns
+}
+
+/// Whether two styles that put boxes in the same places also have them painted in the same order, and let each reach as far. A line
+/// under the text, another transform and another `box-shadow` are up to the caller.
+// Everything that `looks_only` lets differ and that `layout.seat_in`, `traits_of`, `reach_of`, `roof_over` or `Stack.effects` goes by is in here.
+pub fn same_order(a: Style, b: Style) -> bool {
+    a.draws_aside() == b.draws_aside() && (a.blend != .Normal) == (b.blend != .Normal) && (a.backdrop_filter != 0) == (b.backdrop_filter != 0) && a.filter == b.filter && a.clip == b.clip && (a.masked || a.clip_path != 0) == (b.masked || b.clip_path != 0)
+        && a.text_shadow == b.text_shadow && a.border_image == b.border_image && a.radius == b.radius
+        && a.outline_width == b.outline_width && a.outline_style == b.outline_style && a.outline_offset == b.outline_offset
+        && a.eye_x == b.eye_x && a.eye_y == b.eye_y && a.hides_back == b.hides_back && !(b.hides_back && b.transform != 0)
+        && a.dressed == b.dressed && a.own_edges == b.own_edges && a.will == b.will
+}
+
+/// Whether a box and all in it are drawn aside, and put down as one.
+pub fn Style.draws_aside(s: Style) -> bool { s.opacity < 1.0 || s.filter != 0 || s.masked || s.clip_path != 0 || s.blend != .Normal }
+
+/// Whether that takes a picture of its own. It doesn't where all of it is only clipped, or has a filter that changes nothing until the mouse comes.
+pub fn Css.needs_layer(c: Css, s: Style) -> bool { s.opacity < 1.0 || c.is_changed(s) }
+
+/// Whether that is changed or mixed in another way than by its opacity, so that nobody knows before what comes of its colours.
+pub fn Css.is_changed(c: Css, s: Style) -> bool { s.masked || s.blend != .Normal || c.filters[s.filter].any({ f => !f.is_idle() }) }
+
+// --- Changes that the document doesn't mark -----------------------------------------------------
+
+/// Marks the elements whose states changed since the last time.
+priv fn Cascade.mark_pointed(mut k: Cascade, mut d: dom.Dom) {
+    let now = Pointed {
+        hover: path_from(d, d.hover), active: path_from(d, d.active), focus: path_from(d, d.focus), within: path_from(d, d.focus_inside()),
+        focus_visible: d.focus_visible, target: d.target, floating: d.floating, top: d.top.clone(),
+    }
+    let was = std.mem.replace(mut k.pointed, Pointed.none())
+    if k.mentions(.Hover) { mark_changed(mut d, was.hover, now.hover) }
+    if k.mentions(.Active) { mark_changed(mut d, was.active, now.active) }
+    if k.mentions(.FocusWithin) { mark_changed(mut d, was.within, now.within) }
+    let old = was.focus.get_cloned(0) ?? dom.NONE
+    if (old != d.focus || was.focus_visible != d.focus_visible) && (k.mentions(.Focus) || k.mentions(.FocusVisible)) {
+        // Hosts have the focus along with what is inside.
+        for n in was.focus { if n == old || d.nodes[n.i].shadow.is_some() { mark(mut d, n) } }
+        for n in now.focus { if n == d.focus || d.nodes[n.i].shadow.is_some() { mark(mut d, n) } }
+    }
+    if was.target != d.target && k.mentions(.Target) {
+        mark(mut d, was.target)
+        mark(mut d, d.target)
+    }
+    if was.floating != d.floating && k.mentions(.PictureInPicture) {
+        mark(mut d, was.floating)
+        mark(mut d, d.floating)
+    }
+    if was.top != now.top && (k.mentions(.Modal) || k.mentions(.PopoverOpen) || k.mentions(.Fullscreen)) {
+        for t in was.top { mark(mut d, t.node) }
+        for t in now.top { mark(mut d, t.node) }
+    }
+    if was.top != now.top && k.mentions(.Open) {
+        for t in was.top { mark(mut d, t.source) }
+        for t in now.top { mark(mut d, t.source) }
+    }
+    k.pointed = move now
+}
+
+priv fn Cascade.mentions(k: Cascade, state: State) -> bool { k.states >> State.index(state) & 1 != 0 }
+
+/// `n` and what it goes on to from there.
+priv fn path_from(d: dom.Dom, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let at = n
+    while at.is_some() {
+        out.push(at)
+        at = beyond(d, at)
+    }
+    out
+}
+
+/// Marks the elements that are in one of two paths.
+priv fn mark_changed(mut d: dom.Dom, a: Vec<dom.NodeId>, b: Vec<dom.NodeId>) {
+    let shared: u64 = 0
+    while shared < a.len() && shared < b.len() && a[a.len() - 1 - shared] == b[b.len() - 1 - shared] { shared += 1 }
+    for i in 0..a.len() - shared { mark(mut d, a[i]) }
+    for i in 0..b.len() - shared { mark(mut d, b[i]) }
+}
+
+/// Marks an element whose style may be another now. It may be gone by now, or be something else.
+priv fn mark(mut d: dom.Dom, n: dom.NodeId) { mark_as(mut d, n, .Own) }
+
+priv fn mark_as(mut d: dom.Dom, n: dom.NodeId, dirty: dom.Dirty) {
+    if n.is_none() || !d.is_element(n) { return }
+    if d.nodes[n.i].dirty < dirty { d.nodes[n.i].dirty = dirty }
+    let (at, around) = (n, std.num.min(dirty, dom.Dirty.Inside))
+    loop {
+        at = up_from(d, at)
+        if at.is_none() || d.nodes[at.i].dirty >= around { return }
+        d.nodes[at.i].dirty = around
+    }
+}
+
+/// What a node is in, or the host of a shadow tree.
+priv fn up_from(d: dom.Dom, n: dom.NodeId) -> dom.NodeId { if d.nodes[n.i].parent.is_some() { d.nodes[n.i].parent } else { d.nodes[n.i].host } }

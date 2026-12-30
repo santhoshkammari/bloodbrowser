@@ -1,0 +1,473 @@
+/// The little languages in SVG attributes: numbers, lengths, path data, transforms and colours.
+namespace paint
+
+@inline
+priv fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Moves on to what comes after spaces and at most one comma.
+priv fn skip(b: [u8], mut at: u64) {
+    while at < b.len && is_blank(b[at]) { at += 1 }
+    if at < b.len && b[at] == ',' { at += 1 }
+    while at < b.len && is_blank(b[at]) { at += 1 }
+}
+
+const POWERS: [f64; 19] = [
+    1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15,
+    1.0e16, 1.0e17, 1.0e18,
+]
+
+/// Reads a number and what separates it from the next: `-1.5e3`, `.5`. Numbers may touch: `1.5.5-2`
+/// has three. Stays where it is when there is none.
+@overflow(wrap)
+priv fn number(b: [u8], mut at: u64) -> Option<f32> {
+    skip(b, mut at)
+    let i = at
+    let minus = i < b.len && b[i] == '-'
+    if i < b.len && (b[i] == '-' || b[i] == '+') { i += 1 }
+    // The digits as one whole number, and how often to divide it by ten.
+    let digits: u64 = 0
+    let tens: i32 = 0
+    let first = i
+    let dot = false
+    while i < b.len && (is_digit(b[i]) || (b[i] == '.' && !dot)) {
+        if b[i] == '.' {
+            dot = true
+        } else {
+            if digits < 100_000_000_000_000_000 {
+                digits = digits * 10 + (b[i] - '0').to_u64()
+                if dot { tens -= 1 }
+            } else if !dot {
+                tens += 1
+            }
+        }
+        i += 1
+    }
+    // Digits have to follow a dot.
+    if i == first || dot && b[i - 1] == '.' { return .None }
+    // `1em` has no exponent.
+    if i + 1 < b.len && (b[i] == 'e' || b[i] == 'E') {
+        let j = i + 1
+        let down = b[j] == '-'
+        if b[j] == '-' || b[j] == '+' { j += 1 }
+        if j < b.len && is_digit(b[j]) {
+            let e: i32 = 0
+            while j < b.len && is_digit(b[j]) {
+                e = std.num.min(e * 10 + (b[j] - '0').to_i32(), 9999)
+                j += 1
+            }
+            tens += if down { -e } else { e }
+            i = j
+        }
+    }
+    at = i
+    let v = digits.to_f64()
+    if tens < 0 && tens >= -18 { v /= POWERS[(-tens).to_u64()] } else if tens != 0 { v *= (10.0f64).pow(tens.to_f64()) }
+    .Some((if minus { -v } else { v }).to_f32())
+}
+
+/// All numbers in a list, up to the first thing that isn't one. None begins with a comma.
+priv fn numbers(text: str) -> Vec<f32> {
+    let b: [u8] = text
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    if std.text.trim_view(text).starts_with(",") { return out }
+    while number(b, mut at) is .Some(v) { out.push(v) }
+    out
+}
+
+/// The `viewBox` of an element. With anything but four numbers in it, or a size below 0, it is as if there was none.
+pub fn view_box(d: dom.Dom, n: dom.NodeId) -> Option<Rect> {
+    let .Some(text) = d.shown(n, "viewBox") else { return .None }
+    let at: u64 = 0
+    let r = Rect { x: number(text, mut at)?, y: number(text, mut at)?, w: number(text, mut at)?, h: number(text, mut at)? }
+    if std.text.trim_view(text[at..]) == "" && r.w >= 0.0 && r.h >= 0.0 { .Some(r) } else { .None }
+}
+
+/// A length in pixels: `12`, `1.5em`, `50%` of `whole`.
+priv fn length(text: str, whole: f32, em: f32) -> Option<f32> {
+    let at: u64 = 0
+    let .Some(v) = number(text, mut at) else { return .None }
+    .Some(v * match std.text.trim_view(text[at..]) {
+        "%" => whole / 100.0
+        "em" => em
+        "rem" => 16.0
+        "ex" | "ch" => em * 0.5
+        "in" => 96.0
+        "cm" => 96.0 / 2.54
+        "mm" => 96.0 / 25.4
+        "pt" => 96.0 / 72.0
+        "pc" => 16.0
+        "" | "px" => 1.0
+        _ => {
+            let low = text.ascii_lower_str()
+            return if low != text { length(low, whole, em) } else { .None }
+        }
+    })
+}
+
+/// Whether a length has a unit that `length` doesn't know, but that a stylesheet might.
+pub fn is_strange_length(text: str) -> bool {
+    let t = text.trim()
+    t != "" && std.text.is_ascii_alpha(t.byte(t.len() - 1)) && length(t, 1.0, 1.0).is_none()
+}
+
+/// A command of path data, by its letter. If that is a capital one, the places in it count from the corner.
+@derive(Copy, Eq)
+pub struct PathStep {
+    pub letter: u8
+    /// As many of them as the command takes. The third and fourth of an arc are flags.
+    pub v: [f32; 7]
+}
+
+/// How many numbers a command takes, or `None` for a letter that isn't one.
+priv fn numbers_of(letter: u8) -> Option<u64> {
+    .Some(match letter { 'Z' => 0, 'H' | 'V' => 1, 'M' | 'L' | 'T' => 2, 'S' | 'Q' => 4, 'C' => 6, 'A' => 7, _ => return .None })
+}
+
+/// Where the pen is after a command that begins with it at `from`.
+priv fn PathStep.end(s: PathStep, from: (f32, f32), start: (f32, f32)) -> (f32, f32) {
+    match s.letter {
+        'Z' => start
+        'H' => (s.v[0], from.1)
+        'V' => (from.0, s.v[0])
+        'C' => (s.v[4], s.v[5])
+        'S' | 'Q' => (s.v[2], s.v[3])
+        'A' => (s.v[5], s.v[6])
+        _ => (s.v[0], s.v[1])
+    }
+}
+
+/// The commands in path data, up to the first mistake. All count from the corner, unless they are meant to stay `as_written`.
+pub fn path_steps(d: str, as_written: bool = false) -> Vec<PathStep> { read_path(d, as_written).0.clone() }
+
+/// Path data in its usual words. Nothing if there is no path, or a mistake in it.
+pub fn usual_path(d: str) -> Option<str> {
+    let (steps, is_fine) = read_path(d, true)
+    if !is_fine || steps.is_empty() { return .None }
+    for s in mut steps { if s.letter == 'z' { s.letter = 'Z' } }
+    .Some(data_text(steps))
+}
+
+/// The same, and whether there was none.
+priv fn read_path(d: str, as_written: bool) -> (Vec<PathStep>, bool) {
+    let b: [u8] = d
+    let out: Vec<PathStep> = []
+    let at: u64 = 0
+    let (pen, start) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32))
+    let command: u8 = 0
+    loop {
+        skip(b, mut at)
+        if at >= b.len { return (out, true) }
+        if std.text.is_ascii_alpha(b[at]) {
+            command = b[at]
+            at += 1
+        } else if command == 0 || command == 'Z' || command == 'z' { return (out, false) }
+        if out.is_empty() && command != 'M' && command != 'm' { return (out, false) }
+        let s = PathStep { letter: std.text.ascii_upper(command), v: [0.0; 7] }
+        // A small letter counts from the pen, a capital one from the corner.
+        let (ox, oy) = if command >= 'a' && !as_written { pen } else { (0.0f32, 0.0f32) }
+        for i in 0..numbers_of(s.letter) ?? return (out, false) {
+            if s.letter == 'A' && (i == 3 || i == 4) {
+                s.v[i] = if flag(b, mut at) ?? return (out, false) { 1.0 } else { 0.0 }
+                continue
+            }
+            let n = number(b, mut at) ?? return (out, false)
+            let down = match s.letter { 'A' => i == 6, 'V' => true, _ => i % 2 == 1 }
+            s.v[i] = if s.letter == 'A' && i < 5 { n } else if down { oy + n } else { ox + n }
+        }
+        pen = s.end(pen, start)
+        out.push(if as_written { PathStep { letter: command, ..s } } else { s })
+        if s.letter == 'M' {
+            start = pen
+            // More points are lines.
+            command = if command == 'm' { 'l' } else { 'L' }
+        }
+    }
+}
+
+/// The path that a `d` attribute describes, up to its first mistake.
+pub fn path_data(d: str) -> Path {
+    let p = Path.new()
+    let (pen, start) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32))
+    // The last place that pulled at a curve, for the smooth ones, and which kind of curve it was of.
+    let pull = pen
+    let curve: u8 = 0
+    for s in path_steps(d) {
+        let (v, (x, y)) = (s.v, pen)
+        let kind: u8 = match s.letter { 'S' => 'C', 'T' => 'Q', _ => s.letter }
+        // Smooth ones go on as if the last one had been turned around the pen.
+        let on = if kind == curve { (2.0 * x - pull.0, 2.0 * y - pull.1) } else { pen }
+        match s.letter {
+            'M' => p.move_to(v[0], v[1])
+            'L' => p.line_to(v[0], v[1])
+            'H' => p.line_to(v[0], y)
+            'V' => p.line_to(x, v[0])
+            'C' => p.cubic_to(v[0], v[1], v[2], v[3], v[4], v[5])
+            'S' => p.cubic_to(on.0, on.1, v[0], v[1], v[2], v[3])
+            'Q' => p.quad_to(v[0], v[1], v[2], v[3])
+            'T' => p.quad_to(on.0, on.1, v[0], v[1])
+            'A' => p.arc_to(x, y, v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0, v[5], v[6])
+            _ => p.close()
+        }
+        pull = match s.letter { 'C' => (v[2], v[3]), 'T' => on, _ => (v[0], v[1]) }
+        curve = kind
+        pen = s.end(pen, start)
+        if s.letter == 'M' { start = pen }
+    }
+    p
+}
+
+/// What lies between two pieces of path data with the same commands, or `None`.
+pub fn mix_paths(a: str, b: str, t: f32) -> Option<str> { join_paths(a, 1.0 - t, b, t) }
+
+/// `a` times `x` and `b` times `y` together, for two pieces of path data with the same commands.
+pub fn join_paths(a: str, x: f32, b: str, y: f32) -> Option<str> {
+    let (p, q) = (path_steps(a), path_steps(b))
+    if p.len() != q.len() { return .None }
+    for i in 0..p.len() {
+        if p[i].letter != q[i].letter { return .None }
+        for j in 0..7 { p[i].v[j] = p[i].v[j] * x + q[i].v[j] * y }
+        if p[i].letter == 'A' { for j in 3..5 { p[i].v[j] = if p[i].v[j] > 0.0 { 1.0 } else { 0.0 } } }
+    }
+    .Some(data_text(p))
+}
+
+/// The numbers in a list with nothing else in it, or `None`.
+pub fn only_numbers(text: str) -> Option<Vec<f32>> {
+    let b: [u8] = text
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while number(b, mut at) is .Some(v) { out.push(v) }
+    skip(b, mut at)
+    if at < b.len { .None } else { .Some(out) }
+}
+
+/// The numbers in a text, each with the unit behind it, or `None` if there is something else in it.
+priv fn numbers_with_units(text: str) -> Option<Vec<(f32, str)>> {
+    let b: [u8] = text
+    let out: Vec<(f32, str)> = []
+    let at: u64 = 0
+    while number(b, mut at) is .Some(v) {
+        let from = at
+        while at < b.len && (std.text.is_ascii_alpha(b[at]) || b[at] == '%') { at += 1 }
+        if at > from && text[from..at] != "%" && css.keyword<css.Unit>(text[from..at]).is_none() { return .None }
+        out.push((v, if text[from..at] == "px" { "" } else { text[from..at].clone() }))
+    }
+    skip(b, mut at)
+    if at < b.len || out.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn all_numbers(text: str) -> Option<Vec<f32>> { .Some([x.0 for x in numbers_with_units(text)?]) }
+
+/// The same numbers in pixels: a hundredth of `whole` for each `%`, and `em` for the size of the font.
+pub fn in_pixels(text: str, whole: f32, em: f32) -> str { std.text.join([css.number_text(length("${x.0}${x.1}", whole, em) ?? x.0) for x in numbers_with_units(text) ?? return text.clone()], " ") }
+
+/// The same text with nothing but zeros in it.
+pub fn no_numbers(text: str) -> str { std.text.join(["0${x.1}" for x in numbers_with_units(text) ?? []], " ") }
+
+/// A length in pixels and an angle in degrees, if nothing around it decides how much that is.
+priv fn in_common(a: (f32, str)) -> Option<(f32, str)> {
+    let (k, unit): (f32, str) = match a.1 {
+        "" => (1.0, "")
+        "in" => (96.0, "")
+        "cm" => (96.0 / 2.54, "")
+        "mm" => (96.0 / 25.4, "")
+        "pt" => (96.0 / 72.0, "")
+        "pc" => (16.0, "")
+        "deg" => (1.0, "deg")
+        "rad" => (180.0 / std.f32.PI, "deg")
+        "grad" => (0.9, "deg")
+        _ => return .None
+    }
+    .Some((a.0 * k, unit))
+}
+
+/// `a` times `x` and `b` times `y` together, for two texts with as many numbers in the same units.
+pub fn join_numbers(a: str, x: f32, b: str, y: f32) -> Option<str> {
+    let (p, q) = (numbers_with_units(a)?, numbers_with_units(b)?)
+    // Where there can be two, one stands for both.
+    if p.len() == 1 && q.len() == 2 { p.push(p[0].clone()) } else if q.len() == 1 && p.len() == 2 { q.push(q[0].clone()) }
+    if p.len() != q.len() { return .None }
+    let out: Vec<str> = []
+    for i in 0..p.len() {
+        // Nothing is the same in all units, and some are always as many of others.
+        let (a, b) = (p[i].clone(), q[i].clone())
+        if a.1 != b.1 && a.0 != 0.0 && b.0 != 0.0 {
+            a = in_common(a)?
+            b = in_common(b)?
+            if a.1 != b.1 { return .None }
+        }
+        out.push("${css.number_text(a.0 * x + b.0 * y)}${if a.0 != 0.0 { a.1 } else { b.1 }}")
+    }
+    .Some(std.text.join(out, " "))
+}
+
+/// Commands as path data.
+pub fn data_text(steps: Vec<PathStep>) -> str {
+    let out = ""
+    for s in steps {
+        if out != "" { out.push(" ") }
+        out.push_scalar(s.letter.to_u32())
+        for j in 0..numbers_of(std.text.ascii_upper(s.letter)) ?? 0 { out.push(" ${css.number_text(s.v[j])}") }
+    }
+    out
+}
+
+/// A flag of an arc: one digit, which may touch what comes next.
+priv fn flag(b: [u8], mut at: u64) -> Option<bool> {
+    skip(b, mut at)
+    if at >= b.len || (b[at] != '0' && b[at] != '1') { return .None }
+    at += 1
+    .Some(b[at - 1] == '1')
+}
+
+/// Adds a piece of an ellipse from `(x0, y0)` to `(x, y)`, with its axes turned by `turn` degrees.
+/// `large` and `clockwise` pick one of the four that fit. After the notes of the SVG standard.
+fn Path.arc_to(mut p: Path, x0: f32, y0: f32, rx: f32, ry: f32, turn: f32, large: bool, clockwise: bool, x: f32, y: f32) {
+    let (a, b) = (rx.abs().to_f64(), ry.abs().to_f64())
+    if x0 == x && y0 == y { return }
+    if !(a > 0.0 && b > 0.0) || !(a + b).is_finite() || !turn.is_finite() {
+        p.line_to(x, y)
+        return
+    }
+    let (sin, cos) = (turn.to_f64() % 360.0 * std.f64.PI / 180.0).sin_cos()
+    // Seen from the middle between the ends, along the axes, in units of the radii.
+    let (hx, hy) = ((x0.to_f64() - x.to_f64()) * 0.5, (y0.to_f64() - y.to_f64()) * 0.5)
+    let (ux, uy) = ((cos * hx + sin * hy) / a, (cos * hy - sin * hx) / b)
+    let square = ux * ux + uy * uy
+    // Radii that are too small to reach grow until they do.
+    let grow = square.sqrt().max(1.0)
+    let away = (1.0 / square.max(1.0e-30) - 1.0).max(0.0).sqrt() * (if grow > 1.0 { 0.0 } else if large == clockwise { -1.0 } else { 1.0 })
+    let (mx, my) = (uy * away, -ux * away)
+    let from = ((uy - my) / grow).atan2((ux - mx) / grow)
+    let sweep = ((-uy - my) / grow).atan2((-ux - mx) / grow) - from
+    if clockwise && sweep < 0.0 { sweep += std.f64.TAU }
+    if !clockwise && sweep > 0.0 { sweep -= std.f64.TAU }
+    let n = (sweep.abs() / std.f64.HALF_PI - 1.0e-6).ceil().max(1.0).min(4.0)
+    let step = sweep / n
+    // How far the control points are from the ends, for a circle of radius 1.
+    let k = 4.0 / 3.0 * (step * 0.25).tan()
+    let (sa, sb) = (a * grow, b * grow)
+    let (ox, oy) = ((x0.to_f64() + x.to_f64()) * 0.5, (y0.to_f64() + y.to_f64()) * 0.5)
+    // Back from circles to the page.
+    let place = Matrix {
+        a: (cos * sa).to_f32(), b: (sin * sa).to_f32(), c: (-sin * sb).to_f32(), d: (cos * sb).to_f32(),
+        e: (ox + cos * mx * a - sin * my * b).to_f32(), f: (oy + sin * mx * a + cos * my * b).to_f32(),
+    }
+    let (s0, c0) = from.sin_cos()
+    for i in 1..=n.to_u32() {
+        let (s1, c1) = (from + step * i.to_f64()).sin_cos()
+        let c = place.apply((c0 - k * s0).to_f32(), (s0 + k * c0).to_f32())
+        let d = place.apply((c1 + k * s1).to_f32(), (s1 - k * c1).to_f32())
+        let end = if i == n.to_u32() { (x, y) } else { place.apply(c1.to_f32(), s1.to_f32()) }
+        if i > 1 { p.arcs.push(p.commands.len().to_u32()) }
+        p.cubic_to(c.0, c.1, d.0, d.1, end.0, end.1)
+        s0 = s1
+        c0 = c1
+    }
+}
+
+/// The matrix of a `transform` attribute: `translate(10 5) rotate(45)`. `None` with a mistake in it.
+priv fn transform_list(text: str) -> Option<Matrix> {
+    let b: [u8] = text
+    let m = IDENTITY
+    let at: u64 = 0
+    loop {
+        skip(b, mut at)
+        if at >= b.len { return .Some(m) }
+        let from = at
+        while at < b.len && std.text.is_ascii_alpha(b[at]) { at += 1 }
+        let name: view str = text[from..at]
+        while at < b.len && is_blank(b[at]) { at += 1 }
+        if at >= b.len || b[at] != '(' { return .None }
+        at += 1
+        let v = [0.0f32; 6]
+        let n: u64 = 0
+        while n < 6 {
+            let .Some(x) = number(b, mut at) else { break }
+            v[n] = x
+            n += 1
+        }
+        skip(b, mut at)
+        if at >= b.len || b[at] != ')' { return .None }
+        at += 1
+        let angle = v[0] * std.f32.PI / 180.0
+        m = m.after(match name {
+            "matrix" if n == 6 => Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+            "translate" if n == 1 || n == 2 => Matrix { e: v[0], f: v[1], ..IDENTITY }
+            "scale" if n == 1 => Matrix { a: v[0], d: v[0], ..IDENTITY }
+            "scale" if n == 2 => Matrix { a: v[0], d: v[1], ..IDENTITY }
+            "rotate" if n == 1 || n == 3 => {
+                let turn = Matrix { a: angle.cos(), b: angle.sin(), c: -angle.sin(), d: angle.cos(), e: 0.0, f: 0.0 }
+                Matrix { e: v[1], f: v[2], ..IDENTITY }.after(turn).after(Matrix { e: -v[1], f: -v[2], ..IDENTITY })
+            }
+            "skewX" if n == 1 => Matrix { c: angle.tan(), ..IDENTITY }
+            "skewY" if n == 1 => Matrix { b: angle.tan(), ..IDENTITY }
+            _ => return .None
+        })
+    }
+}
+
+/// A colour as attributes write it.
+// shortcut: no `hsl()` and only the common names, until css can turn any text into a colour
+priv fn color_text(text: str, current: css.Color) -> Option<css.Color> {
+    let word = std.text.lower(std.text.trim(text))
+    if word.starts_with("#") {
+        let n = word.len() - 1
+        let .Some(v) = (try std.num.parse_u64_radix(word[1..], 16)).ok() else { return .None }
+        let rgb = v.to_u32()
+        return match n {
+            3 => .Some(css.Color { rgba: (rgb >> 8 & 15) * 0x1100_0000 | (rgb >> 4 & 15) * 0x11_0000 | (rgb & 15) * 0x1100 | 0xFF })
+            4 => .Some(css.Color { rgba: (rgb >> 12 & 15) * 0x1100_0000 | (rgb >> 8 & 15) * 0x11_0000 | (rgb >> 4 & 15) * 0x1100 | (rgb & 15) * 0x11 })
+            6 => .Some(css.Color { rgba: rgb << 8 | 0xFF })
+            8 => .Some(css.Color { rgba: rgb })
+            _ => .None
+        }
+    }
+    if word.starts_with("rgb") {
+        let b: [u8] = word
+        let at = word.find("(") ?? word.len()
+        let v = [0.0f32, 0.0, 0.0, 1.0]
+        for i in 0..4u64 {
+            // Before alpha there may be a slash.
+            at = std.num.min(at + (if i == 0 || (at < b.len && b[at] == '/') { 1 } else { 0 }), b.len)
+            let .Some(x) = number(b, mut at) else { break }
+            let share = at < b.len && b[at] == '%'
+            if share { at += 1 }
+            v[i] = if share { x / 100.0 * (if i < 3 { 255.0 } else { 1.0 }) } else { x }
+            while at < b.len && is_blank(b[at]) { at += 1 }
+        }
+        let c = [0u32; 4]
+        for i in 0..4u64 { c[i] = ((if i < 3 { v[i] } else { v[i] * 255.0 }).max(0.0).min(255.0) + 0.5).to_u32() }
+        return .Some(css.Color { rgba: c[0] << 24 | c[1] << 16 | c[2] << 8 | c[3] })
+    }
+    let rgb: u32 = match word {
+        "currentcolor" => return .Some(current)
+        "transparent" | "none" => return .Some(css.TRANSPARENT)
+        "black" => 0
+        "white" => 0xFFFFFF
+        "red" => 0xFF0000
+        "lime" => 0x00FF00
+        "green" => 0x008000
+        "blue" => 0x0000FF
+        "yellow" => 0xFFFF00
+        "orange" => 0xFFA500
+        "purple" => 0x800080
+        "gray" | "grey" => 0x808080
+        "silver" => 0xC0C0C0
+        "maroon" => 0x800000
+        "navy" => 0x000080
+        "teal" => 0x008080
+        "olive" => 0x808000
+        "aqua" | "cyan" => 0x00FFFF
+        "fuchsia" | "magenta" => 0xFF00FF
+        "pink" => 0xFFC0CB
+        "gold" => 0xFFD700
+        "brown" => 0xA52A2A
+        _ => return .None
+    }
+    .Some(css.Color { rgba: rgb << 8 | 0xFF })
+}

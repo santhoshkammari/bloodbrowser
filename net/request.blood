@@ -1,0 +1,543 @@
+namespace hemo.net
+
+/// `Cross-Origin-Embedder-Policy`: a document takes nothing from other websites without CORS, unless their servers say that everybody
+/// may have it, or no cookies went there.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Embedder { Anything, Allowed, WithoutCookies }
+
+/// That of a document from this address, by its headers. They only count when nobody on the way could have written them.
+pub fn Embedder.of(address: str, headers: [(str, str)]) -> Embedder {
+    if !is_safe(url.parse(address, .None) catch { url.BadUrl { .. } => return .Anything }) { return .Anything }
+    match one_word(headers, "cross-origin-embedder-policy") { "require-corp" => .Allowed, "credentialless" => .WithoutCookies, _ => .Anything }
+}
+
+/// The word that a header is, by `read_value`. Empty when it is none.
+pub fn one_word(headers: [(str, str)], name: str) -> str { if read_value(header(headers, name) ?? "") is .Some(.Word(w)) { w } else { "" } }
+
+/// The document that asks for something, as the browser knows it.
+struct Document {
+    url: url.Url
+    /// The one that it began with, once it has another.
+    first: Option<url.Url> = .None
+    origin: str
+    site: str
+    /// Where its server is.
+    space: Space
+    /// A link or form led here, rather than a new address or a reload.
+    followed: bool = false
+    /// The site of the page of the tab, which is another one only in frames.
+    top: str
+    /// The origins of the pages around it, the nearest first.
+    above: Vec<str> = []
+    /// Its `Referrer-Policy`, or nothing.
+    policy: str = ""
+    embedder: Embedder = .Anything
+    /// The stylesheets and modules of other websites that it was given. What these want is asked for in their name. For a service worker: who led to its pages.
+    sheets: Vec<str> = []
+    /// Its films of other websites, whose other parts it may have.
+    films: Vec<str> = []
+}
+
+fn Document.of(u: url.Url, space: Space) -> Document {
+    Document { url: u.clone(), origin: u.origin(), site: site(u), space, top: site(u) }
+}
+
+/// A page that leads another, kept once it is gone: as much of its document as the next page needs to know.
+@derive(bind.Pack)
+pub struct Initiator {
+    pub url: str = ""
+    pub space: Space = .Public
+    pub origin: str = ""
+    pub site: str = ""
+    pub top: str = ""
+    pub above: Vec<str> = []
+    pub policy: str = ""
+    pub embedder: Embedder = .Anything
+}
+
+fn Initiator.of(d: Document) -> Initiator {
+    Initiator { url: d.url.text(), space: d.space, origin: d.origin.clone(), site: d.site.clone(), top: d.top.clone(), above: d.above.clone(), policy: d.policy.clone(), embedder: d.embedder }
+}
+
+fn Initiator.document(i: Initiator) -> Option<Document> {
+    let u = url.parse(i.url, .None) catch {
+        url.BadUrl { .. } => if i.origin == "null" { url.parse("about:blank", .None) ?? return .None } else { return .None }
+    }
+    .Some(Document { url: u, first: .None, origin: i.origin.clone(), site: i.site.clone(), space: i.space, followed: false, top: i.top.clone(), above: i.above.clone(), policy: i.policy.clone(), embedder: i.embedder, sheets: [], films: [] })
+}
+
+/// Origins such as `null` are nobody's, not even their own.
+fn Document.owns(d: Document, u: url.Url) -> bool { d.origin != "null" && u.origin() == d.origin }
+
+/// Who asks, when the page says that this is it. It may name any page of its own origin, and for what it loads one of `others`, too.
+fn Document.named(d: Document, said: str, others: [str]) -> Option<url.Url> {
+    if said == "" { return .None }
+    let u = url.parse(said, .None) ?? d.url.clone()
+    .Some(if d.owns(u) || others.any({ x => x == said }) { u } else { d.url.clone() })
+}
+
+/// A request on its way to its answer, through all redirects.
+struct Quest {
+    /// Where it goes now.
+    to: url.Url
+    method: str
+    /// What the page set, cleaned.
+    headers: Vec<(str, str)>
+    body: Load
+    purpose: page.Purpose
+    from_set: bool = false
+    prefetch: bool = false
+    urgency: page.Urgency = .Usual
+    mode: page.RequestMode
+    credentials: page.Credentials
+    redirect: page.RedirectMode
+    cache: page.CacheMode
+    integrity: str
+    referrer: Option<url.Url>
+    policy: str
+    /// Who asks; for a document the one that led to it, if any.
+    from: Option<Document>
+    /// A page leads there right now, and not only an initiator that is kept.
+    from_live: bool = false
+    by_user: bool
+    is_download: bool = false
+    /// For whole pages in the user's window, not tests, frames or downloads.
+    https_first: bool = false
+    /// The number of the page that wants it, and what that said of its requests.
+    page: u32 = 0
+    who: Who = Who {}
+    /// The address the page asked for.
+    first: str
+    hops: u32 = 0
+    /// How much of the answer scripts may see.
+    seen_as: page.Visibility = .Basic
+    /// It went from another origin to a third one, so `from` no longer vouches for it.
+    lost_origin: bool = false
+    /// How far from `from` it has been.
+    relation: Relation = .SameOrigin
+    /// For the document of a frame: what is around it.
+    frame: Option<Around> = .None
+    /// It is the script of a Worker, which becomes a page of its own with it.
+    is_worker: bool = false
+    is_module: bool = false
+    is_service: bool = false
+    /// A service worker asks, which may give the answer to a page even when it can't see it.
+    passes_on: bool = false
+    /// This is that answer, and nobody has to be asked.
+    given: Option<Stored> = .None
+    keepalive: bool = false
+    /// Its body came out of a stream, which is empty now.
+    streams: bool = false
+    /// Another website has to agree first, even when a form could send it.
+    asks: bool = false
+    /// The name and the password that a script has for its own server, in case that asks.
+    login: Option<(str, str)> = .None
+    /// The policies of the page say where a server may send it.
+    rules: Vec<page.SourceRule> = []
+    /// `Navigation.past`
+    is_past: bool = false
+    /// It is for a file that a page among others wants, and not for a place where the user goes: what goes along is as for all else that this page
+    /// loads. Without that page there is nothing.
+    is_inside: bool = false
+    /// One of the servers that it was at doesn't let the page know how long that took. For a document: what each had to say about it.
+    hides_time: bool = false
+    /// Origin, Timing-Allow-Origin and, for HTTPS-first, the path and query before each redirect.
+    led_by: Vec<(str, str, str)> = []
+}
+
+@derive(Copy, Eq, Ord, Show)
+enum Relation { SameOrigin, SameSite, CrossSite }
+
+/// Checks what a page asks for. Everything in `r` may be a lie.
+fn Quest.of(move r: page.Request, from: Document, move files: Vec<FilePart> = []) -> Quest fails { Error } {
+    if r.mode is .Navigate || r.purpose is .Document { fail .Failed("Only the browser loads documents") }
+    let to = parse_address(r.url)?
+    let method = clean_method(r.method)?
+    let prefetch = r.prefetch && r.purpose is .Other && method == "GET" && r.headers.is_empty()
+    if r.mode is .NoCors && !is_simple_method(method) { fail .Failed("A no-cors request can only be GET, HEAD or POST") }
+    let headers: Vec<(str, str)> = []
+    for i in 0..r.headers.len() {
+        let name = r.headers[i].0.clone()
+        // Other spaces make a value that no form can send.
+        let value = r.headers[i].1.trim_bytes({ c => c == ' ' || c == '\t' })
+        if !url.is_token(name) || !is_header_value(value) || is_forbidden(name, value) { continue }
+        if r.mode is .NoCors && (!is_simple_header(name, value) && value != "application/csp-report" || std.text.eq_ignore_ascii_case(name, "range") && !(r.purpose is .Media)) { continue }
+        headers.push((move name, move value))
+    }
+    if (!r.body.is_empty() || !files.is_empty()) && (method == "GET" || method == "HEAD") && to.scheme != "blob" { fail .Failed("A $method request can't have a body") }
+    let (cache, is_small) = (r.cache, r.body.len() <= 65536 && files.is_empty())
+    for i in 0..headers.len() {
+        // Who asks for a part or for a condition wants the server's answer.
+        match std.text.lower(headers[i].0) {
+            "if-none-match" | "if-modified-since" | "if-match" | "if-unmodified-since" | "if-range" | "range" =>
+                if cache is .Default { cache = .NoStore }
+            _ => {}
+        }
+    }
+    let login: Option<(str, str)> = if from.owns(to) && !(to.username.is_empty() && to.password.is_empty()) { .Some((url.decoded(to.username), url.decoded(to.password))) } else { .None }
+    Quest {
+        first: to.without_fragment(), to: move to, method: move method, headers: move headers, login: move login, streams: r.streams, asks: r.asks,
+        referrer: from.named(r.referrer, from.sheets),
+        policy: if r.referrer_policy == "" { from.policy.clone() } else { r.referrer_policy }, body: Load { bytes: move r.body, files }, purpose: r.purpose, mode: r.mode, credentials: r.credentials,
+        from_set: r.from_set, prefetch, urgency: r.urgency,
+        // No more than that, as in the standard: nobody can see it any more, or stop it.
+        redirect: r.redirect, cache, integrity: r.integrity, from: .Some(from.clone()), by_user: false, keepalive: r.keepalive && is_small, rules: r.rules, is_module: r.is_module,
+    }
+}
+
+/// A request for a document. `from` is the page that leads there.
+fn Quest.document(move t: page.Navigation, move from: Option<Document>, move frame: Option<Around>, https_first: bool = false, move files: Vec<FilePart> = []) -> Quest fails { Error } {
+    let to = parse_address(t.url)?
+    // What a page has put together from files of the user, to be kept as another one, is the answer itself.
+    let (post, is_made) = (std.text.upper(t.method) == "POST", to.scheme == "blob")
+    let headers: Vec<(str, str)> = if is_made { [("content-type", t.content_type.clone())] } else { [] }
+    if post {
+        // Only what a form can send. Anything else needs a preflight, and there is none here.
+        let kind = if is_simple_header("Content-Type", t.content_type) { t.content_type.clone() } else { "text/plain" }
+        headers.push(("Content-Type", move kind))
+    }
+    // Where no page leads, the browser says who did the first time: `Visit.referrer`.
+    let referrer = if from is .Some(d) { d.named(t.referrer, []) } else { (try url.parse(t.referrer, .None)).ok() }
+    Quest {
+        https_first: https_first && !post && (to.scheme == "http" || to.scheme == "https"),
+        first: to.without_fragment(), to: move to, method: if post { "POST" } else { "GET" }, headers: move headers,
+        body: if post || is_made { Load { bytes: move t.body, files } } else { Load {} }, purpose: .Document, mode: .Navigate, credentials: .Include, redirect: .Follow,
+        cache: if t.reload { .NoCache } else { .Default }, integrity: "", referrer: move referrer, policy: if t.policy == "" && from is .Some(d) { d.policy.clone() } else { t.policy },
+        from: move from, by_user: t.by_user, is_download: t.download.is_some(), frame: move frame, rules: t.rules, is_past: t.past,
+    }
+}
+
+/// As in other browsers. `data:` can be longer when it is loaded.
+pub const MAX_ADDRESS: u64 = 2 * 1024 * 1024
+
+priv fn parse_address(text: str) -> url.Url fails { Error } {
+    if text.len() > MAX_ADDRESS && !text.starts_with("data:") { fail .Failed("This address is too long: ${short(text)}") }
+    url.parse(text, .None) catch { url.BadUrl { .. } => fail .Failed("This is not an address: ${short(text)}") }
+}
+
+/// The start of a text that may be endless.
+fn short(text: str) -> str {
+    if text.len() <= 300 { text.clone() } else { "${text[..text.floor_char_boundary(300)]}…" }
+}
+
+priv fn clean_method(method: str) -> str fails { Error } {
+    let upper = std.text.upper(method)
+    match upper {
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" => upper
+        "CONNECT" | "TRACE" | "TRACK" => fail .Failed("Pages can't use the method $upper")
+        _ => if url.is_token(method) && method.len() <= 100 { method.clone() } else { fail .Failed("This is not a method: ${short(method)}") }
+    }
+}
+
+fn is_simple_method(method: str) -> bool { method == "GET" || method == "HEAD" || method == "POST" }
+
+priv fn is_header_value(value: str) -> bool {
+    for c in value.chars() { if c == 0 || c == '\n' || c == '\r' || c > 0xFF { return false } }
+    true
+}
+
+/// Headers that only the browser sets.
+priv fn is_forbidden(name: str, value: str) -> bool {
+    let lower = std.text.lower(name)
+    match lower {
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method"
+            | "access-control-request-private-network" | "connection" | "content-length" | "cookie" | "cookie2" | "date"
+            | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" | "te" | "trailer"
+            | "transfer-encoding" | "upgrade" | "via" => true
+        "x-http-method" | "x-http-method-override" | "x-method-override" => {
+            let methods = std.text.lower(value).split(",")
+            methods.any({ m => m.trim() == "connect" || m.trim() == "trace" || m.trim() == "track" })
+        }
+        _ => lower.starts_with("proxy-") || lower.starts_with("sec-")
+    }
+}
+
+/// Headers that every page may send to every server, because forms and images could always do so.
+/// All others need the server's consent.
+fn is_simple_header(name: str, value: str) -> bool {
+    if value.len() > 128 { return false }
+    let bytes: [u8] = value
+    let plain = bytes.all({ b => (b >= ' ' || b == '\t') && b != 127 && !has_byte("\"():<>?@[\\]{}", b) })
+    match std.text.lower(name) {
+        // `EventSource` sends the second one, and never asks before.
+        "accept" | "last-event-id" => plain
+        "accept-language" | "content-language" =>
+            bytes.all({ b => std.text.is_ascii_alnum(b) || has_byte(" *,-.;=", b) })
+        "content-type" => plain && match url.media_type(value) {
+            .Some(m) => m.essence == "application/x-www-form-urlencoded" || m.essence == "multipart/form-data" || m.essence == "text/plain"
+            .None => false
+        }
+        "range" => is_simple_range(value)
+        _ => false
+    }
+}
+
+priv fn has_byte(set: str, b: u8) -> bool { std.bytes.find_byte(set, 0, set.len(), b) < set.len() }
+
+/// `bytes=5-` or `bytes=5-9`
+priv fn is_simple_range(value: str) -> bool {
+    if !value.starts_with("bytes=") { return false }
+    let ends = value.replace("bytes=", "").split("-")
+    let digits: [u8] = "${ends[0]}${ends[std.num.min(ends.len(), 2) - 1]}"
+    if ends.len() != 2 || ends[0].is_empty() || !digits.all({ b => std.text.is_ascii_digit(b) }) { return false }
+    let from = std.num.parse_u64(ends[0]) ?? return false
+    ends[1].is_empty() || (std.num.parse_u64(ends[1]) ?? return false) >= from
+}
+
+/// The names of the headers that need the server's consent, sorted, in lower case.
+fn Quest.special_headers(q: Quest) -> Vec<str> {
+    let found: Vec<str> = []
+    let simple: Vec<str> = []
+    let size: u64 = 0
+    for i in 0..q.headers.len() {
+        let name = std.text.lower(q.headers[i].0)
+        if is_simple_header(q.headers[i].0, q.headers[i].1) {
+            size += q.headers[i].1.len()
+            simple.push(move name)
+        } else {
+            found.push(move name)
+        }
+    }
+    if size > 1024 { found.append_move(move simple) }
+    found.sort()
+    found.dedup()
+    found
+}
+
+/// Whether it does no harm when it arrives twice.
+fn Quest.may_repeat(q: Quest) -> bool { q.method is "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" }
+
+/// Whether cookies go along and are taken in, as far as the page's wishes and CORS go.
+fn Quest.has_credentials(q: Quest) -> bool {
+    if q.mode is .NoCors && q.seen_as is .Opaque && q.from is .Some(d) && d.embedder == .WithoutCookies { return false }
+    q.credentials is .Include || q.credentials is .SameOrigin && q.seen_as is .Basic
+}
+
+/// The cookies that may go along, and for which website they are kept (`Kept.top`), or `None` for not any. What a website gets in the page of
+/// another one, for a frame or for anything else, is only for that one, so nobody can follow the user from there to the next.
+fn Quest.cookie_reach(q: Quest) -> Option<(SameSite, str)> {
+    if !q.has_credentials() { return .None }
+    let to = site(q.to)
+    if q.frame is .Some(f) && f.top != to { return as_guest(f.top) }
+    if q.is_inside && q.from.is_none() { return .None }
+    // What nobody typed is no better than a link, once it leads to another website.
+    let from = q.from ?? return .Some((if q.by_user || q.hops == 0 || (try url.parse(q.first, .None)) is .Ok(u) && site(u) == to { .Strict } else { .Lax }, ""))
+    if !q.goes() && (from.top != from.site || from.site != to) { return as_guest(from.top) }
+    if q.is_among_strangers() { return .Some((.None, "")) }
+    let same = !from.site.is_empty() && from.site == to
+    .Some((if same { .Strict } else if q.method == "GET" || q.method == "HEAD" { .Lax } else { .None }, ""))
+}
+
+/// `Jar.header`: only the page of a tab that goes to another website with a form gets more than what is for everybody.
+fn Quest.lenient_since(q: Quest, now: i64) -> i64 { if q.goes() && q.frame.is_none() { now - LENIENT } else { std.i64.MAX } }
+
+/// Whether somebody goes there, and doesn't only load something from there.
+fn Quest.goes(q: Quest) -> bool { q.mode is .Navigate && !q.is_inside }
+
+/// For whom this is, and at which website: its user, and the site of the page in the tab. What a server could know them by goes by it, such as a connection: requests on the same one are
+/// from the same person, whatever their cookies say. So two spaces, an agent and its user, and two websites with parts of the same third one have none in common.
+fn Quest.circle(q: Quest) -> str {
+    circle_of(q.who.user, if q.frame is .Some(f) { f.top.clone() } else if q.from is .Some(d) && !q.goes() { d.top.clone() } else { site(q.to) })
+}
+
+fn circle_of(user: u32, top: str) -> str { "$user $top" }
+
+/// `Job.host`: the server that a request goes to, for a circle.
+fn server_for(u: url.Url, circle: str) -> str { "${u.authority()} for $circle" }
+
+/// Whether this is for a page that another website shows in the page of the same one, as an ad could: then it has only what is for everybody.
+fn Quest.is_among_strangers(q: Quest) -> bool {
+    if q.frame is .Some(f) { !are_all_of(f.origins, f.top) } else { !q.goes() && q.from is .Some(d) && !are_all_of(d.above, d.top) }
+}
+
+/// Those of others in a page of this website. One without a website has none.
+priv fn as_guest(top: str) -> Option<(SameSite, str)> { if top == "" { .None } else { .Some((.None, top.clone())) } }
+
+/// The value of `Referer`, or nothing.
+fn Quest.referer(q: Quest) -> str { if q.referrer is .Some(r) { shortened(r, q.to, q.policy) } else { "" } }
+
+/// As much of the address `r` as `to` may know.
+fn shortened(r: url.Url, to: url.Url, policy: str) -> str {
+    if r.scheme != "http" && r.scheme != "https" { return "" }
+    let origin = "${r.origin()}/"
+    let bare = url.Url { username: "", password: "", fragment: .None, ..r.clone() }
+    let full = bare.text()
+    if full.len() > 4096 { full = origin.clone() }
+    let same = to.origin() == r.origin()
+    let safer = r.scheme == "https" && !is_safe(to)
+    match policy {
+        "no-referrer" => ""
+        "unsafe-url" => full
+        "origin" => origin
+        "same-origin" => if same { full } else { "" }
+        "strict-origin" => if safer { "" } else { origin }
+        "origin-when-cross-origin" => if same { full } else { origin }
+        "no-referrer-when-downgrade" => if safer { "" } else { full }
+        // strict-origin-when-cross-origin, which is also the rule when nobody says anything.
+        _ => if same { full } else if safer { "" } else { origin }
+    }
+}
+
+/// The value of `Origin`, or nothing when the server needn't know.
+fn Quest.origin(q: Quest) -> str {
+    let from = q.from ?? return ""
+    let real = if q.lost_origin { "null" } else { from.origin.clone() }
+    if q.seen_as is .Cors { return real }
+    if q.method == "GET" || q.method == "HEAD" { return "" }
+    let safer = from.url.scheme == "https" && !is_safe(q.to)
+    let hide = match q.policy {
+        "no-referrer" => true
+        "same-origin" => !from.owns(q.to)
+        "unsafe-url" | "origin" | "origin-when-cross-origin" => false
+        _ => safer
+    }
+    if hide && !(q.mode is .Cors) { "null" } else { real }
+}
+
+/// The name of the purpose in `Sec-Fetch-Dest`.
+priv fn purpose_name(p: page.Purpose) -> str {
+    match p {
+        .Document => "document"
+        .Script => "script"
+        .Style => "style"
+        .Image => "image"
+        .Font => "font"
+        .Media => "video"
+        .Track => "track"
+        .Json => "json"
+        .Text => "text"
+        .Fetch | .Other => "empty"
+    }
+}
+
+/// The `Accept` header for what a page wants with an answer.
+pub fn accepted(p: page.Purpose) -> str {
+    match p {
+        .Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        .Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
+        .Style => "text/css,*/*;q=0.1"
+        .Json => "application/json,*/*;q=0.5"
+        .Text => "text/plain,*/*;q=0.5"
+        _ => "*/*"
+    }
+}
+
+/// What a page hears that we are called, and what those hear whom it asks for something. Most websites only serve browsers whose names they know, but
+/// where Google and Cloudflare find out who comes, that has to be our own name and nobody else's. Otherwise people can't sign in with Google, have to
+/// prove for each search that they are no robots, and fail at "Verify you are human". Google's flights want a name that they know all the same.
+/// https://developers.googleblog.com/guidance-to-developers-affected-by-our-effort-to-block-less-secure-browsers-and-applications/
+/// Nobody signs in under `/gsi/`: that is the button for it in other websites. One half of it is theirs and one is a frame of Google's, and which of them hears a
+/// click goes by the name, so both have to hear the same one.
+/// And some websites turn away whoever says a name that isn't theirs, but have nothing against ours: `Net.ask` finds out which.
+pub fn Net.agent_at(n: Net, origin: str, path: str, user: u32) -> str {
+    let checks = origin == "https://accounts.google.com" && !path.starts_with("/gsi/") || origin == "https://challenges.cloudflare.com" || origin.starts_with("https://www.google.") && !path.starts_with("/travel")
+    let at = n.agent.find("; Hemoglobin/") ?? return n.agent.clone()
+    // This one lets everybody wait for ever who is called Chrome or Safari and isn't.
+    let is_silent = origin == "https://www.tradera.com"
+    if !checks && !is_silent && !std.sync.Shared.with_mutex(n.state, { mut s => s.by_own_name.get_cloned_str("$user $origin") ?? false }) { return n.agent.clone() }
+    "${n.agent[..at]}) AppleWebKit/537.36 (KHTML, like Gecko) ${n.agent[at + 2..n.agent.find(")") ?? n.agent.len()]}${if is_silent { "" } else { " Safari/537.36" }}"
+}
+
+/// The same for a request. What a page asks for goes under the name that the page has.
+fn Net.agent_of(n: Net, q: Quest) -> str {
+    if q.from is .Some(d) && !(q.purpose is .Document) { n.agent_at(d.origin, if d.first is .Some(u) { u.path } else { d.url.path }, q.who.user) } else { n.agent_at(q.to.origin(), q.to.path, q.who.user) }
+}
+
+/// Notes whether a website serves us by our own name. Answers whether nobody has tried that before.
+fn Net.name_ourselves(n: Net, origin: str, works: bool, user: u32) -> bool {
+    let name = "$user $origin"
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.by_own_name.len() >= MOST_NAMED {
+            // Those that serve us by the usual name make room.
+            let kept: Map<str, bool> = Map.new()
+            for (other, own) in s.by_own_name.entries() { if own { kept.insert(other.clone(), true) } }
+            s.by_own_name = move kept
+        }
+        let is_new = !s.by_own_name.contains_str(name) && s.by_own_name.len() < MOST_NAMED
+        if is_new || !works && s.by_own_name.contains_str(name) { s.by_own_name.insert(name.clone(), works) }
+        is_new
+    })
+}
+
+
+/// What `navigator.userAgentData` says to scripts, for the server: the same names in the same order, made from the same `User-Agent`. That is one standard, and
+/// goes to every website alike. https://wicg.github.io/ua-client-hints/ An agent that names neither us nor those we are compatible with has none.
+priv fn hints(agent: str) -> Vec<(str, str)> {
+    let bytes: [u8] = agent
+    let brands: Vec<(u64, str)> = []
+    for (word, brand) in [("Hemoglobin/", "Hemoglobin"), ("Chrome/", "Chromium")] {
+        let at = agent.find(word) ?? continue
+        let (from, to) = (at + word.len(), at + word.len())
+        while to < bytes.len() && std.text.is_ascii_digit(bytes[to]) { to += 1 }
+        brands.push((at, "\"$brand\";v=\"${agent[from..to]}\""))
+    }
+    if brands.is_empty() { return [] }
+    if brands.len() == 2 && brands[0].0 > brands[1].0 { brands.reverse() }
+    let system = if std.os.windows() { "Windows" } else if std.os.macos() { "macOS" } else { "Linux" }
+    [("Sec-CH-UA", "${std.text.join([x.1.clone() for x in brands], ", ")}, \"Not/A)Brand\";v=\"8\""), ("Sec-CH-UA-Mobile", if agent.contains("Mobile") { "?1" } else { "?0" }), ("Sec-CH-UA-Platform", "\"$system\"")]
+}
+
+/// All headers of the request but `Host` and `Content-Length`. What the page set wins where it may.
+fn Quest.all_headers(q: Quest, agent: str, languages: str, cookies: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Connection", "keep-alive")]
+    let agent = if q.who.agent.is_empty() { agent.clone() } else { q.who.agent.clone() }
+    let known = hints(agent)
+    let languages = if q.who.language.is_empty() { languages.clone() } else { q.who.language.clone() }
+    let own = [("User-Agent", agent), ("Accept", accepted(q.purpose)), ("Accept-Language", languages)]
+    for i in 0..own.len() {
+        if !q.sets(own[i].0) && !own[i].1.is_empty() { out.push((own[i].0.clone(), own[i].1.clone())) }
+    }
+    for i in 0..q.headers.len() { out.push((q.headers[i].0.clone(), q.headers[i].1.clone())) }
+    // A part of something compressed is no use.
+    out.push(("Accept-Encoding", if q.sets("Range") { "identity" } else { CODINGS }))
+    match q.cache {
+        .NoCache if !q.sets("Cache-Control") => out.push(("Cache-Control", "max-age=0"))
+        .NoStore | .Reload => {
+            if !q.sets("Pragma") { out.push(("Pragma", "no-cache")) }
+            if !q.sets("Cache-Control") { out.push(("Cache-Control", "no-cache")) }
+        }
+        _ => {}
+    }
+    let origin = q.origin()
+    if !origin.is_empty() { out.push(("Origin", move origin)) }
+    let referer = q.referer()
+    if !referer.is_empty() { out.push(("Referer", move referer)) }
+    if q.prefetch && q.method == "GET" { out.push(("Sec-Purpose", "prefetch")) }
+    if is_safe(q.to) {
+        out.push(("Sec-Fetch-Dest", if q.frame.is_some() { "iframe" } else if q.is_worker { "worker" } else if q.is_service { "serviceworker" } else { purpose_name(q.purpose) }))
+        out.push(("Sec-Fetch-Mode", match q.mode { .SameOrigin => "same-origin", .NoCors => "no-cors", .Cors => "cors", .Navigate => "navigate" }))
+        out.push(("Sec-Fetch-Site", if q.from.is_none() { "none" } else { match q.relation { .SameOrigin => "same-origin", .SameSite => "same-site", .CrossSite => "cross-site" } }))
+        if q.mode is .Navigate && q.by_user { out.push(("Sec-Fetch-User", "?1")) }
+        // As in Chrome these don't come with the script of a worker, nor with the question before a request.
+        if !q.is_worker && !q.is_service && !q.sets("Access-Control-Request-Method") { for x in move known { out.push(move x) } }
+    }
+    if !cookies.is_empty() { out.push(("Cookie", cookies.clone())) }
+    out
+}
+
+/// How soon the answer is wanted, in the words of RFC 9218 and with the numbers of Chrome: what has a lower `u` comes first, and those with an `i` side by side.
+/// Some servers answer otherwise where nobody says it. Empty for what is as usual there.
+fn Quest.priority(q: Quest) -> str {
+    if q.prefetch || q.keepalive { return "u=4, i" }
+    match q.purpose {
+        .Document => "u=0, i"
+        .Style => if q.urgency == .Later { "u=4" } else { "u=0" }
+        .Font => if q.urgency == .Later { "u=1" } else { "u=0" }
+        .Script => if q.urgency == .Later { "" } else { "u=1" }
+        .Image => if q.urgency == .First { "u=1, i" } else { "i" }
+        .Media => "i"
+        _ => "u=1, i"
+    }
+}
+
+/// The same as a number, for our own queue: servers without HTTP/2 don't hear of it.
+fn Quest.rank(q: Quest) -> u32 {
+    let said = q.priority()
+    if said.starts_with("u=") { std.num.parse_u32(said[2..3]) ?? 3 } else { 3 }
+}
+
+/// Whether the page itself set this header.
+fn Quest.sets(q: Quest, name: str) -> bool {
+    for i in 0..q.headers.len() { if std.text.eq_ignore_ascii_case(q.headers[i].0, name) { return true } }
+    false
+}

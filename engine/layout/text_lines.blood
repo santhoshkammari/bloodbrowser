@@ -1,0 +1,331 @@
+/// The lines under, over and through text: where they are, how thick, and what they leave out. All browsers draw them
+/// alike, so the measures here are what pages count on.
+namespace layout
+
+/// The most that a line keeps away from a letter in its way.
+priv const MOST_ROOM: f32 = 13.0
+
+/// One line that goes with a run of text, in pixels of the screen: down from the baseline of the run, and to the right of the
+/// whole pixel in which the run starts.
+struct TextLine {
+    priv through: bool
+    priv style: css.DecorationStyle
+    priv color: css.Color
+    priv top: f32
+    priv thick: f32
+    /// How far from `top` the other line of a double one is, and the middle of a wave.
+    priv other: f32
+    /// Where the first wave or dash starts, and where the last one ends.
+    priv from: f32
+    priv to: f32
+    /// From where to where there is a line: letters may be in its way.
+    priv parts: Vec<(f32, f32)>
+}
+
+/// The lines that elements around a run draw. `x` is where it starts, `left` the whole pixel there, and `base` its baseline. The
+/// line of text begins at `start` and `top`.
+fn Painter.lines_of(p: Painter, w: Scene, mut fonts: font.Fonts, step: Step, x: f32, left: f32, base: f32, start: f32, top: f32) -> Vec<TextLine> {
+    let t = w.s.t
+    let run = t.runs[step.run]
+    let out: Vec<TextLine> = []
+    let at = w.s.marks[run.parent.i].lined
+    let k = p.m.scale().max(1.0e-6)
+    while at.is_some() {
+        let e = t.boxes[at.i]
+        let s: view css.Style = w.s.c.styles[style_number(t, w.s.c, at)]
+        // The line belongs to the element, and doesn't jump for the smaller text inside. Blocks leave the font to the one with the text.
+        // Blocks can be in an inline element, too. Those have their own lines, and these go by them.
+        let is_piece = e.kind == .Inline && is_box_in(t, at, step.b)
+        let f: view css.Style = if is_piece { s } else { w.s.c.styles[t.boxes[step.b.i].style] }
+        let size = f.font_size * run.fit
+        let metrics = fonts.metrics(f.font(), size)
+        // Where `text-box-trim` cuts, letters begin above the box.
+        let flips = w.s.c.styles[t.boxes[step.b.i].style].writing_mode == .VerticalLr
+        let cut = is_piece && s.text_box_trim != .None && s.text_box_trim != (if flips { css.TextBoxTrim.TrimStart } else { .TrimEnd })
+        let above = if !cut { metrics.ascent } else { match s.text_box_over { .Cap => metrics.cap_height, .Ex => metrics.x_height, _ => metrics.ascent } }
+        let own = if at == run.parent { base } else if is_piece { top_in_line(w, step, at, top) + above } else {
+            // Lines that go by the middle of their letters have the baseline of these below that.
+            top + t.lines[step.line].baseline + if goes_by_middle(f) { below_middle(metrics.ascent, metrics.descent, metrics.grid) } else { 0.0 }
+        }
+        let down = if (own - base).abs() < 1.5 { 0.0 } else { ((own - base) * k).round() }
+        let ink = if s.text_stroke_width > 0.0 && s.text_stroke is .Some(c) && !is_clear(c) { c } else { s.ink() }
+        let (from, to, first): (f32, f32, Option<f32>) = if s.extra.own == 0 { (x, x + run.width, .None) } else { ends_of(w, step, at, s, is_piece, start) }
+        let wave = first ?? if s.decoration_style == .Wavy { first_in(w, step, at, start) } else { left }
+        if from < to { p.add_lines(w, mut fonts, run, Lined { s, f, size, node: e.node, down, ink, wave, from, to }, x, left, mut out) }
+        at = if stands_alone(s, e.kind) { NO_BOX } else { w.s.marks[e.parent.i].lined }
+    }
+    // Those of the elements inside lie on top.
+    out.reverse()
+    out
+}
+
+/// What the lines that a style draws go by.
+priv struct Lined {
+    s: view css.Style
+    /// Whose font says where they are, and how large that is.
+    f: view css.Style
+    size: f32
+    node: dom.NodeId
+    /// How far below the baseline of the run theirs is.
+    down: f32
+    /// Their colour, if the style has none of its own for them.
+    ink: css.Color
+    /// Where the first wave or dash starts, and from where to where they go.
+    wave: f32
+    from: f32
+    to: f32
+}
+
+/// The lines that a highlight draws on a part of a run, `from` and `to` being where that is. `s` is the style of the text.
+fn Painter.lines_over(p: Painter, w: Scene, mut fonts: font.Fonts, step: Step, s: css.Style, lit: css.Style, ink: css.Color, x: f32, from: f32, to: f32) -> Vec<TextLine> {
+    let run = w.s.t.runs[step.run]
+    let out: Vec<TextLine> = []
+    let left = p.whole_left(from)
+    p.add_lines(w, mut fonts, run, Lined { s: lit, f: s, size: s.font_size, node: run.node, down: 0.0, ink, wave: if lit.decoration_style == .Wavy { from } else { left }, from, to }, x, left, mut out)
+    out
+}
+
+priv fn Painter.add_lines(p: Painter, w: Scene, mut fonts: font.Fonts, run: Run, how: Lined, x: f32, left: f32, mut out: Vec<TextLine>) {
+    let (s, size, k) = (how.s, how.size, p.m.scale().max(1.0e-6))
+    if s.text_decoration == 0 { return }
+    let metrics = fonts.metrics(how.f.font(), size)
+    let thick = match s.decoration_thickness {
+        .Auto => size * k * 0.1
+        .FromFont => metrics.underline_thickness * k
+        .Length(l) => (w.s.c.px(l, size) * k).round()
+    }.max(1.0)
+    // Where letters stand upright or could, the lines are as far from the middle as letters reach.
+    let upright = goes_by_middle(s)
+    let flips = upright && is_on_right(w.s.d, how.node, s)
+    let (ascent, middle) = ((metrics.ascent * k).round(), (metrics.ascent + metrics.descent) * k * 0.5)
+    for kind in [css.UNDERLINE, css.OVERLINE, css.LINE_THROUGH] {
+        if s.text_decoration & kind == 0 { continue }
+        let offset = if s.underline_offset is .Some(l) && kind == css.UNDERLINE { w.s.c.px(l, size) * k } else { 0.0 }
+        let (top, other) = if kind == css.LINE_THROUGH {
+            ((0.5 - metrics.ascent * k / 3.0 - thick * 0.5).floor(), if s.decoration_style == .Wavy { 0.0 } else { (thick + 1.0).floor() })
+        } else if (kind == css.OVERLINE) != flips {
+            let gap = if flips { (middle - size * k * 0.5 - offset).floor() - 1.0 } else { 0.0 }
+            (gap - ascent - thick.floor(), -(thick + 1.0).round())
+        } else {
+            let top = if upright { (middle + size * k * 0.5 + offset).floor() + 1.0 - ascent } else if s.underline_position & css.UNDER != 0 { (metrics.em.1 * k + offset).floor() + 1.0 } else {
+                offset.round() + if s.underline_position & css.FROM_FONT != 0 { (metrics.underline_position * k).round() } else if s.underline_offset.is_some() { 0.0 } else { (thick * 0.5).ceil().max(1.0) }
+            }
+            (top, (thick + 1.0).round())
+        }
+        let one = TextLine {
+            through: kind == css.LINE_THROUGH, style: s.decoration_style, color: if s.decoration_color == s.color { how.ink } else { s.decoration_color },
+            top: top + how.down, thick, other, from: ((how.wave - left) * k).round(), to: (how.to - left) * k, parts: [],
+        }
+        one.parts = p.parts_of(w, mut fonts, run, one, (x - left) * k, (how.from - left) * k)
+        out.push(move one)
+    }
+}
+
+/// Whether the line under letters that stand upright is on their right, and that over them on their left. Where the page doesn't say
+/// so, it is as in Japan and Korea.
+priv fn is_on_right(d: dom.Dom, n: dom.NodeId, s: css.Style) -> bool {
+    if s.underline_position & (css.UNDER_LEFT | css.UNDER_RIGHT) != 0 { return s.underline_position & css.UNDER_RIGHT != 0 }
+    let language = css.language_of(d, n)
+    language is "ja" | "ko" || language.starts_with("ja-") || language.starts_with("ko-")
+}
+
+/// Where the content of an inline piece begins, down from the tops of the letters, on the line of a run that has its corner at
+/// `top`.
+priv fn top_in_line(w: Scene, step: Step, b: BoxId, top: f32) -> f32 {
+    let (e, seat, line) = (w.s.t.boxes[b.i], w.s.seats[b.i], w.s.t.lines[step.line])
+    let left = w.s.seats[step.b.i].left + line.x
+    match line.turn {
+        .None => seat.y + e.border.top + e.padding.top
+        .Right => top + left + line.width - (seat.x + e.width - e.border.right - e.padding.right)
+        .Left => top + seat.x + e.border.left + e.padding.left - left
+    }
+}
+
+/// Where the first text of a box is in the line of a run, which begins at `left`.
+priv fn first_in(w: Scene, step: Step, b: BoxId, left: f32) -> f32 { left + if text_in(w.s.t, w.s.t.lines[step.line], b, step.b) is .Some((x, _)) { x } else { w.s.t.runs[step.run].x } }
+
+/// From where to where the text of a box goes in a line, which is one of `block`.
+priv fn text_in(t: Tree, line: Line, b: BoxId, block: BoxId) -> Option<(f32, f32)> {
+    let out: Option<(f32, f32)> = .None
+    for i in line.runs.from..line.runs.from + line.runs.len {
+        let run = t.runs[i]
+        let up = run.parent
+        while up.is_some() && up != b && up != block { up = t.boxes[up.i].parent }
+        if up == b || b == NO_BOX { out = .Some(if out is .Some((x, y)) { (x.min(run.x), y.max(run.x + run.width)) } else { (run.x, run.x + run.width) }) }
+    }
+    out
+}
+
+/// From where to where the line of the element `b` goes at a run, as `text-decoration-inset` moves its ends, and where all of it begins
+/// in this line of text. `is_piece`: the element is in the line, and not around it.
+priv fn ends_of(w: Scene, step: Step, b: BoxId, s: css.Style, is_piece: bool, start: f32) -> (f32, f32, Option<f32>) {
+    let t = w.s.t
+    let run = t.runs[step.run]
+    let (from, to) = (start + run.x, start + run.x + run.width)
+    let (first, last) = w.s.c.insets(s)
+    let of = if is_piece { b } else { NO_BOX }
+    if first == css.px(0.0) && last == first { return (from, to, .None) }
+    let Some((x, y)) = text_in(t, t.lines[step.line], of, step.b) else { return (from, to, .None) }
+    let (left, right) = (start + x, start + y)
+    let lines = t.boxes[step.b.i].lines
+    let (begins, ends) = if s.clones_edges { (true, true) } else if is_piece { (t.boxes[b.i].begins, t.boxes[b.i].ends) } else { (step.line == lines.from, step.line + 1 == lines.from + lines.len) }
+    // Shares are of all pieces together, or of this one if each stands for itself.
+    let whole = right - left
+    if is_piece {
+        whole = 0.0
+        let at = if s.clones_edges { b } else { t.of_node[t.boxes[b.i].node.i] }
+        while at.is_some() {
+            let one: view Box = t.boxes[at.i]
+            if one.style == t.boxes[b.i].style { whole += if t.lines[step.line].turn == .None { one.width } else { one.height } }
+            at = if s.clones_edges { NO_BOX } else { one.more }
+        }
+    } else if !s.clones_edges {
+        whole = 0.0
+        for i in lines.from..lines.from + lines.len { if text_in(t, t.lines[i], NO_BOX, step.b) is .Some((x, y)) { whole += y - x } }
+    }
+    let (a, z) = (if begins { w.s.c.px(first, whole) } else { 0.0 }, if ends { w.s.c.px(last, whole) } else { 0.0 })
+    let (l, r) = if s.direction == .Rtl { (left + z, right - a) } else { (left + a, right - z) }
+    (if from <= left { l } else { from.max(l) }, if to >= right { r } else { to.min(r) }, .Some(l))
+}
+
+/// The whole pixel in which `x` is.
+fn Painter.whole_left(p: Painter, x: f32) -> f32 {
+    let m = p.m
+    if m.is_upright() && m.a > 0.0 { ((x * m.a + m.e + 0.001).floor() - m.e) / m.a } else if lies(m) {
+        (if m.b > 0.0 { (x * m.b + m.f + 0.001).floor() } else { (x * m.b + m.f - 0.001).ceil() } - m.f) / m.b
+    } else { x }
+}
+
+/// From where to where a line is drawn: on from `from`, except where letters are in its way. The run starts at `start`.
+priv fn Painter.parts_of(p: Painter, w: Scene, mut fonts: font.Fonts, run: Run, line: TextLine, start: f32, from: f32) -> Vec<(f32, f32)> {
+    let k = p.m.scale().max(1.0e-6)
+    let s: view css.Style = w.s.c.styles[run.style]
+    let (left, right) = if line.style is .Dotted | .Dashed { (line.from, line.to.floor()) } else { (from, line.to) }
+    // Letters that stand upright in a line down the page are all crossed.
+    if s.skip_ink == .None || line.through || run.stand != .Along { return [(left, right)] }
+    let (high, low) = line.reach()
+    let room = line.thick.min(MOST_ROOM)
+    let size = s.font_size * run.fit * k
+    let gaps: Vec<(f32, f32)> = []
+    let pen = start
+    for i in run.glyphs.from..run.glyphs.from + run.glyphs.len {
+        let g = w.s.t.glyphs[i]
+        let at = pen + g.x * k
+        pen += g.advance * k
+        if is_crossed(run.text.scalar_at(g.at.to_u64()), s.skip_ink) { continue }
+        // The pixels of most letters are known already, and most stay above the line.
+        if size <= paint.MAX_GLYPH {
+            let mask = fonts.mask(g.face, g.id, size, 0)
+            if mask.top.to_f32() + g.y * k >= low || (mask.top + mask.height.to_i32()).to_f32() + g.y * k <= high { continue }
+        }
+        if fonts.outline(g.face, g.id, size).across(high - g.y * k, low - g.y * k) is .Some((a, b)) { gaps.push(((at + a - room).round(), (at + b + room).round())) }
+    }
+    if gaps.is_empty() { return [(left, right)] }
+    js.sort_by(mut gaps, { a, b => a.0.cmp(b.0) })
+    let out: Vec<(f32, f32)> = []
+    for (a, b) in gaps {
+        if a > left { out.push((left, a.min(right))) }
+        left = left.max(b)
+        if left >= right { return out }
+    }
+    out.push((left, right))
+    out
+}
+
+/// Whether a line goes through this letter all the same: some signs, and scripts whose letters stand on it.
+priv fn is_crossed(c: u32, skip: css.SkipInk) -> bool {
+    c == '_' || skip == .Auto && (c == '/' || c == '\\' || c >= 0x2460 && c < 0x2500 || c >= 0x2600 && c < 0x27C0 || c >= 0x2E80 && c < 0xA4D0
+        || c >= 0xAC00 && c < 0xD800 || c >= 0xF900 && c < 0xFB00 || c >= 0xFE30 && c < 0xFFF0 || c >= 0x1F000)
+}
+
+/// From where to where a line keeps away from letters.
+fn TextLine.reach(l: TextLine) -> (f32, f32) {
+    match l.style {
+        .Wavy => {
+            let (middle, half) = (l.top + l.other + 0.5, l.wave().1 * WAVE_HEIGHT + l.thick * 0.5)
+            ((middle - half).floor() + 0.5, (middle + half).ceil() - 0.5)
+        }
+        .Double => (l.top + l.other.min(0.0) + 0.5, l.top + l.other.max(0.0) + l.thick - 0.5)
+        .Dotted | .Dashed => {
+            let (middle, half) = ((l.top + l.thick * 0.5).floor(), (l.thick.round() - 1.0) * 0.5)
+            (middle - half, middle + half)
+        }
+        _ => (l.top + 0.5, l.top + l.thick - 0.5)
+    }
+}
+
+/// How far a cubic with its control points one above and one below gets from its middle, as a share of their distance.
+priv const WAVE_HEIGHT: f32 = 0.28868
+
+/// How long a wave is, and how far its control points are from the middle.
+priv fn TextLine.wave(l: TextLine) -> (f32, f32) { (1.0 + 2.0 * (2.0 * l.thick + 0.5).round(), 0.5 + (3.0 * l.thick + 0.5).round()) }
+
+/// Draws those lines that go `through` the text, or the others. A shadow has one colour for all.
+fn Painter.text_lines(mut p: Painter, lines: Vec<TextLine>, through: bool, left: f32, base: f32, shade: Option<css.Color>) {
+    if !lines.view_of().any({ l => l.through == through }) { return }
+    let k = p.m.scale().max(1.0e-6)
+    let (lo, hi) = ((p.seen.left - left) * k, (p.seen.right - left) * k)
+    p.canvas.save()
+    p.canvas.transform(paint.Matrix { a: 1.0 / k, d: 1.0 / k, e: left, f: base, ..paint.IDENTITY })
+    for l in lines {
+        if l.through == through { p.text_line(l, lo, hi, .Color(shade ?? l.color)) }
+    }
+    p.canvas.restore()
+}
+
+/// One line, as far as it shows between `lo` and `hi`.
+priv fn Painter.text_line(mut p: Painter, l: TextLine, lo: f32, hi: f32, brush: paint.Brush) {
+    if l.style is .Solid | .Double {
+        for (a, b) in l.parts {
+            p.canvas.fill_rect(paint.Rect { x: a, y: l.top, w: b - a, h: l.thick.floor() }, brush)
+            if l.style == .Double { p.canvas.fill_rect(paint.Rect { x: a, y: l.top + l.other, w: b - a, h: l.thick.floor() }, brush) }
+        }
+        return
+    }
+    if l.parts.is_empty() { return }
+    let (from, to) = (lo.max(l.parts[0].0), hi.min(l.to))
+    let path = paint.Path.new()
+    if l.style == .Wavy {
+        let (long, high) = l.wave()
+        let middle = l.top + l.other + 0.5
+        let places = repeats(l.from, long, from, to)
+        path.move_to(places.start, middle)
+        for i in 0..places.count {
+            let at = places.start + i.to_f32() * long
+            path.cubic_to(at + long * 0.5, middle + high, at + long * 0.5, middle - high, at + long, middle)
+        }
+    } else {
+        // As if with a pen of a whole width, so its middle is on a pixel or between two.
+        let pen = l.thick.round()
+        let middle = (l.top + l.thick * 0.5).floor() + if pen % 2.0 == 1.0 { 0.5 } else { 0.0 }
+        let is_round = l.style == .Dotted && pen > 3.0
+        let (dash, gap) = dash_sizes(l.style == .Dotted, pen)
+        let step = if l.style == .Dotted && !is_round { 2.0 * pen } else { even_step(l.to.floor() - l.from, dash, gap) }
+        let places = repeats(l.from, step, from, to)
+        for i in 0..places.count {
+            let at = places.start + i.to_f32() * step
+            let one = paint.Rect { x: at, y: middle - l.thick * 0.5, w: if places.solid { to - at } else { dash }, h: l.thick }
+            if is_round && !places.solid {
+                let half = l.thick * 0.5
+                path.add_rounded(paint.Rect { x: at + (pen - l.thick) * 0.5, w: l.thick, ..one }, paint.Radii { x: [half; 4], y: [half; 4] })
+            } else { path.add_rect(one) }
+        }
+    }
+    if path.points.is_empty() { return }
+    for (a, b) in l.parts {
+        p.canvas.save()
+        p.canvas.clip_rect(paint.Rect { x: a, y: l.top - 10.0 * l.thick, w: b - a, h: 20.0 * l.thick })
+        if l.style == .Wavy {
+            p.canvas.stroke_path(path, paint.Stroke { width: l.thick, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [], dash_offset: 0.0 }, brush)
+        } else { p.canvas.fill_path(path, .NonZero, brush) }
+        p.canvas.restore()
+    }
+}
+
+/// How far it is from dash to dash in a line that begins and ends with one, so that the gaps are close to `gap`.
+priv fn even_step(long: f32, dash: f32, gap: f32) -> f32 {
+    let n = ((long + gap) / (dash + gap)).floor()
+    if n < 1.0 { return dash + gap }
+    let (wide, narrow) = ((long - n * dash) / (n - 1.0), (long - (n + 1.0) * dash) / n)
+    dash + if narrow > 0.0 && (n == 1.0 || (narrow - gap).abs() <= (wide - gap).abs()) { narrow } else if n > 1.0 { wide } else { gap }
+}

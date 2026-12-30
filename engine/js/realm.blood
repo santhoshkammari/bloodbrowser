@@ -1,0 +1,169 @@
+/// A page and the frames of its origin share one heap, one stack and one queue of jobs, but each has a realm: a
+/// global object and builtins of its own. Every object says in which realm it was made. Whatever runs there, be
+/// it a script, a getter or a builtin, finds the globals of that realm in `Vm`, and its page in `Page`.
+namespace js
+
+/// What a realm has for itself. For the one at work, `Vm` has it.
+pub struct Realm {
+    /// Nobody has this number now.
+    free: bool = false
+    global: Object = NO_OBJECT
+    protos: Vec<Object> = []
+    ctors: Vec<Object> = []
+    has_intl: bool = false
+    rejections: Vec<(Object, u32)> = []
+    lexical: Map<u32, (Object, ScopeName)>
+    run_modules: Value = UNDEFINED
+    from_sync: Value = UNDEFINED
+    using: Value = UNDEFINED
+    /// `RegexpState.methods`
+    regexp_methods: Vec<(Key, Value)> = []
+}
+
+pub fn Realm.new() -> Realm { Realm { lexical: Map.new() } }
+
+/// `ObjCell.realm` has eight bits.
+const MAX_REALMS: u64 = 256
+
+/// Makes a realm with fresh builtins, and goes over to it. Its page is up to the caller. Whoever knows the object `place`
+/// has the new global object in it. Nothing when there are too many.
+pub fn new_realm(mut p: page.Page, place: Object) -> Option<u8> {
+    let k = p.vm.realms.find_index({ r => r.free }) ?? p.vm.realms.len()
+    if k == MAX_REALMS { return .None }
+    p.vm.realms_made += 1
+    if k == p.vm.realms.len() { p.vm.realms.push(Realm.new()) }
+    p.vm.realms[k] = Realm.new()
+    p.vm.exchange(k.to_u8())
+    p.vm.make_realm()
+    let made = p.vm.global
+    if place.is_some() { p.vm.trade(made, place) }
+    init(mut p)
+    .Some(k.to_u8())
+}
+
+/// Two objects change places: whoever has one of them has the other from now on.
+pub fn Vm.trade(mut vm: Vm, a: Object, b: Object) {
+    vm.objs.swap(a.id.to_u64(), b.id.to_u64())
+    let used = (vm.objs[a.id].flags | vm.objs[b.id].flags) & USED_AS_PROTO
+    for o in [a, b] { vm.objs[o.id].flags |= used }
+    vm.epoch = vm.epoch.wrapping_add(1)
+    if vm.global == a || vm.global == b { vm.global = if vm.global == a { b } else { a } }
+    for r in mut vm.realms { if r.global == a || r.global == b { r.global = if r.global == a { b } else { a } } }
+}
+
+/// Whether `o` is an object of the class of ours with the prototype `home`, or of the same class in another realm: all run the same code.
+pub fn Vm.is_of_class(mut vm: Vm, o: Object, home: Object) -> bool {
+    let at = vm.proto_of(o)
+    while at.is_some() && at != home { at = vm.proto_of(at) }
+    if at.is_some() || vm.realms.len() < 2 { return at.is_some() }
+    let class = vm.class_code(home) ?? return false
+    at = vm.proto_of(o)
+    while at.is_some() && vm.class_code(at) != .Some(class) { at = vm.proto_of(at) }
+    at.is_some()
+}
+
+priv fn Vm.class_code(mut vm: Vm, proto: Object) -> Option<u32> {
+    // Iterators have no `constructor`.
+    let d = vm.own_slot(proto, Name.Constructor.key()) ?? vm.own_slot(proto, Name.Next.key()) ?? return .None
+    if vm.objs[d.value.obj_or_none().id].kind is .Function(f) { .Some(f.code) } else { .None }
+}
+
+/// The global object of a realm.
+pub fn Vm.global_of(vm: Vm, realm: u8) -> Object { if realm == vm.realm { vm.global } else { vm.realms[realm].global } }
+
+/// Whether this is the global object of any realm.
+pub fn Vm.is_global(vm: Vm, o: Object) -> bool {
+    for i in 0..vm.realms.len() { if vm.global_of(i.to_u8()) == o { return true } }
+    false
+}
+
+/// The realm that called the function which runs now.
+pub fn Vm.caller_realm(vm: Vm) -> u8 { if vm.exec.depth == 0 { vm.realm } else { vm.exec.called().realm } }
+
+/// The realm of the page whose function runs now, behind those of the engine that it called.
+pub fn Vm.page_realm(vm: Vm) -> u8 {
+    for i in 0..vm.exec.depth {
+        let s = vm.exec.codes[vm.exec.frames[vm.exec.depth - 1 - i].code].source
+        if !vm.exec.sources[s].builtin { return vm.exec.sources[s].realm }
+    }
+    vm.realm
+}
+
+/// The realm of the script that began all that runs now.
+pub fn Vm.entry_realm(vm: Vm) -> u8 { if vm.exec.depth == 0 { vm.realm } else { vm.exec.frames[0].realm } }
+
+/// Goes over to another realm, and to its page unless nobody looks at that now: see `Exec.roams`.
+@inline(always)
+pub fn turn(mut p: page.Page, to: u8) {
+    if to != p.vm.realm { p.vm.exchange(to) }
+    if !p.vm.exec.roams { settle(mut p) }
+}
+
+/// Goes over to the page of the realm at work.
+@inline(always)
+fn settle(mut p: page.Page) { if p.realm != p.vm.realm { page.turn_to(mut p, p.vm.realm) } }
+
+/// Before the engine calls code of the page: that finds the page of the realm at work, also after everything that it calls itself. Answers
+/// what `Exec.roams` is afterwards. To forget that is no mistake, it only takes longer.
+@inline(always)
+pub fn stay(mut p: page.Page) -> bool {
+    settle(mut p)
+    std.mem.replace(mut p.vm.exec.roams, false)
+}
+
+/// A TypeError of another realm.
+@cold
+fn type_error_in(mut p: page.Page, realm: u8, message: str) -> Throw {
+    let here = p.vm.realm
+    turn(mut p, realm)
+    let e = type_error(mut p, message)
+    turn(mut p, here)
+    e
+}
+
+/// Puts what the realm at work has for itself away, and that of another one in its place.
+@cold
+fn Vm.exchange(mut vm: Vm, to: u8) {
+    // That takes as long as many steps, and a script that waits by the clock of a frame has to see it go on.
+    vm.exec.fuel = std.num.max(vm.exec.fuel.saturating_sub(100), 1)
+    let r = std.mem.replace(mut vm.realms[to], Realm.new())
+    std.mem.swap(mut vm.global, mut r.global)
+    std.mem.swap(mut vm.protos, mut r.protos)
+    std.mem.swap(mut vm.ctors, mut r.ctors)
+    std.mem.swap(mut vm.has_intl, mut r.has_intl)
+    std.mem.swap(mut vm.rejections, mut r.rejections)
+    std.mem.swap(mut vm.exec.lexical, mut r.lexical)
+    std.mem.swap(mut vm.exec.run_modules, mut r.run_modules)
+    std.mem.swap(mut vm.exec.from_sync, mut r.from_sync)
+    std.mem.swap(mut vm.exec.using, mut r.using)
+    std.mem.swap(mut vm.regexp.methods, mut r.regexp_methods)
+    vm.regexp.forget_shapes()
+    vm.realms[vm.realm] = move r
+    vm.realm = to
+}
+
+/// Goes over to the realm of `o` and answers which one was at work, for what `Vm` makes by itself when a job is done: that may be the turn of
+/// another page of the origin. The page stays, so whoever calls it goes back at once.
+fn Vm.visit(mut vm: Vm, o: Object) -> u8 {
+    let (here, there) = (vm.realm, vm.objs[o.id].realm)
+    if there != here { vm.exchange(there) }
+    here
+}
+
+fn Vm.leave(mut vm: Vm, to: u8) { if to != vm.realm { vm.exchange(to) } }
+
+/// The builtin prototype of `class` in the realm where `o` was made.
+fn Vm.proto_near(vm: Vm, o: Object, class: Proto) -> Object {
+    let r = vm.objs[o.id].realm
+    if r == vm.realm { vm.proto(class) } else { vm.realms[r].protos[Proto.index(class)] }
+}
+
+/// Whether there are such promises of a realm.
+pub fn Vm.has_rejections(vm: Vm, realm: u8) -> bool { !(if realm == vm.realm { vm.rejections.is_empty() } else { vm.realms[realm].rejections.is_empty() }) }
+
+/// Remembers a promise that was rejected while nobody listened, for the page it belongs to.
+fn Vm.add_rejection(mut vm: Vm, promise: Object) {
+    let r = vm.objs[promise.id].realm
+    let said = (promise, vm.exec.running_source() ?? NOWHERE)
+    if r == vm.realm { vm.rejections.push(said) } else { vm.realms[r].rejections.push(said) }
+}

@@ -1,0 +1,120 @@
+namespace hemo.net
+
+/// Opens a frame in page 1 and waits for it.
+priv fn frame(net: Net, mut l: Loop, tab: u32, address: str) -> Outcome needs { std.sys.Poll } {
+    net.navigate_frame(tab, 1, 1, trip(address))
+    finish(net, mut l, tab, 0)
+}
+
+test "frames, Workers and the pages around them" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let other = site.replace("localhost", "127.0.0.1")
+            let _ = open(net, mut l, 1, "$site${say([("set-cookie", "a=1")])}")
+            // One of the same website has its cookies, one of another website those that it got here, if they say that they are for that.
+            assert frame(net, mut l, 2, "$site/").body == "ok" && field(last(seen), "cookie") == "a=1" && net.page_cookies(2).text == "a=1"
+            let _ = frame(net, mut l, 3, "$other${say([("set-cookie", "t=1; SameSite=None; Secure"), ("set-cookie", "no=1")])}")
+            net.set_page_cookie(3, "x=1")
+            net.set_page_cookie(3, "y=2; SameSite=None; Secure; Partitioned")
+            assert net.page_cookies(3).text == "t=1; y=2" && net.cookies().len() == 1 && net.partition(3) != "" && net.origin(3) == other
+            assert frame(net, mut l, 3, "$other/").body == "ok" && field(last(seen), "cookie") == "t=1; y=2"
+            // What it asks of the website around it is the wish of a stranger there, as with an ad that wants to send a form.
+            net.fetch(3, page.Request { mode: .NoCors, credentials: .Include, ..request(6, "$site${say([("set-cookie", "in=1")])}") })
+            let _ = finish(net, mut l, 3, 6)
+            assert last(seen).contains("in%3D1") && field(last(seen), "cookie") == "" && net.cookies().len() == 1
+            // When it shows the page around it once more, as an ad could, that one isn't as the user has it.
+            net.set_page_cookie(1, "all=2; SameSite=None; Secure")
+            net.navigate_frame(13, 3, 3, trip("$site${say([("set-cookie", "late=1")])}"))
+            assert finish(net, mut l, 13, 0).body == "ok" && field(last(seen), "cookie") == "all=2"
+            net.fetch(13, request(5, "$site/"))
+            assert finish(net, mut l, 13, 5).body == "ok" && field(last(seen), "cookie") == "all=2"
+            net.set_page_cookie(13, "x=1")
+            assert net.page_cookies(13).text == "all=2" && net.page_cookies(1).text == "a=1; all=2" && net.is_among_others(13) && !net.is_among_others(2)
+            net.set_page_cookie(1, "all=; Max-Age=0; SameSite=None; Secure")
+            // In a tab of its own it is somebody else, and so it is in the page of a third website, or of none.
+            let _ = open(net, mut l, 12, "$other/")
+            assert field(last(seen), "cookie") == "" && net.page_cookies(12).text == ""
+            for top in ["https://c.example", ""] {
+                let d = Document { top: top.clone(), ..Document.of(at("$other/"), .Local) }
+                net.set_document(net.key(12) ?? 0, d)
+                net.set_page_cookie(12, "z=3; SameSite=None; Secure")
+                assert net.page_cookies(12).text == (if top == "" { "" } else { "z=3" }) && net.page_cookies(3).text == "t=1; y=2"
+            }
+            // A sandbox takes the origin away.
+            let _ = frame(net, mut l, 4, "$site/")
+            assert net.origin(4) == site && net.page_cookies(4).text == "a=1"
+            net.close_origin(4)
+            assert net.origin(4) == "null" && net.page_cookies(4).text == ""
+            // It still goes from one address of its server to another by itself, and to no other server.
+            assert net.move_page(4, "$site/next?x") && !net.move_page(4, "$other/next?x") && !net.move_page(4, "data:,x") && net.origin(4) == "null"
+            // Servers say who may show them.
+            for (name, value, near, far) in [("x-frame-options", "DENY", false, false), ("x-frame-options", "SAMEORIGIN", true, false), ("content-security-policy", "default-src *; frame-ancestors 'self'", true, false)] {
+                let path = say([(name.clone(), value.clone())])
+                assert (frame(net, mut l, 2, "$site$path").failed == "") == near
+                assert (frame(net, mut l, 3, "$other$path").failed == "") == far && net.lets_show(1, "$other/x", [(name.clone(), value.clone())]) == far
+            }
+            // One that takes in only what is meant for it has only frames that do the same, and whose servers let it.
+            net.set_embedder(1, .WithoutCookies)
+            let own = ("cross-origin-embedder-policy", "require-corp")
+            for (policy, far) in [("", false), ("same-site", false), ("cross-origin", true)] {
+                assert net.lets_show(1, "https://b.example/", [own.clone(), ("cross-origin-resource-policy", policy.clone())]) == far
+            }
+            assert net.lets_show(1, "$site/x", [own.clone()]) && !net.lets_show(1, "$site/x", [])
+            net.set_embedder(1, .Anything)
+            // What the page has itself belongs to it.
+            assert net.adopt(5, 1, "about:srcdoc") && net.origin(5) == site && net.page_cookies(5).text == "a=1" && net.move_page(5, "about:srcdoc#x")
+            assert net.adopt(6, 4, "about:srcdoc") && net.origin(6) == "null" && !net.adopt(7, 99, "about:srcdoc")
+            // Other pages of its origin opened it anew, and then it goes back in its history. What the page itself said meanwhile counts, too.
+            assert net.move_page(5, "$site/x#y") && net.move_page(5, "about:srcdoc#z") && !net.move_page(5, "about:settings") && !net.move_page(5, "data:,x")
+            // One that has made itself from a text did the same with one from a server.
+            assert net.move_page(2, "about:srcdoc#z") && net.move_page(2, "$site/") && !net.move_page(1, "about:srcdoc")
+            // With an address that nobody can guess it is the same only as long as that is its own.
+            assert net.adopt(11, 5, "data:,y") && net.move_page(11, "data:,y#z") && !net.move_page(11, "data:,x")
+            // It can't pass for another page, not even by its address.
+            for address in ["$site/x", "https://bank.example/", "blob:https://bank.example/1", "nonsense"] { assert !net.adopt(7, 1, address) }
+            assert net.adopt(7, 1, "blob:$site/1") && net.origin(7) == site
+            assert net.adopt(10, 1, "data:text/html,x") && net.origin(10) == "null" && net.page_cookies(10).text == ""
+            // A Worker has the rights of its page, and comes from its origin.
+            net.load_worker(8, 1, "$site${say([("content-type", "text/javascript")])}#x", .SameOrigin)
+            let got = finish(net, mut l, 8, 0)
+            assert got.failed == "" && got.head.url.ends_with("#x") && net.origin(8) == site
+            net.load_worker(9, 1, "$other/", .SameOrigin)
+            assert finish(net, mut l, 9, 0).failed.contains("another origin")
+        }
+    }
+}
+
+test "a guest frame uses the guest jar, also when it asks the website around it, and a download from a frame does too" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let other = site.replace("localhost", "127.0.0.1")
+            let _ = open(net, mut l, 1, "$site${say([("set-cookie", "own=1; SameSite=Strict"), ("set-cookie", "open=2; SameSite=None; Secure"), ("set-cookie", "lax=4; SameSite=Lax")])}")
+            let _ = frame(net, mut l, 2, "$other${say([("set-cookie", "g=3; SameSite=None; Secure")])}")
+            let _ = open(net, mut l, 12, "$other${say([("set-cookie", "normal=4; SameSite=Lax")])}")
+            // A request from the guest frame to the website around it carries only its guest jar: no Lax or Strict on the way, and no Lax taken in.
+            let r = request(5, "$site${say([("set-cookie", "nope=9; SameSite=Lax"), ("set-cookie", "late=8; SameSite=None; Secure")])}")
+            r.credentials = .Include
+            net.fetch(2, move r)
+            let _ = finish(net, mut l, 2, 5)
+            assert field(last(seen), "cookie") == "" && !net.cookies().any({ c => c.name == "nope" || c.name == "late" })
+            let r = request(6, "$site${say([])}")
+            r.credentials = .Include
+            net.fetch(2, move r)
+            let _ = finish(net, mut l, 2, 6)
+            assert field(last(seen), "cookie") == "late=8"
+            // Its request to itself gets the guest jar of this page, not what it has in a tab of its own.
+            let r = request(7, "$other${say([])}")
+            r.credentials = .Include
+            net.fetch(2, move r)
+            let _ = finish(net, mut l, 2, 7)
+            assert field(last(seen), "cookie") == "g=3"
+            // A download that a frame starts is a request of that frame, not a tab of its own. But nobody shows it in a frame.
+            net.navigate(13, .Some(2), trip("$other${say([("x-frame-options", "DENY"), ("set-cookie", "tab=1")])}"), Who {}, true)
+            assert finish(net, mut l, 13, 0).failed == "" && field(last(seen), "cookie") == "g=3" && !net.cookies().any({ c => c.name == "tab" })
+            // One that goes on without its frame stays without cookies.
+            net.navigate(14, .None, trip("$other${say([("again", "1")])}"), Who {}, true)
+            let again = finish(net, mut l, 14, 0)
+            assert again.failed == "" && last(seen).starts_with("GET /say?again=1") && field(last(seen), "cookie") == ""
+        }
+    }
+}

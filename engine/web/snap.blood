@@ -1,0 +1,406 @@
+/// Places where a box that scrolls likes to stop: `scroll-snap-type` and what goes with it.
+namespace web
+
+/// What a box that snaps stops for along an axis: an element, or a part of it such as `::after`.
+@derive(Copy, Eq)
+pub struct SnapTarget {
+    node: dom.NodeId
+    pseudo: css.Pseudo
+}
+
+priv const NOTHING: SnapTarget = SnapTarget { node: dom.NONE, pseudo: .None }
+
+/// A part of the content that says how it wants to be seen.
+@derive(Copy)
+priv struct SnapPart {
+    what: SnapTarget
+    /// From the top left of all of the content, with its `scroll-margin`.
+    area: paint.Rect
+    /// Which edge comes to that of the window, across and down: `.Start` is the left and the top.
+    at: (css.SnapAt, css.SnapAt)
+    always: bool
+}
+
+/// A place to stop along one axis.
+@derive(Copy)
+priv struct SnapStop {
+    what: SnapTarget
+    at: f32
+    /// It is somewhere in an area that is larger than the window, not where that wants to be.
+    inside: bool
+    always: bool
+    /// Where the area begins and ends along the other axis.
+    side: (f32, f32)
+}
+
+/// How something goes to where it wants to be scrolled to.
+@derive(Copy, Eq)
+priv enum SnapWay {
+    /// Straight there.
+    To
+    /// In that direction at least to the next stop, or `Past` the place to one that is no nearer, or by a `Page`: what is that close comes first.
+    Onward
+    Past
+    Page
+}
+
+/// What a scroll wants along one axis.
+@derive(Copy)
+priv struct SnapGoal {
+    now: f32
+    to: f32
+    way: SnapWay
+    page: f32
+}
+
+/// A box that snaps.
+priv struct Snapper {
+    n: dom.NodeId
+    /// In the order of the document.
+    parts: Vec<SnapPart>
+    /// Whether it does that from side to side, and up and down.
+    axes: (bool, bool)
+    /// Both for the same element.
+    pairs: bool
+    room: (f32, f32)
+    /// How far from where it would end it may stop.
+    most: (f32, f32)
+}
+
+/// What a box that snaps stopped for, across and down.
+@derive(Copy)
+pub struct Snapped {
+    /// The element whose control has the position.
+    node: dom.NodeId
+    held: (SnapTarget, SnapTarget)
+    /// `SnapStop.inside`
+    inside: (bool, bool)
+    /// `scrollsnapchange` told of the first, once it stood still, and `scrollsnapchanging` of the second, on its way there.
+    told: (SnapTarget, SnapTarget)
+    meant: (SnapTarget, SnapTarget)
+}
+
+/// Where `n` stops when it is to be scrolled from `now` to a place.
+priv fn snapped(mut p: page.Page, n: dom.NodeId, now: (f32, f32), to: (f32, f32), way: SnapWay) -> (f32, f32) {
+    let .Some(x) = Snapper.new(p, n) else { return to }
+    let at = x.place(p, now, to, way)
+    let (a, b) = x.held(p, at)
+    hold(mut p, scroller(p.dom, n), a, b)
+    at
+}
+
+/// The same for something that isn't scrolled yet, so that it still holds what it stopped for before.
+priv fn snap_place(p: page.Page, n: dom.NodeId, now: (f32, f32), to: (f32, f32)) -> (f32, f32) {
+    let .Some(x) = Snapper.new(p, n) else { return to }
+    x.place(p, now, to, .Onward)
+}
+
+priv fn Snapper.place(x: Snapper, p: page.Page, now: (f32, f32), to: (f32, f32), way: SnapWay) -> (f32, f32) {
+    let (a, b) = x.choose(p, now, to, way)
+    (if a is .Some(s) { s.at } else { to.0 }, if b is .Some(s) { s.at } else { to.1 })
+}
+
+priv fn held_target(s: Option<SnapStop>) -> SnapTarget { if s is .Some(x) { x.what } else { NOTHING } }
+
+/// Notes what the box stopped for whose position is that of `node`.
+priv fn hold(mut p: page.Page, node: dom.NodeId, a: Option<SnapStop>, b: Option<SnapStop>) {
+    let i = snapped_at(mut p, node)
+    p.web.snapped[i] = Snapped { held: (held_target(a), held_target(b)), inside: (a is .Some(s) && s.inside, b is .Some(s) && s.inside), ..p.web.snapped[i] }
+}
+
+/// Where that is in `Web.snapped`.
+priv fn snapped_at(mut p: page.Page, node: dom.NodeId) -> u64 {
+    if p.web.snapped.find_index({ x => x.node == node }) is .Some(i) { return i }
+    p.web.snapped.push(Snapped { node, held: (NOTHING, NOTHING), inside: (false, false), told: (NOTHING, NOTHING), meant: (NOTHING, NOTHING) })
+    p.web.snapped.len() - 1
+}
+
+/// The next news about that, once in a frame for each box: who hears it, the type of the event, and the rest of it. `ended`: this box alone,
+/// which stands still now.
+pub fn snap_news(mut p: page.Page, ended: dom.NodeId = dom.NONE) -> Option<(js.Value, str, js.Value)> {
+    for i in if ended.is_some() { 0 } else { p.web.snaps_seen }..p.web.snapped.len() {
+        let x = p.web.snapped[i]
+        if ended.is_some() && x.node != ended || !p.dom.is_connected(x.node) { continue }
+        if ended.is_none() { p.web.snaps_seen = i + 1 }
+        let (now, moves) = (snapped_to(p, x), ended.is_none() && is_scrolling(p, x.node))
+        if now == (if moves { x.meant } else { x.told }) { continue }
+        p.web.snapped[i] = Snapped { meant: now, told: if moves { x.told } else { now }, ..x }
+        let (target, _) = scroll_event(mut p, x.node)
+        let (a, b) = (retarget(p.dom, p.dom.behind_column(now.0.node), x.node), retarget(p.dom, p.dom.behind_column(now.1.node), x.node))
+        let (across, down) = (if now.0 == NOTHING { js.NULL } else { wrap(mut p, a) }, if now.1 == NOTHING { js.NULL } else { wrap(mut p, b) })
+        let turns = p.css.style(x.node).writing_mode.is_vertical()
+        let init = make_record(mut p, [("bubbles", js.Value.bool(x.node == p.dom.html())), ("snapTargetBlock", if turns { across } else { down }), ("snapTargetInline", if turns { down } else { across })])
+        return .Some((target, if moves { "scrollsnapchanging" } else { "scrollsnapchange" }, init))
+    }
+    .None
+}
+
+/// Whether there is any that can be told now.
+pub fn has_snap_news(p: page.Page) -> bool {
+    p.web.snapped.any({ x => p.dom.is_connected(x.node) && !is_scrolling(p, x.node) && snapped_to(p, x) != x.told })
+}
+
+/// Whether a box scrolls, or did a moment ago, so that `scrollend` is still to come.
+priv fn is_scrolling(p: page.Page, node: dom.NodeId) -> bool { p.scrolled.contains(node) || p.screen.moving.contains(node) || p.screen.rolls.contains(node) || p.web.glides.all.any({ g => g.node == node }) }
+
+/// What a box stops for now. While a finger holds it, that is where it would go from here.
+priv fn snapped_to(p: page.Page, x: Snapped) -> (SnapTarget, SnapTarget) {
+    let n = as_scroller(p, x.node)
+    if p.memory.is_stale(p.css) || n.is_none() || n != p.web.input.dragged && !p.web.glides.all.any({ g => g.node == x.node && g.turn is .Some(t) && t.hand == .Fingers }) { return x.held }
+    let .Some(s) = Snapper.new(p, n) else { return (NOTHING, NOTHING) }
+    let now = scroll_of(p.dom, x.node)
+    let (a, b) = s.held(p, s.place(p, now, now, .To))
+    (held_target(a), held_target(b))
+}
+
+/// After a layout: what stopped for an element stays with it, and others find their first stop.
+priv fn hold_snaps(mut p: page.Page) {
+    if p.web.snapped.is_empty() && !p.css.scrollings.any({ x => x.snaps != .None }) { return }
+    let all: Vec<dom.NodeId> = []
+    let page = page_scroller(p.dom)
+    if page.is_some() && p.css.scrollings[p.css.style(p.dom.html()).scrolling].snaps != .None { all.push(page) }
+    for i in 0..p.tree.boxes.len() {
+        let b: view layout.Box = p.tree.boxes[i]
+        if b.node.is_none() || b.pseudo != .None || p.css.scrollings[p.css.styles[b.style].scrolling].snaps == .None { continue }
+        if b.node != page && b.node != p.dom.html() && box_of(p, b.node).i.to_u64() == i && scrolls(p, b.node) { all.push(b.node) }
+    }
+    let nodes = [scroller(p.dom, n) for n in all]
+    p.web.snapped.retain({ x => p.dom.is_connected(x.node) })
+    // What doesn't snap any more tells that, too.
+    for i in 0..p.web.snapped.len() {
+        let node = p.web.snapped[i].node
+        if !nodes.contains(node) { hold(mut p, node, .None, .None) }
+    }
+    for n in all {
+        let node = scroller(p.dom, n)
+        let i = snapped_at(mut p, node)
+        // As long as a finger holds it or it is on its way, it goes where that wants.
+        if n == p.web.input.dragged || p.web.glides.all.any({ g => g.node == node }) { continue }
+        let .Some(x) = Snapper.new(p, n) else { continue }
+        let (now, old) = (scroll_of(p.dom, node), p.web.snapped[i])
+        let (a, b) = x.again(p, now, old)
+        let stays = a.is_some() || b.is_some()
+        let to = if stays { (if a is .Some(s) { s.at } else { now.0 }, if b is .Some(s) { s.at } else { now.1 }) } else { x.place(p, now, now, .To) }
+        let (a, b) = if stays { (a, b) } else { x.held(p, to) }
+        hold(mut p, node, a, b)
+        // It goes along at once with what it holds, but to something else as it always scrolls.
+        if to != now { go(mut p, n, to, if stays { .Now } else { .Styled }) }
+    }
+}
+
+/// Lets go of what it knows about elements that are gone.
+pub fn forget_scrolls(mut p: page.Page) {
+    p.web.snapped.retain({ x => p.dom.kind(x.node) != .Free })
+    p.web.starts.retain({ x => p.dom.kind(x.0) != .Free })
+    p.anchors.retain({ x => p.dom.kind(x.target) != .Free && p.dom.kind(x.node) != .Free })
+}
+
+/// `n`, if it snaps.
+priv fn Snapper.new(p: page.Page, n: dom.NodeId) -> Option<Snapper> {
+    let how = p.css.scrollings[p.css.style(if is_page_scroller(p.dom, n) { p.dom.html() } else { n }).scrolling]
+    if how.snaps == .None { return .None }
+    let turns = ways_in(p, n).mode.is_vertical()
+    let axes = match how.snaps { .X => (true, false), .Y => (false, true), .Inline => (!turns, turns), .Block => (turns, !turns), _ => (true, true) }
+    let (room, parts, pairs) = (port_size(p, n), snap_parts(p, n), how.snaps == .Pair)
+    if pairs { parts.retain({ x => x.at.0 != .None && x.at.1 != .None }) }
+    .Some(Snapper { n, parts, axes, pairs, room, most: if how.must_snap { (std.f32.INFINITY, std.f32.INFINITY) } else { (room.0 / 3.0, room.1 / 3.0) } })
+}
+
+/// The parts in `n` that say where they want to be, columns included, but not those in something else that scrolls.
+priv fn snap_parts(p: page.Page, n: dom.NodeId) -> Vec<SnapPart> {
+    let (is_page, out): (bool, Vec<SnapPart>) = (is_page_scroller(p.dom, n), [])
+    let (x, y) = scroll_of(p.dom, scroller(p.dom, n))
+    let top = if is_page { layout.PAGE } else { box_of(p, n) }
+    // From places on the page, where something around the box may scale it, to those in its content.
+    let m = paint.IDENTITY
+    if !is_page {
+        let (r, border, wide, high) = (box_bounds(p, n), p.tree.boxes[top.i].border, p.tree.boxes[top.i].width, p.tree.boxes[top.i].height)
+        let (kx, ky) = (if (r.w - wide).abs() < 0.1 || r.w == 0.0 { 1.0f32 } else { wide / r.w }, if (r.h - high).abs() < 0.1 || r.h == 0.0 { 1.0f32 } else { high / r.h })
+        m = paint.Matrix { a: kx, d: ky, e: x - border.left - r.x * kx, f: y - border.top - r.y * ky, ..m }
+    }
+    for c in p.dom.columns_of(p.tree.boxes[top.i].node) { add_snap_part(p, n, m, c, layout.NO_BOX, mut out) }
+    let b = p.tree.boxes[top.i].first
+    while b.is_some() {
+        let (node, pseudo, first) = (p.tree.boxes[b.i].node, p.tree.boxes[b.i].pseudo, p.tree.boxes[b.i].first)
+        if pseudo != .None { add_snap_part(p, n, m, node, b, mut out) }
+        let is_own = node.is_some() && pseudo == .None && box_of(p, node) == b
+        if is_own { add_snap_part(p, n, m, node, layout.NO_BOX, mut out) }
+        if first.is_some() && !holds_scroll(p, b, .X) && !holds_scroll(p, b, .Y) {
+            if is_own { for c in p.dom.columns_of(node) { add_snap_part(p, n, m, c, layout.NO_BOX, mut out) } }
+            b = first
+            continue
+        }
+        while b.is_some() && b != top && p.tree.boxes[b.i].next.is_none() { b = p.tree.boxes[b.i].parent }
+        b = if b.is_none() || b == top { layout.NO_BOX } else { p.tree.boxes[b.i].next }
+    }
+    out
+}
+
+/// Adds an element in `n`, or the part of it with the box `b`, if that snaps.
+priv fn add_snap_part(p: page.Page, n: dom.NodeId, to_content: paint.Matrix, node: dom.NodeId, b: layout.BoxId, mut out: Vec<SnapPart>) {
+    let s: view css.Style = if b.is_some() { p.css.styles[p.tree.boxes[b.i].style] } else { p.css.style(node) }
+    let own = p.css.scrollings[s.scrolling]
+    if own.snap_at == (.None, .None) { return }
+    let what = SnapTarget { node, pseudo: if b.is_some() { p.tree.boxes[b.i].pseudo } else { .None } }
+    if b.is_some() && p.tree.box_of_pseudo(node, what.pseudo) != b { return }
+    let all: Vec<paint.Rect> = if b.is_some() { [p.tree.rect_of(p.dom, p.css, b)] } else { p.tree.rects(p.dom, p.css, node) }
+    if all.is_empty() { return }
+    let (r, m, room, ways) = (to_content.bounds(around(all)), own.margin, port_size(p, n), ways_in(p, n))
+    let area = paint.Rect { x: r.x - m.left, y: r.y - m.top, w: r.w + m.left + m.right, h: r.h + m.top + m.bottom }
+    let at = [css.SnapAt.None; 2]
+    for i in 0..2u64 {
+        let across = i == 0
+        let gaps = scroll_gaps(p, n, across)
+        let how = if across != ways.mode.is_vertical() { own.snap_at.1 } else { own.snap_at.0 }
+        // Its own lines say where it begins if it doesn't fit.
+        let is_large = one_of(across, (area.w, area.h)) > one_of(across, room) - gaps.0 - gaps.1
+        let turned = one_of(across, (if is_large { s.ways() } else { ways }).backs())
+        at[i] = if turned && how == .Start { .End } else if turned && how == .End { .Start } else { how }
+    }
+    out.push(SnapPart { what, area, at: (at[0], at[1]), always: own.always_stops })
+}
+
+/// Where a part begins and ends along an axis.
+priv fn SnapPart.span(x: SnapPart, across: bool) -> (f32, f32) { if across { (x.area.x, x.area.x + x.area.w) } else { (x.area.y, x.area.y + x.area.h) } }
+
+/// Where it is between the place with the first edges together and the one with the last.
+priv fn edge_place(how: css.SnapAt, first: f32, last: f32) -> f32 { match how { .Center => (first + last) / 2.0, .End => last, _ => first } }
+
+/// Where it can stop along an axis when it wants to go `to` there. Each part has first the place where it wants to be.
+priv fn Snapper.stops(x: Snapper, p: page.Page, across: bool, to: f32) -> Vec<SnapStop> {
+    let out: Vec<SnapStop> = []
+    if !one_of(across, x.axes) { return out }
+    let (room, gaps) = (one_of(across, x.room), scroll_gaps(p, x.n, across))
+    let spans = [b.span(across) for b in x.parts if one_of(across, b.at) != .None]
+    js.sort_by(mut spans, { a, b => a.0.cmp(b.0) })
+    for part in x.parts {
+        let how = one_of(across, part.at)
+        if how == .None { continue }
+        let (lo, hi) = part.span(across)
+        let one = SnapStop { what: part.what, at: held_scroll(p, x.n, edge_place(how, lo - gaps.0, hi - room + gaps.1), across), inside: false, always: part.always, side: part.span(!across) }
+        out.push(one)
+        if hi - lo <= room - gaps.0 - gaps.1 { continue }
+        // Others in it divide it. Between two of them the window can be anywhere if it fits there, and else at one place.
+        let from = lo
+        for i in 0..spans.len() + 1 {
+            let is_last = i == spans.len() || spans[i].0 >= hi
+            let (start, end) = if is_last { (hi, hi) } else { spans[i] }
+            if end <= lo || start <= lo && end >= hi { continue }
+            if start > from {
+                let (first, last) = (from - gaps.0, start - room + gaps.1)
+                let at = if first <= last { to.max(first).min(last) } else { edge_place(how, first, last).max(lo - gaps.0).min(hi - room + gaps.1) }
+                out.push(SnapStop { at: held_scroll(p, x.n, at, across), inside: true, always: false, ..one })
+            }
+            if is_last { break }
+            from = from.max(end)
+        }
+    }
+    out
+}
+
+/// Whether its area shows, or touches the edge, when the other axis is at `at`.
+priv fn SnapStop.shows(s: SnapStop, at: f32, room: f32) -> bool { s.side.0 <= at + room && s.side.1 >= at }
+
+/// Whether it can stop at both, one across and one down.
+priv fn Snapper.fits(x: Snapper, a: SnapStop, b: SnapStop) -> bool { if x.pairs { a.what == b.what } else { a.shows(b.at, x.room.1) && b.shows(a.at, x.room.0) } }
+
+/// The stop nearest to the place, no further than `most` from it. On the way there nobody passes one that says so.
+priv fn nearest(all: Vec<SnapStop>, g: SnapGoal, most: f32) -> Option<SnapStop> {
+    let side: f32 = if g.to < g.now { -1.0 } else { 1.0 }
+    if g.way == .Page {
+        let close = [s for s in all if (s.at - g.now) * side > 0.0 && (s.at - g.now) * side <= g.page]
+        return nearest(if close.is_empty() { all } else { close }, SnapGoal { way: .Onward, ..g }, most)
+    }
+    let (best, gate): (Option<SnapStop>, Option<SnapStop>) = (.None, .None)
+    let whole = (g.to - g.now) * side
+    for s in all {
+        let (far, ahead) = ((s.at - g.to).abs(), (s.at - g.now) * side)
+        if far > most || g.way != .To && ahead <= 0.0 { continue }
+        if g.way != .To && s.always && ahead < whole && !(gate is .Some(o) && (o.at - g.now) * side <= ahead) { gate = .Some(s) }
+        if g.way == .Past && ahead < whole || best is .Some(o) && (o.at - g.to).abs() <= far { continue }
+        best = .Some(s)
+    }
+    if gate.is_some() { return gate }
+    // Where there is nothing ahead, one that has to stop somewhere goes back.
+    if best.is_none() && g.way != .To && most == std.f32.INFINITY { nearest(all, SnapGoal { way: .To, ..g }, most) } else { best }
+}
+
+/// What it wants along an axis.
+priv fn Snapper.goal(x: Snapper, p: page.Page, across: bool, now: (f32, f32), to: (f32, f32), way: SnapWay) -> SnapGoal {
+    let ((from, end), gaps) = ((one_of(across, now), one_of(across, to)), scroll_gaps(p, x.n, across))
+    SnapGoal { now: from, to: end, way: if from == end { .To } else { way }, page: one_of(across, x.room) - gaps.0 - gaps.1 }
+}
+
+/// Where it stops when it is to go from `now` to a place, across and down. What shows at that place comes first, and at the end both have to show.
+/// What goes on along one axis leaves the other alone, but for pairs.
+priv fn Snapper.choose(x: Snapper, p: page.Page, now: (f32, f32), to: (f32, f32), way: SnapWay) -> (Option<SnapStop>, Option<SnapStop>) {
+    let both = way == .To || x.pairs
+    let axes = (x.axes.0 && (both || to.0 != now.0), x.axes.1 && (both || to.1 != now.1))
+    let (xs, ys) = (if axes.0 { x.stops(p, true, to.0) } else { [] }, if axes.1 { x.stops(p, false, to.1) } else { [] })
+    let (gx, gy) = (x.goal(p, true, now, to, way), x.goal(p, false, now, to, way))
+    let (a, b) = (nearest([s for s in xs if s.shows(to.1, x.room.1)], gx, x.most.0), nearest([s for s in ys if s.shows(to.0, x.room.0)], gy, x.most.1))
+    if axes != (true, true) { return (a, b) }
+    let must = x.most.0 == std.f32.INFINITY
+    if must && a.is_none() && b.is_none() {
+        b = nearest([s for s in ys if !s.inside], gy, x.most.1)
+        if b.is_none() { a = nearest([s for s in xs if !s.inside], gx, x.most.0) }
+    }
+    if a is .Some(i) && b is .Some(j) {
+        if x.fits(i, j) { return (a, b) }
+        let keeps_a = if x.pairs && way != .To { (to.0 - now.0).abs() >= (to.1 - now.1).abs() } else { (i.at - to.0).abs() <= (j.at - to.1).abs() }
+        return x.along(xs, ys, a, b, keeps_a, to)
+    }
+    if must { x.along(xs, ys, a, b, a.is_some(), to) } else { (a, b) }
+}
+
+/// One of the two stays, and the other is the nearest to its place that fits.
+priv fn Snapper.along(x: Snapper, xs: Vec<SnapStop>, ys: Vec<SnapStop>, a: Option<SnapStop>, b: Option<SnapStop>, keeps_a: bool, to: (f32, f32)) -> (Option<SnapStop>, Option<SnapStop>) {
+    if keeps_a && a is .Some(i) { return (a, nearest([s for s in ys if x.fits(i, s)], SnapGoal { now: to.1, to: to.1, way: .To, page: 0.0 }, x.most.1)) }
+    if b is .Some(j) { return (nearest([s for s in xs if x.fits(s, j)], SnapGoal { now: to.0, to: to.0, way: .To, page: 0.0 }, x.most.0), b) }
+    (a, b)
+}
+
+/// After a layout: the stops for what it held before, as far as that can still be.
+priv fn Snapper.again(x: Snapper, p: page.Page, now: (f32, f32), old: Snapped) -> (Option<SnapStop>, Option<SnapStop>) {
+    let (xs, ys) = (x.stops(p, true, now.0), x.stops(p, false, now.1))
+    let (a, b) = (same_stop(xs, old.held.0, old.inside.0, now.0), same_stop(ys, old.held.1, old.inside.1, now.1))
+    if x.axes != (true, true) { return (if a is .Some(s) && s.shows(now.1, x.room.1) { a } else { .None }, if b is .Some(s) && s.shows(now.0, x.room.0) { b } else { .None }) }
+    if a is .Some(i) && b is .Some(j) {
+        if x.fits(i, j) { return (a, b) }
+        // The one with the focus stays, else the target of the address, else the one along which blocks follow each other.
+        for n in [p.dom.focus, p.dom.target] {
+            if n.is_none() { continue }
+            let (first, second) = (p.dom.is_around(i.what.node, n), p.dom.is_around(j.what.node, n))
+            if first != second { return x.along(xs, ys, a, b, first, now) }
+        }
+        return x.along(xs, ys, a, b, ways_in(p, x.n).mode.is_vertical(), now)
+    }
+    x.along(xs, ys, a, b, a.is_some(), now)
+}
+
+/// The stop for what it held. Somewhere in a large area it stays where it is or looks for another place.
+priv fn same_stop(all: Vec<SnapStop>, held: SnapTarget, inside: bool, now: f32) -> Option<SnapStop> {
+    if held == NOTHING { return .None }
+    if all.find({ s => s.what == held && s.at == now }) is .Some(s) { return .Some(s) }
+    if inside { .None } else { all.find({ s => s.what == held }) }
+}
+
+/// What it holds at a place, of all that is aligned there, after the standard CSS Scroll Snap (6.2.1).
+priv fn Snapper.held(x: Snapper, p: page.Page, at: (f32, f32)) -> (Option<SnapStop>, Option<SnapStop>) {
+    let (across, down) = (x.aligned(p, true, at.0, at.1), x.aligned(p, false, at.1, at.0))
+    if across.find({ s => down.any({ o => o.what == s.what }) }) is .Some(s) { return (.Some(s), down.find({ o => o.what == s.what })) }
+    (across.get_cloned(0), down.get_cloned(0))
+}
+
+/// Those that stop right there, when the other axis is at `other`: first what has the focus, then the target of the address, and inner ones
+/// instead of those around them.
+priv fn Snapper.aligned(x: Snapper, p: page.Page, across: bool, at: f32, other: f32) -> Vec<SnapStop> {
+    let all: Vec<SnapStop> = []
+    for s in x.stops(p, across, at) { if s.at == at && s.shows(other, one_of(!across, x.room)) && !(all.len() > 0 && all[all.len() - 1].what == s.what) { all.push(s) } }
+    for n in [p.dom.focus, p.dom.target] {
+        let some = [s for s in all if n.is_some() && p.dom.is_around(s.what.node, n)]
+        if !some.is_empty() { all = some }
+    }
+    // What is in one follows it.
+    [all[i] for i in 0..all.len() if !(i + 1 < all.len() && all[i].what.pseudo == .None && p.dom.is_around(all[i].what.node, all[i + 1].what.node))]
+}

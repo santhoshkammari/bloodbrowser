@@ -1,0 +1,878 @@
+namespace web
+
+/// What the user does with the mouse and the keyboard, as events and what follows from them. The
+/// page calls it through `Hook.Mouse`, `Wheel`, `Key` and `Paste`. `$.use('input')` has:
+/// - `mouse(kind, x, y, button, held, clicks, mods)`, and behind that what the events say of a pen, how far the view is from the
+///   corner of the screen; `cancel(about)`; `endPan()`: nothing scrolls by itself any more;
+///   `wheel(x, y, dx, dy, mods)`,
+///   `key(isDown, key, code, text, mods, repeat)` and `paste(text, html)`, as `Hook` describes them.
+/// - the methods of elements and documents for capturing and locking the pointer.
+pub const SOURCE_INPUT: str = r##"
+const window = globalThis
+const { need } = $.use('base')
+const { fire } = $.use('events')
+const { moveFocus, commit, tab, takeWindow, wakeBody, askFrame, leaveFocus, keysTo, takesText } = $.use('focus')
+const { clickOn, submitForm, navigate } = $.use('forms')
+
+const MOVE = 0, DOWN = 1, UP = 2, GONE = 3, STILL = 4, TOLD = 5
+const LEFT = 0, MIDDLE = 1, RIGHT = 2
+// In `$.view()`.
+const TOUCH = 5
+const SHIFT = 1, CONTROL = 2, ALT = 4, META = 8
+
+const keysHeld = mods => ({ shiftKey: !!(mods & SHIFT), ctrlKey: !!(mods & CONTROL), altKey: !!(mods & ALT), metaKey: !!(mods & META) })
+
+// --- The mouse
+
+// What all events of the mouse have in common, as of its last message.
+let at = { view: window, clientX: 0, clientY: 0 }
+// How far the view is from the corner of the screen.
+let farX = 0, farY = 0
+// A finger that tapped has said all about its pointer, but nothing yet of a mouse.
+let isTap = false
+// A click says just which pointer it was.
+const NO_MORE = { isPrimary: false, pressure: 0, tiltX: 0, tiltY: 0 }
+const tell = (el, type, more) => isTap && type.startsWith('pointer') ||
+  fire(el, type, { pointerId: 1, pointerType: 'mouse', isPrimary: true, ...at, ...more, ...(/click|menu/.test(type) ? NO_MORE : {}) })
+
+// Who hears everything the mouse does until its buttons are up, and who will from the next event on.
+let captor = null, nextCaptor = null
+// Someone prevented `pointerdown`, so there are no mouse events until the buttons are up.
+let muted = false
+// Where a button went down: what is under it when it comes up is clicked.
+let pressed = null
+// What moving does while the left button is down: `text`, `slide`, `corner`, or a drag.
+let doing = null
+// The list that the left button went down in: `hold` of `script/menu.blood`.
+let list = null
+// Whether something took what was dragged last, until somebody asks.
+let wasTaken
+
+const settleCapture = () => {
+  if (nextCaptor && !$.isConnected(nextCaptor)) nextCaptor = null
+  if (captor === nextCaptor) return
+  const old = captor
+  captor = nextCaptor
+  if (old && $.isConnected(old)) tell(old, 'lostpointercapture')
+  if (captor) tell(captor, 'gotpointercapture')
+}
+
+// Moves are about no button, but say which one is down: libraries stop a drag when none is.
+const inPointer = { button: -1, which: 0 }
+const inMouse = () => {
+  const held = at.buttons
+  return { button: 0, which: held & 1 ? 1 : held & 4 ? 2 : held & 2 ? 3 : 0 }
+}
+
+// Who heard last that the mouse is over it.
+let under = null
+
+// Tells everyone concerned that the mouse is over `to` now, or with `null` nowhere.
+const cross = to => {
+  const from = $.hovered()
+  if (from === to && under === to) return
+  const left = $.around(from, to), entered = $.around(to, from)
+  $.setHover(to)
+  for (let k = 0; k < (muted ? 1 : 2); k++) {
+    const name = k ? 'mouse' : 'pointer'
+    const how = k ? inMouse() : inPointer
+    // When that left the page, the mouse was over what is around it, and never went out of there.
+    if (from && from === under) tell(from, `${name}out`, { ...how, relatedTarget: to })
+    for (let i = 0; i < left.length; i++) tell(left[i], `${name}leave`, { ...how, relatedTarget: to })
+    if (to) tell(to, `${name}over`, { ...how, relatedTarget: from })
+    for (let i = entered.length; i--;) tell(entered[i], `${name}enter`, { ...how, relatedTarget: from })
+  }
+  under = to
+}
+
+// What had a menu before the mouse did something. A click on the sign that opened it only puts it away.
+let suggested = null
+// While a select shows its choices, the mouse is theirs, and so is a click that puts them away.
+let menuHolds = false
+const isForMenu = (kind, x, y) => {
+  const select = $.menuOwner()
+  const isTaken = select && $.use('menu').mouse(kind, kind === GONE ? null : $.hit(x, y)) || menuHolds
+  menuHolds = isTaken && !!at.buttons
+  if (isTaken && !at.buttons) letGo()
+  // It hears of the click that chose something.
+  if (select && kind === UP && !$.menuOwner() && $.fieldKind(select) === 'select') for (const type of ['pointerup', 'mouseup', 'click']) tell(select, type)
+  return isTaken
+}
+
+// Where the wheel was pressed on Windows: from then on the page scrolls as far as the mouse goes away from there. That ends with the next press of a button, a
+// key or a turn of the wheel, or with this button, if the mouse went away while it was held: `isAway`. `isSpent`: the click that ended it is for nobody else.
+let pan = null, isSpent = false
+const endPan = () => {
+  if (!pan) return
+  pan = null
+  $.endPan()
+  lookAgain(at.clientX, at.clientY)
+}
+// `pan_speed`
+const isAside = d => d >= 15 || d <= -15
+// Answers whether that is all that this means.
+const pans = (kind, x, y, held) => {
+  if (isSpent) {
+    isSpent = !!held
+    return true
+  }
+  if (!pan || kind === UP) return false
+  if (kind === DOWN) {
+    endPan()
+    isSpent = true
+  } else if (kind === MOVE) {
+    $.panTo(x - pan.x, y - pan.y)
+    pan.isAway ||= !!held && (isAside(x - pan.x) || isAside(y - pan.y))
+  } else if ($.ancestors().length) endPan()
+  return true
+}
+
+// What the left button held stays as it is now.
+const finish = () => {
+  if (doing?.slide || doing?.spin) commit(doing.slide ?? doing.spin)
+  list?.end()
+  if (doing?.text) $.offerSelected()
+}
+
+// All buttons are up.
+const letGo = () => {
+  $.setActive(null)
+  pressed = doing = list = nextCaptor = null
+  muted = false
+  settleCapture()
+}
+
+// Nothing happened to the mouse, but the page looks different. `isTold`: a frame there knows already.
+const lookAgain = (x, y, isTold = false) => {
+  // What went down in a frame is up to the page in there until all buttons are up.
+  if (pan || captor || doing || $.menuOwner() || inFrame?.holds && at.buttons) return
+  const hit = $.hit(x, y)
+  cross(hit)
+  // Over a frame the pointer is up to the page in it.
+  const frame = $.isConnected(hit) && $.childOf(hit) ? hit : null
+  if (inFrame && inFrame.el !== frame) $.mouseToFrame(inFrame.el, GONE)
+  inFrame = frame && { el: frame }
+  if (frame) isTold || $.mouseToFrame(frame, STILL, x, y)
+  else if ($.isConnected(hit)) $.showPointer(hit, x, y)
+}
+
+const mouse = (kind, x, y, button, held, clicks, mods, about, left = farX, top = farY) => {
+  if (kind === STILL) return locked || lookAgain(x, y)
+  if (locked) return isTap || steer(kind, x, y, button, held, clicks, mods)
+  if (kind !== GONE) {
+    farX = left
+    farY = top
+  }
+  // The first time nobody knows where it came from.
+  const screenX = x + farX, screenY = y + farY, isMove = kind === MOVE, moved = isMove && 'screenX' in at
+  at = {
+    view: window, clientX: x, clientY: y, screenX, screenY, button, buttons: held, pressure: held ? 0.5 : 0,
+    movementX: moved ? screenX - at.screenX : 0, movementY: moved ? screenY - at.screenY : 0, ...keysHeld(mods), ...about,
+  }
+  // Its button came up where nobody here saw that, such as over another program after Alt+Tab. What it held is over then, and nothing is clicked.
+  if (isMove && !held && (doing || captor || pressed)) {
+    doing?.drag?.(GONE, x, y)
+    finish()
+    letGo()
+  }
+  if (pans(kind, x, y, held)) return
+  if (doing?.drag) {
+    if (kind === MOVE && !doing.pulls) pull(doing, 200)
+    const isTaken = doing.drag(kind, x, y)
+    if (isTaken !== undefined) {
+      wasTaken = isTaken
+      letGo()
+      // It isn't over what it took along any more.
+      if (kind !== GONE) lookAgain(x, y)
+    }
+    return
+  }
+  suggested = $.menuOwner()
+  if (isForMenu(kind, x, y)) return
+  settleCapture()
+  let hit = captor ?? (kind === GONE ? null : $.hit(x, y))
+  // As long as a frame holds the mouse, it is over that one here, wherever it goes.
+  if (kind !== GONE && holdsOn(kind, held)) hit = inFrame.el
+  cross(hit)
+  if (toFrame(hit, kind, x, y, button, held, clicks, mods) || kind === GONE) return
+  // Listeners may have taken it away. Then what was around it is hovered.
+  if (!$.isConnected(hit)) hit = $.hovered() ?? $.hit(x, y)
+  if (isMove) move(hit, x, y)
+  else if (kind === DOWN) {
+    press(hit, x, y, clicks, mods)
+    leaveFocus()
+  } else {
+    const held = captor
+    release(hit, x, y, clicks)
+    // A click that took away what was under the mouse leaves it over what is around that. It goes on from there: React believes nothing else.
+    if (under && !$.isConnected(under)) cross($.hovered())
+    // As long as someone held the mouse, it was over that one, wherever it went.
+    else if (held && !captor) lookAgain(x, y)
+  }
+}
+
+// --- The pointer lock
+
+// The element that hears how the mouse moves while there is no pointer, where that was at last, and the requests that wait. `gave`: the page gave the pointer
+// back by itself, and may take it again without a click. Games do that around their menus.
+let locked = null, wayX = 0, wayY = 0, wishes = [], gave = false
+
+const steer = (kind, x, y, button, held, clicks, mods) => {
+  const movementX = x - wayX, movementY = y - wayY, el = locked
+  wayX = x
+  wayY = y
+  if (!$.isConnected(el)) return $.takeMouse(false)
+  if (kind === GONE) return
+  at = { ...at, button, buttons: held, pressure: held ? 0.5 : 0, movementX, movementY, ...keysHeld(mods) }
+  const isOne = !(held & held - 1)
+  if (kind === MOVE) {
+    tell(el, 'pointermove', inPointer)
+    tell(el, 'mousemove', inMouse())
+    return
+  }
+  $.pressed(false)
+  if (kind === DOWN) {
+    tell(el, isOne ? 'pointerdown' : 'pointermove')
+    tell(el, 'mousedown', { detail: clicks })
+    return
+  }
+  tell(el, held ? 'pointermove' : 'pointerup')
+  tell(el, 'mouseup', { detail: clicks })
+  tell(el, button === LEFT ? 'click' : 'auxclick', { detail: clicks })
+}
+
+const refuseLock = ({ p }, name, why) => {
+  $.later(fire, window.document, 'pointerlockerror')
+  $.reject(p, $.domError(name, why))
+}
+const lock = (el, isRaw) => {
+  const p = $.promise(), wish = { el, p }
+  if (!$.isConnected(el)) refuseLock(wish, 'WrongDocumentError', 'Target Element removed from DOM')
+  else if ($.isForbidden('allow-pointer-lock')) refuseLock(wish, 'SecurityError', 'Blocked pointer lock on an element because the element\'s frame is sandboxed and the \'allow-pointer-lock\' permission is not set.')
+  else if (!locked && !gave && $.userActed() !== 2) refuseLock(wish, 'NotAllowedError', 'A user gesture is required to request Pointer Lock.')
+  else if (locked) {
+    locked = el
+    $.later(fire, window.document, 'pointerlockchange')
+    $.resolve(p)
+  } else if (wishes.push(wish) === 1) $.takeMouse(true, isRaw)
+  return p
+}
+$.setHook($.hook('mouseTaken'), on => {
+  const all = wishes, was = locked
+  wishes = []
+  locked = null
+  wayX = wayY = 0
+  for (const wish of all) {
+    if (on && $.isConnected(wish.el)) {
+      locked = wish.el
+      $.resolve(wish.p)
+    } else refuseLock(wish, 'SecurityError', 'Pointer lock cannot be acquired immediately after the user has exited the lock.')
+  }
+  if (on && !locked) return $.takeMouse(false)
+  if (on) gave = false
+  if (locked) letGo()
+  if (locked || was) $.later(fire, window.document, 'pointerlockchange')
+})
+
+// What a tap means to those who know only a mouse. `isMuted`: someone prevented `pointerdown`, so they hear just of the click.
+const tap = (x, y, mods, about, isPrevented, clicks = 1) => {
+  isTap = true
+  try {
+    mouse(isPrevented ? STILL : MOVE, x, y, isPrevented || LEFT, 0, 0, mods, about)
+    muted = isPrevented
+    mouse(DOWN, x, y, LEFT, 1, clicks, mods, about)
+    mouse(UP, x, y, LEFT, 0, clicks, mods, about)
+  } finally { isTap = false }
+  // The word below it isn't meant then.
+  if (clicks === 2 && !isPrevented && $.tapTwice($.hit(x, y), x, y)) $.pick(x, y, 1, false)
+}
+
+// What a finger does that stays where it is. Answers whether a menu shows.
+const stay = (x, y, mods, about) => {
+  isTap = true
+  try { mouse(MOVE, x, y, LEFT, 0, 0, mods, about) } finally { isTap = false }
+  const hit = $.hit(x, y)
+  if (!hit || !tell(hit, 'contextmenu', { button: -1 })) return false
+  $.showMenu(hit, x, y)
+  return true
+}
+
+// A test has the mouse in a frame. All that changes here is what lies under it.
+const told = (x, y, held, mods) => {
+  if (locked) return
+  at = { ...at, clientX: x, clientY: y, screenX: x + farX, screenY: y + farY, buttons: held, pressure: held ? 0.5 : 0, movementX: 0, movementY: 0, ...keysHeld(mods) }
+  lookAgain(x, y, true)
+  if (inFrame) inFrame.holds = !!held
+}
+
+// The mouse of an agent, or of the browser, or a finger on the screen. On a phone the mouse is one, which is nowhere until it touches
+// something.
+const hand = (kind, x, y, button, held, clicks, mods, about, left, top, finger, time, pressure, tiltX, tiltY) => {
+  if (kind === TOLD) return told(x, y, held, mods)
+  // A pen is the mouse as well, with the same number: there is only one of them at a time. What it did last, going up or away, it still did.
+  if (pressure !== undefined) about = { pointerType: 'pen', pressure: held ? pressure : 0, tiltX, tiltY }
+  else if (kind >= UP && at.pointerType) about = { pointerType: at.pointerType }
+  if (!finger && (!$.view()[TOUCH] || button === MIDDLE || button === RIGHT)) return mouse(kind, x, y, button, held, clicks, mods, about, left, top)
+  if (kind !== STILL) $.use('touch').asMouse(kind, x, y, held, mods, left, top, clicks, finger, time)
+}
+
+// What happens over a frame is for the page in it. If a button went down there, that page hears of the mouse wherever it goes, until all are up: `holds`.
+let inFrame = null
+// Not one that goes down now.
+const wasHeld = (kind, held) => kind === UP || (kind === DOWN ? held & held - 1 : held)
+const holdsOn = (kind, held) => inFrame?.holds && wasHeld(kind, held) && $.isConnected(inFrame.el)
+const toFrame = (hit, kind, x, y, button, held, clicks, mods) => {
+  const holds = holdsOn(kind, held), frame = holds ? inFrame.el : hit && $.childOf(hit) ? hit : null
+  if (inFrame && inFrame.el !== frame) $.mouseToFrame(inFrame.el, GONE)
+  inFrame = frame && { el: frame, holds: holds || kind === DOWN && !wasHeld(kind, held) }
+  if (!frame) return false
+  if (doing?.corner) $.pullCorner(x, y)
+  if (kind === DOWN) {
+    $.pressed(false)
+    if ($.topmost()) $.use('layers').dismiss(true, hit)
+    askFrame(frame)
+  }
+  $.mouseToFrame(frame, kind, x, y, button, held, clicks, mods, at.screenX, at.screenY)
+  // What went down here came up over it. Nobody here hears of that, as in Chrome, but it is over.
+  if (kind === UP && !holds) {
+    finish()
+    letGo()
+  }
+  return true
+}
+
+const isFar = d => d > 3 || d < -3
+
+const move = (hit, x, y) => {
+  tell(hit, 'pointermove', inPointer)
+  if (!muted) tell(hit, 'mousemove', inMouse())
+  if (doing?.stays && (isFar(x - doing.x) || isFar(y - doing.y))) {
+    if ($.isSecret()) {
+      doing.stays = false
+      $.pick(doing.x, doing.y, 1, false)
+    } else return drags($.use('drag').startText(doing.text, tell, doing), hit, x, y)
+  }
+  if (doing?.text) {
+    if (!doing.stays) $.pickTo(x, y, captor), doing.follows || follow(doing)
+  }
+  else if (doing?.slide) slide(doing.slide, x, y)
+  else if (doing?.corner) $.pullCorner(x, y)
+  else if (list) list.move(x, y)
+  else if (doing?.source && (isFar(x - doing.x) || isFar(y - doing.y))) return drags($.use('drag').start(doing.source, tell, doing), hit, x, y)
+  $.showPointer(hit, x, y)
+}
+
+// What is selected goes on beyond the view for as long as the mouse is there. In a window that fills the screen that gets no further
+// than the last pixel.
+const FRAME = 1000 / 60
+const follow = (mine, before = $.now() - FRAME) => {
+  const now = $.now(), late = (now - before) / FRAME, frames = late > 6 ? 6 : late
+  mine.follows = doing === mine && $.isConnected(mine.hit) && $.pullAlong(mine.hit, at.clientX, at.clientY, 2, frames)
+  if (!mine.follows) return
+  $.pickTo(at.clientX, at.clientY, captor)
+  $.timer(() => follow(mine, now), FRAME)
+}
+
+// What is held at the edge of something that scrolls takes that along, but not when it only passes there.
+const pull = (mine, ms) => {
+  mine.pulls = true
+  $.timer(() => {
+    const { clientX: x, clientY: y } = at
+    mine.pulls = false
+    if (doing !== mine || !mine.drag.along()) return
+    mine.drag(MOVE, x, y)
+    pull(mine, 50)
+  }, ms)
+}
+
+// Something is dragged from now on, unless the page prevented that.
+const drags = (drag, hit, x, y) => {
+  doing = drag ? { drag } : null
+  if (!drag) return
+  nextCaptor = null
+  tell(hit, 'pointercancel')
+  // With that the pointer is over nothing.
+  tell(hit, 'pointerout', inPointer)
+  const around = $.around(hit, null)
+  for (let i = 0; i < around.length; i++) tell(around[i], 'pointerleave', inPointer)
+  pressed = null
+  drag(MOVE, x, y)
+}
+
+// The field that a press took the focus from last.
+let wasIn = null
+
+const press = (hit, x, y, clicks, mods) => {
+  const { button, buttons } = at
+  $.pressed()
+  if ($.isDrafting()) $.use('edit').settle($.focused())
+  const isFirst = !(buttons & buttons - 1)
+  if (button === LEFT && $.topmost()) $.use('layers').dismiss(true, hit)
+  // Those who hear of it find `:active` there already, and no longer once it is up.
+  if (isFirst) $.setActive(hit)
+  // More buttons while one is down are moves to a pointer.
+  if (!tell(hit, isFirst ? 'pointerdown' : 'pointermove') && isFirst) muted = true
+  pressed = { el: hit, button }
+  // What is around something that a listener took away gets the rest.
+  if (!$.isConnected(hit)) hit = $.hovered() ?? $.hit(x, y)
+  // An option is no field, but the list around it.
+  const around = button === LEFT && $.focusTarget(hit)
+  if (around) list = $.fieldKind(around) === 'list' ? $.use('menu').hold(around) : null
+  // A disabled control hears no mouse buttons, and still of a menu.
+  const isDeaf = $.isDisabled(hit)
+  if (!muted && (isDeaf || tell(hit, 'mousedown', { detail: clicks }))) {
+    const isThere = $.isConnected(hit)
+    if (!isThere) hit = $.hovered() ?? $.hit(x, y)
+    if (button === LEFT && $.takeCorner(x, y)) return void (doing = { corner: true })
+    // After a click that gives nothing the focus, or what has it, one that a script gives still shows.
+    const next = $.focusTarget(hit, !isThere)
+    if (next && next !== $.focused()) $.pressed(false)
+    takeWindow(true)
+    wakeBody()
+    // The options get the focus.
+    if (button === LEFT && !isDeaf && $.fieldKind(hit) === 'select' && $.pickerOf(hit)) {
+      doing = { opens: true, x, y }
+      return $.use('menu').open(hit)
+    }
+    const before = $.focused()
+    // With Shift what is selected in a field or an editor grows, wherever there is text to click on, and the focus stays.
+    const grows = mods & SHIFT && button === LEFT && !isDeaf && before && $.canType(before) && $.focusTarget(hit, !isThere) !== before && $.textAt(hit, x, y)
+    const to = grows ? before : $.focusTarget(hit, !isThere)
+    let isChosen = false, isElsewhere = false
+    if (to !== $.focused() || $.wantsLead()) {
+      $.markedIn(to)
+      // Pressed was something around it that passes the focus on.
+      const isPassed = !!to && $.common(to, hit) !== to
+      moveFocus(to, undefined, isPassed ? false : undefined, undefined, !isPassed)
+      // What the page selects in a field that gets the focus stays, wherever the mouse is: `field.onfocus = () => field.select()`.
+      isChosen = ($.markedIn(to) || isPassed) && $.focused() === to
+      // Where the page gave it to something else right away, or took it back, the press selects nothing.
+      isElsewhere = (to || $.focused()) && $.focused() !== to
+    }
+    // Shift goes on from the caret only where that was last.
+    if (before !== to && before && $.canType(before)) wasIn = before
+    if (to !== before && to !== wasIn && to && takesText(to)) mods &= ~SHIFT
+    if (button === LEFT && !isDeaf && !isChosen && isThere) grab(hit, x, y, clicks, mods, isElsewhere, to !== before)
+    // What the menu pastes goes to where the mouse is.
+    if (button === RIGHT && !isDeaf && !isChosen && isThere && !isElsewhere && !$.draggable(hit)) point(hit, x, y, 1, mods, to !== before)
+    if (button === MIDDLE && !isDeaf && !$.linkAround(hit) && $.startPan(hit)) pan = { x, y }
+  }
+  if (button === RIGHT && tell(hit, 'contextmenu')) $.showMenu(hit, x, y)
+}
+
+// Puts the caret where a button went down, or takes the word or the paragraph there. Answers what moving the mouse then does.
+const point = (hit, x, y, clicks, mods, isNew) => {
+  const text = $.textAt(hit, x, y)
+  if (!text) return null
+  // What is selected stays so until the click is over, unless it is from the last time that a field had the focus. The page hears nothing of what the
+  // mouse does in a field.
+  const isField = /^(text|lines|number)$/.test($.fieldKind(text))
+  const isIn = !(mods & SHIFT) && !(isField && isNew) && $.isSelectedAt(x, y), stays = clicks === 1 && isIn
+  if (clicks === 2 && isIn || !stays && !isField && !fire(text, 'selectstart')) return null
+  if (!stays) $.pick(x, y, clicks, !!(mods & SHIFT))
+  return { text, hit, stays, x, y }
+}
+
+// What holding the left button on something begins.
+const grab = (hit, x, y, clicks, mods, isElsewhere, isNew) => {
+  const kind = $.fieldKind(hit), part = $.fieldPart(hit)
+  doing = null
+  // Fingers have no key for choosing more than one.
+  if (list) return list.pick(x, y, isTap ? CONTROL : mods)
+  if (part.startsWith('Arrow')) return spin(hit, part)
+  if (part === 'clear') return void (doing = { clear: hit })
+  if (part === 'sign' && kind !== 'moment') return void (suggested === hit || $.openMenu(hit))
+  if (kind === 'range') {
+    doing = { slide: hit }
+    if (!isTap) nextCaptor = hit
+    slide(hit, x, y)
+  } else if (kind === 'select') $.use('menu').open(hit)
+  else if (kind === 'moment') {
+    $.pickMoment(hit, x)
+    if (part === 'sign') doing = { sign: hit }
+  }
+  else {
+    const source = $.draggable(hit)
+    if (source) doing = { source, x, y }
+    else if (!isElsewhere && (doing = point(hit, x, y, clicks, mods, isNew)) && suggested !== hit) $.openMenu(hit)
+  }
+}
+
+// One step of a number, by a key or by its arrows. The page may say no.
+const step = (el, name) => {
+  const data = $.stepTo(el, name)
+  if (data === null || !fire(el, 'beforeinput', { inputType: 'insertText', data }) || !$.stepBy(el, name)) return false
+  fire(el, 'input')
+  return true
+}
+
+// The arrows go on for as long as the button is down.
+const spin = (el, name) => {
+  const mine = doing = { spin: el }
+  if (!isTap) nextCaptor = el
+  const go = wait => { if (doing === mine && $.isConnected(el) && step(el, name)) $.timer(() => go(50), wait) }
+  go(500)
+}
+
+const clearSearch = el => {
+  $.putTyped(el, '')
+  fire(el, 'input')
+  fire(el, 'search')
+}
+
+const slide = (el, x, y) => { if ($.slideTo(el, x, y)) fire(el, 'input') }
+
+const release = (hit, x, y, clicks) => {
+  const held = at.button === LEFT && doing
+  lift(hit, x, y, clicks)
+  // Whatever a script selected meanwhile stays, as in Chrome.
+  if (!held?.stays || !$.isStillSelected() || !$.isSelectedAt(x, y)) return
+  const field = $.focused()
+  if (field && takesText(field)) $.pick(x, y, 1, false)
+  else window.getSelection().removeAllRanges()
+}
+
+const lift = (hit, x, y, clicks) => {
+  const { button, buttons } = at
+  const isLast = !buttons, clears = doing?.clear, asks = doing?.sign, isForLead = button === LEFT && $.clicksLead()
+  // A picker may lie over the button that opens it, and then a click there is still only that.
+  const isStill = doing?.opens && !isFar(x - doing.x) && !isFar(y - doing.y)
+  $.pressed()
+  if (isLast) $.setActive(null)
+  const isKept = tell(hit, isLast ? 'pointerup' : 'pointermove')
+  if (!$.isConnected(hit)) hit = $.hovered() ?? $.hit(x, y)
+  const isDeaf = $.isDisabled(hit)
+  const isFine = !muted && !isDeaf && tell(hit, 'mouseup', { detail: clicks })
+  const option = isFine && !isStill && button === LEFT && pressed && $.optionAround(hit)
+  if (option && $.selectAround(pressed.el) === $.selectAround(option)) $.use('menu').pick(option)
+  const selects = !!(doing?.text && !doing.stays && $.selectedText())
+  // What is selected stays, too, where the page prevented either of these.
+  if (doing && !(isKept && isFine)) doing.stays = false
+  if (button === LEFT) {
+    $.tapped()
+    finish()
+    doing = list = null
+  }
+  if (isLast) {
+    muted = false
+    nextCaptor = null
+    settleCapture()
+  }
+  const from = pressed
+  if (!from || from.button !== button) return
+  pressed = null
+  if (pan) return void (pan.isAway && endPan())
+  // Nobody clicked anything when what went down is gone.
+  const el = $.common(from.el, hit)
+  if (!el) return
+  if (button === LEFT && $.topmost()) {
+    $.use('layers').dismiss(false, hit)
+    if (!$.isConnected(el) || $.isDialog(el) && !$.isOpen(el)) return
+  }
+  if (button === LEFT && $.isDisabled(el)) return
+  const about = { detail: clicks }
+  if (button === LEFT) {
+    $.use('forms').setSelecting(selects)
+    const isKept = tell(el, 'click', about)
+    $.use('forms').setSelecting(false)
+    if (isForLead && $.useLead(isKept)) moveFocus(null)
+    if (clicks === 2) tell(el, 'dblclick', about)
+    if (clears === el && $.fieldPart(el) === 'clear') clearSearch(el)
+    else if (asks === el && $.fieldPart(el) === 'sign') $.use('forms').choose(el)
+  } else if (tell(el, 'auxclick', about) && button === MIDDLE) {
+    const link = $.linkAround(el), field = $.focused()
+    if (link) navigate(link, { newTab: true, behind: !at.shiftKey, trusted: true })
+    else if (field && $.canType(field) && $.common(field, el) === field) {
+      $.pick(x, y, 1, false)
+      expectsPaste = true
+      refusesPaste = false
+      $.wantSelected()
+    }
+  }
+}
+
+// Something is held over this page that didn't begin here.
+const holdAt = (x, y) => { at = { view: window, clientX: x, clientY: y, screenX: x + farX, screenY: y + farY, button: LEFT, buttons: 1, movementX: 0, movementY: 0, ...keysHeld(0) } }
+
+// Files from another program are over the page, or dropped on it. `mouse` hears when they are elsewhere.
+const files = (x, y, isDropped, ask, design) => {
+  holdAt(x, y)
+  const hit = $.hit(x, y), frame = !isDropped && $.childOf(hit) ? hit : null
+  if (inFrame && inFrame.el !== frame) {
+    $.mouseToFrame(inFrame.el, GONE)
+    $.filesToFrame(null)
+  }
+  inFrame = frame && { el: frame }
+  // Only the page in there hears of what is over a frame, and it gets that as well: the browser knows which one it is.
+  if (frame) {
+    if (doing?.drag) {
+      doing.drag(GONE, x, y)
+      letGo()
+    }
+    return $.filesToFrame(frame, x, y)
+  }
+  if (!doing?.drag) doing = { drag: $.use('drag').carry(tell) }
+  // Letting go isn't another dragover. The last move may have been skipped, or the page may have changed.
+  if (!isDropped || !doing.drag.isOver(hit, x, y)) doing.drag(MOVE, x, y)
+  if (!isDropped) return void (doing.pulls || pull(doing, 200))
+  const used = doing.drag(UP, x, y)
+  letGo()
+  // In design mode the whole document is an editor. The browser never opens a file dropped there.
+  if (ask) $.took(ask, used || design)
+}
+
+// What a page of the same website drags is over this one: `join` in `drag`, where the mouse has places.
+const join = (allowed, texts) => {
+  const part = $.use('drag').join(allowed, texts, tell), held = f => (x, y, last) => {
+    holdAt(x, y)
+    return f(x, y, last)
+  }
+  return { ...part, over: held(part.over), drop: held(part.drop) }
+}
+
+// The pointer is gone in the middle of what it did.
+const cancel = about => {
+  at = { ...at, buttons: 0, ...about }
+  const hit = captor ?? $.hovered()
+  if (hit) tell(hit, 'pointercancel')
+  letGo()
+}
+
+// `isNotch`: a driver turns it, and that is one notch each time, however far it goes.
+const wheel = (x, y, dx, dy, mods, isNotch) => {
+  endPan()
+  if (locked) ({ clientX: x, clientY: y } = at)
+  at = { ...at, clientX: x, clientY: y, screenX: x + farX, screenY: y + farY, movementX: 0, movementY: 0, button: 0, ...keysHeld(mods) }
+  const hit = locked ?? $.hit(x, y)
+  if ($.childOf(hit) && $.wheelToFrame(hit, x, y, dx, dy, mods)) return
+  // Old scripts read `wheelDelta`: 120 for a notch up, which is as many pixels here. On a Mac each pixel counts three times.
+  const turned = d => isNotch && d ? d > 0 ? -120 : 120 : d * ($.isMac() ? -3 : -1) | 0, wheelDeltaX = turned(dx), wheelDeltaY = turned(dy)
+  if (!tell(hit, 'wheel', { deltaX: dx, deltaY: dy, wheelDeltaX, wheelDeltaY, wheelDelta: wheelDeltaY || wheelDeltaX })) return $.wheeled(true)
+  if (mods & CONTROL) return $.zooms(dy), $.wheeled(true)
+  const isAcross = mods & SHIFT && !dx
+  $.wheeled($.scrollFrom(hit, isAcross ? dy : dx, isAcross ? 0 : dy, mods))
+}
+
+// --- The keyboard
+
+// The button that Space holds down. It is clicked when the key comes up.
+let spaced = null
+// The page prevented the key that pastes, so the text that comes next isn't for it.
+let refusesPaste = false
+let expectsPaste = false
+
+// What `key` answers when the page prevented what the key does.
+const PREVENTED = 'prevented'
+
+const key = (isDown, name, code, text, mods, repeat, ask, modifierCapsLock, number) => {
+  // Nobody gets to prevent that.
+  if (isDown && name === 'Escape' && $.fullElement()) return $.use('fullscreen').leave()
+  // This one ends what the mouse drags, and the page doesn't hear of the key.
+  if (isDown && name === 'Escape' && doing?.drag) {
+    wasTaken = doing.drag(GONE, at.clientX, at.clientY)
+    return letGo()
+  }
+  if (isDown) {
+    endPan()
+    $.use('focus').editPage()
+  }
+  const inner = keysTo()
+  if (inner && $.childOf(inner)) return $.keyToFrame(inner, isDown, name, code, text, mods, repeat, ask, modifierCapsLock, number)
+  const about = { view: window, key: name, code, repeat, location: $.keyLocation(code), isComposing: $.isDrafting(), modifierCapsLock, ...keysHeld(mods) }
+  const keyCode = name !== 'Process' && number || $.keyCode(name, code)
+  // Of a marker for scrolling its element hears the keys, and not the box that has the focus for it.
+  const holder = $.focused() ?? $.body(), from = $.markerOwner() ?? holder
+  // Who holds one of these down is about to do something elsewhere, such as in another tab. With them, such as to copy, a key doesn't make the focus show.
+  if (isDown && name !== 'Control' && name !== 'Alt' && name !== 'Meta') $.pressed(mods & (CONTROL | ALT | META) ? undefined : true)
+  // While a select shows its choices, keys are for these, and nobody else hears of them.
+  // Of what a field suggests only some of them are, and the rest is typing.
+  const owner = $.menuOwner(), isSelect = owner && $.fieldKind(owner) === 'select'
+  if (isSelect) return void (isDown && $.use('menu').key(owner, name, text, mods))
+  if (owner ? $.use('menu').guide(isDown, name, mods) : !isDown && $.loaded('menu')?.guide(isDown, name, mods)) return
+  if (!isDown) {
+    const kept = fire(from, 'keyup', { ...about, keyCode, which: keyCode })
+    const el = spaced
+    spaced = null
+    if (el) $.setActive(null)
+    // Nobody hears of a click on a radio button that is on already.
+    if (kept && el === holder && name === ' ' && !($.fieldKind(el) === 'radio' && $.isOnOrPicked(el))) clickOn(el)
+    return
+  }
+  const short = mods & (CONTROL | META) ? $.shortcutKey(name, code) : name
+  const isPaste = !!(mods & ($.isMac() ? META : CONTROL | META)) && (short === 'v' || short === 'V') || !!(mods & SHIFT) && name === 'Insert'
+  const kept = fire(from, 'keydown', { ...about, keyCode, which: keyCode })
+  // With Command and an arrow a Mac goes to the end of a line, and through the history only where there is none.
+  if (ask) $.took(ask, !kept || $.isMac() && $.isArrow(name) && /^(text|lines|number|editable)$/.test($.fieldKind($.focused() ?? $.body())))
+  if (kept && (name === 'ContextMenu' || name === 'F10' && mods & SHIFT)) {
+    const [clientX, clientY] = $.menuPlace(from)
+    return void (fire(from, 'contextmenu', { view: window, clientX, clientY }) && $.showMenu(from, clientX, clientY))
+  }
+  expectsPaste = isPaste && kept
+  refusesPaste = isPaste && !kept
+  if (!kept) return PREVENTED
+  // A listener may have moved the focus. The rest happens where it is now.
+  const el = $.focused() ?? $.body()
+  const kind = $.fieldKind(el)
+  if (name === 'Enter' && el === holder && !$.focusesLead()) {
+    const link = kind === 'link' ? el : $.browses() && $.caretLink()
+    if (link) return clickOn(link, null, keysHeld(mods))
+  }
+  const option = el === holder && /^(|button|link)$/.test(kind) && $.optionAround(el)
+  if (option && $.use('menu').press(option, el !== option, name, text, mods)) return
+  const typed = text || (name === 'Enter' ? '\r' : '')
+  if (typed) {
+    const charCode = $.codePoint(typed)
+    if (!fire(el === holder ? from : el, 'keypress', { ...about, charCode, keyCode: charCode, which: charCode })) return PREVENTED
+  }
+  act(el, kind, short, text, mods, repeat, el === holder)
+}
+
+// `isSame`: the key went down on the element that it acts on, and not on one that had the focus before.
+const act = (el, kind, name, text, mods, repeat, isSame) => {
+  const isPlain = !(mods & (CONTROL | ALT | META))
+  if (name === 'Escape') {
+    if ($.searchText(el)) clearSearch(el)
+    else if ($.topmost()) $.use('layers').escape()
+    return
+  }
+  if (kind === 'moment' && (isPlain || mods & CONTROL && /^(Backspace|Delete)$/.test(name)) && $.use('edit').turn(el, name, text, !!(mods & SHIFT))) return
+  // Option goes with it on a Mac: in Safari only that reaches the links.
+  if (name === 'Tab' && !(mods & ($.isMac() ? CONTROL | META : CONTROL | ALT | META))) return tab(!!(mods & SHIFT))
+  if (mods & ALT && (!$.isMac() || mods & CONTROL) && name.length === 1) {
+    const to = $.accessKey(name)
+    if (to) {
+      if ($.canFocus(to)) moveFocus(to)
+      return clickOn(to)
+    }
+  }
+  const led = isPlain && $.keyOnLead(name)
+  if (led) return void (led > 1 && moveFocus(led > 2 ? el : null, true))
+  if (isPlain && $.loaded('controls')?.key(el, name)) return
+  switch (kind) {
+    case 'button':
+    case 'box':
+    case 'radio':
+      if (!isPlain) break
+      if (name === ' ') {
+        if (repeat || !isSame) return
+        spaced = el
+        return $.setActive(el, true)
+      }
+      if (name === 'Enter') return kind === 'button' ? repeat || clickOn(el) : enter(el)
+      if (kind === 'radio' && $.isArrow(name)) {
+        const to = $.nextRadio(el, name)
+        if (to) {
+          moveFocus(to, true, undefined, undefined, undefined, el => $.revealFocus(el))
+          clickOn(to)
+        }
+        return
+      }
+      break
+    case 'range':
+    case 'number':
+      if (kind === 'range') {
+        if (name === 'Enter') return enter(el)
+        if (!isPlain || !$.stepBy(el, name)) break
+        fire(el, 'input')
+        $.takeEdited(el)
+        return fire(el, 'change')
+      }
+      // The caret stays where no step is left.
+      if (isPlain && (name === 'ArrowUp' || name === 'ArrowDown')) {
+        step(el, name)
+        return commit(el)
+      }
+      // Fall through: the rest is typing.
+    case 'text':
+    case 'lines':
+    case 'editable':
+      if (isPlain && name === 'ArrowDown' && $.openMenu(el)) return
+      if ($.use('edit').key(el, name, text, mods)) return
+      if (name === 'Enter' && kind !== 'editable') return enter(el)
+      if (kind !== 'editable' && isPlain && !/^(Page|Home|End)/.test(name)) return
+      break
+    case 'select':
+    case 'list':
+      if ($.use('menu').key(el, name, text, mods)) return
+      break
+    case 'moment':
+      if (name === 'Enter') return enter(el)
+  }
+  // None of these has a text of its own, so the keys are for what is selected on the page.
+  if (!$.use('edit').shortcut(name, mods)) $.scrollByKey(el, name, mods)
+}
+
+// Enter in a field sends its form, as a click on the button that does so.
+const enter = el => {
+  commit(el)
+  const form = $.formOf(el), button = form && $.defaultButton(form)
+  if (button) clickOn(button)
+  else if (form && button === null && $.sendsAlone(el)) submitForm(form)
+  if ($.searchText(el) !== null) fire(el, 'search')
+}
+
+const compose = (text, at, isDone) => {
+  $.use('focus').editPage()
+  const inner = keysTo()
+  if (inner && $.childOf(inner)) return $.composeToFrame(inner, text, at, isDone)
+  $.use('edit').compose(inner, text, at, isDone)
+}
+
+const paste = (text, html = '', isPlain = false, image = undefined, hasFiles = false, rtf = '') => {
+  const inner = keysTo()
+  if (inner && $.childOf(inner)) return $.pasteToFrame(inner, text, html, isPlain, image, rtf)
+  if (refusesPaste) {
+    refusesPaste = false
+    return
+  }
+  const isPaste = expectsPaste
+  expectsPaste = false
+  $.use('edit').put($.focused(), text, isPaste, html, isPlain, image, hasFiles, rtf)
+}
+
+$.setHook($.hook('mouse'), hand)
+$.setHook($.hook('files'), files)
+$.setHook($.hook('wheel'), wheel)
+$.setHook($.hook('key'), key)
+$.setHook($.hook('paste'), paste)
+$.setHook($.hook('respell'), text => $.use('edit').respell($.focused(), text))
+$.setHook($.hook('compose'), compose)
+
+$.part({
+  mouse, hand, tap, stay, slide, cancel, wheel, key, paste, tell, join, endPan,
+  // What a drop would do right here while something is dragged, and whether the key is held with which it copies.
+  dropEffect: () => doing?.drag?.effect,
+  isCopying: () => !!($.isMac() ? at.altKey : at.ctrlKey),
+  takeDrop() {
+    const is = wasTaken
+    wasTaken = undefined
+    return is
+  },
+  setPointerCapture(id) {
+    need(arguments, 1, 'execute \'setPointerCapture\' on \'Element\'')
+    const isFinger = $.loaded('touch')?.captorOf(id | 0)
+    if (!isFinger) $.checkPointer(id)
+    if (!$.isConnected(this)) $.fail('InvalidStateError', 'Failed to execute \'setPointerCapture\' on \'Element\': InvalidStateError')
+    if (isFinger) $.use('touch').capture(id | 0, this)
+    else if (at.buttons) nextCaptor = this
+  },
+  releasePointerCapture(id) {
+    need(arguments, 1, 'execute \'releasePointerCapture\' on \'Element\'')
+    const captor = $.loaded('touch')?.captorOf(id | 0)
+    if (!captor) $.checkPointer(id)
+    if (captor === this) $.use('touch').capture(id | 0, null)
+    if (nextCaptor === this) nextCaptor = null
+  },
+  requestPointerLock(options = undefined) { return lock(this, !!options?.unadjustedMovement) },
+  exitPointerLock() {
+    if (!locked) return
+    gave = true
+    $.takeMouse(false)
+  },
+  'get pointerLockElement'() { return locked && $.seenIn(locked, this) },
+  hasPointerCapture(id) {
+    need(arguments, 1, 'execute \'hasPointerCapture\' on \'Element\'')
+    return id === 1 && nextCaptor === this || $.loaded('touch')?.captorOf(id | 0) === this
+  },
+})
+"##

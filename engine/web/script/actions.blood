@@ -1,0 +1,662 @@
+namespace web
+
+/// The actions of WebDriver: what several keyboards, pointers and wheels do at the same time, in ticks. The driver keeps
+/// `devices` between them, since the page can be another one by the next tick: `{ sources, cancel, last }`, with the sources by
+/// their names, what lets go of everything that is held, and the last press of a button. `$.use('actions')` has:
+/// - `plan(devices, actions)`: checks them, and gives `{ devices, ticks }`.
+/// - `play(devices, tick)`: does one tick, and gives a promise for the devices.
+/// - `release(devices)`: the ticks that let go of everything.
+/// - `settle(devices, lost)`: the devices after a tick that nobody answered, if there was one.
+/// - `strike(keyboard, character, isDown)` and `keyboard()`.
+pub const SOURCE_ACTIONS: str = r##"
+const { List, Object, Math, Number, isObject } = $.use('base')
+const { mouse, wheel, key, paste } = $.use('input')
+const { refuse, nodeOf, ELEMENT } = $.use('refs')
+
+const MOVE = 0, DOWN = 1, UP = 2
+const SHIFT = 1, CONTROL = 2, ALT = 4, META = 8
+const HELD = [1, 4, 2, 8, 16]
+// Two presses are a double click when they are this near to each other, in milliseconds and pixels.
+const AGAIN = 500, NEAR = 5
+const FRAME = 16
+
+const wait = ms => {
+  const p = $.promise()
+  $.timer(() => $.resolve(p), ms)
+  return p
+}
+
+// --- Keys
+
+const modsOf = held => (held.shift && SHIFT) | (held.ctrl && CONTROL) | (held.alt && ALT) | (held.meta && META)
+const MODIFIERS = { __proto__: null, Shift: 'shift', Control: 'ctrl', Alt: 'alt', Meta: 'meta' }
+const keyboard = () => ({ type: 'key', pressed: { __proto__: null }, shift: false, ctrl: false, alt: false, meta: false })
+
+const note = (board, raw, name, isDown) => {
+  const modifier = MODIFIERS[name]
+  if (modifier) board[modifier] = isDown
+  if (isDown) board.pressed[raw] = true
+  else delete board.pressed[raw]
+}
+
+const strike = (board, raw, isDown) => {
+  const { name, code, typed } = $.rawKey(raw, board.shift)
+  const wasDown = board.pressed[raw] === true
+  if (!isDown && !wasDown) return
+  note(board, raw, name, isDown)
+  const mods = modsOf(board), isCommand = mods & (CONTROL | ALT | META)
+  key(isDown, name, code, isDown && !isCommand ? typed : '', mods, wasDown && isDown)
+  if (isDown && mods & (CONTROL | META) && (name === 'v' || name === 'V')) paste(...$.copied())
+}
+
+// --- What a suite may ask for
+
+const invalid = message => refuse('invalid argument', message)
+const own = (item, name) => Object.hasOwn(item, name) ? item[name] : undefined
+const isRecord = v => isObject(v) && !$.isList(v)
+
+const number = (item, name, least, most, isWhole = false, isNeeded = false) => {
+  const v = own(item, name)
+  if (v === undefined && !isNeeded) return undefined
+  if (typeof v !== 'number' || !(v >= least && v <= most) || isWhole && Math.trunc(v) !== v) invalid(`"${name}" of an action can't be ${$.text(v)}`)
+  return v
+}
+const FAR = Number.MAX_SAFE_INTEGER
+
+// Where an action counts from: `viewport`, `pointer`, or an element.
+const originOf = (item, words) => {
+  const v = own(item, 'origin')
+  if (v === undefined) return 'viewport'
+  for (const word of words) if (v === word) return v
+  return isRecord(v) && (Object.hasOwn(v, ELEMENT) || isRecord(v.element)) ? v : invalid('The origin of an action is the viewport, the pointer or an element')
+}
+
+// What a pen or a finger says about itself.
+const touchOf = item => ({
+  width: number(item, 'width', 0, FAR), height: number(item, 'height', 0, FAR), pressure: number(item, 'pressure', 0, 1),
+  tangentialPressure: number(item, 'tangentialPressure', -1, 1), tiltX: number(item, 'tiltX', -90, 90, true), tiltY: number(item, 'tiltY', -90, 90, true),
+  twist: number(item, 'twist', 0, 359, true), altitudeAngle: number(item, 'altitudeAngle', 0, Math.PI / 2), azimuthAngle: number(item, 'azimuthAngle', 0, 2 * Math.PI),
+})
+
+const readers = {
+  __proto__: null,
+  pause: item => ({ duration: number(item, 'duration', 0, FAR, true) }),
+  keyDown(item) {
+    const value = own(item, 'value')
+    if (typeof value !== 'string' || !value || $.nextCharacter(value, 0) !== value.length) invalid('A key is one character')
+    return { value }
+  },
+  keyUp: item => readers.keyDown(item),
+  pointerDown: item => ({ button: number(item, 'button', 0, FAR, true, true), ...touchOf(item) }),
+  pointerUp: item => readers.pointerDown(item),
+  pointerMove: item => ({
+    duration: number(item, 'duration', 0, FAR, true), origin: originOf(item, ['viewport', 'pointer']),
+    x: number(item, 'x', -FAR, FAR, false, true), y: number(item, 'y', -FAR, FAR, false, true), ...touchOf(item),
+  }),
+  pointerCancel: () => ({}),
+  scroll: item => ({
+    duration: number(item, 'duration', 0, FAR, true), origin: originOf(item, ['viewport']), x: number(item, 'x', -FAR, FAR, true, true),
+    y: number(item, 'y', -FAR, FAR, true, true), deltaX: number(item, 'deltaX', -FAR, FAR, true, true), deltaY: number(item, 'deltaY', -FAR, FAR, true, true),
+  }),
+}
+const KINDS = {
+  __proto__: null, none: ['pause'], key: ['pause', 'keyDown', 'keyUp'], wheel: ['pause', 'scroll'],
+  pointer: ['pause', 'pointerDown', 'pointerUp', 'pointerMove', 'pointerCancel'],
+}
+
+const isOneOf = (words, word) => {
+  for (let i = 0; i < words.length; i++) if (words[i] === word) return true
+  return false
+}
+
+// The device that a sequence of actions is about.
+const sourceOf = (sources, given) => {
+  if (!isRecord(given)) invalid('The actions of a device have to be an object')
+  const type = own(given, 'type'), id = own(given, 'id')
+  if (typeof type !== 'string' || !KINDS[type]) invalid(`There is no device of the type ${$.text(type)}`)
+  if (typeof id !== 'string') invalid('A device needs an "id", which is a text')
+  let subtype
+  if (type === 'pointer') {
+    const about = own(given, 'parameters')
+    if (about !== undefined && !isRecord(about)) invalid('The parameters of a pointer have to be an object')
+    subtype = about && own(about, 'pointerType')
+    if (subtype === undefined) subtype = 'mouse'
+    if (!isOneOf(['mouse', 'pen', 'touch'], subtype)) invalid(`There is no pointer of the type ${$.text(subtype)}`)
+  }
+  const old = own(sources, id)
+  if (old) return old.type === type && old.subtype === subtype ? id : invalid(`The device ${id} is another one already`)
+  if (type === 'key') sources[id] = keyboard()
+  else if (type === 'pointer') {
+    // 0 and 1 are for mice.
+    let pointerId = subtype === 'mouse' ? 1 : 2
+    const isTaken = () => {
+      for (const name of Object.keys(sources)) if (sources[name].pointerId === pointerId) return true
+      return false
+    }
+    while (subtype !== 'mouse' && isTaken()) pointerId++
+    sources[id] = { type, subtype, pointerId, held: 0, x: 0, y: 0 }
+  } else sources[id] = { type }
+  return id
+}
+
+const isHeld = sources => {
+  for (const id of Object.keys(sources)) if (sources[id].held) return true
+  return false
+}
+
+const plan = (devices, actions) => {
+  devices ??= { sources: {}, cancel: [] }
+  const ticks = new List, does = {}
+  for (let i = 0; i < actions.length; i++) {
+    const id = sourceOf(devices.sources, actions[i]), { type } = devices.sources[id], items = own(actions[i], 'actions')
+    if (!$.isList(items)) invalid(`The actions of ${id} have to be a list`)
+    for (let k = 0; k < items.length; k++) {
+      const item = items[k]
+      if (!isRecord(item)) invalid('An action has to be an object')
+      const what = own(item, 'type')
+      if (!isOneOf(KINDS[type], what)) invalid(`A device of the type ${type} knows no ${$.text(what)}`)
+      ticks[k] ??= new List
+      ticks[k].push({ id, type: what, ...readers[what](item) })
+      does[what] = true
+    }
+  }
+  // Clicks count anew with each command, as in Chrome. But Playwright gives each press as a command of its own, and two of these can be a double click. It moves
+  // the mouse before each new click(), even if that is there already, and not between the two of a dblclick().
+  if (does.pointerUp ? does.pointerDown : does.pointerMove && !isHeld(devices.sources)) devices.last = undefined
+  return { devices, ticks }
+}
+
+// --- Doing it
+
+// The point of the view that an action means.
+const pointOf = (source, { origin, x, y }) => {
+  if (origin === 'pointer') return within(source.x + x, source.y + y)
+  if (origin === 'viewport') return within(x, y)
+  // Classic WebDriver has one way to name an element here, and BiDi another.
+  const el = nodeOf(origin[ELEMENT] ?? origin.element.sharedId)
+  let middle = $.middleOf(el)
+  if (!middle) refuse('move target out of bounds', `${$.describe(el)} has no place on the page`)
+  // The standard has no way there then, but Chrome scrolls to it, and suites count on that. The option of a list has to show as a whole, or
+  // it moves away below the mouse as soon as that chooses it.
+  const isOption = $.isTag(el, 'option')
+  if (isOption || !isInView(middle[0] + x, middle[1] + y)) {
+    $.scrollTo(el, isOption)
+    middle = $.middleOf(el)
+  }
+  return within(middle[0] + x, middle[1] + y)
+}
+const isInView = (x, y) => {
+  const [width, height] = $.view()
+  return x >= 0 && y >= 0 && x <= width && y <= height
+}
+const within = (x, y) => {
+  const [width, height] = $.view()
+  return isInView(x, y) ? [x, y] : refuse('move target out of bounds', `${x},${y} is outside of the view, which is ${width} wide and ${height} high`)
+}
+
+// Which modifiers all keyboards hold together.
+const modsNow = sources => {
+  let mods = 0
+  for (const id of Object.keys(sources)) if (sources[id].type === 'key') mods |= modsOf(sources[id])
+  return mods
+}
+
+// What events say about a pointer. The one mouse there is says nothing.
+const aboutOf = (source, action) => {
+  if (source.subtype === 'mouse') return undefined
+  const about = { pointerId: source.pointerId, pointerType: source.subtype }
+  for (const name of ['width', 'height', 'pressure', 'tangentialPressure', 'tiltX', 'tiltY', 'twist', 'altitudeAngle', 'azimuthAngle']) if (action[name] !== undefined) about[name] = action[name]
+  return about
+}
+
+const moveTo = (devices, source, action, x, y) => {
+  if (x === source.x && y === source.y) return
+  source.x = x
+  source.y = y
+  if (source.subtype === 'touch') return $.use('touch').move(source, aboutOf(source, action), modsNow(devices.sources))
+  $.ledMouse(x, y, source.held, modsNow(devices.sources))
+  mouse(MOVE, x, y, 0, source.held, 0, modsNow(devices.sources), aboutOf(source, action))
+}
+
+// Each does its action at once, or answers with a function that does the part up to a share of the time.
+const doers = {
+  __proto__: null,
+  pause() {},
+  keyDown: (devices, source, { value }) => strike(source, value, true),
+  keyUp: (devices, source, { value }) => strike(source, value, false),
+  pointerDown(devices, source, action) {
+    const { button } = action, bit = HELD[button] ?? 0
+    if (source.held & bit) return
+    source.held |= bit
+    if (source.subtype === 'touch') return $.use('touch').down(source, aboutOf(source, action), modsNow(devices.sources))
+    const now = $.time(), { last } = devices, { x, y } = source
+    // One on the page before this isn't the first of two. After the third they count on, where people's begin anew: Chrome does both, too.
+    const isAgain = last && last.button === button && now - last.at < Math.min(AGAIN, $.now()) && Math.abs(x - last.x) < NEAR && Math.abs(y - last.y) < NEAR
+    devices.last = { at: now, x, y, button, count: isAgain ? last.count + 1 : 1 }
+    $.ledMouse(x, y, source.held, modsNow(devices.sources))
+    mouse(DOWN, x, y, button, source.held, devices.last.count, modsNow(devices.sources), aboutOf(source, action))
+  },
+  pointerUp(devices, source, action) {
+    const { button } = action, bit = HELD[button] ?? 0
+    if (!(source.held & bit)) return
+    source.held &= ~bit
+    if (source.subtype === 'touch') return $.use('touch').up(source, aboutOf(source, action), modsNow(devices.sources))
+    $.ledMouse(source.x, source.y, source.held, modsNow(devices.sources))
+    mouse(UP, source.x, source.y, button, source.held, devices.last?.count ?? 1, modsNow(devices.sources), aboutOf(source, action))
+  },
+  pointerMove(devices, source, action, ms) {
+    const from = { x: source.x, y: source.y }, first = pointOf(source, action)
+    const target = () => isObject(action.origin) ? pointOf(source, action) : first
+    const arrive = () => {
+      // What the pointer opened or closed on its way can have moved the element. People follow it.
+      for (let i = 0; i < 3; i++) {
+        const [x, y] = target()
+        moveTo(devices, source, action, x, y)
+      }
+    }
+    if (!ms) return arrive()
+    return share => {
+      if (share === 1) return arrive()
+      const [x, y] = target()
+      moveTo(devices, source, action, from.x + (x - from.x) * share, from.y + (y - from.y) * share)
+    }
+  },
+  pointerCancel(devices, source) {
+    source.held = 0
+    if (source.subtype === 'touch') $.use('touch').cancel(source, modsNow(devices.sources))
+    else $.use('input').cancel(aboutOf(source, {}))
+  },
+  scroll(devices, source, action, ms) {
+    const [x, y] = pointOf(source, action), { deltaX, deltaY } = action
+    let doneX = 0, doneY = 0
+    const scrollTo = share => {
+      const dx = Math.round(deltaX * share) - doneX, dy = Math.round(deltaY * share) - doneY
+      if (!dx && !dy) return
+      doneX += dx
+      doneY += dy
+      wheel(x, y, dx, dy, modsNow(devices.sources), true)
+    }
+    return ms ? scrollTo : scrollTo(1)
+  },
+}
+
+// What is up needs nobody to let go of it. The devices go to the driver and back with each tick, so that a long text would take ever longer to type.
+const forget = (devices, { id, type, value, button }) => {
+  const left = new List
+  for (let i = 0; i < devices.cancel.length; i++) {
+    const x = devices.cancel[i]
+    if (x.id !== id || x.type !== type || x.value !== value || x.button !== button) left.push(x)
+  }
+  devices.cancel = left
+}
+
+const play = async (devices, tick) => {
+  let ms = 0
+  for (let i = 0; i < tick.length; i++) if (tick[i].duration > ms) ms = tick[i].duration
+  const began = $.now(), slow = new List
+  for (let i = 0; i < tick.length; i++) {
+    const action = tick[i]
+    const rest = doers[action.type](devices, devices.sources[action.id], action, action.duration ?? ms)
+    if (typeof rest === 'function') slow.push({ rest, ms: action.duration ?? ms })
+    if (action.type === 'keyDown' || action.type === 'pointerDown') devices.cancel[devices.cancel.length] = { ...action, type: action.type === 'keyDown' ? 'keyUp' : 'pointerUp' }
+    else if (action.type === 'keyUp' || action.type === 'pointerUp') forget(devices, action)
+  }
+  while (slow.length) {
+    await wait(FRAME)
+    const gone = $.now() - began
+    let isDone = true
+    for (const { rest, ms } of slow) {
+      rest(Math.min(gone / ms, 1))
+      if (gone < ms) isDone = false
+    }
+    if (isDone) break
+  }
+  await wait(Math.max(0, ms - ($.now() - began)))
+  await rest()
+  return devices
+}
+
+// One turn of the page's loop, for what the events led to, and the next frame, if that brings something. Commands come quicker than
+// people and other browsers are, and a list that loads more when it scrolls would never do so.
+const rest = async () => {
+  await wait(0)
+  if ($.awaitsFrame()) await wait(FRAME)
+}
+
+// The page of the tick `lost` went away before it could answer, as a dialog in a frame does once one presses its button. What it let go of is up.
+const settle = (devices, lost) => {
+  if (lost) for (let i = 0; i < lost.length; i++) {
+    const { id, type, button, value } = lost[i], source = devices.sources[id]
+    if (type === 'pointerUp') source.held &= ~(HELD[button] ?? 0)
+    else if (type === 'keyUp') note(source, value, $.rawKey(value, false).name, false)
+    forget(devices, lost[i])
+  }
+  return devices
+}
+
+const release = devices => {
+  const ticks = new List
+  if (devices) for (let i = devices.cancel.length; i--;) ticks.push([devices.cancel[i]])
+  return { devices, ticks }
+}
+
+$.part({ plan, play, release, settle, strike, keyboard, wait, rest })
+"##
+
+/// Fingers on the page: those on the screen, those of `hemo driver`, and on a phone whatever else would be the mouse. `$.use('touch')` has
+/// `down`, `move`, `up` and `cancel`: each takes the finger, what its events say besides, and the modifiers. `asMouse(kind, x, y, held,
+/// mods, left, top, clicks, finger, time)` takes what `In.Mouse` says, and how far a frame is from the corner of the screen. What a finger touched
+/// first hears of it until it is gone. One that comes and goes in the same place is a click for scripts that know only a mouse, one that
+/// stays there the right button, and one that goes further scrolls, where nobody prevents that. Several scroll and zoom.
+pub const SOURCE_TOUCH: str = r##"
+const { List, Math, Number, Object, TypeError, Symbol, define, need, KEY, illegal } = $.use('base')
+const { fire, EventTarget } = $.use('events')
+const { tell, tap, stay, slide } = $.use('input')
+const { commit } = $.use('focus')
+const MOVE = 0, DOWN = 1, UP = 2, GONE = 3, LEFT = 0
+// So far it may slip and is still a tap, unless it stays for so many milliseconds.
+const SLIP = 15, HOLD = 500
+// One that was still for so many milliseconds in the end throws nothing. How fast it was goes by the last so many.
+const STILL = 50, STROKE = 100
+
+// --- What events say
+
+class Touch {
+  #about
+  constructor(init) {
+    need(arguments, 1, 'construct \'Touch\'')
+    for (const name of ['identifier', 'target']) if (init?.[name] === undefined) throw new TypeError(`Failed to construct 'Touch': Failed to read the '${name}' property from 'TouchInit': Required member is undefined.`)
+    if (!(init.target instanceof EventTarget)) throw new TypeError('Failed to construct \'Touch\': Failed to read the \'target\' property from \'TouchInit\': Failed to convert value to \'EventTarget\'.')
+    this.#about = { identifier: init.identifier | 0, target: init.target }
+    for (const name of NUMBERS) this.#about[name] = Number(init[name] ?? 0)
+  }
+  get identifier() { return this.#about.identifier }
+  get target() { return this.#about.target }
+  get screenX() { return this.#about.screenX }
+  get screenY() { return this.#about.screenY }
+  get clientX() { return this.#about.clientX }
+  get clientY() { return this.#about.clientY }
+  get pageX() { return this.#about.pageX }
+  get pageY() { return this.#about.pageY }
+  get radiusX() { return this.#about.radiusX }
+  get radiusY() { return this.#about.radiusY }
+  get rotationAngle() { return this.#about.rotationAngle }
+  get force() { return this.#about.force }
+}
+const NUMBERS = ['screenX', 'screenY', 'clientX', 'clientY', 'pageX', 'pageY', 'radiusX', 'radiusY', 'rotationAngle', 'force']
+
+class TouchList {
+  #all
+  constructor(key, all) {
+    illegal(key)
+    this.#all = all
+    for (let i = 0; i < all.length; i++) define(this, i, { value: all[i], enumerable: true, configurable: true })
+  }
+  get length() { return this.#all.length }
+  item(i) {
+    need(arguments, 1, 'execute \'item\' on \'TouchList\'')
+    return this.#all[i >>> 0] ?? null
+  }
+}
+define(TouchList.prototype, Symbol.iterator, { value: $.proto('Array')[Symbol.iterator], writable: true, configurable: true })
+// What a page gives a `TouchEvent`, and what one has that got nothing.
+const listOf = all => {
+  if (all instanceof TouchList) return all
+  for (let i = 0; i < all.length; i++) if (!(all[i] instanceof Touch)) throw new TypeError('Failed to construct \'TouchEvent\': Failed to read the \'touches\' property from \'TouchEventInit\': Failed to convert value to \'Touch\'.')
+  return new TouchList(KEY, all)
+}
+
+// --- The fingers that are down now
+
+const fingers = new List
+const placeOf = id => {
+  for (let i = 0; i < fingers.length; i++) if (fingers[i].id === id) return i
+  return -1
+}
+
+const keysOf = mods => ({ shiftKey: !!(mods & 1), ctrlKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8) })
+
+const pointer = (finger, type, target, more) => tell(target, type, {
+  clientX: finger.x, clientY: finger.y, screenX: finger.x, screenY: finger.y, movementX: 0, movementY: 0, button: type === 'pointermove' ? -1 : 0,
+  buttons: finger.isDown ? 1 : 0, pressure: finger.isDown ? 0.5 : 0, isPrimary: finger.isFirst, ...finger.about, ...(finger.isDown ? {} : { pressure: 0 }), ...keysOf(finger.mods), ...more,
+})
+
+// Whom the pointer is over from now on, or nobody.
+const cross = (finger, to) => {
+  const from = finger.over
+  if (from === to) return
+  finger.over = to
+  if (from) {
+    pointer(finger, 'pointerout', from, { relatedTarget: to })
+    const left = $.around(from, to)
+    for (let i = 0; i < left.length; i++) pointer(finger, 'pointerleave', left[i], { relatedTarget: to })
+  }
+  if (!to) return
+  pointer(finger, 'pointerover', to, { relatedTarget: from })
+  const entered = $.around(to, from)
+  for (let i = entered.length; i--;) pointer(finger, 'pointerenter', entered[i], { relatedTarget: from })
+}
+
+// Whoever has the pointer now: what was touched, unless scripts wanted something else.
+const aim = finger => {
+  if (finger.next && !$.isConnected(finger.next)) finger.next = null
+  const old = finger.captor
+  finger.captor = finger.next
+  if (old !== finger.captor) {
+    if (old && $.isConnected(old)) pointer(finger, 'lostpointercapture', old)
+    if (finger.captor) {
+      cross(finger, finger.captor)
+      pointer(finger, 'gotpointercapture', finger.captor)
+    }
+  }
+  const hit = finger.captor ?? $.hit(finger.x, finger.y)
+  cross(finger, hit)
+  return hit
+}
+
+const touchOf = ({ id, target, x, y, about }) => {
+  const view = $.view(), left = view[6], top = view[7]
+  return new Touch({
+    identifier: id, target, clientX: x, clientY: y, pageX: x + left, pageY: y + top, screenX: x, screenY: y,
+    radiusX: (about.width ?? 1) / 2, radiusY: (about.height ?? 1) / 2, rotationAngle: 0, force: about.pressure ?? 0.5,
+  })
+}
+const touch = (finger, type) => {
+  const touches = [], targetTouches = []
+  for (const other of fingers) {
+    if (!other.isDown || other.frame) continue
+    touches[touches.length] = touchOf(other)
+    if (other.target === finger.target) targetTouches[targetTouches.length] = touchOf(other)
+  }
+  const init = { touches: listOf(touches), targetTouches: listOf(targetTouches), changedTouches: listOf([touchOf(finger)]), ...keysOf(finger.mods) }
+  // Nobody can stop what scrolls already.
+  if (finger.scrolls) init.cancelable = false
+  return fire(finger.target, type, init)
+}
+
+// --- What they do
+
+// What it does over a frame is for the page in there.
+const pass = ({ frame, id, x, y, outX, outY, clicks }, kind, mods, at) => {
+  if ($.isConnected(frame)) $.mouseToFrame(frame, kind, x, y, LEFT, kind < UP ? 1 : 0, kind === MOVE ? 0 : clicks, mods, outX, outY, id - 1, at)
+}
+
+// `outX` and `outY`: the same place for the page around this frame, which may move under the finger. `at`: when that was. `meant`: what it wants to
+// touch is there.
+const down = ({ pointerId, x, y, outX = x, outY = y, at = $.now(), meant }, about, mods, clicks = 1) => {
+  // Nobody said that it went up.
+  cancel({ pointerId }, mods)
+  // What it stops it holds, and that is no tap. Neither are several fingers.
+  const caught = $.catchScroll(), target = $.hit(meant?.[0] ?? x, meant?.[1] ?? y), isAlone = !fingers.length
+  // Beside the choices of a select it only puts them away, as the mouse does.
+  if ($.menuOwner() && $.menuRow(target) < 0 && $.use('menu').mouse(DOWN, target)) return
+  const finger = {
+    id: pointerId, target, x, y, meant, outX, outY, from: { x, y }, way: new List({ at, x: outX, y: outY }), about, mods, isDown: true, isFirst: isAlone, isTap: isAlone,
+    clicks: caught ? 0 : clicks,
+    // Whether scripts want no mouse, no scrolling, and not even the last step of that. And what waits for it to stay there.
+    isMuted: false, isHeld: false, isKept: true, hold: 0, over: null, captor: null, next: null, slides: null, frame: null,
+    // What it scrolls, or `true` for the page around this one, and how far that was scrolled before.
+    scrolls: null, caught: caught?.[0], began: caught && [caught[1], caught[2]],
+  }
+  for (const other of fingers) other.isTap = false
+  fingers.push(finger)
+  if ($.childOf(target)) {
+    finger.frame = target
+    return pass(finger, DOWN, mods, at)
+  }
+  finger.next = target
+  cross(finger, target)
+  finger.isMuted = !pointer(finger, 'pointerdown', target)
+  finger.isHeld = !touch(finger, 'touchstart')
+  if (!finger.isHeld && $.fieldKind(target) === 'range') finger.slides = target
+  return finger
+}
+
+const stays = finger => {
+  const { x, y, meant = [x, y], id, about, mods, isTap } = finger
+  if (!isTap) return
+  finger.clicks = 0
+  if (stay(meant[0], meant[1], mods, about)) cancel({ pointerId: id }, mods)
+}
+
+const forget = finger => {
+  $.clearTimer(finger.hold)
+  fingers.splice(placeOf(finger.id), 1)
+}
+
+// Whether it is the browser's what several fingers do together.
+const canZoom = () => {
+  if (fingers.length < 2) return false
+  for (const { isHeld, isKept, slides, frame, target } of fingers) if (isHeld || !isKept || slides || frame || !$.canPinch(target)) return false
+  return true
+}
+
+const update = ({ pointerId, x, y, outX = x, outY = y, at = $.now() }, about, mods) => {
+  const finger = fingers[placeOf(pointerId)]
+  if (!finger) return
+  // What it scrolls may move under it.
+  const went = [outX - finger.outX, outY - finger.outY]
+  Object.assign(finger, { x, y, outX, outY })
+  finger.mods = mods
+  finger.about = { ...finger.about, ...about }
+  return { finger, went, at }
+}
+
+// How many share in what this one scrolls. All of them together move it as far as their middle.
+const sharing = ({ scrolls }) => {
+  let count = 0
+  for (const other of fingers) if (other.scrolls === scrolls) count++
+  return count
+}
+
+// How fast what it scrolls goes with it, in pixels for each millisecond, or nothing if it stood still before it left.
+const speedOf = ({ way }, at) => {
+  const first = way[0], last = way[way.length - 1], ms = last.at - first.at
+  return ms > 0 && at - last.at < STILL ? [(first.x - last.x) / ms, (first.y - last.y) / ms] : null
+}
+
+const move = (source, about, mods) => {
+  const { finger, went, at } = update(source, about, mods) ?? {}
+  if (!finger) return
+  const { frame, from, way, x, y } = finger
+  way.push({ at, x: finger.outX, y: finger.outY })
+  while (way[0].at < at - STROKE) way.shift()
+  if (frame) return pass(finger, MOVE, mods, at)
+  const across = x - from.x, along = y - from.y, far = Math.hypot(across, along)
+  // So far on the glass, however near the page is: `$.view()` has that at 14.
+  const slip = finger.isTap ? SLIP / $.view()[14] : 0, starts = finger.isTap && far > slip
+  if (starts) finger.isTap = false
+  if (!finger.scrolls) pointer(finger, 'pointermove', aim(finger))
+  // It hasn't slipped so far that this would count, unless scripts want to know it all.
+  if (finger.isTap && !finger.isHeld) return
+  finger.isKept = touch(finger, 'touchmove')
+  if (finger.slides) return slide(finger.slides, x, y)
+  const zooms = canZoom(), share = sharing(finger)
+  if (zooms) $.zooms(0)
+  if (finger.scrolls === true) return $.dragAround(-went[0] / share, -went[1] / share)
+  if (finger.scrolls) return $.dragScroll(finger.scrolls, -went[0] / share, -went[1] / share)
+  if (!finger.isKept || finger.isHeld) return
+  const box = $.dragScroller(finger.target, -across, -along, zooms)
+  if (!box) return
+  // From here on it is the browser's.
+  Object.assign(finger, { isDown: false, x: 0, y: 0 })
+  letGo(finger)
+  Object.assign(finger, { isDown: true, x, y, scrolls: box })
+  const rest = (starts ? 1 - slip / far : 1) / sharing(finger)
+  if (box === true) return $.dragAround(-(starts ? across : went[0]) * rest, -(starts ? along : went[1]) * rest)
+  finger.began = $.dragScroll(box, -(starts ? across : went[0]) * rest, -(starts ? along : went[1]) * rest)
+}
+
+// Nobody hears of the pointer any more.
+const letGo = finger => {
+  const { captor, over, target } = finger
+  pointer(finger, 'pointercancel', captor ?? over ?? target)
+  if (captor) pointer(finger, 'lostpointercapture', captor)
+  finger.next = finger.captor = null
+  cross(finger, null)
+}
+
+const up = (source, about, mods) => {
+  const { finger, at } = update(source, about, mods) ?? {}
+  if (!finger) return
+  const { frame, scrolls, slides, target, x, y, meant = [x, y], id } = finger, speed = speedOf(finger, at)
+  if (frame) {
+    forget(finger)
+    if (speed) $.throwAround(speed[0], speed[1])
+    return pass(finger, UP, mods, at)
+  }
+  finger.isDown = false
+  if (!scrolls) {
+    // Now scripts may do what takes the user's will.
+    $.pressed()
+    pointer(finger, 'pointerup', aim(finger))
+    if (finger.captor && $.isConnected(finger.captor)) pointer(finger, 'lostpointercapture', finger.captor)
+    cross(finger, null)
+  }
+  forget(finger)
+  const kept = touch(finger, 'touchend'), box = scrolls ?? finger.caught
+  if (box) {
+    // The last one lets go of it.
+    if (box === true || scrolls && sharing(finger)) return
+    return $.dropScroll(box, finger.began[0], finger.began[1], !!speed, speed?.[0], speed?.[1])
+  }
+  if (slides && !finger.isTap) return commit(slides)
+  // Something else can be there by now.
+  if (kept && !finger.isHeld && finger.isTap && finger.clicks) tap(Math.round(meant[0]), Math.round(meant[1]), mods, { ...finger.about, pointerId: id, pointerType: 'touch' }, finger.isMuted, finger.clicks)
+}
+
+const cancel = (source, mods) => {
+  const finger = fingers[placeOf(source.pointerId)]
+  if (!finger) return
+  finger.mods = mods
+  finger.isDown = false
+  forget(finger)
+  if (finger.frame) return pass(finger, GONE, mods)
+  if (!finger.scrolls) letGo(finger)
+  touch(finger, 'touchcancel')
+}
+
+// The mouse has the number 1. Whoever has only that is the first finger.
+const asMouse = (kind, x, y, held, mods, left = 0, top = 0, clicks = 1, finger = 0, time = 0) => {
+  const pointerId = (finger || 1) + 1, source = { pointerId, x, y, outX: x + left, outY: y + top, at: time || $.now() }, about = { pointerId, pointerType: 'touch' }
+  if (kind === DOWN) {
+    // A mouse that stands for a finger is where it says, and so are several fingers.
+    if (finger && !fingers.length) source.meant = $.meantAt(x, y) ?? undefined
+    const it = down(source, about, mods, clicks)
+    if (it && it.isTap && it.clicks && !it.isHeld && !it.slides) it.hold = $.timer(() => stays(it), HOLD)
+  } else if (kind === UP) up(source, about, mods)
+  else if (kind !== MOVE) cancel(source, mods)
+  else if (held) move(source, about, mods)
+}
+
+$.part({
+  Touch, TouchList, listOf, down, move, up, cancel, asMouse,
+  // `setPointerCapture` and what goes with it, if this is a finger.
+  capture(id, el) {
+    const finger = fingers[placeOf(id)]
+    if (finger && finger.isDown) finger.next = el
+    return !!finger
+  },
+  captorOf: id => fingers[placeOf(id)]?.next ?? null,
+})
+"##

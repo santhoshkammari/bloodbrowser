@@ -1,16 +1,258 @@
-# bloodbrowser
+<h1><img src="docs/assets/hero.svg" alt="Hemoglobin"></h1>
 
-A web browser for Linux with its own engine, written from zero in [Blood](https://github.com/anomalyco/blood).
+**A browser that you can share with your agent**, written from scratch in [Blood](https://blood-lang.org). The command is `hemo`.
 
-Just started: it opens an empty window. `goal.html` holds the goal, the pass rules and the plan, and `STATE.md` what is done.
+<img src="docs/assets/joined.png" alt="A shopping cart in the Hemoglobin window whose total says NaN. The toolbar says that an agent clicks Pay now, and a red ring shows where. Beside it is what the agent reads: the page as text, that the user has selected NaN, the error in the console, and the answer of the server to the click.">
+
+You are on a page, and something about it is wrong. Tell Claude Code or Codex to look at it. Usually the agent then starts a browser of its own, which isn't signed in and isn't where you are. Here it comes into the tab that you have open, once you said yes. It sees what you see and clicks along, while you watch and go on using the page.
+
+Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and each click or edit says what it changed.
+
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 38 MB and links only to glibc.
+
+**It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
+
+## Install
+
+    curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
+
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. To run the AppImage, make it executable first (`chmod +x` followed by its name). Without FUSE use `bin/hemo` from the archive instead. To remove the program and launcher, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
+
+On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and the command into `~/.local/bin`. With Homebrew it is `brew install --cask g-man3207/tap/hemoglobin`. The window is new there. VoiceOver reads it. For films Hemoglobin can use the chip to play H.264, VP9, HEVC and, on Macs that support it, AV1. HDR colours still look flat.
+
+On Windows 10 and 11 it is one line in PowerShell, and again for an update:
+
+    irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
+
+This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2, and for ARM, as in laptops with a Snapdragon. The window is new, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
+
+Then it opens like any other program, or in a terminal:
+
+    hemo                            # opens a window
+    hemo news.ycombinator.com       # opens a page in it
+
+If the terminal doesn't know `hemo` yet, use the path the installer printed. On Windows, open a new terminal.
+
+## Share a tab with your agent
+
+Tell your agent about it once. From then on it starts `hemo mcp` by itself:
+
+    claude mcp add --scope user hemo -- hemo mcp    # Claude Code
+    codex mcp add hemo -- hemo mcp                  # Codex
+
+Then open a page in Hemoglobin, and tell your agent something like "Use hemo. I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
+
+    = The user has selected "NaN" in e6 <span id="total">
+    = The user has the mouse on button "Pay now" e5
+    ! error: cart: the total is no number ['49.00', '129.00', '1,20'] (http://shop.localhost/cart:10:99)
+
+- What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your cookies for other websites and the settings of your browser are out of its reach.
+- The toolbar says what it does right now, a ring shows where it clicks and types, and `End` sends it away. So does closing the tab. Until then every program that runs as you could use your yes, as the window can't tell them apart.
+- Let in only an agent that you trust. Its actions wait while you type or click in the page, and it leaves the keyboard in the address bar if you are there. Its network log omits what forms sent, but scripts can read fields on the page.
+- At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
+
+### Or let it work behind your window
+
+Say "Fill in that form behind my window, and show it to me when I have to sign." Then the agent has tabs of its own in your browser, which nobody sees, and you go on reading. A button in the toolbar lists them and says what it does there, or the side if you have your tabs at the side.
+
+- `Show` brings one into your window as it is: the same page with all that stands in it, its history and its connections. `Put behind` sends it back, and the agent goes on there.
+- Where only a person can go on, it runs `show "Please sign in here"`. Your window tells you once and leaves the keyboard to you. The agent waits up to 45 seconds by default. When you give the tab back, its answer leaves out what you typed and what the page sent.
+- Those tabs start with cookies and storage of their own, not your sign-ins. When the agent ends, its hidden tabs go away. A tab that you have in front of you stays yours.
+- Where it needs your sign-in it asks for a tab as you, and your window says which agent wants to work at which website. Nothing loads before you allow it. Your yes is for that one tab at that one website, also when a page or a server leads it on, and the toolbar says "as you" for as long as there is such a tab. It never gets your saved passwords, and can't read out your cookies.
+- At a terminal that is `hemo --behind open localhost:3000`, with tabs of its own for each `--session NAME`.
+- You don't have to use Hemoglobin yourself for that. An agent in a browser of its own, without a window, opens one with `show`, and goes on without it once you close it.
+
+## Next to Chrome
+
+| | Hemoglobin | Chrome 158 |
+|---|---:|---:|
+| The program on the disk | 38 MB | 481 MB |
+| Start, read a page, end | 81 ms | 325 ms |
+| Memory with one page open | 43 MiB | 348 MiB |
+| Read a website of 597 pages in 4 tabs | 10.0 s | 24.1 s |
+| Most memory for that | 593 MiB | 1,718 MiB |
+| Speedometer 3.1, more is better | 20.9 | 30.2 |
+
+On 30 December 2026 Hemoglobin 0.7.3 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
+
+| For agents | `hemo mcp` | Playwright MCP |
+|---|---:|---:|
+| A first look at 17 well-known pages | 75,000 tokens | 187,000 tokens |
+| Share of the page's words in the answer, on average | 95% | 100% |
+| The description of the tools, once | 1,100 tokens | 4,700 tokens |
+| Sign in, edit tasks and download a ZIP in Vikunja | 8,200 tokens | 24,900 tokens |
+
+On 28 December 2026 we counted what the agent read, not what it wrote. Playwright MCP gave more of a long page. We left three of the 20 pages out of this table because `hemo` stopped at its limit. In Vikunja we took the middle of three runs with a fresh agent each time.
+
+We hid ten bugs in each of three web apps. On 26 December 2026, with three testers per app and tool, agents found 88 out of 90 with `hemo mcp` and 89 with Playwright MCP. With `hemo mcp` they took about two thirds of the time and read half as much text again.
+
+[`bench/`](bench) has the scripts, the pages one by one, how we chose them, the job in Vikunja and the hunt for bugs.
+
+## Browse
+
+The keys here are for Linux and Windows. On a Mac the menu bar shows yours.
+
+<picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
+    <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
+</picture>
+
+An empty tab lists your bookmarks and where you often go. After a start it can bring back your last tabs. If others see your screen, turn off "Show bookmarks and where I often go" in the settings. "Bookmarks" in the menu has all of them, and imports those of Safari, Chrome, Firefox and others. The window draws the empty tab and the settings (`Ctrl+,`, or in the menu), so no website can open or read them. PDF files open like pages, with their contents, the page number and buttons to save and print at the top. What you print shows as sheets first. Forms in them can be filled in, printed and saved, so that other programs show what you wrote. Scripts in such a file never run, so sums are yours to work out. Searches go to DuckDuckGo, or wherever you choose in the settings. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. The disk cache for what websites sent has a budget of 256 MiB and goes with the history. Drag a tab out of the strip to give it a window of its own, or drop it in another window. A private window (`hemo --private`) forgets where you went. Downloads, bookmarks and some settings stay. At startup and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say if a newer one is out. The settings have a switch for it. Where offered, choose "Update" to fetch it, then "Restart" to go on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask. The same button takes that back, as do the settings, which list all sites with an answer of yours. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages. On Linux the middle button pastes the last selection where enabled. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself. Under Wayland it follows the scale of each screen. `HEMO_X11=1` takes the X server all the same. The strip of tabs is its title bar and has the buttons where the desktop has them, but not where the desktop lays the windows out itself, as sway and i3 do. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
+
+When your computer runs short of memory, tabs that you haven't looked at for ten minutes can let go of theirs, the oldest first, and load again when you return. A tab stays awake if it plays something, downloads a file, can notify you, is pinned, has an agent in it or holds something you wrote. So does one where you are in a call.
+
+If the environment names no proxy, Hemoglobin follows the settings of Windows, macOS, GNOME or Plasma. On Linux the desktop portal can also choose a proxy by script. If such a script names several ways and the first proxy can't be reached, the next one leads on, and the first is asked again after five minutes. When an HTTP proxy asks you to sign in with a name and a password (Basic), the window names the proxy and remembers your answer only until you quit. The connection to the proxy itself is not encrypted.
+
+On Windows, servers and proxies of your company can hear from Windows who you are (Kerberos and NTLM), and nobody asks you: proxies that the settings of Windows name, and websites that Windows counts as local intranet. Those that count only by a rule, such as every name without a dot, also have to be in a private network, and this computer in that of your company. Others you add in the internet options, under "Security", "Local intranet", "Sites", and "Custom level", "Logon" there turns it off. Private windows and agents tell no website. Everywhere else the window asks you for a name and a password, and the password stays in this computer.
+
+<a href="https://www.hemoglobin.io/#side"><img src="docs/assets/side.webp" alt="The Hemoglobin window with its tabs at the side: a favourite, a pinned tab and the tabs of today beside an article about salt marshes. At the bottom an agent that works at a tea shop asks: All filled in. Please check it, and pay. Below that are the buttons Not now and Show."></a>
+
+If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so do the menu and the settings. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Above the page" in the settings leads back. In narrow windows the tabs stay above the page.
+
+What you go back to every day can stay at the side. Drag a tab up there, or take "Pin" from its menu: favourites are icons in a row, and pinned tabs a list below them, with folders and with the names that you give them. `Ctrl+W` puts such a tab to rest. Its row stays, a click opens it again, and when it went elsewhere the arrow on the row leads back to its address. Below a thin line are the tabs of today, and "Clear" closes all of those; "Undo" brings them back. Favourites and pinned tabs are bookmarks, in "Favourites" and "Pinned" in the list of bookmarks.
+
+Work, home and a journey can each have a space: a name, a colour, pinned tabs and tabs of today of its own. The `+` at the bottom of the side makes one, and a dot stands there for each. Click on it, press `Ctrl+Alt+Left` or `Ctrl+Alt+Right`, or push the side with two fingers. A tab goes to another space from its menu, or when you let go of it on a dot. A space can keep its sign-ins to itself: websites don't know you there from the others, so you can be in two accounts of the same website at once. You choose that when you make it. Favourites are in all spaces.
+
+Two, three or four pages can stand side by side in one window. Drag a tab to the left or the right of the page, take "Side by side with this page" from its menu, or "Open link side by side" from that of a link. They are one row in the list, and come and go together. The one that you click in has a frame and the keyboard, and the line between two of them can be pulled. "Alone again" in the menu of the row takes one out. The tab of an agent can stand there as well: drag its row there, or take "Show beside this page" from its menu, and you read on while you see what it does.
+
+<img src="docs/assets/beside.webp" alt="The Hemoglobin window with two pages side by side: at the left an article of Wikipedia about tide pools, at the right the checkout of a tea shop, which an agent has filled in. At the bottom of the side it asks: All filled in. Please check it, and pay.">
+
+`Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and available commands by name: "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
+
+Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab can offer that where Arc has them, and so does "Import" in the list of bookmarks. On another computer choose "Import", then "From a file" if asked, and give it `StorableSidebar.json` from `~/Library/Application Support/Arc` on your Mac. A new space from a separate profile keeps its sign-ins to itself here, too, but you sign in anew.
+
+`Ctrl+Shift+B` shows a bar of bookmarks below the address, as long as your tabs are above the page, and hides it again. Drag the button in front of an address there, or a link from a page. Folders open as menus, what doesn't fit is behind the `»` at the end, and the right button opens in a new tab, renames, deletes and makes folders. With "Import" in the list of bookmarks the bar of your other browser comes along, with its folders. It is the folder "Bookmark bar" of your bookmarks.
+
+The star or `Ctrl+D` bookmarks the page at once. Press it again to change the name, choose a folder or remove the bookmark. `Escape` leaves it as it was.
+
+With `Tab` you reach this bar just after the menu button, even when it is empty. `Shift+F10` lets you make a folder or bookmark the page there. Move along the bar with the arrows and open a bookmark or folder with `Enter`.
+
+The window is dark or light as your system is, or as you choose in the settings, and so are websites that have both looks. With "Dark for websites without such a look, too" all others get a dark one as well when the window is dark: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
+
+A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab. Your desktop can show its picture and how far it is, and let you go to another place in it. A film you watch keeps the screen on, except for silent loops. "Film in the small window", in the menu of the right button, lets you watch while you do something else. A call can go there by itself when you change tabs. Games in a page hear your controller once you press a button on it. If links in other programs shall open here, the settings can see to that. While the browser is open, each can open in a small window: look at it and close it, or "Move to my tabs" keeps it.
+
+A website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign. Click the sign in the toolbar and choose what to stop. On a Mac macOS asks about the camera and microphone separately, for all websites. A website can show others your screen or one of your windows, too: your system asks you which, and "Stop sharing" ends it. Calls go from browser to browser, or over a server as in Jitsi, LiveKit and apps built on mediasoup, with sound, pictures and messages. Others hear Opus and see VP8 or H.264 of you, and you see VP8, VP9 and H.264 of them. Without the camera or the microphone you still hear and see the others. In the same way a website learns where you are, once you allow it, for "Use my location" at a map or a shop, and has the sign while it follows you. Your system looks for your location if that is on in its settings. macOS and Windows 11 may ask for the browser as well. We write it down nowhere, and agents never hear it.
+
+Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. Uncheck "Block ads and trackers" in the settings to turn that off. On 30 December 2026 we visited 53 news sites, shops and forums from the United States, with nothing clicked, and 26 showed their page without a question over all of it. With blocking on, the middle one of these asks for 148 files instead of 386, is quiet after 2.9 seconds instead of 8.7, and takes 173 MiB instead of 360. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads and trackers on" with the name of the website, in the menu, does that for this one alone, and the settings list those that you allowed. The button at the front of the address says how many requests were left out. Which companies these are stands in [`adblock/quiet_names.blood`](adblock/quiet_names.blood), a list of our own from the requests we saw. Test suites and agents browsing on their own see it all.
+
+When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Passkeys are kept the same way, behind a PIN that you make up for them, and on Linux security keys on USB work, too. Windows asks for either one itself. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
+
+On Windows, Narrator and NVDA read pages, tell you which fields in a form are required and say what's wrong if you leave one empty. When a website asks for your location, they read the question. On reaching it with `F6`, Narrator may say just "group". `Tab` reads out your choices. On a Mac, VoiceOver names the buttons in the window as you go from one to the next with `Tab`.
+
+On Linux, Orca reads the window and the page. In browse mode `H` finds the next heading, `K` the next link and `T` the next table. Move from cell to cell with `Alt+Shift` and the arrows. For these keys and to hear messages such as "Tickets sent" without leaving your place, save [Hemoglobin.py](packaging/Hemoglobin.py) and restart Orca:
+
+- With Orca 48.1 and 49.1 the file goes in `~/.local/share/orca/orca-scripts/`.
+- With Orca 50.1.2, `H` and `K` work without the file. To hear the messages and move between cells, put it in Orca's own `scripts` folder instead. On Ubuntu that's `/usr/lib/python3/dist-packages/orca/scripts/`.
+
+On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one place to the next and the caret as you type in a field or in the address bar. On GNOME 48 the on-screen keyboard can still cover a field the first time you tap it.
+
+`F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice. If Orca takes the arrows for reading, `Insert+A` puts it in focus mode.
+
+`F6` leads from the page to its address, on to the tabs, and back. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
+
+`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
+
+`F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
+
+Two fingers on a touchpad, or on a touch screen, bring a page as near as they go apart. It stays as it was laid out, and two fingers move over it. `Ctrl+0` goes back to your usual zoom. Under "Look" in the settings you can set it for all websites, from 50 to 200 percent. `Ctrl` with `+` or `-` changes it for one website. On a touch screen a finger scrolls and taps, one that stays opens the menu, and two quick taps zoom in on text or lead back. Pages find out that there is a touch screen and hear up to ten fingers at once.
+
+## Test with it
+
+Commands answer with what an agent, or a person at a terminal, wants to know next:
+
+    $ hemo open localhost:3000 then fill "#new" "Buy bread" then press Enter
+    > open localhost:3000
+    Todos  http://localhost:3000/
+
+    main:
+      heading 1 "Todos"
+      form:
+        textbox "What needs doing?" e1
+        button "Add" e2
+      2 left
+
+    > fill #new
+    ~ textbox "What needs doing?" e1 = "Buy bread"
+
+    > press Enter
+    ~ textbox "What needs doing?" e1 (focused)
+    + checkbox "Buy bread" e3
+    ~ 3 left (was 2)
+    = sent: POST /api/todos 201
+
+- Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now, `=` is a word of the browser.
+- `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
+- Actions go the way of a real mouse and keyboard. A click tells you if something is disabled or covered. For something hidden, asking by name may give `Nothing matches`.
+- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
+- `hemo mcp` offers the same over MCP: `claude mcp add --scope user hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
+- Selenium and WebdriverIO use `hemo driver`. Playwright, from 1.57 on, and Puppeteer start `hemo` themselves. Give its path, here `./hemo`:
+
+      use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
+      puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
+
+  We ran 121 tests from the suites of SvelteKit, Astro, Django, Vue and Turbo. With one line changed per suite to start the browser, and a newer Playwright for Turbo, all 121 passed.
+
+[For agents and test suites](docs/agents.md) has the rest: phones, slow networks, other time zones, printing, and what is missing over BiDi.
+
+## Plugins
+
+A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line and to MCP, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
+
+One to use and to learn from is `plugin/examples/others`: copied there, or with `--plugin`, it adds `hemo others`, which says whom pages asked besides their own website.
+
+## How it is built
+
+<img src="docs/assets/processes.svg" alt="Each page runs in a locked process, apart from pages of other websites. It asks the browser for the network, files and the window.">
+
+- **Page processes.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Frames and tabs opened by a page can share its process if they have the same origin. Workers run separately; those that share memory with their page are in its process, each with a thread of its own.
+- **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
+- **What others keep in a page stays there.** A chat or a film from another website has cookies and storage for this one website only, so nobody can follow you with them from one website to the next.
+- **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera. Each camera and microphone that a website uses has a process of its own, which can do nothing else and ends with that, so the light is out then.
+- **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
+- **No JIT**, so no memory is ever both written by a page and run as code.
+- For an `http:` link to a public website the window tries `https:` first. It goes back to `http:` if that fails, but never when the site asked for HTTPS only: the profile remembers that even after a restart.
+- An address that you type without `http:` or `https:` opens over `https:`. If its server has none, as with some printers and routers, the page that says so has a button to open it without encryption. That holds only once: the next time it is tried with `https:` again.
+- Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
+- The interface of the window is itself a page, drawn by the engine.
+- The usual user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name.
+- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. It doesn't see which graphics card you have, as the processor draws and WebGL says the same everywhere. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that can share memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
+
+## What it lacks
+
+- Extensions of other browsers.
+- WebGL on a graphics card: the page process draws it on the CPU.
+- Films with copy protection.
+- Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
+- In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
+- `hyphens: auto` divides words of nineteen languages of Europe, but not of Czech, Slovak, Hungarian, Bulgarian or Latvian, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
+- A check for revoked certificates. Hemoglobin doesn't know if the issuer has withdrawn a website's certificate before it expires.
+- An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package. For servers that it can't talk to, the handshakes are `net/newer.blood`, and `net/older.blood` with version 1.2.
+- HTTP/3; requests go over HTTP/2 and HTTP/1.1.
 
 ## Build
 
-Needs 64-bit Linux with X11, Blood 0.0.22 and Clang 16 or newer.
+You need Git. On Linux you also need `curl` and Clang 16 or newer. On a Mac run `xcode-select --install` once. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
 
-```sh
-blood build --opt 3 -o bloodbrowser
-./bloodbrowser
-```
+[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.26`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
 
-`./check.sh` runs the tests (needs Python 3 and Xvfb).
+    blood pkg fetch
+    blood build hemo.main --lto thin -o ./hemo
+    ./hemo --once open "data:text/html,Hello"
+
+The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 30 December 2026 the build took about 9 minutes and 14 GiB of memory on GitHub's Ubuntu 24.04 with four processors.
+
+`tools/pack.py` makes what others download, which also runs on older systems. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
+
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.7.3 and compare it with the list that we published:
+
+    git clone -b v0.7.3 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
+    PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
+    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.7.3/SHA256SUMS | sha256sum -c --ignore-missing
+
+They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
+
+## License
+
+Hemoglobin is free software under the [GNU General Public License, version 3](LICENSE).
+
+Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt), and the patterns that divide words from TeX and LibreOffice, under [licenses of their own](HYPHENS-LICENSE.txt).

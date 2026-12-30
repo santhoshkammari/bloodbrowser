@@ -1,0 +1,698 @@
+/// Nodes in the hands of real scripts: what calls back into them, and the parts that are scripts themselves.
+namespace web
+
+/// Runs a script and then its jobs, and gives the value of its last statement as text.
+fn Desk.run(mut d: Desk, source: str) -> str {
+    let f = try js.compile_script(mut d.p, source, "test.js", 1)
+    let outcome: js.Outcome = match f {
+        .Ok(f) => with_fonts(mut d.p, js.run(mut d.p, f, js.UNDEFINED, []))
+        .Err(e) => .Threw(e.value)
+    }
+    while js.run_job(mut d.p).is_some() {}
+    match outcome {
+        .Done(v) => js.to_text(mut d.p, v) ?? "no text"
+        .Threw(e) => "Uncaught ${js.to_text(mut d.p, e) ?? "no text"}"
+        .Paused => "paused"
+    }
+}
+
+/// Goes on with a script that stands still for fonts of the system. There are none.
+priv fn with_fonts(mut p: page.Page, r: js.Outcome) -> js.Outcome {
+    let out = r
+    while out is .Paused && p.web.api.awaits_fonts {
+        p.fonts.awaited = 0
+        p.vm.exec.fuel = 1_000_000
+        out = js.resume(mut p)
+    }
+    out
+}
+
+test "custom elements hear what happens to them" {
+    let d = Desk.new()
+    assert d.run(r##"
+        const log = [], { body } = document
+        const take = () => log.splice(0).join(' ')
+        body.innerHTML = '<x-a one=1 two=2></x-a>'
+        class A extends HTMLElement {
+          static observedAttributes = ['one']
+          constructor() { super(); log.push('new') }
+          connectedCallback() { log.push('in') }
+          disconnectedCallback() { log.push('out') }
+          adoptedCallback(from, to) { log.push(`moved ${to === document}`) }
+          attributeChangedCallback(name, old, now) { log.push(`${name}:${old}>${now}`) }
+        }
+        customElements.define('x-a', A)
+        take()"##) == "new one:null>1 in"
+    assert d.run("const a = body.firstChild; a.setAttribute('one', 3); a.setAttribute('two', 3); a.remove(); a.removeAttribute('one'); take()") == "one:1>3 out one:3>null"
+    // It stays what it is in another document.
+    assert d.run("const other = document.implementation.createHTMLDocument(''); body.append(a); other.body.append(a); body.append(a); take()") == "in out moved false in out moved true in"
+    assert d.run(r##"const copy = a.cloneNode(); `${take()} ${copy instanceof A} ${new A().localName} ${document.createElement('x-a').matches(':defined')}`"##) == "new true x-a true"
+    assert d.run("[document.createElementNS('http://www.w3.org/1999/xhtml', 'x-a') instanceof A, document.createElementNS('http://www.w3.org/2000/svg', 'x-a') instanceof A].join()") == "true,false"
+    // Children that a callback moves are told once.
+    assert d.run(r##"
+        let count = 0
+        customElements.define('x-out', class extends HTMLElement { connectedCallback() { const c = this.firstChild; c.remove(); this.append(c) } })
+        customElements.define('x-in', class extends HTMLElement { connectedCallback() { count++ } })
+        body.innerHTML = '<x-out><x-in></x-in></x-out>'
+        count"##) == "1"
+    // Styles hear of it, also those beside and inside.
+    assert d.run(r##"
+        body.innerHTML = '<style>x-late:not(:defined), x-late:not(:defined) + p, x-late:not(:defined) b { opacity: 0 }</style><x-late><b></b></x-late><p></p>'
+        const seen = () => [...body.querySelectorAll('x-late, b, p')].map(e => getComputedStyle(e).opacity).join(''), hidden = seen()
+        customElements.define('x-late', class extends HTMLElement {});
+        `${hidden} ${seen()}`"##) == "000 111"
+    // Whatever a callback does to elements that wait for theirs, each hears everything in the order in which it happened.
+    assert d.run(r##"
+        const heard = [], make = (name, html, does = () => 0) => customElements.define(name, class extends HTMLElement {
+          static observedAttributes = ['a']
+          constructor() { super(); const t = document.createElement('template'); t.innerHTML = html; this.attachShadow({ mode: 'open' }).append(document.importNode(t.content, true)) }
+          connectedCallback() { heard.push('in' + this.id); does(this.shadowRoot, id => this.shadowRoot.querySelector(`[id="${id}"]`)) }
+          disconnectedCallback() { heard.push('out' + this.id) }
+          attributeChangedCallback(name, old, now) { heard.push(this.id + now) }
+        })
+        make('y-m', '')
+        make('y-set', '<y-m id=1></y-m><y-m id=2></y-m><y-m id=3></y-m>', (_, by) => { by(2).setAttribute('a', 'x'); heard.push('set') })
+        make('y-cut', '<y-m id=1></y-m><y-m id=2></y-m><y-m id=3></y-m>', (_, by) => { by(2).remove(); heard.push('cut') })
+        make('y-move', '<y-m id=1></y-m><y-set id=2></y-set><y-m id=3></y-m>', (root, by) => { root.append(by(2)); heard.push('moved') })
+        ;['y-set', 'y-cut', 'y-move'].map(name => { body.append(document.createElement(name)); return heard.splice(0).join(' ') }).join('|')"##) == "in in2 2x set in1 in3|in in2 out2 cut in1 in3|in in2 in2 out2 in2 2x set out2 in2 2x set in1 out1 in1 in3 out3 in3 moved in1 in3"
+    // Without a callback for what happens to it, one doesn't hear before its turn of what waits for it. The answer is that of Chrome.
+    assert d.run(r##"
+        customElements.define('z-out', class extends HTMLElement { connectedCallback() { heard.push('begin'); this.firstChild.remove(); heard.push('end') } })
+        customElements.define('z-a', class extends HTMLElement { connectedCallback() { heard.push('in') } })
+        customElements.define('z-b', class extends HTMLElement { connectedCallback() { heard.push('in') } disconnectedCallback() { heard.push('out') } })
+        ;['z-a', 'z-b'].map(name => { const o = document.createElement('z-out'); o.append(document.createElement(name)); body.append(o); return heard.splice(0).join(' ') }).join('|')"##) == "begin end in|begin in out end"
+    // What a constructor defines for its element has its turn then, and nothing else that waits: a child comes after its parent.
+    assert d.run(r##"
+        body.innerHTML = '<w-item id=1><w-item id=2></w-item><w-part id=3></w-part></w-item>'
+        heard.length = 0
+        customElements.define('w-item', class extends HTMLElement {
+          constructor() {
+            super()
+            heard.push('new' + this.id)
+            if (!customElements.get('w-part')) customElements.define('w-part', class extends HTMLElement { connectedCallback() { heard.push('in' + this.id) } })
+          }
+          connectedCallback() { heard.push('in' + this.id) }
+        })
+        heard.splice(0).join(' ')"##) == "new1 in3 in1 new2 in2"
+    assert d.run("let got; customElements.whenDefined('x-b').then(c => got = c.name); customElements.define('x-b', class B extends HTMLElement {}); 0") == "0" && d.run("got") == "B"
+    assert d.run("let e; try { new (class extends HTMLElement {}) } catch (x) { e = x } String(e)") == "TypeError: Illegal constructor"
+}
+
+test "a tree can have custom elements of its own" {
+    let d = Desk.new()
+    assert d.run(r##"
+        const reg = new CustomElementRegistry, two = new CustomElementRegistry, log = [], take = () => log.splice(0).join(' ')
+        const who = ({ customElementRegistry: r }) => r === reg ? 'reg' : r === two ? 'two' : r && 'window'
+        const tried = f => { try { return f() ?? 'fine' } catch (e) { return e.name } }
+        const make = name => class extends HTMLElement {
+          static observedAttributes = ['a']
+          constructor() { super(); log.push(name + '+') }
+          connectedCallback() { log.push(name + ' in') }
+          adoptedCallback() { log.push(name + ' moved') }
+          attributeChangedCallback(n, o, v) { log.push(name + v) }
+        }
+        class A extends make('A') {}
+        class C extends make('C') {}
+        class W extends make('W') {}
+        reg.define('x-a', A); two.define('x-a', C); customElements.define('x-a', W)
+        const { body } = document, root = body.appendChild(document.createElement('div')).attachShadow({ mode: 'open', customElementRegistry: reg })
+        root.innerHTML = '<x-a a=1><b></b></x-a><p><x-a></x-a></p>'
+        const x = root.firstChild, inside = [take(), who(root), who(root.host), who(x.firstChild)]
+        body.append(x); x.innerHTML = '<x-a></x-a>'; x.setAttribute('a', 2)
+        ;[...inside, take(), who(x.firstChild)].join()"##) == "A+ A1 A in A+ A in,reg,window,reg,A in A+ A in A2,reg"
+    assert d.run("[tried(() => who(new A)), who(new W), who(document.createElement('x-a', { customElementRegistry: two })), tried(() => reg.define('x-b', A)), tried(() => document.createElement('b', { customElementRegistry: 1 })), reg.getName(A), two.getName(A), take()].join()") == "TypeError,window,two,NotSupportedError,TypeError,x-a,,W+ C+"
+    // One without any waits until a registry takes it, which it keeps.
+    assert d.run(r##"
+        const none = body.appendChild(document.createElement('div')).attachShadow({ mode: 'open', customElementRegistry: null, serializable: true })
+        none.innerHTML = '<x-a></x-a>'
+        const before = [none.host.getHTML({ serializableShadowRoots: true }), who(none.firstChild), take()]
+        two.initialize(none); reg.initialize(none)
+        ;[...before, who(none), who(none.firstChild), take()].join()"##) == "<template shadowrootmode=\"open\" shadowrootserializable=\"\" shadowrootcustomelementregistry=\"\"><x-a></x-a></template>,,,two,two,C+ C in"
+    assert d.run(r##"
+        const t = document.createElement('div')
+        t.setHTMLUnsafe('<x-a customelementregistry></x-a><p><template shadowrootmode=open shadowrootcustomelementregistry><x-a></x-a></template><p><template shadowrootmode=open><x-a></x-a></template>')
+        const [one, { shadowRoot: r1 }, { shadowRoot: r2 }] = t.children
+        body.append(t); reg.initialize(r1)
+        ;[one, r1, r1.firstChild, r2, r2.firstChild].map(who).join() + ' ' + take()"##) == ",reg,reg,window,window W+ W in A+ A in"
+    // Copies for this document, and what goes to another one that has none.
+    assert d.run(r##"
+        const { content } = document.createRange().createContextualFragment('<template><x-a></x-a></template>').firstChild, other = document.implementation.createHTMLDocument('')
+        const copies = [true, { customElementRegistry: reg }, { selfOnly: true }].map(how => { const c = document.importNode(content, how).firstChild; return c && who(c) + take() })
+        const free = document.createElement('p'); other.body.append(x, free)
+        const there = [who(x), who(free), take()]; body.append(free); reg.initialize(other)
+        ;[...copies, tried(() => document.importNode(content, { customElementRegistry: null })), ...there, who(free), who(other.body), who(other.createElement('x-a'))].join()"##) == "windowW+,regA+,,TypeError,reg,,A moved A in A moved A in,window,reg,reg"
+    assert d.run(r##"
+        const wait = document.createElement('x-later', { customElementRegistry: reg }); body.append(wait); take()
+        reg.define('x-later', class extends make('L') { static disabledFeatures = ['shadow'] })
+        ;[take(), tried(() => wait.attachShadow({ mode: 'open' })), wait.matches(':defined')].join()"##) == "L+ L in,NotSupportedError,true"
+}
+
+test "a script can have its own kind of button" {
+    let d = Desk.new()
+    let _ = d.run("""
+        document.body.innerHTML = '<button id=b is=x-b a=1></button><x-b id=other></x-b><button id=plain></button>'
+        globalThis.log = []
+        globalThis.B = class extends HTMLButtonElement {
+          static observedAttributes = ['a']
+          constructor() { super(); log.push('made ' + this.id) }
+          connectedCallback() { log.push('in') }
+          attributeChangedCallback(name, old, value) { log.push(name + value) }
+        }
+        globalThis.$ = id => document.getElementById(id)
+        globalThis.fails = f => { try { f(); return 'fine' } catch (e) { return e.name } }
+        """)
+    assert d.run("[...document.querySelectorAll('body > :defined')].map(e => e.id).join()") == "plain"
+    assert d.run("customElements.define('x-b', B, { extends: 'button' }); log.splice(0).join()") == "made b,a1,in"
+    assert d.run("[$('b') instanceof B, $('other') instanceof B, $('plain') instanceof B, $('b').matches(':defined'), $('other').matches(':defined'), $('b').type].join()") == "true,false,false,true,false,submit"
+    // Only what it was made with counts.
+    assert d.run("$('plain').setAttribute('is', 'x-b'); $('b').removeAttribute('is'); $('b').setAttribute('a', 2); [log.splice(0), $('plain') instanceof B, $('b').outerHTML].join()") == "a2,false,<button is=\"x-b\" id=\"b\" a=\"2\"></button>"
+    assert d.run("const c = document.createElement('button', { is: 'x-b' }); [c instanceof B, c.getAttribute('is'), c.outerHTML, log.splice(0)].join()") == "true,,<button is=\"x-b\"></button>,made "
+    assert d.run("const x = $('b').cloneNode(), y = new B; document.body.append(x); [x instanceof B, y.localName, y.outerHTML, log.splice(0)].join()") == "true,button,<button is=\"x-b\"></button>,made b,a2,made ,in"
+    assert d.run("['x-one', 'x-two', 'x-one'].map(n => document.createElement(n).tagName + document.createElement(n).tagName).join()") == "X-ONEX-ONE,X-TWOX-TWO,X-ONEX-ONE"
+    assert d.run("['x-c', 'none', 'DIV'].map((of, i) => fails(() => customElements.define('x-e' + i, class extends HTMLElement {}, { extends: of }))).join()") == "NotSupportedError,NotSupportedError,NotSupportedError"
+    // One with the wrong class stays what it was.
+    assert d.run("customElements.define('x-w', class extends HTMLDivElement {}, { extends: 'button' }); globalThis.w = document.createElement('button', { is: 'x-w' }); [w.constructor.name, w.matches(':defined'), fails(() => new HTMLButtonElement), fails(() => $('b').attachInternals())].join()") == "HTMLButtonElement,false,TypeError,NotSupportedError"
+}
+
+test "custom elements in forms hear of their form" {
+    let d = Desk.new()
+    assert d.run(r##"
+        const log = [], { body } = document
+        const take = () => log.splice(0).join(' ')
+        customElements.define('x-field', class extends HTMLElement {
+          static formAssociated = true
+          constructor() { super(); this.inner = this.attachInternals() }
+          connectedCallback() { log.push('in') }
+          formAssociatedCallback(form) { log.push(`form ${form && form.id}`) }
+          formDisabledCallback(off) { log.push(`off ${off}`) }
+          formResetCallback() { log.push('reset') }
+        })
+        body.innerHTML = '<form id=a><fieldset><x-field name=x></x-field><input></fieldset></form><form id=b></form>'
+        const x = body.querySelector('x-field'), [a, b] = document.forms
+        take()"##) == "in form a"
+    assert d.run("a.firstChild.disabled = true; x.setAttribute('form', 'b'); a.firstChild.disabled = false; take()") == "off true form b off false"
+    assert d.run("b.append(x); x.removeAttribute('form'); b.reset(); x.remove(); take()") == "in reset form null"
+    // The name of a form counts, too, and whether a legend is the first one. A text or a class doesn't.
+    assert d.run("x.setAttribute('form', 'c'); a.prepend(x); const c = document.createElement('form'); body.append(c); c.id = 'c'; const first = take(); c.id = ''; [first, take()].join()") == "in form c,form null"
+    assert d.run("{ x.removeAttribute('form'); const set = a.querySelector('fieldset'); set.disabled = true; const legend = document.createElement('legend'); legend.append(x); set.prepend(legend); const on = take(); set.prepend(document.createElement('legend')); const off = take(); set.append('text'); a.className = 'b'; [on, off, take()].join() }") == "form a form null in form a,off true,"
+    assert d.run("b.append(x); [b.elements.length, b.elements.x === x, x.inner.form === b, a.elements.length].join()") == "1,true,true,2"
+    // Nobody asks all of them again for something that has none of it inside.
+    let _ = d.run("take()")
+    let ties = d.p.dom.ties
+    assert d.run("const rest = document.createElement('div'); rest.innerHTML = '<p>text<x-other></x-other>'; b.append(rest); rest.remove(); take()") == "" && d.p.dom.ties == ties
+    // It says itself what is wrong with it and in which state it is. Forms and selectors go by that.
+    assert d.run("const { inner } = x, { validity: v } = inner; inner.setValidity({ valueMissing: true }, 'a\\r\\nb'); [v.valueMissing, v.customError, v instanceof ValidityState, inner.validationMessage === 'a\\nb', b.checkValidity(), x.matches(':invalid'), b.matches(':invalid')].join()")
+        == "true,false,true,true,false,true,true"
+    assert d.run("x.setAttribute('readonly', ''); [inner.willValidate, b.checkValidity(), x.matches(':enabled'), (x.setAttribute('disabled', ''), x.matches(':disabled'))].join()") == "false,true,true,true"
+    assert d.run("const name = f => { try { f() } catch (e) { return e.name } }; [name(() => inner.setValidity({ badInput: true }, 'x', b)), name(() => x.matches(':state()')), (inner.states.add('on'), x.matches(':state(on)')), x.matches(':state(On)'), (inner.states.clear(), x.matches(':state(on)'))].join()")
+        == "NotFoundError,SyntaxError,true,false,false"
+    // What it sends stands between that of its neighbours, but for one that is disabled.
+    assert d.run("inner.setFormValue('own'); x.insertAdjacentHTML('beforebegin', '<input name=c value=1>'); x.insertAdjacentHTML('afterend', '<input name=d value=2>'); const sent = () => [...new FormData(b).keys()].join(' '), off = sent(); x.removeAttribute('disabled'); [off, sent()].join()") == "c d,c x d"
+}
+
+test "moving keeps what leaving would lose" {
+    let d = Desk.new()
+    assert d.run(r##"
+        const log = [], { body } = document
+        class A extends HTMLElement {
+          connectedCallback() { log.push('in') }
+          disconnectedCallback() { log.push('out') }
+        }
+        customElements.define('x-old', A)
+        customElements.define('x-new', class extends A { connectedMoveCallback() { log.push('moved') } })
+        body.innerHTML = '<div><input><x-old></x-old><x-new></x-new></div><p></p>'
+        const [div, p] = body.children, input = div.firstChild
+        log.length = 0
+        input.focus()
+        p.moveBefore(div, null)
+        body.moveBefore(p, body.firstChild)
+        ;[document.activeElement === input, p.innerHTML.length > 5, log.join()].join(' ')"##) == "true true out,in,moved,out,in,moved"
+    assert d.run("const tried = []; for (const f of [() => div.moveBefore(p, null), () => body.moveBefore(new Text, null), () => body.moveBefore(div, input)]) try { f() } catch (e) { tried.push(e.name) } tried.join()") == "HierarchyRequestError,HierarchyRequestError,NotFoundError"
+}
+
+test "a document has one element, also when that takes its own place" {
+    let d = Desk.new()
+    assert d.run(r##"
+        const html = document.documentElement, next = document.createElement('html'), both = new DocumentFragment, tried = []
+        document.replaceChild(html, html)
+        document.insertBefore(new Comment('a'), html)
+        for (const f of [() => document.append(next), () => document.insertBefore(next, html), () => document.append('text'), () => document.append(html), () => document.insertBefore(html, html)]) try { f() } catch (e) { tried.push(e.name === 'HierarchyRequestError') }
+        document.replaceChild(next, html)
+        both.append(new Comment('b'), html)
+        document.replaceChild(both, next)
+        ;[...tried, ...[...document.childNodes].map(n => n.nodeName)].join()"##) == "true,true,true,true,true,#comment,#comment,HTML"
+}
+
+test "observers and slots call back once for all that happened" {
+    let d = Desk.new()
+    assert d.run(r##"
+        const { body } = document, seen = []
+        body.innerHTML = '<p a=1>x</p>'
+        const p = body.firstChild
+        new MutationObserver((all, self) => { for (const r of all) seen.push(`${r.type} ${r.attributeName} ${r.oldValue} ${r.addedNodes.length}`); seen.push('|') })
+          .observe(body, { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true })
+        p.setAttribute('a', 2); p.firstChild.data = 'y'; p.append('z', document.createElement('b'))
+        seen.length"##) == "0"
+    assert d.run("seen.join()") == "attributes a 1 0,characterData null x 0,childList null null 2,|"
+    // A text that is cut in two tells of both parts.
+    let _ = d.run("seen.length = 0; const cut = p.appendChild(new Text('pq')); cut.splitText(1)")
+    assert d.run("seen.join()") == "childList null null 1,childList null null 1,characterData null pq 0,|"
+    // Where nothing can go in, nothing leaves its place, and the focus stays. A menu that is taken out hears that it has lost it.
+    assert d.run(r##"
+        const field = document.createElement('input'), menu = document.createElement('select'), left = []
+        body.append(field, menu)
+        for (const x of [field, menu]) x.onblur = () => left.push(x.localName)
+        field.focus()
+        try { cut.appendChild(field) } catch (e) { left.push(e.name) }
+        left.push(document.activeElement === field)
+        menu.focus(); menu.remove()
+        left.join()"##) == "HierarchyRequestError,true,input,select"
+    // A filter is about attributes only, and an empty one lets none through.
+    let _ = d.run(r##"
+        const few = []
+        for (const names of [['b'], []]) {
+          new MutationObserver(all => few.push(all.map(r => r.type + r.attributeName))).observe(p, { childList: true, attributes: true, attributeFilter: names })
+        }
+        p.setAttribute('a', 3); p.setAttribute('b', 1); p.append('w')"##)
+    assert d.run("few.join(' ')") == "attributesb,childListnull childListnull"
+    // A slot that comes when the content is there already tells about it, as components count on.
+    let _ = d.run(r##"
+        const host = document.createElement('div'), root = host.attachShadow({ mode: 'open' }), fired = []
+        host.innerHTML = '<i></i><b slot=x></b>'
+        root.addEventListener('slotchange', e => fired.push(`${e.target.name}${e.target.assignedElements().length}`))
+        root.innerHTML = '<slot></slot><slot name=x></slot><slot name=y></slot>'"##)
+    assert d.run("fired.splice(0).join()") == "1,x1"
+    let _ = d.run("host.lastChild.slot = 'y'; host.firstChild.remove()")
+    assert d.run("fired.splice(0).join()") == "x0,y1,0"
+}
+
+test "walkers ask functions and objects" {
+    let d = Desk.new()
+    let _ = d.run("document.body.innerHTML = '<ul><li>1<li class=no><b>2</b><li>3</ul>'")
+    assert d.run(r##"
+        const names = walker => { const out = []; for (let n; n = walker.nextNode();) out.push(n.nodeName); return out.join() }
+        names(document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, n => n.className === 'no' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT))"##) == "UL,LI,LI"
+    assert d.run("names(document.createNodeIterator(document.body, NodeFilter.SHOW_ELEMENT, { acceptNode: n => n.className === 'no' ? 2 : 1 }))") == "BODY,UL,LI,B,LI"
+    assert d.run("let w; w = document.createTreeWalker(document.body, -1, () => { w.nextNode() }); try { w.nextNode() } catch (e) { e.name }") == "InvalidStateError"
+}
+
+test "lists work with loops and array methods" {
+    let d = Desk.new()
+    let _ = d.run(r##"document.body.innerHTML = '<p id=a class="x y" data-one=1></p><p id=b></p>'; const all = document.querySelectorAll('p')"##)
+    assert d.run("const ids = []; all.forEach((p, i, list) => ids.push(p.id + i + (list === all))); [...ids, ...[...all].map(p => p.id), Array.from(document.body.children, p => p.id)].join()") == "a0true,b1true,a,b,a,b"
+    assert d.run("const { classList, attributes, dataset } = all[0]; [[...classList], [...attributes].map(a => a.name), Object.keys(dataset), Object.entries(all).length, [...all.keys()], 'length' in all].join('|')") == "x,y|id,class,data-one|one|2|0,1|true"
+    assert d.run("for (const [i, p] of all.entries()) p.title = i; const { ...copy } = dataset; JSON.stringify([all[1].title, copy])") == "[\"1\",{\"one\":\"1\"}]"
+}
+
+test "lists by class, name and form follow each change that matters to them" {
+    let d = Desk.new()
+    let _ = d.run(r##"document.body.innerHTML = '<form id=f><input name=one class=a><a class=a>x</a><label for=i>y</label><input id=i></form><input id=far>'
+        const [form, one, link, label, two, far] = document.querySelectorAll('form, form *, #far'), told = []
+        const lists = [document.getElementsByClassName('a'), document.getElementsByName('one'), document.links, form.elements, two.labels]
+        for (const change of [
+            () => {}, () => { link.title = 'x'; one.style.color = 'red'; two.value = 'y' }, () => { link.className = 'b' }, () => { link.href = '/x' }, () => { two.name = 'one' },
+            () => { far.setAttribute('form', 'f') }, () => { one.type = 'image' }, () => { label.htmlFor = 'far' }, () => { form.id = 'g' }, () => { label.htmlFor = 'j'; two.id = 'j' }, () => { two.remove() },
+        ]) { change(); told.push(lists.map(l => l.length).join('')) }"##)
+    assert d.run("told.join()") == "21021,21021,11021,11121,12121,12131,12121,12120,12110,12111,11100"
+}
+
+test "a new last row goes behind the one that was last, wherever that is" {
+    let d = Desk.new()
+    let _ = d.run("const table = document.body.appendChild(document.createElement('table')), made = html => { table.innerHTML = html; const row = table.insertRow(-1), is_last = [...table.rows].at(-1) === row; row.id = 'new'; return is_last + row.parentNode.outerHTML }")
+    for (html, want) in [
+        ("", "<tbody><tr id=\"new\"></tr></tbody>"), ("<thead><tr></tr></thead><tfoot></tfoot>", "<thead><tr></tr><tr id=\"new\"></tr></thead>"),
+        ("<tbody><tr></tr></tbody><tbody></tbody>", "<tbody><tr></tr><tr id=\"new\"></tr></tbody>"), ("<tfoot><tr></tr></tfoot><tbody><tr></tr></tbody>", "<tfoot><tr></tr><tr id=\"new\"></tr></tfoot>"),
+    ] { assert d.run("made('$html')") == "true$want" }
+}
+
+test "ranges stay with what leaves in one go, inside and outside of it" {
+    let d = Desk.new()
+    let _ = d.run("const at = r => [r.startContainer.nodeName, r.startOffset, r.endContainer.nodeName, r.endOffset].join(' '), room = document.body.appendChild(document.createElement('div')), fill = () => { room.innerHTML = '<p>ab</p><p>cd</p>' }; fill()")
+    let _ = d.run("const inside = document.createRange(), around = document.createRange(), lost = document.createDocumentFragment(); inside.setStart(room.firstChild.firstChild, 1); inside.setEnd(room, 2); around.selectNode(room); fill()")
+    assert d.run("[at(inside), at(around)].join()") == "DIV 0 DIV 0,BODY 0 BODY 1"
+    assert d.run("lost.append(...room.childNodes); inside.setStart(lost, 1); inside.setEnd(lost.lastChild, 1); room.append(lost); [at(inside), room.childNodes.length].join()") == "#document-fragment 0 #document-fragment 0,2"
+}
+
+test "a page that shows new lists all day doesn't pile up nodes, and loses none that somebody can reach" {
+    let d = Desk.new()
+    let _ = d.run(r##"document.body.innerHTML = '<div id=room></div><template id=t><b>in a template</b></template>'
+        const room = document.getElementById('room'), held = document.createElement('ul'), host = document.createElement('p'), attr = document.createAttribute('a'), other = document.implementation.createHTMLDocument('other')
+        held.innerHTML = '<li>held</li>'
+        const item = held.firstChild
+        host.attachShadow({ mode: 'open' }).innerHTML = '<i>shadow</i>'
+        host.setAttributeNode(attr)
+        host.removeAttributeNode(attr)
+        attr.value = 'an attribute'
+        for (let i = 0; i < 5; i++) { room.append(held); held.remove() }
+        let mine = [held, host, attr, other]"##)
+    js.collect(mut d.p)
+    let before = d.p.dom.nodes.len() - d.p.dom.free.len()
+    let _ = d.run("for (let i = 0; i < 300; i++) room.innerHTML = '<p>x</p>'.repeat(500)")
+    // Of 300,000.
+    assert d.p.dom.nodes.len() < 100_000
+    let _ = d.run("room.textContent = ''")
+    for _ in 0..2u32 { js.collect(mut d.p) }
+    assert d.p.dom.nodes.len() - d.p.dom.free.len() == before
+    assert d.run("[mine[0].firstChild.textContent, item.parentNode === mine[0], document.getElementById('t').content.firstChild.textContent, mine[1].shadowRoot.firstChild.textContent, mine[2].value, mine[3].title].join()") == "held,true,in a template,shadow,an attribute,other"
+}
+
+test "what @container asks reads in one way, and as it is written where nobody knows it" {
+    let d = Desk.new()
+    let _ = d.run("const own = new CSSStyleSheet, rule = text => (own.replaceSync('@container ' + text + ' {}'), own.cssRules[0])")
+    for (text, want) in [
+        ("(  wiDTh  )", "(width)"), ("(   MAX-WIDTH:100px  )", "(max-width: 100px)"), ("(100px>WIDTH>=1em)", "(100px > width >= 1em)"), ("NAMe   (inline-sizE  < 1300PX )", "NAMe (inline-size < 1300px)"),
+        ("(width),(height) ,--foo", "(width), (height), --foo"), ("( ( WIDTH )  OR (not ( height ) ) )", "((width) or (not (height)))"), ("NOT (ORIENTATION:PORTRAIT)", "not (orientation: portrait)"),
+        ("(aspect-ratio: 16/9)", "(aspect-ratio: 16 / 9)"), ("(width > 0)", "(width > 0)"), ("(max( 1em ,2px ) = width)", "(max(1em, 2px) = width)"), ("(((WIDTH)))", "(((width)))"),
+        ("scroll-state(  ( stuck: BOTTOM) OR ( STUCK: inline-START  ) )", "scroll-state((stuck: bottom) or (stuck: inline-start))"), ("scroll-STate(STUCK)", "scroll-state(stuck)"),
+        ("STYLE( --X :  a   B )  and  (WIDTH)", "style(--X: a   B) and (width)"), ("style(1<--x<=2PX)", "style(1 < --x <= 2PX)"), ("style( not (--x) )", "style(not (--x))"), ("style(--x:1 ! IMPORTANT)", "style(--x: 1)"), ("style(--x:a;)", ""), ("style(1px<2px !)", ""),
+        ("scroll-STate(stuck:    )", ""), ("scroll-state (stuck: top)", ""), ("scroll-state(snapped: TOP)", ""), ("style( COLOR : RED )", ""), ("foo(bar  BAZ)", ""), ("(width = var( --x ))", ""), ("( FOO:  BAR ) or (width)", ""),
+    ] { assert "$text => ${d.run("rule('$text').conditionText")}" == "$text => ${if want == "" { text } else { want }}" }
+    assert d.run("[rule('(width) foo'), JSON.stringify(rule('A (WIDTH>1px), style(--x), b').conditions)].join()") == ",[{\"name\":\"A\",\"query\":\"(width > 1px)\"},{\"name\":\"\",\"query\":\"style(--x)\"},{\"name\":\"b\",\"query\":\"\"}]"
+    assert d.run("['A style(--x > 0)', 'A (WIDTH), b'].map(text => { const r = rule(text); return [r.containerName, r.containerQuery, r.conditions === r.conditions, Object.isFrozen(r.conditions)] }).join('|')") == "A,style(--x > 0),true,true|,,true,true"
+    // What a rule asks the engine stays as it is written, but for `at-rule()`.
+    assert d.run("own.replaceSync('@supports (color : red) or  ( COLOR:blue ) {} @supports at-rule( @supports ) {}'); [...own.cssRules].map(r => r.conditionText).join()") == "(color : red) or  ( COLOR:blue ),at-rule(@supports)"
+}
+
+test "what a script read of a rule doesn't outlive the next change" {
+    let d = Desk.new()
+    let _ = d.run("document.head.innerHTML = '<style>p { color: red; margin: 1px }</style>'; const { sheet } = document.styleSheets[0].ownerNode, [rule] = sheet.cssRules, { style } = rule, say = () => [style.color, style.margin, style.length, style[0]].join()")
+    for (change, want) in [
+        ("0", "red,1px,5,color"), ("style.color = 'blue'", "blue,1px,5,color"), ("sheet.insertRule('b { color: lime }', 0)", "blue,1px,5,color"), ("sheet.cssRules[0].style.color = 'green'", "blue,1px,5,color"),
+        ("style.removeProperty('margin-top')", "blue,,4,color"), ("rule.selectorText = 'a'", "blue,,4,color"), ("style.cssText = 'top: 0; color: tan'", "tan,,2,top"), ("style.cssText = ''", ",,0,"), ("style.setProperty('color', 'red')", "red,,1,color"),
+    ] { assert d.run("say(); $change; say()") == want }
+}
+
+test "what `&` weighs, also after the rule around it has changed" {
+    let d = Desk.new()
+    let _ = d.run("document.head.innerHTML = '<style>p { &.x { color: red } } .y.y { color: blue } .x, #k::before { & { order: 1 } } .x.y { order: 2 } p::before { order: inherit }</style>'; const p = document.body.appendChild(document.createElement('p')), look = getComputedStyle(p), rule = document.styleSheets[0].cssRules[0]; p.className = 'x y'")
+    // A pseudo-element that isn't there has a style for scripts all the same.
+    assert d.run("[look.color, look.order, getComputedStyle(p, '::before').order].join()") == "rgb(0, 0, 255),2,2"
+    assert d.run("['#k, .y', 'p'].map(x => (rule.selectorText = x, look.color)).join()") == "rgb(255, 0, 0),rgb(0, 0, 255)"
+    assert d.run("['before', 'first-letter'].map(x => CSS.supports('selector(::slotted(b)::' + x + ')')).join()") == "true,false"
+}
+
+test "stylesheets as objects" {
+    let d = Desk.new()
+    let _ = d.run("document.head.innerHTML = '<style media=SCREEN>p { color: red } @media print { p { color: blue } b { top: 0 } }</style>'; const p = document.body.appendChild(document.createElement('p')), look = getComputedStyle(p), [sheet] = document.styleSheets")
+    assert d.run("[sheet.cssRules.length, sheet.ownerNode.localName, sheet.media.mediaText, sheet.cssRules[0].selectorText, sheet.cssRules[0].style.color, sheet.cssRules[1].conditionText, sheet.cssRules[1].cssRules[1].cssText].join('|')") == "2|style|screen|p|red|print|b { top: 0px; }"
+    // Those who keep the list wait for a sheet in it.
+    assert d.run("const kept = document.styleSheets, was = kept.length; document.head.append(document.createElement('style')); const more = kept.length; kept[more - 1].ownerNode.remove(); [was, more, kept.length, [...kept].length].join()") == "1,2,1,1"
+    // Emotion looks for its own like this, once for each rule.
+    assert d.run("const many = Array.from({ length: 200 }, (_, i) => { const e = document.createElement('style'); document.head.append(e); return e }); const place = e => { for (let i = 0; i < document.styleSheets.length; i++) if (document.styleSheets[i].ownerNode === e) return i }; const places = many.map(place); document.head.prepend(many[199]); const front = place(many[199]); many.forEach(e => e.remove()); [places[0], places[199], front, kept.length].join()") == "1,200,0,1"
+    assert d.run("sheet.insertRule('p { color: green !important }', 0); look.color") == "rgb(0, 128, 0)"
+    assert d.run("sheet.cssRules[1].style.setProperty('color', 'blue', 'important'); sheet.deleteRule(0); look.color") == "rgb(0, 0, 255)"
+    assert d.run("const own = new CSSStyleSheet; own.replaceSync('p { color: lime !important }'); document.adoptedStyleSheets.push(own); const first = look.color; document.adoptedStyleSheets.pop(); [first, look.color].join()") == "rgb(0, 255, 0),rgb(0, 0, 255)"
+    assert d.run("try { sheet.insertRule('nope', 0) } catch (e) { e.name }") == "SyntaxError"
+    assert d.run("const spaceRule = '@namespace s url(b)', tried = f => { try { return f(new CSSStyleSheet) } catch (e) { return e.name } }; [s => s.insertRule(spaceRule), s => (s.insertRule('@media {}'), s.insertRule(spaceRule, 0)), s => (s.insertRule('@namespace q url(c)'), s.insertRule(spaceRule, 1)), s => (s.insertRule(spaceRule), s.insertRule('p {}', 0)), s => (s.insertRule(spaceRule), s.insertRule('p {}', 1))].map(tried).join()") == "0,InvalidStateError,1,HierarchyRequestError,1"
+    assert d.run("sheet.insertRule('@scope (:is(.a, [b=\")\"])) to (.c:not(.d)) { }', 0); [sheet.cssRules[0].start, sheet.cssRules[0].end].join(' | ')") == ":is(.a, [b=\")\"]) | .c:not(.d)"
+    assert d.run("sheet.deleteRule(0); sheet.insertRule('@scope to (.c) { }', 0); const { start, end } = sheet.cssRules[0]; sheet.deleteRule(0); [start, end].join()") == ",.c"
+    assert d.run("sheet.insertRule('@starting-style { p { color: lime !important } i { top: 0 } }', 0); const [begin] = sheet.cssRules; [begin instanceof CSSStartingStyleRule, begin.type, begin.cssRules.length, begin.cssText.replace(/\\s+/g, ' '), look.color].join('|')") == "true|0|2|@starting-style { p { color: lime !important; } i { top: 0px; } }|rgb(0, 0, 255)"
+    assert d.run("sheet.deleteRule(0); sheet.insertRule('p { @starting-style { color: lime } }', 0); const nested = sheet.cssRules[0].cssText.replace(/\\s+/g, ' '); sheet.deleteRule(0); const bad = []; for (const x of ['@starting-style p { b { top: 0 } }', '@starting-style;']) try { sheet.insertRule(x, 0) } catch (e) { bad.push(e.name) } [nested, bad].join('|')") == "p { @starting-style { color: lime; } }|SyntaxError,SyntaxError"
+    assert d.run("sheet.insertRule('@font-face { font-family: x; src: local(x); unicode-range: u+600-6ff, U+26, U+4??; unicode-range: U+5-3 }', 0); const face = sheet.cssRules[0]; sheet.deleteRule(0); [face.cssText, face.style.getPropertyValue('unicode-range')].join('|')") == "@font-face { font-family: x; src: local(\"x\"); unicode-range: U+600-6FF, U+26, U+400-4FF; }|U+600-6FF, U+26, U+400-4FF"
+    assert d.run("p.style.cssText = '--empty:'; [p.style.getPropertyValue('--empty'), p.style.length, p.style.removeProperty('--empty'), p.style.getPropertyValue('--empty')].join('|')") == " |1| |"
+    assert d.run("CSS.registerProperty({ name: '--own', syntax: '<length>', inherits: false, initialValue: '1in' }); const typed = [look.getPropertyValue('--own')]; p.style.setProperty('--own', '2em'); typed.push(look.getPropertyValue('--own')); typed.join()") == "96px,32px"
+    assert d.run("const errors = []; for (const x of [{ name: '--own', inherits: true }, { name: 'own', inherits: true }, { name: '--other' }]) try { CSS.registerProperty(x) } catch (e) { errors.push(e.name) } errors.join()") == "InvalidModificationError,SyntaxError,TypeError"
+    // A change to what is in the element takes back what scripts did to its rules, even if it says the same, but one to an attribute doesn't.
+    assert d.run("const again = document.head.appendChild(document.createElement('style')), widths = [], wide = () => again.sheet.insertRule('p { min-width: 42px }'), note = f => { f(); widths.push(look.minWidth) }; wide(); note(() => again.textContent = ''); note(() => again.textContent = ' '); note(wide); note(() => again.append('')); note(wide); note(() => again.title = 'x'); again.remove(); widths.join()") == "42px,0px,42px,0px,42px,42px"
+    // Libraries check what they write in a document that nobody sees. Nothing of it gets into this one.
+    assert d.run("const other = document.implementation.createHTMLDocument(''), s = other.createElement('style'); other.head.append(s); s.sheet.insertRule('a > b { color: RED }', 0); const { cssText } = s.sheet.cssRules[0]; s.textContent = 'i { top: 0 } p { color: red !important }'; [cssText, s.sheet === s.sheet, s.sheet.cssRules.length, other.styleSheets[0] === s.sheet, look.color, new DOMParser().parseFromString('<style>u {}</style>', 'text/html').styleSheets.length, (s.remove(), s.sheet)].join('|')") == "a > b { color: red; }|true|2|true|rgb(0, 0, 255)|1|"
+    assert d.run("sheet.insertRule('@page { margin: 1cm }', 0); const [rule] = sheet.cssRules; [rule instanceof CSSPageRule, rule.type, rule.style.getPropertyValue('margin')].join()") == "true,6,1cm"
+}
+
+test "rules about paper have declarations, and rules for the boxes in its margins" {
+    let d = Desk.new()
+    let _ = d.run("const sheet = new CSSStyleSheet, text = css => (sheet.replaceSync(css), [...sheet.cssRules].map(r => r.cssText).join(' '))")
+    for (css, want) in [
+        ("@page { @top-LEFT { color: red; content: 'a'; foo: bar } margin-top: 1cm; @bottom-right {} color: RED }", "@page { margin-top: 1cm; color: red; @top-left { color: red; content: \"a\"; } @bottom-right { } }"),
+        ("@page { size: landscape A4; size: 10cm letter } @page a, b:FIRST { size: portrait letter }", "@page { size: a4 landscape; } @page a, b:first { size: letter; }"),
+        ("@page { size: 8.5in 11in; page-orientation: rotate-left; page-orientation: x } @page { size: 50% } @page { size: 0 }", "@page { size: 8.5in 11in; page-orientation: rotate-left; } @page { } @page { size: 0px; }"),
+        ("@page a, {} @page a :first {} @page 1 {} @page :other {} @top-left {} @page { @media print {} @page {} margin: 0 }", "@page { margin: 0px; }"),
+    ] { assert d.run("text('${css.replace("'", "\\'")}')") == want }
+    assert d.run("(put => { put.textContent = '@import url(\"a.css\" integrity(\"x\") cross-origin(anonymous)) layer(b) print;'; document.head.append(put); const [rule] = put.sheet.cssRules; rule.media.mediaText = 'screen'; put.remove(); return rule.href + ' ' + rule.cssText })(document.createElement('style'))") == "a.css @import url(\"a.css\" cross-origin(anonymous) integrity(\"x\")) layer(b) screen;"
+    let _ = d.run("sheet.replaceSync('@page { }'); const [rule] = sheet.cssRules, { style } = rule")
+    for (step, want) in [
+        ("style.size = 'a4'; style.size = 'nope'", "@page { size: a4; }"), ("style.pageOrientation = 'rotate-left'; style.margin = '1px 2px'", "@page { size: a4; page-orientation: rotate-left; margin: 1px 2px; }"),
+        ("style.size = ''; style.removeProperty('page-orientation')", "@page { margin: 1px 2px; }"), ("rule.style = 'size: a5; width: 4px'", "@page { size: a5; width: 4px; }"),
+        ("rule.insertRule('@top-center { content: \"q\" }'); rule.insertRule('@bottom-left {}')", "@page { size: a5; width: 4px; @bottom-left { } @top-center { content: \"q\"; } }"),
+        ("rule.cssRules[0].style.color = 'red'; rule.deleteRule(1)", "@page { size: a5; width: 4px; @bottom-left { color: red; } }"),
+    ] { assert d.run("$step; rule.cssText") == want }
+    assert d.run("const [box] = rule.cssRules, tried = ['div {}', '@media print {}', '@page {}', '@top-foo {}'].map(x => { try { return rule.insertRule(x) } catch (e) { return e.name } }); [box.name, box.type, box instanceof CSSMarginRule, box.parentRule === rule, style instanceof CSSPageDescriptors, style.size, [...style], new Set(tried).size, tried[0]].join()") == "bottom-left,9,true,true,true,a5,size,width,1,SyntaxError"
+}
+
+test "rules are lists of what is in them, and gone with the rule around them" {
+    // The answers are those of Chrome.
+    let d = Desk.new()
+    let _ = d.run("const sheet = new CSSStyleSheet, tried = f => { try { return f() } catch (e) { return e.name } }; sheet.replaceSync('@media screen, print { p { color: red } } @keyframes k { from { top: 0 } to { top: 1px } } @font-face { font-family: x; src: local(x) } @font-feature-values F { @styleset { a: 1; b: 2 3 } }'); const [m, k, f, v] = sheet.cssRules, { media } = m")
+    for (step, want) in [
+        ("[media[0], media[1], media[2], media.length, ...media]", "screen,print,,2,screen,print"),
+        ("[(media.appendMedium('speech'), media[2]), media.mediaText, (media.deleteMedium('screen'), media[0]), media[2], String(media)]", "speech,screen, print, speech,print,,print, speech"),
+        ("['@import \"a\"', '@namespace x \"a\"', '@media {'].map(x => tried(() => m.insertRule(x)))", "HierarchyRequestError,HierarchyRequestError,0"),
+        ("[k[0].keyText, k[1].keyText, k[2], k.length]", "0%,100%,,2"),
+        ("[(k.appendRule('50% { top: 2px }'), k[2].keyText), (k.deleteRule('from'), k[0].keyText), k[2], k.length]", "50%,100%,,2"),
+        ("[(k[0].style.setProperty('animation-name', 'x'), k[0].style.animationTimingFunction = 'linear', k[0].cssText)]", "100% { top: 1px; animation-timing-function: linear; }"),
+        ("['src' in f.style, f.style.fontFamily, f.style instanceof CSSFontFaceDescriptors, (f.style.src = 'local(y)', f.style.src.replace(/\"/g, ''))]", "true,x,true,local(y)"),
+        ("[v.styleset.size, v.styleset.get('b'), v.annotation.size, v.fontFamily]", "2,2,3,0,F"),
+        ("[v.styleset.set('a', [4, 5]).get('a').length, v.styleset.delete('b'), v.annotation.set('c', 6).has('c'), v.cssText]", "2,true,true,@font-feature-values F { @annotation { c: 6; } @styleset { a: 4 5; } }"),
+        ("[(v.styleset.clear(), v.cssText)]", "@font-feature-values F { @annotation { c: 6; } }"),
+    ] { assert "$step: ${d.run("$step.join()")}" == "$step: $want" }
+    assert d.run("const inner = m.cssRules[1], [here] = [inner.parentStyleSheet === sheet]; sheet.replaceSync('p:before, a::after, b:first-line { top: 0 } @media { } [|x] {}'); [here, inner.parentStyleSheet, m.parentStyleSheet, inner.parentRule === m, ...[...sheet.cssRules].map(r => r.cssText.replace(/\\n/g, '|'))].join()") == "true,,,true,p::before, a::after, b::first-line { top: 0px; },@media  {|},[x] { }"
+    // Only what is valid counts, the last of each name, and it is read back in the order of the lists.
+    assert d.run(r#"sheet.replaceSync('@font-feature-values "Super Bongo", "B" { x { y: 1 } @styleset { a: 1; 1a: 2; b: -1; c: 1.5; d: 1 2,; A: 3; \\61: 4 } @swash { q: 1 2; r\\ s: 5 } }'); sheet.cssRules[0].styleset.set('1 x', {}); sheet.cssRules[0].cssText"#)
+        == r#"@font-feature-values "Super Bongo", B { @swash { r\ s: 5; } @styleset { a: 4; A: 3; \31 \ x: 0; } }"#
+    // Addresses are read back as they are written, files of fonts only if we can read them, and the two names for the width are one.
+    assert d.run(r#"sheet.replaceSync('p { background: url( a.png ) red } @font-face { font-family: a b; src: url(b.woff2) FORMAT(WOFF2) tech(Palettes,variations), nix, local(c  d), url(e) format("svg"); font-width: condensed; font-display: SWAP }'); [...sheet.cssRules].map(r => r.cssText).join('|')"#)
+        == r#"p { background: url("a.png") red; }|@font-face { font-family: "a b"; src: url("b.woff2") format("woff2") tech(palettes, variations), local("c d"); font-stretch: condensed; font-display: swap; }"#
+    assert d.run("sheet.replaceSync('.a\\\\'); sheet.insertRule('b { }', 0); sheet.cssRules[0].selectorText = 'f\\0oo, \\0'; [sheet.cssRules[0].selectorText, document.querySelector('#foo\\\\')].join()") == "f\u{FFFD}oo, \u{FFFD},"
+    assert d.run("['foo', '\"foo', 'url(foo'].map(x => (sheet.replaceSync('p { --a: ' + x + '\\\\'), sheet.cssRules[0].style.getPropertyValue('--a'))).join()") == "foo\u{FFFD},\"foo\",url(foo\u{FFFD})"
+    assert d.run("[CSS.supports(' color', 'red'), CSS.supports('color', ' red '), CSS.supports('color', 'red !important'), CSS.supports('--x', ''), CSS.supports('color', 'red; top: 0'), CSS.supports('COLOR', 'RED'), CSS.supports('color:red', '')].join()") == "false,true,false,true,false,true,false"
+    let _ = d.run("const { style } = document.body")
+    assert d.run("style.cssText = 'color: blue; @media screen { color: red; } top: 1px; b { left: 0 } right: 0; bottom: 0'; style.cssText") == "color: blue; top: 1px; bottom: 0px;"
+    assert d.run("style.cssText = ''; style.zIndex = '9'.repeat(26); [style.zIndex, getComputedStyle(document.body).zIndex].join()") == "2147483647,2147483647"
+    // Cookie notes and chats go by such numbers which of them is above the other.
+    assert d.run("['2147483644', '-2147483600', '-3e9'].map(z => (style.cssText = 'z-index: ' + z, style.zIndex + ' ' + getComputedStyle(document.body).zIndex)).join()") == "2147483644 2147483644,-2147483600 -2147483600, auto"
+    // Nothing needs a space before a function or after one, nor a text in quotes, and old names have their own rules.
+    let _ = d.run("const both = (name, value) => (style.cssText = '', style.setProperty(name, value), style.getPropertyValue(name) + ' = ' + getComputedStyle(document.body).getPropertyValue(name))")
+    assert d.run("both('transform', 'scale(2)translateX(1px)')") == "scale(2) translateX(1px) = matrix(2, 0, 0, 2, 2, 0)"
+    assert d.run("both('filter', 'blur(1px)drop-shadow(0 1px 1px #000)')") == "blur(1px) drop-shadow(rgb(0, 0, 0) 0px 1px 1px) = blur(1px) drop-shadow(rgb(0, 0, 0) 0px 1px 1px)"
+    assert d.run("both('background-size', 'calc(1px + 1%)50%')") == "calc(1% + 1px) 50% = calc(1% + 1px) 50%"
+    assert d.run(r#"both('grid-template', '"a"max-content"b"1fr/auto').split(' = ')[0]"#) == r#""a" max-content "b" 1fr / auto"#
+    assert d.run("both('--own', 'a(1)b')") == "a(1)b = a(1)b"
+    assert d.run("both('-webkit-perspective', 1000)") == "1000px = 1000px"
+    assert d.run("both('-webkit-max-logical-width', '5px')") == "5px = 5px"
+    assert d.run("both('image-rendering', '-webkit-optimize-contrast').endsWith('auto')") == "true"
+    assert d.run("both('margin-top', 'calc(1px + env(keyboard-inset-height) + env(safe-area-inset-width, 2px))').split(' = ')[1]") == "3px"
+    // Pages copy these from Chrome's own rules, and what they say about others beside them counts.
+    assert d.run("document.querySelectorAll('input:-internal-autofill-selected, body').length") == "1"
+    assert d.run("document.body.setAttribute('style', 'padding-top: 1px; padding-block-start: 2px'); style.paddingTop = '1px'; style.cssText") == "padding-block-start: 2px; padding-top: 1px;"
+    assert d.run("CSS.registerProperty({ name: '--typed', syntax: '<length>', inherits: false, initialValue: '1px' }); style.setProperty('--own', 1); const names = [...getComputedStyle(document.body)]; [names[0], names.indexOf('-webkit-box-align') > names.indexOf('zoom'), names.length === new Set(names).size, ...names.slice(-2)].join()") == "accent-color,true,true,--own,--typed"
+}
+
+test "old names for breaks, ranges of counters, and functions with nothing in them" {
+    let d = Desk.new()
+    let _ = d.run("const { style } = document.body, look = getComputedStyle(document.body); document.head.innerHTML = '<style></style>'; const [sheet] = document.styleSheets")
+    assert d.run("style.cssText = 'page-break-before: always; break-after: column'; [style.pageBreakBefore, style.getPropertyValue('page-break-before'), look.pageBreakBefore, style.breakBefore, style.pageBreakAfter, look.breakAfter, look.webkitColumnBreakAfter, style.cssText].join('|')") == "always|always|always|page||column|always|break-before: page; break-after: column;"
+    assert d.run("style.cssText = 'break-before: inherit; page-break-after: avoid-page'; [style.pageBreakBefore, look.pageBreakBefore, style.breakAfter].join('|')") == "inherit|auto|"
+    assert d.run("['attr()', 'attr(, red)', 'if()', 'if(a)', 'attr(a, red)', 'if(else: red)'].map(x => (style.color = '', style.color = x, style.color)).join('|')") == "||||attr(a, red)|if(else: red)"
+    assert d.run("sheet.insertRule('@counter-style r { system: cyclic; symbols: x; range: infinite 0, 5  10 ,100 infinite }', 0); sheet.cssRules[0].range") == "infinite 0, 5 10, 100 infinite"
+}
+
+test "what selectors and styles say of themselves" {
+    let d = Desk.new()
+    let _ = d.run("document.head.innerHTML = '<style>.a { display: flex; color: red }</style>'; document.body.innerHTML = '<div class=a id=a><b id=b>x</b></div>'; const [sheet] = document.styleSheets, [a, b] = document.querySelectorAll('.a, b')")
+    let _ = d.run("for (const s of ['p:nth-child( 2N + 1 )', 'p:nth-child(n+3)', 'p:nth-last-child(-n+1)', 'p:nth-child(even of .a)', 'p:nth-of-type(+4)']) sheet.insertRule(s + '{}', sheet.cssRules.length)")
+    assert d.run("[...sheet.cssRules].slice(1).map(r => r.selectorText).join('|')") == "p:nth-child(2n+1)|p:nth-child(n+3)|p:nth-last-child(-n+1)|p:nth-child(2n of .a)|p:nth-of-type(4)"
+    assert d.run("['*.a:not(*.b)', '::view-transition-old( *.a )', '::view-transition-new(*.a.b):only-child'].map(x => (sheet.cssRules[1].selectorText = x, sheet.cssRules[1].selectorText)).join('|')") == ".a:not(.b)|::view-transition-old(*.a)|::view-transition-new(*.a.b):only-child"
+    // What isn't there would inherit and have what rules say of it, and only items have a smallest size of their own.
+    assert d.run("const before = getComputedStyle(a, '::before'); [before.color, before.content, before.display, before.top].join('|')") == "rgb(255, 0, 0)|none|block|auto"
+    assert d.run("sheet.insertRule('.a::before { color: blue; top: 3px }', 0); const now = [before.color, before.content, before.display, before.top].join('|'); sheet.deleteRule(0); now") == "rgb(0, 0, 255)|none|block|3px"
+    // The width of a border without a style is for children alone.
+    assert d.run("a.style.borderWidth = '9px'; b.style = 'border-width: inherit; border-top-style: solid'; const lines = [getComputedStyle(a).borderTopWidth, getComputedStyle(b).borderTopWidth, getComputedStyle(b).borderLeftWidth]; b.style = ''; a.style = ''; lines.join('|')") == "0px|9px|0px"
+    assert d.run("['', 'relative', 'absolute', 'fixed'].map(x => { b.style.position = x; const got = getComputedStyle(b).minWidth; b.style.position = ''; return got }).concat(getComputedStyle(a).minWidth).join('|')") == "auto|auto|0px|0px|0px"
+    assert d.run("['', 'display: none'].map(x => { a.style = 'aspect-ratio: 1;' + x; return getComputedStyle(a).minHeight }).join('|')") == "auto|0px"
+    // Layout decides about sizes and places, of pseudo-elements too.
+    let _ = d.run("sheet.insertRule('b::after { content: \"\"; position: absolute; width: 50%; height: 7px; padding: 1px 2px; inset: auto 3px 4px auto }', 0); a.style = 'position: relative; width: 200px; height: 100px'")
+    assert d.run("const after = getComputedStyle(b, '::after'); [after.width, after.height, after.inset, after.padding, getComputedStyle(a).inset, getComputedStyle(b).inset].join('|')") == "100px|7px|87px 3px 4px 93px|1px 2px|0px|auto"
+}
+
+test "patterns, forms and what else needs the interpreter" {
+    let d = Desk.new()
+    let _ = d.run(r##"document.body.innerHTML = '<form><input name=a pattern="[a-z]+" value=A1><input type=radio name=r value=1 checked><input type=radio name=r value=2 checked></form>'; const [form] = document.forms, { a, r } = form"##)
+    assert d.run("[a.validity.patternMismatch, form.checkValidity(), (a.value = 'abc', form.checkValidity()), r.value, r.length].join()") == "true,false,true,2,2"
+    assert d.run(r##"const found = document.evaluate('//input[@type="radio"]/@value', document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE); [found.snapshotLength, found.snapshotItem(1).value].join()"##) == "2,2"
+    assert d.run("const m = new DOMMatrix('translate(10px, 5px) scale(2)'); const { x, y } = m.transformPoint({ x: 1, y: 1 }); [x, y, m.a, String(m)].join('|')") == "12|7|2|matrix(2, 0, 0, 2, 10, 5)"
+    assert d.run("const range = document.createRange(); range.selectNodeContents(form); const s = getSelection(); s.addRange(range); [s.rangeCount, s.anchorNode === form, s.isCollapsed].join()") == "1,true,false"
+    assert d.run("const doc = new DOMParser().parseFromString('<Feed/>', 'text/xml'); doc.documentElement.append(doc.createElement('Item')); new XMLSerializer().serializeToString(doc)") == "<Feed><Item/></Feed>"
+    // What is selected in a shadow tree shows as its host to those who don't know the tree.
+    assert d.run(r##"
+        const host = document.body.appendChild(document.createElement('div')), root = host.attachShadow({ mode: 'open' })
+        root.innerHTML = 'text'
+        s.setBaseAndExtent(root.firstChild, 1, root.firstChild, 3)
+        const [[out], [inside]] = [s.getComposedRanges(), s.getComposedRanges({ shadowRoots: [root] })]
+        ;[out.startContainer.localName, out.endOffset - out.startOffset, inside.startContainer.data, inside.endOffset].join()"##) == "body,1,text,3"
+}
+
+test "text in <![CDATA[ is a node of its own" {
+    let d = Desk.new()
+    let _ = d.run("const doc = new DOMParser().parseFromString('<a>x<![CDATA[<y>]]></a>', 'text/xml'), a = doc.documentElement, own = doc.createCDATASection('1 & 2')")
+    let _ = d.run("a.append(own, '', doc.createTextNode('z'), doc.createTextNode('!')); a.normalize(); const thrown = f => { try { f() } catch (e) { return e.name } }")
+    assert d.run("[...a.childNodes].map(n => n.nodeType + n.nodeName).join()") == "3#text,4#cdata-section,4#cdata-section,3#text"
+    assert d.run("new XMLSerializer().serializeToString(a)") == "<a>x<![CDATA[<y>]]><![CDATA[1 & 2]]>z!</a>"
+    assert d.run("[own instanceof CDATASection && own instanceof Text, own.cloneNode().nodeType, own.isEqualNode(doc.createTextNode(own.data)), doc.createTreeWalker(a, 8).nextNode().data].join()") == "true,4,false,<y>"
+    assert d.run("[thrown(() => document.createCDATASection('')), thrown(() => doc.createCDATASection(']]>'))].join()") == "NotSupportedError,InvalidCharacterError"
+}
+
+test "copies of pictures and lists of files" {
+    let d = Desk.new()
+    assert d.run("const i = new ImageData(new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]), 2), c = structuredClone({ i, again: i }); [c.i !== i, c.i === c.again, c.i instanceof ImageData, c.i.width, c.i.height, ...c.i.data].join()") == "true,true,true,2,1,1,2,3,4,5,6,7,8"
+    let _ = d.run("const board = new OffscreenCanvas(11, 1); board.getContext('2d').fillRect(0, 0, 1, 1); board.getContext('2d').fillRect(9, 0, 1, 1); const bitmap = board.transferToImageBitmap(), copy = structuredClone(bitmap)")
+    assert d.run("const moved = structuredClone(copy, { transfer: [copy] }); [bitmap.width, copy.width, moved.width, moved.height, moved instanceof ImageBitmap].join()") == "11,0,11,1,true"
+    assert d.run("const wall = new OffscreenCanvas(11, 1).getContext('2d'); wall.drawImage(moved, 0, 0); [...wall.getImageData(0, 0, 11, 1).data].filter((_, i) => i % 4 === 3).join()") == "255,0,0,0,0,0,0,0,0,255,0"
+    assert d.run("try { structuredClone(copy) } catch (e) { e.name }") == "DataCloneError"
+    assert d.run("const input = document.createElement('input'); input.type = 'file'; const files = structuredClone(input.files); [files instanceof FileList, files !== input.files, files.length].join()") == "true,true,0"
+    assert d.run("[new Error, new Error('')].map(e => Object.hasOwn(structuredClone(e), 'message')).join()") == "false,true"
+    // The whole of a document always has a head and a body, and pieces of it don't bring them.
+    assert d.run("['', '<p>x', '<title>t</title>'].map(html => { const other = document.implementation.createHTMLDocument(''); other.documentElement.innerHTML = html; other.documentElement.insertAdjacentHTML('beforeend', '<i>'); return other.documentElement.innerHTML }).join('|')") == "<head></head><body></body><i></i>|<head></head><body><p>x</p></body><i></i>|<head><title>t</title></head><body></body><i></i>"
+    assert d.run("const far = [1]; far[2000000] = 2; far.name = 'x'; const way = structuredClone(far); [way.length, way[0], way[2000000], way.name, Object.keys(way).length].join()") == "2000001,1,2,x,3"
+    assert d.run("const shapes = [document.body.getBoundingClientRect(), new DOMRectReadOnly(1, 2, 3, 4), new DOMPoint(1, 2), new DOMPointReadOnly(3), new DOMMatrix([1, 2, 3, 4, 5, 6]), DOMQuad.fromRect({ width: 2 })]; structuredClone(shapes).map((x, i) => x !== shapes[i] && Object.getPrototypeOf(x) === Object.getPrototypeOf(shapes[i]) && JSON.stringify(x) === JSON.stringify(shapes[i])).join()") == "true,true,true,true,true,true"
+}
+
+test "a canvas shows one picture at a time, and its text runs the way of the element" {
+    let d = Desk.new()
+    let _ = d.run("const far = new OffscreenCanvas(2, 1); far.getContext('2d').fillRect(1, 0, 1, 1); const c = document.createElement('canvas'); c.width = 2; c.height = 1; const shows = c.getContext('bitmaprenderer')")
+    let _ = d.run("const sees = () => { const look = new OffscreenCanvas(2, 1).getContext('2d'); look.drawImage(c, 0, 0); return [...look.getImageData(0, 0, 2, 1).data].filter((_, i) => i % 4 === 3).join() }")
+    assert d.run("[shows === c.getContext('bitmaprenderer'), shows.canvas === c, c.getContext('2d') === null].join()") == "true,true,true"
+    assert d.run("const one = far.transferToImageBitmap(); shows.transferFromImageBitmap(one); [sees(), one.width].join()") == "0,255,0"
+    assert d.run("shows.transferFromImageBitmap(null); sees()") == "0,0"
+    assert d.run("const pen = document.createElement('canvas').getContext('2d'), right = () => pen.measureText('abc').actualBoundingBoxRight > 1; [right(), (pen.canvas.dir = 'rtl', right()), (pen.direction = 'ltr', right())].join()") == "true,false,true"
+    assert d.run("pen.fontVariantCaps = 'small-caps'; pen.font = '12px serif'; pen.fontVariantCaps") == "normal"
+    // Its letters go by the size of the font that the element has without its zoom.
+    assert d.run("document.body.append(pen.canvas); pen.canvas.style = 'zoom: 2; font-size: 20px'; pen.font = '2em serif'; pen.font") == "40px serif"
+    // Top, middle and bottom are those of the em square.
+    assert d.run("['top', 'middle', 'bottom'].flatMap(x => { pen.textBaseline = x; const m = pen.measureText('x'); return [m.emHeightAscent, m.emHeightDescent].map(Math.round) }).join()") == "0,40,20,20,40,0"
+}
+
+test "contexts of canvases, what they were made with, their colours and their pixels" {
+    let d = Desk.new()
+    let _ = d.run("const off = new OffscreenCanvas(2, 1), pen = new OffscreenCanvas(2, 1).getContext('2d'), thrown = f => { try { f() } catch (e) { return e.name } }")
+    // One without a context is an empty picture.
+    assert d.run("[thrown(() => pen.drawImage(off, 0, 0)), (off.width = 0, thrown(() => pen.drawImage(off, 0, 0))), thrown(() => off.getContext('2D'))].join()") == ",InvalidStateError,TypeError"
+    // What a page wants is read once, and that can make the context.
+    let _ = d.run("let inner; const read = [], c = new OffscreenCanvas(1, 1), wish = new Proxy({}, { get(_, name) { read.push(name); if (name === 'alpha') inner = c.getContext('2d') } })")
+    assert d.run("[c.getContext('2d', wish) === inner, read.join(' '), JSON.stringify(inner.getContextAttributes())].join('|')")
+        == "true|alpha colorSpace colorType desynchronized willReadFrequently|{\"alpha\":true,\"colorSpace\":\"srgb\",\"colorType\":\"unorm8\",\"desynchronized\":false,\"willReadFrequently\":false}"
+    assert d.run("['color-mix(in srgb, red, blue)', 'hsl(0 100% 50%)', 'color(from red srgb r 1 b)'].map(x => (pen.fillStyle = x, pen.fillStyle)).join()") == "color(srgb 0.5 0 0.5),#ff0000,color(srgb 1 1 0)"
+    assert d.run("const f = new ImageData(1, 1, { pixelFormat: 'rgba-float16' }); f.data.set([1, 0.5, 2, 1]); pen.putImageData(f, 0, 0); [...pen.getImageData(0, 0, 1, 1).data].join()") == "255,128,255,255"
+    assert d.run("[...pen.getImageData(0, 0, 1, 1, { pixelFormat: 'rgba-float16' }).data].map(x => x.toFixed(1)).join()") == "1.0,0.5,1.0,1.0"
+    assert d.run("[structuredClone(f).pixelFormat, structuredClone(f).data[2], new ImageData(1, 1).pixelFormat, thrown(() => new ImageData(new Float16Array(4), 1)), pen.lang].join()") == "rgba-float16,2,rgba-unorm8,InvalidStateError,inherit"
+}
+
+test "a DataTransfer notices what changes" {
+    let d = Desk.new()
+    let _ = d.run("const t = new DataTransfer; t.setData('text', 'a'); const was = t.types, item = t.items[0]")
+    assert d.run("[was === t.types, item.type, (t.setData('text', 'b'), was === t.types), item.type, t.getData(' TEXT ')].join()") == "true,text/plain,false,,b"
+}
+
+test "HTML goes into elements and next to them, with places for its templates" {
+    let d = Desk.new()
+    let _ = d.run("const box = document.createElement('div'); box.innerHTML = '<p>1</p>'; const p = box.firstChild")
+    assert d.run("p.appendHTMLUnsafe('<b>2</b>'); p.prependHTMLUnsafe('0'); p.beforeHTMLUnsafe('<i>b</i>'); p.afterHTMLUnsafe('<u><?marker name=\"x\"></u><template for=x>a</template>'); box.innerHTML") == "<i>b</i><p>01<b>2</b></p><u>a</u>"
+    assert d.run("p.firstChild.replaceWithHTMLUnsafe('<s></s>'); p.replaceWithHTMLUnsafe(null); box.innerHTML + p.innerHTML") == "<i>b</i>null<u>a</u><s></s>1<b>2</b>"
+    // What names no place in the new part stays a template.
+    assert d.run("box.innerHTML = '<?marker name=\"x\">'; box.appendHTMLUnsafe('<template for=x>a</template>'); box.lastChild.localName + box.firstChild.getAttribute('name') + box.innerHTML.length") == "templatex49"
+    assert d.run("const mark = box.firstChild; mark.setAttribute('b', '<'); mark.removeAttribute('name'); [mark.data, mark.hasAttribute('b'), mark.toggleAttribute('c'), mark.getAttributeNames().join('+')].join()") == "b=\"&lt;\",true,true,b+c"
+}
+
+test "commands, and what listeners outside of a shadow tree see of where they come from" {
+    let d = Desk.new()
+    let _ = d.run("const dia = document.createElement('dialog'), box = document.createElement('div'), root = box.attachShadow({ mode: 'open' }), b = document.createElement('button'), heard = []; root.append(b); document.body.append(dia, box); b.commandForElement = dia; dia.addEventListener('command', e => { heard.push(e.command, e.source === box); heard.last = e })")
+    assert d.run("for (const x of ['show-popover', 'show-modal', '--own', 'nothing']) { b.command = x; b.click() } [heard, heard.last.source === box, dia.open].join()") == "show-popover,true,show-modal,true,--own,true,true,true"
+    assert d.run("[dia.closedBy, (dia.closedBy = 'any', dia.closedBy), (dia.closedBy = 'x', dia.close(), dia.closedBy), dia.getAttribute('closedby')].join()") == "closerequest,any,none,x"
+}
+
+test "an open popover closes when it becomes another kind" {
+    let d = Desk.new()
+    let _ = d.run("const pop = document.createElement('div'); pop.popover = 'manual'; document.body.append(pop); const heard = []; pop.addEventListener('beforetoggle', e => heard.push(e.newState)); const look = () => heard.push(pop.matches(':popover-open'))")
+    assert d.run("pop.showPopover(); pop.setAttribute('popover', 'other'); look(); pop.popover = 'auto'; look(); heard.splice(0).join()") == "open,true,closed,false"
+    assert d.run("pop.showPopover(); pop.removeAttribute('popover'); look(); heard.splice(0).join()") == "open,closed,false"
+    // A dialog that shows like this has the focus itself, too, if nothing in it can.
+    assert d.run("const di = document.body.appendChild(document.createElement('dialog')); di.popover = 'auto'; di.showPopover(); const had = document.activeElement === di; di.remove(); had") == "true"
+}
+
+test "a frameset has the handlers of the window" {
+    let d = Desk.new()
+    let _ = d.run("document.body.replaceWith(document.createElement('frameset')); const f = () => {}; document.body.onhashchange = f")
+    assert d.run("[document.body.localName, onhashchange === f, document.createElement('frameset').onhashchange === f].join()") == "frameset,true,true"
+}
+
+test "what a copy of a field takes along, and pickers that want a click" {
+    let d = Desk.new()
+    let _ = d.run("const i = document.createElement('input'); document.body.append(i); i.value = 'abc'; i.select(); const c = i.cloneNode()")
+    assert d.run("[i.selectionEnd, c.value, c.selectionStart, c.selectionEnd].join()") == "3,abc,0,0"
+    assert d.run("const tried = () => { try { i.showPicker(); return 'shown' } catch (e) { return e.name } }; tried()") == "NotAllowedError"
+    d.p.web.input.pressed = d.p.vm.now
+    assert d.run("[tried(), tried(), navigator.userActivation.isActive, navigator.userActivation.hasBeenActive].join()") == "shown,NotAllowedError,false,true"
+    assert d.run("i.disabled = true; tried()") == "InvalidStateError"
+}
+
+test "halfway between two turns in space" {
+    let d = Desk.new()
+    let _ = d.run(r##"
+        const halfway = (name, a, b) => {
+          const m = document.body.animate([{ [name]: a }, { [name]: b }], 1000)
+          m.pause()
+          m.currentTime = 250
+          const out = getComputedStyle(document.body)[name]
+          m.cancel()
+          return out.replace(/\d+\.\d+/g, x => +(+x).toFixed(3))
+        }"##)
+    for (name, a, b, want) in [
+        ("transform", "rotateX(0deg)", "rotateY(90deg)", "matrix3d(0.924, 0, -0.383, 0, 0, 1, 0, 0, 0.383, 0, 0.924, 0, 0, 0, 0, 1)"),
+        ("transform", "rotateX(90deg)", "rotateY(90deg)", "matrix3d(0.911, 0.244, -0.333, 0, 0.244, 0.333, 0.911, 0, 0.333, -0.911, 0.244, 0, 0, 0, 0, 1)"),
+        ("transform", "translateZ(10px)", "translateX(20px)", "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 7.5, 1)"),
+        ("transform", "matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,10,20,30,1)", "none", "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 7.5, 15, 22.5, 1)"),
+        ("rotate", "1 0 0 90deg", "0 1 0 90deg", "0.939 0.344 0 75.876deg"), ("rotate", "none", "y 90deg", "y 22.5deg"),
+        ("translate", "none", "10px 20px 30px", "2.5px 5px 7.5px"), ("scale", "none", "1 2 3", "1 1.25 1.5"), ("perspective", "100px", "200px", "125px"), ("perspective", "none", "200px", "none"),
+    ] { assert d.run("halfway('$name', '$a', '$b')") == want }
+}
+
+test "a box beside an anchor follows it, turns where there is no room, and hides with it" {
+    let d = Desk.new()
+    let _ = d.run(r##"
+        document.head.innerHTML = `<style>body { margin: 0; height: 3000px } #s { width: 300px; height: 200px; overflow: auto } #a { anchor-name: --a; margin: 150px 0 900px 20px; width: 80px; height: 40px }
+          .t { position: fixed; position-anchor: --a; width: 60px; height: 30px } #t { position-area: bottom; margin-top: 4px; position-try-fallbacks: flip-block } #u { left: anchor(right); top: anchor(top) }</style>`
+        document.body.innerHTML = '<div id=s><div id=a></div></div><div id=t class=t></div><div id=u class=t></div>'
+        const by = id => document.getElementById(id), at = id => { const r = by(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(' ') }, of = (id, p) => getComputedStyle(by(id))[p]
+        const look = () => [at('t'), at('u'), of('t', 'positionArea'), of('t', 'margin'), of('u', 'top'), document.elementFromPoint(105, by('u').getBoundingClientRect().y + 5)?.id].join(', ')"##)
+    assert d.run("look()") == "30 194 60 30, 100 150 60 30, bottom, 4px 0px 0px, 150px, u"
+    assert d.run("by('s').scrollTop = 100; look()") == "30 94 60 30, 100 50 60 30, bottom, 4px 0px 0px, 50px, u"
+    assert d.run("scrollTo(0, 20); look()") == "30 74 60 30, 100 30 60 30, bottom, 4px 0px 0px, 30px, u"
+    // Out of sight in there, though not out of the window.
+    assert d.run("scrollTo(0, 0); by('s').style.marginTop = '60px'; by('s').scrollTop = 195; look()") == "30 59 60 30, 100 15 60 30, bottom, 4px 0px 0px, 15px, "
+    // It turns, and stays that way while it fits.
+    assert d.run(r##"by('s').style = 'height: 4000px'; by('a').style.marginTop = innerHeight - 45 + 'px'; look() == [`30 ${innerHeight - 79} 60 30`, `100 ${innerHeight - 45} 60 30`, 'top', '0px 0px 4px', innerHeight - 45 + 'px', 'u'].join(', ')"##) == "true"
+    assert d.run("by('a').style.marginTop = '150px'; look()") == "30 194 60 30, 100 150 60 30, bottom, 4px 0px 0px, 150px, u"
+    let _ = d.run("by('a').style.marginTop = innerHeight - 45 + 'px'; look()")
+    d.p.keep_places()
+    assert d.run("by('a').style.marginTop = '150px'; look()") == "30 116 60 30, 100 150 60 30, top, 0px 0px 4px, 150px, u"
+    assert d.run("by('a').style.marginTop = '10px'; look()") == "30 54 60 30, 100 10 60 30, bottom, 4px 0px 0px, 10px, u"
+    // A popover has the button that opened it for an anchor.
+    assert d.run("document.body.innerHTML = '<button id=b style=\"position: absolute; left: 200px; top: 50px; width: 40px; height: 20px\"></button><div id=t popover style=\"margin: 0; border: 0; padding: 0; width: 60px; height: 30px; position-area: bottom\"></div>'; by('t').showPopover({ source: by('b') }); at('t')") == "190 70 60 30"
+    assert d.run("const { sheet } = document.querySelector('style'); sheet.insertRule('@position-try --x { left: 1px; color: red }', 0); const [r] = sheet.cssRules; [r.cssText, r.name, r instanceof CSSPositionTryRule].join(', ')") == "@position-try --x { left: 1px; }, --x, true"
+}
+
+/// How wide they are in Chrome, in 64ths of a pixel.
+test "columns that one repeat() makes share as one what they get, between two lines where items begin or end" {
+    let d = Desk.new()
+    let _ = d.run(r##"
+        globalThis.widths = (tracks, width, gap, ...spans) => {
+          document.body.innerHTML = `<div style="display: grid; ${tracks}; width: ${width / 64}px; column-gap: ${gap / 64}px">${spans.map(n => `<i style="grid-column-end: span ${n}"></i>`).join('')}</div>`
+          return Array.from(document.body.firstChild.children, e => e.getBoundingClientRect().width * 64).join(' ')
+        }"##)
+    for (tracks, room, want) in [
+        ("grid-template-columns: repeat(6, 1fr)", "42246, 490, 3, 1, 2", "20878 6632 13756"), ("grid-template-columns: repeat(10, minmax(0, 1fr))", "137820, 896, 5, 1, 4", "68462 12975 54591"),
+        ("grid-template-columns: repeat(2, 1fr 2fr)", "117412, 832, 3, 1", "78274 38305"), ("grid-template-columns: 1.5fr repeat(4, 1fr) 1fr", "184459, 0, 2, 4", "70945 113513"),
+        ("grid-auto-flow: column; grid-auto-columns: 1fr", "90328, 640, 3, 1, 2", "44844 14521 29683"),
+        // Those that are written out one by one stand alone.
+        ("grid-template-columns: 1fr 1fr 1fr 1fr 1fr 1fr", "84233, 768, 3, 3", "41732 41732"),
+    ] { assert d.run("widths('$tracks', $room)") == want }
+}

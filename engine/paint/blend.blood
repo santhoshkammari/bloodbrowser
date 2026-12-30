@@ -1,0 +1,239 @@
+/// Putting colours on pixels. Everything here is premultiplied `0xAARRGGBB`, source over what is
+/// there, and rounded to the nearest: full coverage of an opaque colour is that colour, and none
+/// changes nothing.
+namespace paint
+
+/// `p` times `k / 255`.
+@inline(always)
+@overflow(wrap)
+priv fn times(p: u32, k: u32) -> u32 {
+    let rb = (p & 0x00FF_00FF) * k + 0x0080_0080
+    let ag = ((p >> 8) & 0x00FF_00FF) * k + 0x0080_0080
+    (((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF) | ((ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn times8(p: simd<u32, 8>, k: simd<u32, 8>) -> simd<u32, 8> {
+    let low = std.simd.u32x8.splat(0x00FF_00FF)
+    let half = std.simd.u32x8.splat(0x0080_0080)
+    let rb = (p & low) * k + half
+    let ag = ((p >> 8) & low) * k + half
+    (((rb + ((rb >> 8) & low)) >> 8) & low) | ((ag + ((ag >> 8) & low)) & ~low)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn over(below: u32, p: u32) -> u32 { p + times(below, 255 - (p >> 24)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn over8(below: simd<u32, 8>, p: simd<u32, 8>) -> simd<u32, 8> {
+    p + times8(below, std.simd.u32x8.splat(255) - (p >> 24))
+}
+
+/// Eight coverage bytes, one to a lane.
+@inline(always)
+@overflow(wrap)
+priv fn cover8(b: [u8], i: u64) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        b[i].to_u32(), b[i + 1].to_u32(), b[i + 2].to_u32(), b[i + 3].to_u32(), b[i + 4].to_u32(), b[i + 5].to_u32(),
+        b[i + 6].to_u32(), b[i + 7].to_u32(),
+    ])
+}
+
+/// A pixel that shows only `k` of 255 parts.
+pub fn dimmed(p: u32, k: u32) -> u32 { times(p, k) }
+
+priv fn premultiply(c: css.Color) -> u32 { times(0xFF00_0000 | (c.rgba >> 8), c.rgba & 255) }
+
+/// Pixels from bytes for red, green, blue and how opaque they are, of which the first three know nothing of the last. And whether all are opaque.
+priv fn pixels_of(bytes: [u8]) -> (Vec<u32>, bool) {
+    let out = Vec.filled<u32>(bytes.len / 4, 0)
+    let opaque = read_pixels(mut out.view_of_mut(), bytes)
+    (move out, opaque)
+}
+
+@overflow(wrap)
+priv fn read_pixels(mut to: [u32], b: [u8]) -> bool {
+    if b.len < to.len * 4 { return false }
+    let (all, green, solid) = (std.simd.u32x8.splat(255), std.simd.u32x8.splat(0xFF00), std.simd.u32x8.splat(0xFF00_0000))
+    let (i, opaque) = (0u64, true)
+    while to.len - i >= 8 {
+        let k = i * 4
+        let p = std.simd.u32x8.from_array([
+            std.bytes.load_u32_le(b, k), std.bytes.load_u32_le(b, k + 4), std.bytes.load_u32_le(b, k + 8), std.bytes.load_u32_le(b, k + 12),
+            std.bytes.load_u32_le(b, k + 16), std.bytes.load_u32_le(b, k + 20), std.bytes.load_u32_le(b, k + 24), std.bytes.load_u32_le(b, k + 28),
+        ])
+        let (a, q) = (p >> 24, ((p & all) << 16) | (p & green) | ((p >> 16) & all) | solid)
+        if (a == all).all() { q.store_slice(mut to, i) } else {
+            times8(q, a).store_slice(mut to, i)
+            opaque = false
+        }
+        i += 8
+    }
+    while i < to.len {
+        let c = css.Color { rgba: std.bytes.load_u32_be(b, i * 4) }
+        to[i] = premultiply(c)
+        opaque = opaque && c.rgba & 255 == 255
+        i += 1
+    }
+    opaque
+}
+
+@overflow(wrap)
+priv fn fill(mut to: [u32], color: u32) {
+    let v = std.simd.u32x8.splat(color)
+    let i: u64 = 0
+    while to.len - i >= 8 {
+        v.store_slice(mut to, i)
+        i += 8
+    }
+    while i < to.len {
+        to[i] = color
+        i += 1
+    }
+}
+
+/// One colour. Its coverage is already in it.
+@overflow(wrap)
+priv fn put_color(mut to: [u32], color: u32) {
+    if color >> 24 == 255 {
+        fill(mut to, color)
+        return
+    }
+    let v = std.simd.u32x8.splat(color)
+    let i: u64 = 0
+    while to.len - i >= 8 {
+        over8(std.simd.u32x8.load_slice(to, i), v).store_slice(mut to, i)
+        i += 8
+    }
+    while i < to.len {
+        to[i] = over(to[i], color)
+        i += 1
+    }
+}
+
+/// One colour, with a coverage for each pixel. `cover` is as long as `to`.
+@overflow(wrap)
+priv fn put_color_masked(mut to: [u32], color: u32, cover: [u8]) {
+    if cover.len < to.len { return }
+    let v = std.simd.u32x8.splat(color)
+    let i: u64 = 0
+    while to.len - i >= 8 {
+        over8(std.simd.u32x8.load_slice(to, i), times8(v, cover8(cover, i))).store_slice(mut to, i)
+        i += 8
+    }
+    while i < to.len {
+        to[i] = over(to[i], times(color, cover[i].to_u32()))
+        i += 1
+    }
+}
+
+/// A row of pixels, `from`, as long as `to`, all with the same coverage.
+@overflow(wrap)
+priv fn put_pixels(mut to: [u32], from: [u32], cover: u32) {
+    if from.len < to.len { return }
+    let k = std.simd.u32x8.splat(cover)
+    let i: u64 = 0
+    while to.len - i >= 8 {
+        let p = std.simd.u32x8.load_slice(from, i)
+        if cover != 255 { p = times8(p, k) }
+        let a = p >> 24
+        // Photos are opaque and layers mostly empty: neither needs what is below.
+        if (a == std.simd.u32x8.splat(255)).all() {
+            p.store_slice(mut to, i)
+        } else if (p != std.simd.u32x8.splat(0)).any() {
+            over8(std.simd.u32x8.load_slice(to, i), p).store_slice(mut to, i)
+        }
+        i += 8
+    }
+    while i < to.len {
+        to[i] = over(to[i], times(from[i], cover))
+        i += 1
+    }
+}
+
+/// A row of light that comes on top of what is there, all with the same coverage: `sum_of`.
+@overflow(wrap)
+priv fn add_pixels(mut to: [u32], from: [u32], cover: u32) {
+    if from.len < to.len { return }
+    let k = std.simd.u32x8.splat(cover)
+    let i: u64 = 0
+    while to.len - i >= 8 {
+        sum8(std.simd.u32x8.load_slice(to, i), times8(std.simd.u32x8.load_slice(from, i), k)).store_slice(mut to, i)
+        i += 8
+    }
+    while i < to.len {
+        to[i] = sum_of(to[i], times(from[i], cover))
+        i += 1
+    }
+}
+
+/// A pixel no brighter than its alpha says.
+pub fn held(p: u32) -> u32 {
+    let a = p >> 24
+    a << 24 | std.num.min(p >> 16 & 255, a) << 16 | std.num.min(p >> 8 & 255, a) << 8 | std.num.min(p & 255, a)
+}
+
+/// The same as `put_pixels` for pixels that may be brighter than their alpha says: that light is added to what is behind, up to white. Over what isn't
+/// opaque they are `held`, which everything else counts on. `by`: a coverage for each on top of that, or nothing.
+@overflow(wrap)
+priv fn put_light(mut to: [u32], from: [u32], cover: u32, by: [u8]) {
+    if from.len < to.len || by.len > 0 && by.len < to.len { return }
+    let (all, k) = (std.simd.u32x8.splat(255), std.simd.u32x8.splat(cover))
+    let i: u64 = 0
+    while i < to.len {
+        if by.len == 0 && to.len - i >= 8 {
+            let below = std.simd.u32x8.load_slice(to, i)
+            if ((below >> 24) == all).all() {
+                let p = times8(std.simd.u32x8.load_slice(from, i), k)
+                sum8(times8(below, all - (p >> 24)), p).store_slice(mut to, i)
+                i += 8
+                continue
+            }
+        }
+        let p = times(from[i], if by.len > 0 { times(by[i].to_u32(), cover) } else { cover })
+        to[i] = if to[i] >> 24 == 255 { sum_of(times(to[i], 255 - (p >> 24)), p) } else { over(to[i], held(p)) }
+        i += 1
+    }
+}
+
+/// A row of pixels with a coverage for each.
+@overflow(wrap)
+priv fn put_pixels_masked(mut to: [u32], from: [u32], cover: [u8]) {
+    if from.len < to.len || cover.len < to.len { return }
+    let i: u64 = 0
+    while to.len - i >= 8 {
+        let p = times8(std.simd.u32x8.load_slice(from, i), cover8(cover, i))
+        over8(std.simd.u32x8.load_slice(to, i), p).store_slice(mut to, i)
+        i += 8
+    }
+    while i < to.len {
+        to[i] = over(to[i], times(from[i], cover[i].to_u32()))
+        i += 1
+    }
+}
+
+priv fn fill_cover(mut to: [u8], k: u8) {
+    let v = std.simd.u8x32.splat(k)
+    let i: u64 = 0
+    while to.len - i >= 32 {
+        v.store_slice(mut to, i)
+        i += 32
+    }
+    while i < to.len {
+        to[i] = k
+        i += 1
+    }
+}
+
+/// Multiplies one row of coverage by another.
+@overflow(wrap)
+priv fn mul_cover(mut to: [u8], by: [u8]) {
+    if by.len < to.len { return }
+    for i in 0..to.len {
+        let t = to[i].to_u32() * by[i].to_u32() + 128
+        to[i] = ((t + (t >> 8)) >> 8).to_u8()
+    }
+}

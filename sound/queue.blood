@@ -1,0 +1,226 @@
+/// The way to the ears on macOS: a queue of CoreAudio. It plays wherever the user hears everything else, also when that changes meanwhile, and
+/// leaves out what comes too late, so that each frame keeps its time.
+///
+/// A thread has the queue and does nothing but wait for us, since with headphones that have no cable each call can take a while. Over a socket
+/// we hear of each buffer that is over, and send it back with the next frames. When we hang up, both end. The thread hangs up when the queue has lost its
+/// device for good.
+namespace hemo.sound
+
+/// How many buffers there are, and how many frames and bytes each has: 20 ms. Together they are `STORE`.
+priv const BUFFERS: u64 = 5
+priv const PART: u64 = 960
+priv const SIZE: u64 = 3840
+/// The frames that the queue has from the start, without a sound.
+const SILENCE: u64 = 4800
+priv const UNASKED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@target(os: "macos")
+shareable extern service CoreAudio {
+    fn pthread_create(mut thread: u64, about: u64, run: std.ffi.CFn<u64>, with: u64) -> i32 = "pthread_create"
+    fn pthread_detach(thread: u64) -> i32 = "pthread_detach"
+    @c_symbol("hemo_sound")
+    fn keeper() -> std.ffi.CFn<u64>
+}
+
+/// CoreAudio itself. The program isn't linked with it, or each page process would have to load it, so it is called by address. That takes
+/// `std.Unsafe`, which the first function of a thread can give itself.
+@target(os: "macos")
+priv shareable extern service AudioToolbox {
+    fn dlopen(path: std.ffi.CStr, how: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, @ptr words: [u64], bytes: u64) -> i64 = "write"
+    fn poll(mut wait: Wait, count: u32, milliseconds: i32) -> i32 = "poll"
+    fn close(fd: i32) -> i32 = "close"
+    fn clear(at: u64, with: i32, bytes: u64) -> u64 = "memset"
+    fn load(@ptr mut to: [u64], from: u64, bytes: u64) -> u64 = "memcpy"
+    fn store(to: u64, @ptr from: [u64], bytes: u64) -> u64 = "memcpy"
+    fn put(to: u64, from: [u8]) -> u64 = "memcpy"
+    @c_symbol("hemo_played")
+    fn listener() -> std.ffi.CFn<u64>
+    @indirect fn new_output(f: u64, how: Format, listener: std.ffi.CFn<u64>, with: u64, run_loop: u64, mode: u64, flags: u32, mut queue: u64) -> i32
+    @indirect fn allocate(f: u64, queue: u64, bytes: u32, mut buffer: u64) -> i32
+    @indirect fn enqueue(f: u64, queue: u64, buffer: u64, packets: u32, about: u64) -> i32
+    @indirect fn start(f: u64, queue: u64, at: u64) -> i32
+    @indirect fn time(f: u64, queue: u64, line: u64, mut now: Moment, jumped: u64) -> i32
+    @indirect fn property(f: u64, object: u32, about: Property, no_more: u32, about_that: u64, mut size: u32, mut value: u64) -> i32
+    @indirect fn dispose(f: u64, queue: u64, at_once: u8) -> i32
+}
+
+/// `AudioStreamBasicDescription`
+@repr(C)
+@derive(Copy)
+priv struct Format { rate: f64, kind: u32, flags: u32, packet: u32, frames: u32, frame: u32, channels: u32, bits: u32, zero: u32 }
+
+/// `AudioTimeStamp`: how many frames of the queue are over, and other clocks.
+@repr(C)
+@derive(Copy)
+priv struct Moment { frames: f64, more: [u64; 7] }
+
+/// `struct pollfd`
+@repr(C)
+@derive(Copy)
+priv struct Wait { fd: i32, events: i16, came: i16 }
+
+/// `AudioObjectPropertyAddress`, whose names have four letters.
+@repr(C)
+@derive(Copy)
+priv struct Property { name: u32, scope: u32, element: u32 }
+
+/// Begins a queue. Answers our end of its socket, which closes by itself if nobody can be heard.
+fn new_queue() -> i32 needs { CoreAudio, std.os.Libc } fails { std.os.Errno } {
+    let (ours, other) = std.os.unix_pair()?
+    let (ours, other) = (std.os.into_raw(move ours), std.os.into_raw(move other))
+    let _ = try std.os.fcntl_nonblocking(ours, true)
+    let thread: u64 = 0
+    if CoreAudio.pthread_create(mut thread, 0, CoreAudio.keeper(), other.to_u64()) == 0 { let _ = CoreAudio.pthread_detach(thread) } else { std.sys.close_raw(other) }
+    ours
+}
+
+/// Answers each buffer that is over with the next frames. With it comes how many frames the queue is through with, and now and then how many
+/// milliseconds later they are heard.
+fn Speaker.fill(mut s: Speaker, now: f64) {
+    while s.inbox.len() >= 24 {
+        let (buffer, over, late) = (std.bytes.load_u64_le(s.inbox.view_of(), 0), std.bytes.load_u64_le(s.inbox.view_of(), 8), std.bytes.load_u64_le(s.inbox.view_of(), 16))
+        s.inbox.consume(24)
+        if late != UNASKED { s.late = late.to_f64() }
+        if over > 0 { s.began(now - over.to_f64() * 1000.0 / RATE + s.late) }
+        s.outbox.push_u64_le(buffer)
+        s.outbox.push_bytes(s.mix(PART, now).view_of())
+    }
+}
+
+/// The thread that has the queue.
+@c_fn("hemo_sound")
+priv fn keep(socket: u64) -> u64 {
+    if !(std.os.target() is .MacOs) { return 0 }
+    provide { std.Unsafe } { provide { AudioToolbox } {
+        let queue: u64 = 0
+        let plays = begin(mut queue, socket)
+        // A buffer and its frames.
+        let next: [u8; 3848] = [0; 3848]
+        let (readable, a_second, has_begun, stood) = (1i16, 1000i32, false, 0.0f64)
+        while plays {
+            let wait = Wait { fd: socket.to_i32(), events: readable, came: 0 }
+            if AudioToolbox.poll(mut wait, 1, a_second) == 0 {
+                // Its time goes on also while it has nothing to play.
+                let at = over_in(queue)
+                if has_begun && at == stood { break }
+                stood = at
+                continue
+            }
+            if !read_all(socket.to_i32(), mut next) { break }
+            has_begun = true
+            let buffer = std.bytes.load_u64_le(next, 0)
+            let _ = AudioToolbox.put(inside(buffer), next[8..])
+            plays = AudioToolbox.enqueue(address(c"AudioQueueEnqueueBuffer"), queue, buffer, 0, 0) == 0
+        }
+        if queue != 0 { let _ = AudioToolbox.dispose(address(c"AudioQueueDispose"), queue, 1) }
+        let _ = AudioToolbox.close(socket.to_i32())
+    } }
+    0
+}
+
+/// Answers whether it plays.
+priv fn begin(mut queue: u64, socket: u64) -> bool needs { AudioToolbox } {
+    let (pcm, signed_and_packed) = (0x6C70_636Du32, 12u32)
+    let how = Format { rate: RATE, kind: pcm, flags: signed_and_packed, packet: FRAME.to_u32(), frames: 1, frame: FRAME.to_u32(), channels: 2, bits: 16, zero: 0 }
+    let f = address(c"AudioQueueNewOutput")
+    if f == 0 || AudioToolbox.new_output(f, how, AudioToolbox.listener(), socket, 0, 0, 0, mut queue) != 0 { return false }
+    for _ in 0..BUFFERS {
+        let buffer: u64 = 0
+        if AudioToolbox.allocate(address(c"AudioQueueAllocateBuffer"), queue, SIZE.to_u32(), mut buffer) != 0 { return false }
+        let _ = AudioToolbox.store(buffer + 16, [SIZE], 4)
+        let _ = AudioToolbox.clear(inside(buffer), 0, SIZE)
+        if AudioToolbox.enqueue(address(c"AudioQueueEnqueueBuffer"), queue, buffer, 0, 0) != 0 { return false }
+    }
+    AudioToolbox.start(address(c"AudioQueueStart"), queue, 0) == 0
+}
+
+priv fn address(name: std.ffi.CStr) -> u64 needs { AudioToolbox } {
+    let lazy_and_local: i32 = 5
+    AudioToolbox.dlsym(AudioToolbox.dlopen(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", lazy_and_local), name)
+}
+
+/// Where the samples of an `AudioQueueBuffer` are. Behind that is how many bytes they have.
+priv fn inside(buffer: u64) -> u64 needs { AudioToolbox } {
+    let at: [u64; 1] = [0]
+    let _ = AudioToolbox.load(mut at, buffer + 8, 8)
+    at[0]
+}
+
+/// Waits until all of it is there. Answers false when nothing comes any more.
+priv fn read_all(fd: i32, mut into: [u8]) -> bool needs { AudioToolbox } {
+    let got: u64 = 0
+    while got < into.len {
+        match try AudioToolbox.read(fd, mut into[got..]) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                got += n.to_u64()
+            }
+            .Err(e) => if e.code != std.os.EINTR { return false }
+        }
+    }
+    true
+}
+
+/// The queue is through with a buffer. It says so in a thread of its own.
+@c_fn("hemo_played")
+priv fn played(socket: u64, queue: u64, buffer: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { AudioToolbox } {
+        let over = over_in(queue).max(0.0).to_u64()
+        // That question takes most of a millisecond, so it comes only about once a second.
+        let late = if over / PART % 50 < 2 { way_to_ears() } else { UNASKED }
+        let _ = AudioToolbox.write(socket.to_i32(), [buffer, over, late], 24)
+    } }
+}
+
+/// How many frames of a queue are over, or less than none if it doesn't run.
+priv fn over_in(queue: u64) -> f64 needs { AudioToolbox } {
+    let now = Moment { frames: 0.0, more: [0; 7] }
+    if AudioToolbox.time(address(c"AudioQueueGetCurrentTime"), queue, 0, mut now, 0) == 0 { now.frames } else { -1.0 }
+}
+
+/// How long the way is from the queue to the ears, in milliseconds. Headphones without a cable say here what they need, and the queue doesn't count it.
+priv fn way_to_ears() -> u64 needs { AudioToolbox } {
+    let (all, outgoing) = (0x676C_6F62u32, 0x6F75_7470u32)
+    let (preferred, streams, latency, frames_a_second) = (0x644F_7574u32, 0x7374_6D23u32, 0x6C74_6E63u32, 0x6E73_7274u32)
+    let system: u64 = 1
+    let device = known(system, preferred, all, 4)
+    let frames = known(device, latency, outgoing, 4) + known(known(device, streams, outgoing, 4), latency, all, 4)
+    let rate = std.f64.from_bits(known(device, frames_a_second, all, 8))
+    if rate > 0.0 { (frames.to_f64() * 1000.0 / rate).to_u64() } else { 0 }
+}
+
+/// What CoreAudio knows of one of its objects by this name, or 0. Of several the first.
+priv fn known(object: u64, name: u32, scope: u32, bytes: u32) -> u64 needs { AudioToolbox } {
+    let (size, value) = (bytes, 0u64)
+    let _ = AudioToolbox.property(address(c"AudioObjectGetPropertyData"), object.to_u32(), Property { name, scope, element: 0 }, 0, 0, mut size, mut value)
+    value
+}
+
+test "a queue takes sound at the pace of the ears" {
+    if !(std.os.target() is .MacOs | .Windows) { return }
+    provide { std.sys.Host, std.os.Libc, CoreAudio, hemo.Win32 } {
+        let s = Speaker.new()
+        let begun = std.sys.Clock.now().to_f64() / 1.0e6
+        let now = begun
+        s.play(1, 1, 48_000, begun, .Whole, Vec.filled(48_000 * FRAME, 1u8), begun)
+        // The first start after that of the computer can take seconds.
+        while now < begun + 20_000.0 && (s.written <= SILENCE || !s.voices.is_empty()) {
+            std.sys.Clock.sleep(std.time.millis(5))
+            now = std.sys.Clock.now().to_f64() / 1.0e6
+            // Only a computer that has nothing to hear with.
+            if !s.work(now) {
+                assert std.os.windows() && s.written <= SILENCE
+                return
+            }
+        }
+        // It took the whole second, and what waits before the ears is all buffers and what the queue has read ahead of the next one.
+        assert s.voices.is_empty() && s.written >= SILENCE + 48_000
+        let waits = s.written.to_f64() * 1000.0 / RATE - (now - s.start)
+        assert waits > 60.0 && waits < 140.0
+        s.close(now)
+    }
+}

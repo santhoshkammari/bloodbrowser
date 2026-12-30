@@ -1,0 +1,933 @@
+/// What agents, plugins and the command line ask of a page. One command at a time, in order; each is
+/// answered once the page has come to rest, with what it changed.
+namespace page
+
+pub struct Agent {
+    /// With when they came.
+    queue: std.VecDeque<(u32, Command, f64)>
+    /// What it is about, while `busy`.
+    busy: bool
+    id: u32
+    command: Command
+    /// It looked at the page as a whole, and may do so again.
+    reads: bool = false
+    /// `In.Hides`
+    pub hides: bool = false
+    /// When it began, and when it began to wait for rest.
+    since: f64 = 0.0
+    began: f64
+    doing: Doing
+    /// What had the focus before, whether nothing did because that was gone, and what to say about the action.
+    focus: str
+    was_lost: bool = false
+    note: str
+    /// Whether a script heard of the action, apart from where the mouse goes.
+    pub heard: bool = true
+    /// What had the focus after the last action, so that nobody takes it for the user's.
+    led: dom.NodeId = dom.NONE
+    /// What a script gave that will be known later. In `Vm.roots` as long as it counts.
+    promise: js.Object
+    /// Since when nothing happens, and what the document was then: the versions of its tree and its content.
+    quiet: f64
+    version: (u64, u64)
+    /// When the page noticed each request of its scripts, or when the answer began if that is true.
+    asked: Map<u32, (f64, bool)>
+    /// When no script was running last.
+    free: f64 = 0.0
+    /// When something was loading last or a script took long, and when it looked for that.
+    loading: f64 = 0.0
+    looked: f64 = 0.0
+    /// The page never came to rest for the command.
+    restless: bool = false
+    /// Since when the next command waits for the end of a view transition.
+    held: f64 = 0.0
+    /// Scripts moved something step by step before it did anything.
+    was_moving: bool = false
+    /// The version of the document that the browser was told of last, that at the start of the command, and what was there before the action if
+    /// it is another.
+    told: u64 = 0
+    pub start: u64 = 0
+    before: Option<Sight> = .None
+    /// What was there while the action waited for an answer.
+    meanwhile: Option<str> = .None
+    /// When what somebody waits for was there, and how often it was looked for.
+    hit: f64 = 0.0
+    looks: u32 = 0
+    /// The same for a wait: all lines so far, those that nobody heard of, and when it looked last, at which version of the document.
+    met: Set<str>
+    passed: Vec<str> = []
+    sampled: u64 = 0
+    sampled_at: f64 = 0.0
+    /// What scripts of agents declared with `let` and `const`.
+    declared: Vec<u32> = []
+    /// When a script last said something over a WebSocket, if nothing has come back since.
+    pub spoke: f64 = 0.0
+    /// Since the last action somebody else was asked for something, and nobody here knows when all of that is over.
+    has_asked: bool = false
+    /// When the page rested for the first time since it began.
+    rested: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+enum Doing {
+    /// A script runs for it.
+    Runs
+    /// Its promise isn't settled yet.
+    Hopes
+    /// It is done, and the page comes to rest.
+    Settles
+    /// Its condition doesn't hold yet.
+    Waits
+}
+
+/// Requests that are open for longer than this are streams, which nobody waits for, unless the command led to them and nothing of
+/// an answer came.
+const STREAM: f64 = 2000.0
+/// How long the page may take to come to rest after an action, and how long nothing must happen then.
+const REST: f64 = 5000.0
+/// The same once nothing loads any more: whoever changes the page then keeps doing so.
+const CALM: f64 = 3000.0
+/// Less than the half second after which a finger counts as one that stays: `HOLD` in `engine/web/script/actions.blood`.
+const BEFORE_IT_STAYS: f64 = 200.0
+const QUIET: f64 = 40.0
+/// The same for whoever only waits, and while scripts ask for one frame after the other: an animation may still end with something new.
+const QUIET_FOR_LONG: f64 = 300.0
+/// A page that arrives waits for the timers up to this length that it has when it first rests: many put off a part of their work.
+const MOMENT: f64 = 300.0
+/// The same for those that an action led to: searches begin when nobody typed for a while. For so long what it moves step by step counts, too.
+const SOON: f64 = 1000.0
+/// What scripts begin so soon after the action or the last thing that loaded still comes from that.
+const AFTER: f64 = 100.0
+/// Whoever only waits sees what timers do in the next seconds.
+const LATER: f64 = 3000.0
+/// The longest timers with which scripts move something.
+const STEP: f64 = 50.0
+/// How answers begin that say why.
+pub const UNREST: str = "The page isn't at rest yet"
+
+/// The note of a click that may have been on something dead: only told if nothing changed.
+pub const UNHEARD: str = "No script listened to the click."
+/// Once nothing on a page can bring anything new for so long, nobody waits any longer.
+const HOPELESS: f64 = 1000.0
+/// Requests that take longer than this show that something is loading.
+const LONG_ENOUGH: f64 = 50.0
+/// Whoever waits looks so often, and keeps so many lines.
+const SAMPLE: f64 = 200.0
+const MAX_PASSED: u64 = 500
+/// How long what comes back over a WebSocket may take.
+const REPLY: f64 = 1000.0
+/// After a script has run for this long, whoever waits hears about it.
+const BUSY: f64 = 10_000.0
+/// A script of an agent may take this long. The browser waits a little longer, or it would take the page for stuck: `begin_run`.
+const PATIENCE: f64 = 30_000.0
+
+fn Agent.new() -> Agent {
+    Agent {
+        queue: std.VecDeque.new(), busy: false, id: 0, command: .Type { target: "", text: "" }, began: 0.0, doing: .Runs, focus: "", note: "",
+        promise: js.NO_OBJECT, quiet: 0.0, version: (0, 0), asked: Map.new(), met: Set.new(),
+    }
+}
+
+/// Goes on with the command that runs, or starts the next one. `false` when it has to wait.
+fn Page.agent_step(mut p: Page) -> bool {
+    p.notice_requests()
+    if !p.agent.busy {
+        // Nobody can do anything with a page that a view transition covers. Most are over soon.
+        if web.covers_page(p) && p.agent.queue.get(0) is .Some(x) && !(x.1 is .Eval { .. } | .Wait { .. }) {
+            if p.agent.held == 0.0 { p.agent.held = p.now }
+            if p.now < p.agent.held + REST { return false }
+        }
+        p.agent.held = 0.0
+        let .Some((id, command, _)) = p.agent.queue.pop_front() else { return false }
+        p.agent.busy = true
+        p.agent.id = id
+        p.agent.began = p.now
+        p.agent.since = p.now
+        p.agent.was_moving = p.is_moving()
+        p.agent.rested = 0.0
+        p.agent.note = ""
+        p.agent.command = move command
+        p.start_command()
+        return true
+    }
+    match p.agent.doing {
+        .Runs => { return false }
+        .Hopes => {
+            let .Promise(id) = p.vm.objs[p.agent.promise.id].kind else { return false }
+            let (status, result) = (p.vm.promises.cells[id].status, p.vm.promises.cells[id].result)
+            if status == .Pending {
+                if p.now < p.agent.began + PATIENCE { return false }
+                p.vm.roots.clear()
+                p.reply(.Failed("What the script promised isn't there after ${(PATIENCE / 1000.0).to_u64()} seconds. The page goes on with it. For more time let it keep what it finds, as in window.out = .., and then \"wait script=window.out 60000\"."))
+                return true
+            }
+            p.vm.roots.clear()
+            p.command_gave(if status == .Rejected { .Threw(result) } else { .Done(result) })
+        }
+        .Settles => {
+            if p.agent.meanwhile is .None && p.now >= p.agent.began + LONG_ENOUGH && !p.requests.is_empty() && p.loader.leaving.is_none() && p.holds_picture().is_none() {
+                p.agent.meanwhile = .Some(p.sight(dom.DOCUMENT).lines)
+            }
+            // Pages that move something go on as long as a finger is down, and the next command may want to move it.
+            if !p.has_settled(if p.view.touch && p.agent.command is .Mouse { kind: .Down, .. } { BEFORE_IT_STAYS } else { REST }) { return false }
+            p.tell_sight()
+        }
+        .Waits => { return p.check_condition() }
+    }
+    true
+}
+
+/// The script of this Worker stands still until others wake it, which may be never. Whoever waits for the page to rest needn't wait for that.
+fn Page.rest_in_wait(mut p: Page) {
+    if p.agent.busy && p.agent.command is .Wait { condition: .Settled, .. } { p.reply(.Text("")) }
+    while p.agent.queue.get(0) is .Some(x) && x.1 is .Wait { condition: .Settled, .. } {
+        if p.agent.queue.pop_front() is .Some((id, _, _)) { p.out.push(.Reply { id, reply: .Text("") }) }
+    }
+}
+
+priv fn Page.reply(mut p: Page, move r: Reply) {
+    p.agent.busy = false
+    p.loader.shows_all = false
+    p.out.push(.Reply { id: p.agent.id, reply: move r })
+}
+
+/// A script runs and runs. Tells whoever wants something of the page what it is doing. Who has heard that and goes on waiting gets all of their time.
+fn Page.tell_busy(mut p: Page) {
+    if p.agent.free == 0.0 { p.agent.free = p.now }
+    let (late, ids): (f64, Vec<u32>) = (p.agent.free + BUSY, [])
+    if p.now < late || !p.agent.busy && p.agent.queue.is_empty() { return }
+    for _ in 0..p.agent.queue.len() {
+        let .Some((id, command, came)) = p.agent.queue.pop_front() else { break }
+        if command is .Wait { timeout, .. } && came > late && p.now < came + timeout.to_f64() { p.agent.queue.push_back((id, command, came)) } else { ids.push(id) }
+    }
+    if !p.agent.busy && ids.is_empty() { return }
+    let place = if p.paused { js.stack_trace(mut p, "It is now:") } else { "Its promises lead to more and more of them." }
+    let why = "The page can't answer: a script has been running for ${((p.now - p.agent.free) / 1000.0).to_u64()} seconds. $place\n\"wait\" goes on waiting, \"reload\" starts the page again."
+    if p.agent.busy {
+        if p.then is .Command { p.then = .Nothing }
+        p.vm.roots.clear()
+        p.reply(.Failed(why.clone()))
+    }
+    for id in ids { p.out.push(.Reply { id, reply: .Failed(why.clone()) }) }
+}
+
+/// Whether it is about all that is on the page, wherever the user is. After an action, too, the agent reads what is new.
+priv fn Command.reads_page(c: Command) -> bool {
+    match c {
+        .Eval { .. } | .Html { .. } | .Profile | .Drive { .. } => false
+        .Wait { condition, .. } => condition is .Visible(_) | .Hidden(_) | .Text(_)
+        .Screenshot { target, full, .. } => full || target != ""
+        _ => true
+    }
+}
+
+priv fn Page.start_command(mut p: Page) {
+    p.agent.doing = .Runs
+    p.agent.reads = p.agent.reads || p.agent.command.reads_page()
+    p.update_layout()
+    web.find_stages(mut p)
+    let is_for_focus = p.agent.command is .Press { .. } | .Key { .. } || p.agent.command is .Type { target, .. } && target == ""
+    let by_user = p.agent.command is .Pdf { by_user: true, .. }
+    if (is_for_focus || by_user) && p.frame_in(p.dom.focus) is .Some(id) { return p.reply(.InFrame(id)) }
+    // As in Chrome: it isn't enough that the focus is in there.
+    if by_user && p.opening.kind == .Frame && !p.takes_text() && !p.has_chosen() { return p.reply(.Around) }
+    match p.agent.command {
+        .Snapshot { target, mouse } => {
+            let (all, mouse) = (target == "", mouse)
+            let _ = web.take_note(mut p)
+            let r = try p.target_or_page(target.clone())
+            if all { p.agent.told = p.dom.version }
+            if r is .Err(e) { return p.reply(.Failed(p.message_of(e.value))) }
+            let sight = p.sight(if r is .Ok(n) && !all { n } else { dom.DOCUMENT })
+            if all && p.screen.picture != .None { sight.meant = p.meant(mouse) }
+            sight.lines = p.with_note(sight.lines)
+            p.reply(.Shows(sight))
+        }
+        .Profile => p.reply(.Text(p.profile_text()))
+        .Find { target, field } => {
+            let r = try web.look_up(mut p, target.clone(), field)
+            let _ = web.take_note(mut p)
+            let (is_here, is_name, fits) = (r is .Ok(.Some(_)), p.web.input.fits.is_some(), p.web.input.fits.clone() ?? (0, []))
+            // As among the things of one page.
+            if fits.1.len() == 1 && web.covered_by(mut p, fits.1[0]).is_some() { fits.0 += web.BEHIND }
+            // What isn't a name means the thing here, if there is one.
+            let frames = if is_here && !is_name { [] } else { p.frames_in_use() }
+            // Nobody reads that of one thing alone, if nobody else is asked.
+            let is_read = fits.1.len() > 1 || fits.1.len() == 1 && (!frames.is_empty() || p.opening.kind == .Frame)
+            let things = if is_read { p.told_apart(fits.1) } else { [] }
+            p.reply(.Fits(Fits { rank: if is_here { fits.0.to_u32() } else { std.u32.MAX }, many: fits.1.len().to_u32(), things, frames }))
+        }
+        .Audit => p.reply(.Shows(Sight { lines: p.audit() }))
+        .Styles { target, all } => {
+            let all = all
+            let r = try web.find_target(mut p, target.clone(), false)
+            p.reply(match r {
+                .Ok(n) => .Shows(Sight { lines: p.with_note(p.styles_text(n, all)) })
+                .Err(e) => .Failed(p.message_of(e.value))
+            })
+        }
+        .Text { target } => {
+            let r = try p.target_or_page(target.clone())
+            if r is .Ok(n) {
+                let text = if web.withheld_around(p, n).is_some() { BY_HAND.clone() } else { web.text_to_read(mut p, n) }
+                let said = if text == "" { "= It is empty" } else { "${unlike_ours(text)}${p.unheard(n, text)}" }
+                return p.reply(.Text(if p.agent.hides { said.replace(BY_HAND, WITHHELD) } else { said }))
+            }
+            if r is .Err(e) { p.reply(.Failed(p.message_of(e.value))) }
+        }
+        .Html { target } => {
+            let all = target == ""
+            let r = try p.target_or_page(target.clone())
+            p.reply(match r {
+                // A space in front does here: quotes would look as if they were in the source.
+                .Ok(n) => .Text(std.text.join([(if !x.starts_with(" ") && is_signed(seen(x.clone())) { " $x" } else { x.clone() }) for x in p.source_of(if all { dom.DOCUMENT } else { n }).split("\n")], "\n"))
+                .Err(e) => .Failed(p.message_of(e.value))
+            })
+        }
+        .Eval { script } => p.start_eval(script.clone())
+        .Sheet { number, sheets, dots } => {
+            let made = p.sheet_for_printer(number.to_u64(), sheets.clone(), dots)
+            p.reply(if move made is .Some(data) { .Data(data) } else { .Failed("There are no more sheets") })
+        }
+        .Screenshot { .. } | .Pdf { .. } | .Wait { .. } => {
+            if p.agent.command is .Pdf { size, .. } && p.before_paper(size.clone()) is .Some(why) { return p.reply(.Failed(why)) }
+            if p.agent.command is .Screenshot { full: true, .. } | .Pdf { .. } {
+                p.loader.shows_all = true
+                p.load_images()
+            }
+            p.agent.quiet = p.now
+            p.agent.met = Set.new()
+            p.agent.passed = []
+            p.agent.sampled = 0
+            p.agent.sampled_at = 0.0
+            p.agent.hit = 0.0
+            p.agent.looks = 0
+            p.agent.doing = .Waits
+        }
+        _ => {
+            p.agent.focus = p.focus_mark()
+            p.agent.was_lost = p.has_lost_focus()
+            p.agent.start = p.dom.version
+            p.agent.heard = false
+            p.agent.before = if p.agent.told == p.dom.version { .None } else { .Some(p.sight(dom.DOCUMENT)) }
+            p.agent.meanwhile = .None
+            p.web.input.aims = []
+            p.agent.has_asked = false
+            p.then = .Command
+            let c = p.agent.command.clone()
+            match web.act(mut p, c) { .Some(r) => p.ended(r), .None => p.reply(.Failed("The page can't do that.")) }
+        }
+    }
+}
+
+/// An answer with what there is to say about its target, such as that there are several of these.
+priv fn Page.with_note(mut p: Page, lines: str) -> str {
+    let note = web.take_note(mut p)
+    if note == "" { lines.clone() } else { "= $note\n$lines" }
+}
+
+/// A word on what assistive programs never hear of the text in `root`: a snapshot doesn't have it, either.
+priv fn Page.unheard(mut p: Page, root: dom.NodeId, text: str) -> str {
+    let (all, out): (str, Vec<str>) = (one_line(text), [])
+    let work: Vec<dom.NodeId> = [root]
+    // A page can have thousands, and nobody reads on.
+    while out.len() < 4 && work.try_pop() is .Some(n) {
+        if !(if n == root { aria_hidden(p.dom, n) } else { p.dom.attr_or_empty(n, "aria-hidden") == "true" }) {
+            let inside = css.flat_children(p.dom, n)
+            inside.reverse()
+            work.append_move(inside)
+            continue
+        }
+        let said = one_line(web.text_to_read(mut p, n))
+        // Of a formula that is there twice only one is told.
+        if said != "" && !out.contains(said) && all.contains(said) { out.push(said) }
+    }
+    if out.is_empty() { return "" }
+    let some = std.text.join([cut(out[i].clone(), MAX_NAME / 2) for i in 0..std.num.min(out.len(), 3)], " | ")
+    "\n= Screen readers and \"snapshot\" leave this out (aria-hidden): $some${if out.len() > 3 { " and more" } else { "" }}"
+}
+
+/// The HTML of `n`, with a word in the place of what a person typed, if whoever asks is not to hear that.
+priv fn Page.source_of(p: Page, n: dom.NodeId) -> str {
+    let within = web.withheld_around(p, n)
+    if within.is_some() && within != n { return WITHHELD.clone() }
+    let out = htm.serialize(p.dom, n, n != dom.DOCUMENT)
+    // Libraries such as React write what is typed into the attribute, too, and editors into a hidden field.
+    for x in web.values_withheld(p, n) {
+        let tag = htm.start_tag(p.dom, x)
+        out = out.replace(tag, without_value(tag))
+    }
+    for x in web.withheld_in(p, n) {
+        if !(p.dom.nodes[x.i].tag is .Input | .Textarea) { out = out.replace(htm.serialize(p.dom, x, true), "${htm.start_tag(p.dom, x)}$WITHHELD</${p.dom.tag_name(x)}>") }
+    }
+    out
+}
+
+/// A start tag with another `value`. Quotes in attributes are written as `&quot;`.
+priv fn without_value(tag: str) -> str {
+    let from = (tag.find(" value=\"") ?? return tag.clone()) + 8
+    "${tag[..from]}$WITHHELD${tag[tag.find_from("\"", from) ?? tag.len()..]}"
+}
+
+/// The element a command names, or the body of the page.
+priv fn Page.target_or_page(mut p: Page, target: str) -> dom.NodeId fails { js.Throw } {
+    if target != "" { return web.find_target(mut p, target, false)? }
+    let body = p.dom.body()
+    if body.is_some() { body } else if p.dom.html().is_some() { p.dom.html() } else { dom.DOCUMENT }
+}
+
+/// The message of an exception, without its class.
+priv fn Page.message_of(mut p: Page, e: js.Value) -> str {
+    if e.is_obj() {
+        let r = try { js.to_text(mut p, js.get_name(mut p, e.as_obj(), .Message)?)? }
+        if r is .Ok(text) && text != "" { return text.clone() }
+    }
+    web.inspect(mut p, e)
+}
+
+/// The script behind a command has ended.
+fn Page.command_ran(mut p: Page, r: js.Outcome) {
+    if r is .Done(v) && v.is_obj() && (p.vm.objs[v.index()].kind is .Promise(_) || p.agent.command is .Eval { .. }) {
+        let promise = v.as_obj()
+        if !(p.vm.objs[promise.id].kind is .Promise(_)) {
+            // Libraries such as Zone.js have promises of their own.
+            promise = js.new_promise(mut p.vm)
+            js.resolve_promise(mut p, promise, v)
+        }
+        p.agent.promise = promise
+        // Who asked hears of it when that fails, and not the page.
+        if p.vm.objs[promise.id].kind is .Promise(id) { p.vm.promises.cells[id].handled = true }
+        p.vm.roots.push(promise.value())
+        // The answer says how it ended, so it is no news for the console.
+        if p.vm.objs[promise.id].kind is .Promise(id) { p.vm.promises.cells[id].handled = true }
+        p.agent.doing = .Hopes
+        return
+    }
+    p.command_gave(r)
+}
+
+priv fn Page.command_gave(mut p: Page, r: js.Outcome) {
+    if p.agent.command is .Eval { .. } {
+        p.reply(match r {
+            .Done(v) => .Text(unlike_ours(p.result_text(v), 1))
+            .Threw(e) => .Failed(unlike_ours("Uncaught ${web.inspect(mut p, e)}", 1))
+            .Paused => .Failed("")
+        })
+        return
+    }
+    match r {
+        .Threw(e) => p.reply(.Failed(p.message_of(e)))
+        .Done(v) => {
+            if v.is_str() { p.agent.note = p.vm.text(v.as_str()) } else if p.agent.command is .Click { .. } && !p.agent.heard && !web.is_field(p, p.dom.focus) { p.agent.note = UNHEARD.clone() }
+            p.agent.doing = .Settles
+            p.agent.quiet = p.now
+            p.agent.version = (p.dom.tree_version, p.dom.content_version)
+            p.agent.began = p.now
+            p.tell_left()
+        }
+        .Paused => {}
+    }
+}
+
+/// After an action that leads elsewhere the page says so at once: the next one may take its place before it gets another turn.
+fn Page.tell_left(mut p: Page) { if p.agent.busy && p.agent.doing == .Settles && p.loader.leaving.is_some() { p.tell_sight() } }
+
+/// Says what there is after an action. The browser knows what was there before.
+priv fn Page.tell_sight(mut p: Page) {
+    // Forms go a moment after the click, and only then can one say why it doesn't.
+    let (late, note) = (web.take_note(mut p), p.agent.note.clone())
+    if late != "" { note = if note == UNHEARD { late } else { "$note $late".trim() } }
+    // That is why, if nothing came of it. Otherwise the page did something instead.
+    if note.starts_with("The page prevented what ") { note = if p.dom.version == p.agent.start && p.loader.leaving.is_none() { "$note, and nothing came of it that can be read." } else { "" } }
+    if p.loader.leaving is .Some(to) { return p.reply(.Left { note, to: to.clone() }) }
+    p.update_layout()
+    // Shops put the old choice back until the server has sorted by the new one.
+    let list = p.web.input.aims.get_cloned(p.web.input.aims.len().saturating_sub(1)) ?? dom.NONE
+    if note.starts_with("The page took that back: ") && !(p.dom.is_connected(list) && note.contains(p.called(list))) { note = "" }
+    let at = p.dom.focus
+    // Keys go to what has the focus, so nobody asks where that is if it stays.
+    let stays = if p.web.input.aims.is_empty() { p.agent.focus.starts_with(web.reference(p, at)) } else { p.focus_mark() == p.agent.focus }
+    let is_meant = at.is_none() || stays || p.web.input.aims.any({ n => p.dom.is_inside(n, at) || p.dom.is_inside(at, n) })
+    let focus = if is_meant { "" } else { p.focus_said() }
+    let lost = p.has_lost_focus() && !p.agent.was_lost
+    p.agent.told = p.dom.version
+    p.agent.led = at
+    let before = std.mem.replace(mut p.agent.before, .None)
+    let (sight, meanwhile) = (p.sight(dom.DOCUMENT), std.mem.replace(mut p.agent.meanwhile, .None) ?? "")
+    if meanwhile == sight.lines { meanwhile = "" }
+    // What scripts set only later is of the page itself, and so are short ones that nobody waited for: on many websites that never ends.
+    let (since, until, latest) = (p.agent.since, p.agent.began.max(p.agent.loading) + AFTER, p.now + LATER)
+    let due = p.next_timer({ t => t.length() > SOON && t.begun >= since && t.begun <= until && t.due <= latest }) ?? 0.0
+    p.reply(.Did { note, before, meanwhile, sight, focus, lost, due })
+}
+
+/// Whether nothing has the focus because what had it, or was used last, is gone or hidden.
+priv fn Page.has_lost_focus(p: Page) -> bool { p.dom.focus.is_none() && p.dom.start.is_some() && (p.dom.start_gone || !web.shows(p, p.dom.start)) }
+
+// --- Rest ---------------------------------------------------------------------------------------
+
+/// Notes since when each request of a script is open.
+priv fn Page.notice_requests(mut p: Page) {
+    for id in p.requests.keys() { if !p.agent.asked.contains(id) { p.agent.asked.insert(id, (p.now, false)) } }
+    let gone = [id for id in p.agent.asked.keys() if !p.requests.contains(id)]
+    for id in gone { let _ = p.agent.asked.remove(id) }
+}
+
+/// Whether the page has come to rest: nothing is loading, nothing is due soon, and nothing that can be
+/// read changed for a moment. Animations and clocks that go on for ever don't count. After `most`
+/// milliseconds it counts as resting anyway, and after `CALM` if nothing loads any more. `patient`: every request has to have an
+/// answer.
+priv fn Page.has_settled(mut p: Page, most: f64, patient: bool = false) -> bool {
+    if p.loader.leaving.is_some() {
+        p.agent.restless = false
+        return true
+    }
+    let streams = true
+    let (now, since) = (p.now, if patient { 0.0 } else if p.agent.doing == .Settles { p.agent.since } else { std.f64.INFINITY })
+    p.agent.asked.for_each { _, x => if now - x.0 < (if x.1 || x.0 < since { STREAM } else { most }) { streams = false } }
+    let calm = p.loader.is_quiet() && p.sheets_rest() && streams && p.fonts.wanted.is_empty() && p.web.api.awaited == 0 && (p.agent.spoke == 0.0 || now > p.agent.spoke + REPLY)
+    // It looks every few milliseconds, unless a script keeps it from that.
+    if !calm || p.now > p.agent.looked + 100.0 { p.agent.loading = p.now }
+    p.agent.looked = p.now
+    // Whoever moved something before the action, or goes on for longer, never stops.
+    let is_due = p.agent.doing == .Settles && !p.agent.was_moving && p.now < p.agent.began + SOON && p.is_moving()
+    for t in p.timers { is_due = is_due || p.agent.awaits(t, patient) }
+    let still = calm && !p.web.glides.move_on() && !web.is_mid_turn(p) && p.tasks.is_empty() && p.inbox.is_empty() && !is_due && !p.web.api.idle.any({ x => x.depth < 5 })
+    let version = (p.dom.tree_version, p.dom.content_version)
+    if !still || p.agent.version != version {
+        p.agent.version = version
+        p.agent.quiet = p.now
+    }
+    // The last change has to be on the screen too, as observers look only then. And a font that came can show that
+    // another one is missing.
+    let shown = p.hidden || p.opening.kind == .Worker || p.screen.step == .Rest && !p.screen.left && p.screen.seen.dom == p.dom.version && p.screen.seen.fonts == p.fonts.version && p.fonts.wanted.is_empty()
+    let wait = if web.wants_frame(p) || p.screen.step != .Rest || patient { QUIET_FOR_LONG } else if still && p.is_through() { 0.0 } else { QUIET }
+    p.agent.restless = !(shown && p.now >= p.agent.quiet + wait)
+    if !p.agent.restless && p.agent.rested == 0.0 {
+        p.agent.rested = p.now
+        for t in p.timers { p.agent.restless = p.agent.restless || p.agent.awaits(t, patient) }
+    }
+    !p.agent.restless || p.now >= p.agent.began + most || p.now >= p.agent.began.max(p.agent.loading) + CALM
+}
+
+/// Whether nothing is under way that could still change a page at rest while it is `QUIET`: it has nothing to do by itself until then, and asked nobody else.
+priv fn Page.is_through(p: Page) -> bool {
+    !p.agent.has_asked && p.requests.is_empty() && p.children.all.is_empty() && p.near.seats.len() == 1 && p.opening.kind == .Page && !p.opening.has_opener && p.goes_on_at() > p.agent.quiet + QUIET
+}
+
+/// Notes whether what the page says now is a question. On one with a WebSocket the server may answer there what somebody asked it otherwise.
+fn Page.note_asked(mut p: Page) {
+    if !p.agent.has_asked { p.agent.has_asked = p.out.any({ m => !m.is_only_told() || m is .Fetch(_) && !p.web.api.sockets.is_empty() }) }
+}
+
+/// Whether nothing that comes back for this could change what is on the page, or somebody else knows when it is there: `Page.requests`, `Loader`, `Fonts`, `Api.awaited`.
+priv fn Out.is_only_told(m: Out) -> bool {
+    m is .From(_) | .Fetch(_) | .Abort(_) | .HoldBody { .. } | .Font { .. } | .Letters { .. } | .History { .. } | .KeepState { .. } | .Title(_) | .Icon(_) | .Link(_) | .Hint(_) | .Cursor { .. } | .Console(_) | .Traced { .. } | .Event { .. }
+        || m is .Shift { .. } | .Frame { .. } | .Coast(_) | .Beyond { .. } | .Below(_) | .Runs(_) | .Painted | .Drawn { .. } | .SetCookie(_) | .Store { .. } | .Minds { .. } | .Typed(_)
+        || m is .Fields { .. }
+        || m is .DbTake { .. } | .DbGive(_) | .DbChange { .. } | .DbOpened { .. } | .Selected(_) | .Reached(_) | .Scrolled { .. } | .Pong | .Caret(_) | .Aims(_) | .Took { .. } | .Policies(_) | .ReferrerPolicy(_)
+        || m is .Name(_) | .Awake(_) | .Spell { .. } | .Reply { .. } | .Tools { .. } | .Preconnect(_)
+}
+
+/// Whether a page rests only after this timer. That goes by its length and by what set it, and not by when it is due, or what an answer has in
+/// it would depend on how busy the computer is. On a page that arrives those count that are there when it rests for the first time: what they
+/// set in turn never ends on some websites.
+priv fn Agent.awaits(a: Agent, t: Timer, patient: bool) -> bool {
+    if t.every.is_some() || t.depth >= 5 { return false }
+    if patient { return t.due <= a.began + LATER }
+    if a.doing == .Settles && t.begun >= a.since { return t.due <= a.began + SOON || t.length() <= SOON && t.begun <= a.began.max(a.loading) + AFTER }
+    t.length() <= if t.begun <= a.rested { MOMENT } else { QUIET }
+}
+
+/// Whether scripts move something step by step.
+priv fn Page.is_moving(p: Page) -> bool { web.wants_frame(p) || p.timers.any({ t => (t.every.is_some() || t.depth >= 5) && t.length() <= STEP }) }
+
+/// What keeps the page from coming to rest, for people.
+priv fn Page.unrest(p: Page) -> str {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(p.loader.loads.len(), 3) { out.push("${shortest(p.loader.loads[i].url)} is loading") }
+    if !p.requests.is_empty() { out.push("${p.requests.len()} requests of scripts are open") }
+    if !p.loader.fonts.is_empty() || !p.fonts.wanted.is_empty() { out.push("fonts are loading") }
+    if p.web.api.awaited > 0 { out.push("another page uses a database") }
+    if out.is_empty() { "scripts keep changing the page" } else { std.text.join(out, ", ") }
+}
+
+/// In how many seconds the next timer of these goes off.
+priv fn Page.next_timer(p: Page, counts: |Timer| -> bool) -> Option<f64> {
+    let next = std.f64.INFINITY
+    for t in p.timers { if t.every.is_none() && counts(t) { next = next.min(t.due - p.now) } }
+    if next.is_finite() { .Some((next.max(1.0) / 100.0).ceil() / 10.0) } else { .None }
+}
+
+/// What may still come on a page at rest, for people, or nothing.
+priv fn Page.still_due(p: Page) -> str {
+    if p.next_timer({ _ => true }) is .Some(seconds) { "A timer is due in $seconds s." } else if web.is_calling(p) { "It is connected with another browser (RTCPeerConnection), so something may still come." } else if !p.web.api.sockets.is_empty() { "Its WebSocket is open, so something may still come." } else { "" }
+}
+
+/// Nobody waits for a command any more. What it did stays done.
+fn Page.undo(mut p: Page, id: u32) {
+    if p.agent.queue.get(0) is .Some(x) && x.0 == id { let _ = p.agent.queue.pop_front() }
+    if !p.agent.busy || p.agent.id != id || p.agent.doing is .Runs | .Hopes { return }
+    p.agent.busy = false
+    p.loader.shows_all = false
+}
+
+priv fn Page.check_condition(mut p: Page) -> bool {
+    if p.agent.command is .Screenshot { target, full, now, shot } {
+        // Once its frames are painted it has rested already.
+        let is_first = p.now >= p.children.asked + HELD
+        if is_first && !now && !p.has_settled(REST) { return false }
+        // One of all of the page shows more of a large frame than it has painted.
+        let lacks_part = full && p.children.all.any({ c => c.view.pane.is_some() })
+        if is_first && (lacks_part || p.lacks_film()) {
+            p.children.asked = p.now
+            p.children.whole = lacks_part
+            if lacks_part { p.fit_frames() }
+            p.reply(.FramesFirst)
+            return true
+        }
+        let (target, full, shot) = (target.clone(), full, shot.clone())
+        let r = try p.screenshot(target, full, now, shot ?? Shot { most: (std.f32.MAX, std.f32.MAX) }, shot.is_none())
+        p.children.whole = false
+        p.reply(match r { .Ok(bytes) => .Data(bytes.clone()), .Err(e) => .Failed(p.message_of(e.value)) })
+        return true
+    }
+    if p.agent.command is .Pdf { size, landscape, sheets, bare, paper, .. } {
+        // Once its frames are painted it has rested already.
+        let is_first = p.now >= p.children.held
+        if is_first && !p.has_settled(REST) { return false }
+        let .Some(r) = p.pdf(size.clone(), landscape, paper.clone(), p.now < p.agent.began + REST, sheets.clone(), bare) else { return false }
+        if r is .Data(_) | .Failed(_) { p.tell_window("afterprint") }
+        p.reply(r)
+        return true
+    }
+    let .Wait { condition, timeout, goes_on } = p.agent.command else { return false }
+    // Nothing shows before the stylesheets are there. Whoever looked would have the page work out how it looks without them, and what they say
+    // would be a change that takes its time.
+    let shows = p.holds_picture().is_none()
+    if shows && !(condition is .Settled | .Readable) { p.note_passing() }
+    let limit = timeout.to_f64()
+    let late = p.now >= p.agent.began + limit
+    // Whoever waited in vain hears whether the page still does something.
+    if !(condition is .Settled | .Answered | .Readable) { let _ = p.has_settled(limit) }
+    let what = condition.clone()
+    p.agent.looks += 1
+    // What came just now may not take clicks yet: the page has a moment to rest.
+    if p.agent.hit != 0.0 { return (p.has_settled(limit) || p.now >= p.agent.hit + MOMENT) && p.condition_holds() }
+    match what {
+        .Late => { return late && p.condition_holds() }
+        .Readable => {
+            if !late && p.loader.leaving.is_none() && p.expects_more(p.agent.began + limit) {
+                if p.agent.sampled == p.dom.version { return false }
+                p.update_layout()
+                p.agent.sampled = p.dom.version
+                if p.sight(dom.DOCUMENT).is_bare() { return false }
+            }
+            p.reply(.Text(""))
+            return true
+        }
+        .Settled | .Answered => {
+            if !p.has_settled(limit, what is .Answered) { return false }
+            let still = if p.agent.restless { "$UNREST: ${p.unrest()}." } else if what is .Answered { p.still_due() } else { "" }
+            p.reply(if what is .Settled { .Text(still) } else { p.waited(still) })
+            return true
+        }
+        // Words are meant as a text, if nothing goes by them.
+        .Visible(target) => { if shows && (p.is_shown(target) || is_plain(target) && p.says(target)) { return p.condition_met() } }
+        .Hidden(target) => { if shows && !p.is_shown(target) { return p.condition_met() } }
+        .Text(text) => { if shows && p.says(text) { return p.condition_met() } }
+        .Script(source) => {
+            let r = try { js.call(mut p, js.compile_script(mut p, source, "wait", 1)?, js.UNDEFINED, [])? }
+            if r is .Ok(v) && p.vm.to_bool(v) { return p.condition_holds() }
+            if r is .Err(e) {
+                p.reply(.Failed(p.message_of(e.value)))
+                return true
+            }
+        }
+    }
+    if !late && (p.agent.restless || p.now < p.agent.quiet + HOPELESS || p.may_change()) { return false }
+    let time = if late && !goes_on { "$timeout ms" } else { "all this time" }
+    let text = match what {
+        .Visible(target) => "$target didn't show up in $time."
+        .Hidden(target) => "$target is still there after $time."
+        .Text(t) => "\"$t\" didn't show up in $time."
+        _ => "It isn't true after $time."
+    }
+    let left = p.still_due()
+    p.reply(.Failed("$text ${if p.agent.restless { "$UNREST: ${p.unrest()}." } else if left != "" { left } else if p.may_change() { "Something may still come." } else { "The page is at rest, so waiting longer won't help." }}"))
+    true
+}
+
+/// Whether anything is on its way that could still change a page at rest.
+priv fn Page.may_change(p: Page) -> bool { p.loader.leaving.is_some() || !p.timers.is_empty() || !p.requests.is_empty() || !p.web.api.sockets.is_empty() || !p.children.all.is_empty() || p.opening.has_opener || p.opening.kind != .Page }
+
+/// Work that can still fill an empty page before the answer is due. A moving picture alone doesn't count.
+priv fn Page.expects_more(p: Page, until: f64) -> bool {
+    !p.loader.is_quiet() || !p.requests.is_empty() || !p.tasks.is_empty() || !p.web.api.sockets.is_empty() || p.web.api.awaited != 0
+        || web.wants_frame(p) || web.idle_from(p) <= until || (web.next_due(p) ?? std.f64.INFINITY) <= until || p.loader.refresh is .Some((at, _)) && at <= until
+}
+
+priv fn Page.condition_holds(mut p: Page) -> bool {
+    p.reply(p.waited(""))
+    true
+}
+
+/// What somebody waits for is there. If it was from the start, that was no good word to wait for, unless the page before this one didn't have it.
+priv fn Page.condition_met(mut p: Page) -> bool {
+    p.agent.hit = p.now
+    if p.agent.looks > 1 || p.agent.command is .Wait { goes_on: true, .. } { return false }
+    p.reply(p.waited("That was so already."))
+    true
+}
+
+priv fn Page.waited(mut p: Page, still: str) -> Reply {
+    let all = std.mem.take(mut p.agent.passed)
+    .Waited { still: still.clone(), meanwhile: std.text.join(all, "\n") }
+}
+
+/// Keeps what comes and goes while somebody waits, such as a message that shows for two seconds.
+priv fn Page.note_passing(mut p: Page) {
+    if p.dom.version == p.agent.sampled || p.now < p.agent.sampled_at + SAMPLE { return }
+    // What was told already is no news.
+    let is_known = p.agent.told == p.dom.version
+    p.agent.sampled = p.dom.version
+    p.agent.sampled_at = p.now
+    for line in p.sight(dom.DOCUMENT).lines.lines() {
+        if p.agent.met.insert(line.clone()) && !is_known && p.agent.passed.len() < MAX_PASSED { p.agent.passed.push(line.clone()) }
+    }
+}
+
+priv fn is_plain(words: str) -> bool {
+    let bytes: [u8] = words
+    bytes.all({ b => std.text.is_ascii_alnum(b) || b == ' ' || b >= 128 })
+}
+
+/// Whether the page shows this text.
+priv fn Page.says(mut p: Page, text: str) -> bool {
+    p.update_layout()
+    let body = p.dom.body()
+    body.is_some() && one_line(web.inner_text(mut p, body)).contains(one_line(text))
+}
+
+/// Whether something with this target is on the page and can be seen.
+priv fn Page.is_shown(mut p: Page, target: str) -> bool {
+    p.update_layout()
+    let r = try web.look_up(mut p, target, false)
+    let .Ok(.Some(n)) = r else { return false }
+    p.css.style(n).visibility == .Visible && web.rects(mut p, n).any({ x => x.w > 0.0 && x.h > 0.0 })
+}
+
+/// The frames in which somebody could do something now: they show, and neither a dialog nor anything else is in front of them.
+priv fn Page.frames_in_use(mut p: Page) -> Vec<u32> {
+    let shown = [(c.id, c.node) for c in p.children.all if c.node.is_some() && p.css.style(c.node).visibility == .Visible && p.tree.content_size(p.css, c.node) is .Some((w, h)) && w > 1.0 && h > 1.0 && !css.is_inert(p.css, p.dom, c.node)]
+    [id for (id, n) in shown if web.covered_by(mut p, n).is_none()]
+}
+
+// --- Scripts ------------------------------------------------------------------------------------
+
+/// Runs a script of an agent.
+priv fn Page.start_eval(mut p: Page, source: str) {
+    match p.compile_typed(source).0 {
+        .Err(e) => p.reply(.Failed("SyntaxError: ${p.message_of(e.value)}"))
+        .Ok(f) => {
+            p.then = .Command
+            p.ended(js.run(mut p, f, js.UNDEFINED, []))
+        }
+    }
+}
+
+/// As in the console of other browsers, what one script of an agent declares the next one can declare again. `from`: where the new ones
+/// begin in `Exec.shared`.
+fn Page.free_names(mut p: Page, from: u64) {
+    for k in from..p.vm.exec.shared.len() {
+        for n in p.vm.exec.names[p.vm.exec.shared[k].names].names.clone() {
+            let bits = n.name.bits
+            if p.agent.declared.contains(bits) { let _ = p.vm.exec.lexical.remove(bits) } else if !p.vm.exec.lexical.contains(bits) { p.agent.declared.push(bits) }
+        }
+    }
+}
+
+/// The value as JSON, or the way the console shows it when it has none.
+priv fn Page.result_text(mut p: Page, v: js.Value) -> str {
+    if v.is_obj() && web.node_of(p, v).is_none() || !v.is_obj() && !v.is_undefined() {
+        let r = try js.json_stringify(mut p, v, js.UNDEFINED, js.UNDEFINED)
+        if r is .Ok(text) && text.is_str() { return p.vm.text(text.as_str()) }
+    }
+    web.inspect(mut p, v)
+}
+
+// --- Pictures -----------------------------------------------------------------------------------
+
+/// Has everything ready for a picture. Films, canvases and the sheets of a PDF file come into the page only when somebody looks.
+fn Page.make_ready(mut p: Page) {
+    for n in p.show_films(true) { p.note_node(n) }
+    p.show_sheets()
+    p.update_layout()
+    // Whatever scripts drew until now.
+    p.screen.left = false
+    for (n, _) in web.show_canvases(mut p) { p.note_node(n) }
+}
+
+/// A picture of the view, of an element, or of the whole page. `cut`: only what of that is in view, or on the page. `is_ours`: it isn't for a test suite, which
+/// compares it with one of another browser.
+priv fn Page.screenshot(mut p: Page, target: str, full: bool, cut: bool, shot: Shot, is_ours: bool) -> Vec<u8> fails { js.Throw } {
+    p.look_closer()
+    p.make_ready()
+    let scale = p.view.scale
+    let (left, top) = web.page_scroll(p)
+    let area = p.shows()
+    if full { area = p.tree.page_area().rect() }
+    let room = area
+    if target != "" {
+        let n = web.find_target(mut p, target, false)?
+        area = web.bounds(mut p, n)
+        if !full {
+            area.x -= left.to_f32()
+            area.y -= top.to_f32()
+        }
+    } else if shot.area.len() == 4 {
+        let (w, h) = (shot.area[2], shot.area[3])
+        area = paint.Rect { x: shot.area[0] + w.min(0.0), y: shot.area[1] + h.min(0.0), w: w.abs(), h: h.abs() }
+    }
+    if cut {
+        area = area.intersect(room)
+    }
+    if !(area.w >= 1.0 && area.h >= 1.0) { fail js.type_error(mut p, "$target has no size, so there is nothing to see.") }
+    let (wide, high) = ((area.w * scale - 0.01).ceil(), (area.h * scale - 0.01).ceil())
+    let part = (shot.most.0 / wide).min(shot.most.1 / high)
+    if part < 1.0 {
+        scale *= part
+        wide = (wide * part).round()
+        high = (high * part).round()
+    }
+    let width = std.num.clamp<u32>(wide.to_u32(), 1, 16384)
+    let height = std.num.clamp<u32>(high.to_u32(), 1, (MAX_PIXELS / width.to_u64()).to_u32())
+    let canvas = paint.Canvas.new(width, height)
+    let c = p.dom.control(p.dom.html())
+    if full {
+        // The whole page, as if the view were that large.
+        p.dom.controls[c].scroll_x = 0.0
+        p.dom.controls[c].scroll_y = 0.0
+    }
+    // One that blinks would be in some pictures and not in others.
+    let further = if full && is_ours { p.tree.beyond_view() } else { 0.0 }
+    if further > 0.0 { p.tree.lower(p.dom, p.css, further) }
+    p.draw(mut canvas, area.x, area.y, scale, p.caret_is_still(), true)
+    if further > 0.0 { p.tree.lower(p.dom, p.css, -further) }
+    p.rest_pictures(0.0)
+    p.dom.controls[c].scroll_x = left.to_f32()
+    p.dom.controls[c].scroll_y = top.to_f32()
+    web.encode_picture(canvas.bitmap, .None, std.text.lower(shot.type), shot.quality).0
+}
+
+// --- Finding text -------------------------------------------------------------------------------
+
+/// The text that the user looks for: `In.Find`.
+pub struct Finder {
+    text: str
+    /// The place that is selected, from 0, and what we selected there.
+    at: u64
+    chose: Option<dom.Span> = .None
+    /// Where all of them are, and the versions of the page and the fonts that this is about.
+    found: layout.Found
+    seen: (u64, u64)
+}
+
+fn Finder.new() -> Finder { Finder { text: "", at: 0, found: layout.Found { places: [], marks: Map.new() }, seen: (0, 0) } }
+
+/// Marks the places with a text, selects one of them, and scrolls there.
+fn Page.find(mut p: Page, text: str, step: FindStep) {
+    let was = p.finder.at
+    let chose = std.mem.replace(mut p.finder.chose, .None)
+    p.finder.text = text.clone()
+    p.finder.at = 0
+    p.finder.seen = (std.u64.MAX, 0)
+    p.look_for()
+    p.screen.changed = true
+    let count = p.finder.found.places.len()
+    if count == 0 || step == .Look {
+        // The user is elsewhere now, or it is over: then the last place stays selected.
+        if chose is .Some(s) && web.selected(p) == chose {
+            if text != "" { web.choose_range(mut p, js.NO_OBJECT, false) }
+            else if step == .View && s.from != s.to {
+                let link = web.link_of_span(p, s)
+                if link.is_none() {
+                    // Tab goes on from the match, even between two links in the same paragraph.
+                    p.dom.start = p.dom.element_before(s.from.node)
+                    p.dom.start_gone = true
+                }
+                web.move_focus(mut p, link)
+            }
+        }
+        p.out.push(.Found { count: count.to_u32(), at: 0, y: 0.0 })
+        return
+    }
+    let top = web.page_scroll(p).1.to_f32()
+    p.finder.at = match step {
+        .Next => (was + 1) % count
+        .Before => (was + count - 1) % count
+        .Last => count - 1
+        .View => {
+            let i: u64 = 0
+            while i < count && p.rect_of_find(i).y < top { i += 1 }
+            i % count
+        }
+        _ => 0
+    }
+    // What it is in opens, and scripts that hear of it may change the page.
+    if web.open_around(mut p, p.finder.found.places[p.finder.at].0.node) {
+        p.look_for()
+        count = p.finder.found.places.len()
+        if count == 0 {
+            p.out.push(.Found { count: 0, at: 0, y: 0.0 })
+            return
+        }
+        p.finder.at = std.num.min(p.finder.at, count - 1)
+    }
+    let (from, to) = p.finder.found.places[p.finder.at]
+    web.select_span(mut p, p.point_at(from), p.point_at(to))
+    p.finder.chose = web.selected(p)
+    let r = p.rect_of_find(p.finder.at)
+    web.show_part(mut p, from.node, r)
+    r = p.rect_of_find(p.finder.at)
+    if p.access.on { p.aria_notify(dom.DOCUMENT, p.line_of_find(from), false) }
+    p.out.push(.Found { count: count.to_u32(), at: (p.finder.at + 1).to_u32(), y: r.y - web.page_scroll(p).1.to_f32() })
+}
+
+/// With the keyboard still in Find the reader cannot hear the selection in the page.
+priv fn Page.line_of_find(p: Page, at: layout.Place) -> str {
+    if p.dom.kind(at.node) != .Text { return "" }
+    for line in p.tree.lines {
+        let part = line.runs
+        let runs = p.tree.runs.view_of()[part.from.to_u64()..(part.from + part.len).to_u64()]
+        if !runs.any({ r => r.node == at.node && r.from <= at.at && at.at < r.to }) { continue }
+        let out = ""
+        for r in runs {
+            if p.dom.kind(r.node) == .Text && p.css.styles[r.style].visibility == .Visible { out.push(r.text) }
+            if out.len() >= 10_000 { break }
+        }
+        return one_line(cut(move out, 10_000))
+    }
+    // Text in a drawing has no line in the layout.
+    one_line(cut(p.dom.nodes[at.node.i].text.clone(), 10_000))
+}
+
+/// Finds the places again if the page is another since the last time.
+fn Page.look_for(mut p: Page) {
+    if p.finder.seen == (p.dom.version, p.fonts.version) { return }
+    p.update_layout()
+    let text = p.finder.text.clone()
+    p.finder.found = web.find_places(mut p, text)
+    p.finder.seen = (p.dom.version, p.fonts.version)
+}
+
+priv fn Page.rect_of_find(mut p: Page, i: u64) -> paint.Rect {
+    let (from, to) = p.finder.found.places[i]
+    let rects = web.span_rects(mut p, dom.Span { from: p.point_at(from), to: p.point_at(to) })
+    if rects.is_empty() { paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { rects[0] }
+}
+
+/// A place of layout, which counts bytes, as one of the document.
+priv fn Page.point_at(p: Page, at: layout.Place) -> dom.Point {
+    dom.Point { node: at.node, at: dom.unit_of(p.dom.nodes[at.node.i].text, at.at.to_u64()) }
+}

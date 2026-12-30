@@ -1,0 +1,167 @@
+/// Which of its files an `<img>` shows: `srcset`, `sizes` and `<picture>`.
+namespace web
+
+/// A file that an element could show.
+priv struct Choice {
+    address: str
+    /// Pixels of the file for a CSS pixel.
+    density: f32
+    /// `srcset` says how wide it is.
+    by_width: bool = false
+}
+
+/// The address of the picture that an `<img>` should show now, and its pixels per CSS pixel.
+pub fn picture_source(mut p: page.Page, n: dom.NodeId) -> Option<(str, f32)> {
+    if p.dom.nodes[n.i].space == .Svg {
+        let link = p.dom.href_or_empty(n).trim()
+        // What a `use` shows is mostly in the document itself.
+        if link == "" || p.dom.tag_name(n) is "use" | "feImage" && link.starts_with("#") { return .None }
+        let url = resolve(p, link)?.text()
+        if p.dom.tag_name(n) != "use" { return .Some((url, 1.0)) }
+        let file = url.split("#")[0].clone()
+        if file == page_address(p).split("#")[0] {
+            let _ = p.dom.inward.insert(n.i)
+            return .None
+        }
+        let _ = p.dom.inward.remove(n.i)
+        return .Some((file, 1.0))
+    }
+    if p.dom.is_tag(n, .Video) {
+        let poster = p.dom.attr_or_empty(n, "poster").trim()
+        return if poster == "" { .None } else { .Some((resolve(p, poster)?.text(), 1.0)) }
+    }
+    match p.dom.embedded(n) {
+        .Picture => { return .Some((resolve(p, p.dom.frame_address(n))?.text(), 1.0)) }
+        .Document => { return .None }
+        .Nothing => if p.dom.nodes[n.i].tag is .Embed | .Object { return .None }
+    }
+    let around = p.dom.nodes[n.i].parent
+    if around.is_some() && p.dom.is_tag(around, .Picture) {
+        for x in p.dom.children(around) {
+            if x == n { break }
+            if !p.dom.is_tag(x, .Source) || !fits_source(mut p, x) { continue }
+            // One that says nothing about sizes goes by those of the picture.
+            let sizes = p.dom.attr_or_empty(if p.dom.has_attr(x, "sizes") { x } else { n }, "sizes")
+            if best_choice(mut p, n, p.dom.attr_or_empty(x, "srcset"), sizes, "") is .Some(found) {
+                size_by(mut p, n, x)
+                return .Some(found)
+            }
+        }
+    }
+    size_by(mut p, n, dom.NONE)
+    best_choice(mut p, n, p.dom.attr_or_empty(n, "srcset"), p.dom.attr_or_empty(n, "sizes"), p.dom.attr_or_empty(n, "src").trim())
+}
+
+/// Notes which `<source>` an `<img>` shows, if that has a size for it.
+priv fn size_by(mut p: page.Page, n: dom.NodeId, source: dom.NodeId) {
+    let from = if source.is_some() && (p.dom.has_attr(source, "width") || p.dom.has_attr(source, "height")) { source } else { dom.NONE }
+    if (p.dom.sized_by.get_cloned(n.i) ?? dom.NONE) == from { return }
+    if from.is_some() { p.dom.sized_by.insert(n.i, from) } else { let _ = p.dom.sized_by.remove(n.i) }
+    p.dom.touch(n, .Own)
+}
+
+/// Whether the media and the type of a `<source>` are for us.
+priv fn fits_source(mut p: page.Page, n: dom.NodeId) -> bool {
+    let media = p.dom.attr_or_empty(n, "media")
+    if media.trim() != "" && !p.css.media_matches(media, p.viewport()) { return false }
+    let type = p.dom.attr_or_empty(n, "type").split(";")[0].trim().ascii_lower_str()
+    type == "" || shows_type(type)
+}
+
+/// Whether we can show pictures of this type.
+pub fn shows_type(type: str) -> bool { type is "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/svg+xml" | "image/bmp" | "image/x-icon" | "image/apng" }
+
+/// The file whose pixels fit the screen best, out of `srcset` with its `sizes`, and `src`.
+pub fn best_choice(mut p: page.Page, n: dom.NodeId, srcset: str, sizes: str, src: str) -> Option<(str, f32)> {
+    let all = choices(mut p, n, srcset, sizes)
+    if src != "" && !all.any({ x => x.density == 1.0 || x.by_width }) { all.push(Choice { address: src.clone(), density: 1.0 }) }
+    // The best of those that have too few pixels, and of the others. Rather many too many than a few too few.
+    let less: Option<u64> = .None
+    let more: Option<u64> = .None
+    for i in 0..all.len() {
+        let new = all[i].density
+        if new < p.density() {
+            if less.is_none() || new > all[less ?? 0].density { less = .Some(i) }
+        } else if more.is_none() || new < all[more ?? 0].density { more = .Some(i) }
+    }
+    let i = more ?? less?
+    let (url, density) = (resolve(p, all[i].address)?.text(), all[i].density)
+    if p.has_picture(url) { return .Some((url, density)) }
+    // One with more pixels that is there already spares the page another file.
+    let there: Option<(str, f32)> = .None
+    for x in all {
+        if x.density <= density || there is .Some((_, d)) && x.density >= d { continue }
+        if resolve(p, x.address) is .Some(u) && p.has_picture(u.text()) { there = .Some((u.text(), x.density)) }
+    }
+    .Some(there ?? (url, density))
+}
+
+/// That of all files for a place without any width.
+const LARGEST_DENSITY: f32 = 1.0e9
+
+/// Reads `srcset`: `small.jpg 480w, large.jpg 1080w` or `one.png, two.png 2x`. A file with something else behind its address
+/// doesn't count.
+priv fn choices(mut p: page.Page, n: dom.NodeId, text: str, sizes: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let shown: Option<f32> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        while at < text.len() && (std.text.is_ascii_space(text.byte(at)) || text.byte(at) == ',') { at += 1 }
+        let from = at
+        while at < text.len() && !std.text.is_ascii_space(text.byte(at)) { at += 1 }
+        let address = text[from..at].clone()
+        if address == "" { break }
+        let words: Vec<str> = []
+        if address.ends_with(",") {
+            // Commas inside of an address belong to it, those at its end don't.
+            while address.ends_with(",") { address = address[..address.len() - 1].clone() }
+        } else { words = descriptors(text, mut at) }
+        let width: Option<f32> = .None
+        let density: Option<f32> = .None
+        let (has_height, is_bad) = (false, false)
+        for word in words {
+            let number = word[..word.floor_char_boundary(word.len() - 1)]
+            let bytes: [u8] = number
+            let whole: Option<f64> = if number == "" || bytes.any({ b => !std.text.is_ascii_digit(b) }) { .None } else { dom.to_number(.Number, number) }
+            if word.ends_with("w") && whole is .Some(x) && x > 0.0 && width.is_none() && density.is_none() {
+                width = .Some(x.to_f32())
+            } else if word.ends_with("x") && dom.to_number(.Number, number) is .Some(x) && x >= 0.0 && width.is_none() && density.is_none() && !has_height {
+                density = .Some(x.to_f32())
+            } else if word.ends_with("h") && whole is .Some(x) && x > 0.0 && !has_height && density.is_none() {
+                has_height = true
+            } else { is_bad = true }
+        }
+        if is_bad || has_height && width.is_none() { continue }
+        if width.is_some() && shown.is_none() { shown = .Some(shown_width(mut p, n, sizes)) }
+        out.push(Choice { address: move address, density: if width is .Some(w) { if shown is .Some(s) && s > 0.0 { w / s } else { LARGEST_DENSITY } } else { density ?? 1.0 }, by_width: width.is_some() })
+    }
+    out
+}
+
+/// The words behind an address in `srcset`, up to the next comma that isn't in brackets.
+priv fn descriptors(text: str, mut at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = at
+    let inside = false
+    while at < text.len() {
+        let c = text.byte(at)
+        if !inside && (c == ',' || std.text.is_ascii_space(c)) {
+            if at > from { out.push(text[from..at].clone()) }
+            from = at + 1
+        }
+        at += 1
+        if c == ',' && !inside { return out }
+        if c == '(' { inside = true }
+        if c == ')' { inside = false }
+    }
+    if at > from { out.push(text[from..at].clone()) }
+    out
+}
+
+/// How wide `sizes` says the picture will be: `(max-width: 600px) 100vw, 50vw`. A lazy one can leave that to the layout.
+priv fn shown_width(mut p: page.Page, n: dom.NodeId, sizes: str) -> f32 {
+    let own = p.dom.attr_or_empty(n, "sizes").ascii_lower_str()
+    let auto = (own == "auto" || own.starts_with("auto,")) && p.dom.attr_or_empty(n, "loading").eq_ignore_ascii_case("lazy")
+    let width: Option<f32> = if auto && p.tree.content_size(p.css, n) is .Some((w, _)) { .Some(w / zoom_of(p, n)) } else { .None }
+    p.css.source_size(sizes, p.viewport(), width) ?? p.phone.room.0
+}

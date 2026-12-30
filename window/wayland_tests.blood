@@ -1,0 +1,1561 @@
+namespace hemo.window
+
+/// What a compositor says about an object: some words, and a text after them if there is one.
+priv fn event(object: u32, what: u16, words: [u32], text: str = "") -> std.bytes.Bytes {
+    let d = Display.new(-1)
+    if text == "" { say(mut d, object, what, words) } else { say_text(mut d, object, what, words, text, []) }
+    std.mem.take(mut d.outbox)
+}
+
+/// What we said since the last time: about which object, which request, and its words.
+priv fn said(mut d: Display) -> Vec<(u32, u16, Vec<u32>)> {
+    let out = std.mem.take(mut d.outbox)
+    let all: Vec<(u32, u16, Vec<u32>)> = []
+    let at: u64 = 0
+    while at < out.len() {
+        let size = half_at(out, at + 6).to_u64()
+        all.push((word_at(out, at), half_at(out, at + 4), [word_at(out, at + 8 + i * 4) for i in 0..(size - 8) / 4]))
+        at += size
+    }
+    all
+}
+
+/// Whether no picture ended before the first window had another one in its place.
+priv fn ends_late(d: Display, all: Vec<(u32, u16, Vec<u32>)>) -> bool {
+    let commit = all.find_index({ s => s.0 == d.way.tops[0].surface && s.1 == COMMIT }) ?? all.len()
+    for i in 0..commit { if all[i].1 == DESTROY && d.way.kinds[all[i].0] == .Buffer { return false } }
+    true
+}
+
+/// A desktop that has all we can use, with an open window of 800 x 600, but no compositor.
+priv fn desk() -> Display {
+    let d = Display.new(-1)
+    d.way.is_on = true
+    let _ = get_from(mut d, DISPLAY, 1, .Registry, [])
+    let number: u32 = 40
+    for (name, version) in GLOBALS {
+        has_too(mut d, number, name, version)
+        number += 1
+    }
+    sit_down(mut d)
+    let _ = hear(mut d, [event(global(d, "wl_seat"), 0, [7])])
+    let _ = d.new_window("Page", 800, 600)
+    // It leaves the frame to us.
+    let frame = d.way.kinds.find_index({ k => k == .Frame }) ?? 0
+    let _ = hear(mut d, [event(frame.to_u32(), 0, [1])])
+    let _ = said(mut d)
+    d.way.copies = true
+    d
+}
+
+/// The desktop has this as well.
+priv fn has_too(mut d: Display, number: u32, name: str, version: u32) {
+    let m = event(REGISTRY, 0, [number], name)
+    m.push_u32_le(version)
+    m.put_u32_le(4, m.len().to_u32() << 16)
+    let _ = hear(mut d, [m])
+}
+
+/// The desktop has drawn the last picture of that window.
+priv fn drawn(mut d: Display) {
+    let (next, asked) = (d.way.tops[0].next, d.way.tops[0].through.asked)
+    let all: Vec<u32> = if asked == next { [next] } else { [next, asked] }
+    for id in all { if id != 0 { let _ = hear(mut d, [event(id, 0, [0])]) } }
+}
+
+/// Its first window.
+priv fn window_of(d: Display) -> Window { Window { id: d.way.tops[0].surface } }
+
+/// The desktop wants the window to have this size and these states.
+priv fn wish(d: Display, serial: u32, width: u32, height: u32, states: [u32]) -> [std.bytes.Bytes; 2] {
+    let words: Vec<u32> = [width, height, states.len().to_u32() * 4]
+    for s in states { words.push(s) }
+    [event(d.way.tops[0].top, 0, words), event(d.way.tops[0].shell, 0, [serial])]
+}
+
+test "wayland: messages have their length, and texts end with a zero" {
+    let d = Display.new(-1)
+    say(mut d, 3, 1, [7, 8])
+    say_text(mut d, 4, 2, [5], "abc", [6])
+    say_text(mut d, 4, 2, [], "abcd", [])
+    assert d.outbox.view_of()[..16] == [3, 0, 0, 0, 1, 0, 16, 0, 7, 0, 0, 0, 8, 0, 0, 0]
+    assert d.outbox.view_of()[16..40] == [4, 0, 0, 0, 2, 0, 24, 0, 5, 0, 0, 0, 4, 0, 0, 0, 'a', 'b', 'c', 0, 6, 0, 0, 0]
+    assert d.outbox.len() == 60 && byte_at(d.outbox, 58) == 0 && half_at(d.outbox, 46) == 20
+    // A message that isn't there as a whole waits, and one that can't be ends it.
+    let d = desk()
+    let close = event(d.way.tops[0].top, 1, [])
+    d.inbox.push_bytes(close.view_range(0, 5))
+    assert hear(mut d, []).is_empty()
+    d.inbox.push_bytes(close.view_range(5, 8))
+    let events = hear(mut d, [])
+    assert events.len() == 1 && events[0].kind is .Close
+    let events = hear(mut d, [std.bytes.Bytes.from_vec([1, 0, 0, 0, 0, 0, 6, 0])])
+    assert events.len() == 1 && events[0].kind is .Gone(_)
+}
+
+test "wayland: the size of the window" {
+    let d = desk()
+    assert d.busy(window_of(d))
+    // It is up to us, and the screen has one and a half pixels for each of ours.
+    let scale = d.way.kinds.find_index({ k => k == .Scale }) ?? 0
+    let events = hear(mut d, [event(scale.to_u32(), 0, [180])])
+    assert d.scale == 1.5 && events.len() == 3 && events[0].kind is .Resized { width, height } && width == 1200 && height == 900 && events[2].kind is .Rescaled
+    let _ = hear(mut d, wish(d, 11, 0, 0, []))
+    assert !d.busy(window_of(d)) && d.way.tops[0].size == (800, 600) && said(mut d).is_empty()
+    // What it wants meanwhile waits until that one shows.
+    assert hear(mut d, wish(d, 10, 900, 700, [])).is_empty() && d.way.tops[0].later == .Some(((900, 700, 0), 10))
+    d.way.tops[0].fresh = [hemo.ui.Part.of(0, 0, 1, 1)]
+    show(mut d)
+    let all = said(mut d)
+    assert all[1] == (d.way.tops[0].shell, 4, [11]) && d.way.tops[0].answers.is_none()
+    let _ = hear(mut d, [event(d.way.tops[0].next, 0, [0])])
+    // The picture of another size answers; what changes nothing else is answered at once. Nobody wants the one any more that still waited.
+    let events = hear(mut d, wish(d, 12, 1001, 701, [1, 4]))
+    assert d.way.tops[0].later.is_none() && events.len() == 3 && events[1].kind is .Resized { width, height } && width == 1502 && height == 1052 && d.frame(window_of(d)) == (true, true)
+    d.way.tops[0].fresh = [hemo.ui.Part.of(0, 0, 1502, 1052), hemo.ui.Part.of(1, 2, 3, 4)]
+    show(mut d)
+    let all = said(mut d)
+    let us = d.way.tops[0].surface
+    assert all[0].1 == 3 && all[1] == (d.way.tops[0].shell, 4, [12]) && all[2] == (d.way.tops[0].viewport, 2, [1001, 701]) && all.len() == 13 && d.busy(window_of(d))
+    assert all[4] == (us, 9, [0, 0, 1502, 1052]) && all[5] == (us, 9, [1, 2, 3, 4]) && all[11] == (d.way.tops[0].shell, 3, [0, 0, 1001, 701]) && all[12] == (us, COMMIT, [])
+    // Before that it says that all of it is opaque.
+    assert all[7] == (all[7].0, 1, [0, 0, 1001, 701]) && all[9] == (us, 4, [all[7].0])
+    assert hear(mut d, wish(d, 13, 1001, 701, [1])).is_empty() && said(mut d) == [(d.way.tops[0].shell, 4, [13]), (d.way.tops[0].surface, COMMIT, [])]
+    // Somebody minimizes it, and wants it back.
+    for (states, want) in [([1u32, 9], false), ([1, 4], true)] {
+        let events = hear(mut d, wish(d, 14, 1001, 701, states))
+        assert events[events.len() - 1].kind is .Seen(on) && on == want
+    }
+    // While nobody sees it, no picture answers. Then the newest wish is the one that counts.
+    let _ = said(mut d)
+    for serial in [15u32, 16] {
+        d.way.tops[0].is_hidden = true
+        let _ = hear(mut d, wish(d, serial, 700, 500, []))
+        assert d.way.tops[0].answers == .Some(serial) && said(mut d).is_empty()
+    }
+    d.way.tops[0].is_hidden = true
+    d.way.tops[0].own = (800, 600)
+    // Back to what it was before.
+    let _ = hear(mut d, wish(d, 14, 0, 0, []))
+    assert d.way.tops[0].size == (800, 600) && d.way.tops[0].answers == .Some(14)
+}
+
+@target(os: "linux")
+test "wayland: the screen stays on for one window at a time" {
+    let d = desk()
+    let (w, by) = (window_of(d), global(d, "zwp_idle_inhibit_manager_v1"))
+    assert d.stay_awake(.Some(w)) && d.stay_awake(.Some(w))
+    let all = said(mut d)
+    assert all.len() == 1 && (all[0].0, all[0].1, all[0].2[1]) == (by, 1, w.id)
+    assert d.stay_awake(.None) && said(mut d) == [(all[0].2[0], DESTROY, [])]
+    d.way.globals.insert("zwp_idle_inhibit_manager_v1", (0, 0))
+    assert !d.stay_awake(.Some(w)) && said(mut d).is_empty()
+}
+
+@target(os: "linux")
+test "wayland: a picture is never drawn where the compositor reads" {
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 4, 3, []))
+        let w = Window { id: d.way.tops[0].surface }
+        d.begin(w, 0, 0, 4, 3)
+        for y in 0..3u32 { d.put([y, y, y, y]) }
+        show(mut d)
+        let first = d.way.tops[0].front
+        // The other file is the shadow.
+        assert d.busy(window_of(d)) && d.way.goes.len() == 2
+        let _ = hear(mut d, [event(d.way.tops[0].next, 0, [0])])
+        assert !d.busy(window_of(d))
+        // The other one gets what changed, in two parts, and all the rest from this one.
+        d.begin(w, 1, 1, 2, 1)
+        d.put([7, 8])
+        d.begin(w, 3, 0, 1, 1)
+        d.put([6])
+        show(mut d)
+        assert d.way.tops[0].front != first && d.way.tops[0].leaves[first].is_taken
+        let rows = Vec.filled<u32>(12, 0)
+        let _ = hemo.Paper.get(mut rows, d.way.tops[0].leaves[d.way.tops[0].front].sheet.address, 48)
+        assert rows == [0, 0, 0, 6, 1, 7, 8, 1, 2, 2, 2, 2]
+        let _ = hear(mut d, [event(d.way.tops[0].next, 0, [0])])
+        assert d.busy(window_of(d))
+        let _ = hear(mut d, [event(d.way.tops[0].leaves[first].buffer, 0, [])])
+        assert !d.busy(window_of(d))
+        for x in 0..2u32 {
+            // The same one again, since nobody reads it any more.
+            d.begin(w, x, 0, 1, 1)
+            d.put([9])
+            show(mut d)
+            let _ = hemo.Paper.get(mut rows, d.way.tops[0].leaves[first].sheet.address, 48)
+            assert d.way.tops[0].front == first && rows == [9, 9 * x, 0, 6, 1, 7, 8, 1, 2, 2, 2, 2]
+            let _ = hear(mut d, [event(d.way.tops[0].leaves[first].buffer, 0, []), event(d.way.tops[0].next, 0, [0]), event(d.way.tops[0].leaves[1 - first].buffer, 0, [])])
+        }
+        // Then the other one, which missed both.
+        d.way.tops[0].leaves[first].is_taken = true
+        d.begin(w, 3, 2, 1, 1)
+        d.put([5])
+        let _ = hemo.Paper.get(mut rows, d.way.tops[0].leaves[1 - first].sheet.address, 48)
+        assert d.way.tops[0].front != first && rows == [9, 9, 0, 6, 1, 7, 8, 1, 2, 2, 2, 5]
+        show(mut d)
+        // Both are free: the lower two rows slide up by one, but not their last pixel, and then the first one to the right. What comes from
+        // outside has to be drawn.
+        for (right, down, want, holes) in [(0i32, -1i32, [9u32, 9, 0, 6, 2, 2, 2, 1, 2, 2, 2, 5], hemo.ui.Part.of(0, 2, 3, 1)), (2, 0, [9, 9, 9, 6, 2, 2, 2, 1, 2, 2, 2, 5], hemo.ui.Part.of(0, 0, 2, 1))] {
+            for i in 0..2 { d.way.tops[0].leaves[i].is_taken = false }
+            assert d.can_slide(window_of(d))
+            assert d.slide(w, right, down, if down < 0 { [(0, 1, 3, 2)] } else { [(0, 0, 3, 1)] }) == [holes]
+            show(mut d)
+            let _ = hemo.Paper.get(mut rows, d.way.tops[0].leaves[d.way.tops[0].front].sheet.address, 48)
+            assert rows == want
+        }
+        for (by, holes) in [(-30_000i32, 2u64), (-4, 2), (-1, 3), (1, 2), (3, 2), (30_000, 2)] {
+            for i in 0..2 { d.way.tops[0].leaves[i].is_taken = false }
+            assert d.slide(w, by, by, [(0, 0, 4, 3), (3, 2, 9, 9)]).len() == holes
+            show(mut d)
+        }
+        for l in mut d.way.tops[0].leaves { l.sheet.close() }
+    }
+}
+
+@target(os: "linux")
+test "wayland: a window that was larger for one picture is drawn as before that" {
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let w = window_of(d)
+        for k in 0..5u32 {
+            let (width, height) = if k == 2 { (2000u32, 3000u32) } else { (4u32, 3u32) }
+            if k > 0 { let _ = hear(mut d, [event(d.way.tops[0].next, 0, [0])]) }
+            let _ = hear(mut d, wish(d, k + 1, width, height, []))
+            // The compositor gives back what no longer shows, and once the last one, too. So one of them never gets the larger size.
+            for i in 0..2 { if k == 3 || i != d.way.tops[0].front { d.way.tops[0].leaves[i].is_taken = false } }
+            // Of the last picture only a corner is new.
+            let (across, rows) = if k == 4 { (1u32, 1u32) } else { (width, height) }
+            d.begin(w, 0, 0, across, rows)
+            let row = Vec.filled<u32>(across.to_u64(), k)
+            for _ in 0..rows { d.put(row) }
+            show(mut d)
+            assert ends_late(d, said(mut d))
+        }
+        let rows = Vec.filled<u32>(12, 0)
+        let _ = hemo.Paper.get(mut rows, d.way.tops[0].leaves[d.way.tops[0].front].sheet.address, 48)
+        assert rows == [4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+        for l in mut d.way.tops[0].leaves { l.sheet.close() }
+    }
+}
+
+test "wayland: whoever asks hears when the screen begins with another picture, also without one of ours" {
+    let d = desk()
+    let _ = hear(mut d, wish(d, 1, 0, 0, []))
+    let _ = said(mut d)
+    show(mut d)
+    assert said(mut d).is_empty() && d.next_beat(Window { id: d.way.tops[0].surface })
+    show(mut d)
+    let (us, asked) = (d.way.tops[0].surface, d.way.tops[0].next)
+    assert said(mut d) == [(us, 3, [asked]), (us, COMMIT, [])] && !d.busy(window_of(d))
+    // A picture that comes meanwhile is there by then.
+    d.way.tops[0].fresh = [hemo.ui.Part.of(0, 0, 1, 1)]
+    show(mut d)
+    assert d.busy(window_of(d)) && d.way.tops[0].next == asked && !said(mut d).any({ x => x.0 == us && x.1 == 3 })
+    let _ = hear(mut d, [event(asked, 0, [77])])
+    assert !d.busy(window_of(d)) && d.way.tops[0].began == .Some(77)
+}
+
+test "wayland: a window that has all the room from the start, and its size without that" {
+    let d = desk()
+    let w = d.new_window("Large", 500, 300, true)
+    let t = d.way.find(w.id) ?? 0
+    let all = said(mut d)
+    let last = all.len() - 1
+    assert all[last] == (w.id, COMMIT, []) && all[last - 1] == (d.way.tops[t].top, 9, [])
+    let (top, shell) = (d.way.tops[t].top, d.way.tops[t].shell)
+    let large: u32 = 1
+    let _ = hear(mut d, [event(top, 0, [1900, 1000, 4, large]), event(shell, 0, [1])])
+    assert d.way.tops[t].size == (1900, 1000) && d.shape_of(w) == (500.0, 300.0, true)
+}
+
+@target(os: "linux")
+test "wayland: the icon in all sizes" {
+    provide { hemo.Paper, std.os.Libc } {
+        let d = desk()
+        d.set_icon(Window { id: d.way.tops[0].surface }, [1, 1, 0xFF11_2233, 2, 2, 1, 2, 3, 0x800E_0E0E])
+        let all = said(mut d)
+        let (icon, last) = (all[0].2[0], all.len() - 1)
+        assert all.count({ x => x.0 == icon && x.1 == 2 }) == 2 && all[last] == (global(d, "xdg_toplevel_icon_manager_v1"), 2, [d.way.tops[0].top, icon]) && d.way.goes.len() == 2
+    }
+}
+
+test "wayland: another program gets the right to come to the front" {
+    let d = desk()
+    d.way.seat.serial = 8
+    assert d.ask_right(window_of(d))
+    let all = said(mut d)
+    let right = all[0].2[0]
+    assert all == [(global(d, "xdg_activation_v1"), 1, [right]), (right, 0, [8, global(d, "wl_seat")]), (right, 2, [d.way.tops[0].surface]), (right, 3, [])]
+    let events = hear(mut d, [event(right, 0, [], "abc")])
+    assert events.len() == 1 && events[0].kind is .Right(token) && token == "abc" && said(mut d) == [(right, 4, [])]
+    // One of our own windows gets it from the one that the user is in.
+    let (w, two) = (window_of(d), d.new_window("Other", 300, 200))
+    let _ = hear(mut d, [event(d.way.seat.keyboard, 1, [9, w.id, 0])])
+    let _ = said(mut d)
+    d.raise(two, "")
+    let all = said(mut d)
+    let token = all[0].2[0]
+    assert all[1].2[0] == 9 && all[2] == (token, 2, [w.id])
+    let _ = hear(mut d, [event(token, 0, [], "abc")])
+    let all = said(mut d)
+    assert all.len() == 2 && all[1].0 == global(d, "xdg_activation_v1") && all[1].2[all[1].2.len() - 1] == two.id
+    d = Display.new(-1)
+    assert !d.ask_right(w)
+}
+
+test "wayland: only an inactive window with no answer for three seconds puts its page away" {
+    let d = desk()
+    let _ = hear(mut d, wish(d, 1, 0, 0, [4]))
+    let second: u64 = 1_000_000_000
+    let events: Vec<Event> = []
+    d.way.tops[0].fresh = [hemo.ui.Part.of(0, 0, 1, 1)]
+    show(mut d)
+    let asked = d.way.tops[0].next
+    let _ = screen_due(mut d, mut events, 0, 1)
+    let _ = screen_due(mut d, mut events, 0, 4 * second)
+    assert events.is_empty()
+    let _ = hear(mut d, wish(d, 2, 0, 0, []))
+    let _ = screen_due(mut d, mut events, 0, 5 * second)
+    assert screen_due(mut d, mut events, 0, 7 * second) == 8 * second && events.is_empty()
+    let _ = screen_due(mut d, mut events, 0, 8 * second)
+    let _ = screen_due(mut d, mut events, 0, 65 * second)
+    assert events.len() == 1 && events[0].kind is .Seen(false) && d.way.tops[0].next == asked
+    let _ = hear(mut d, [event(asked, 0, [77])])
+    let _ = screen_due(mut d, mut events, 0, 66 * second)
+    assert events.len() == 2 && events[1].kind is .Seen(true)
+}
+
+test "wayland: a window that nobody sees waits for no screen" {
+    let d = desk()
+    let _ = hear(mut d, wish(d, 1, 0, 0, []))
+    let second: u64 = 1_000_000_000
+    d.way.tops[0].leaves[0].buffer = 90
+    assert d.way.tops[0].wait_for_screen(5) == std.u64.MAX
+    d.way.tops[0].fresh = [hemo.ui.Part.of(0, 0, 1, 1)]
+    show(mut d)
+    let asked = d.way.tops[0].next
+    assert d.way.tops[0].wait_for_screen(5) == second + 5 && d.way.tops[0].wait_for_screen(6) == second + 5 && d.busy(window_of(d)) && !d.is_hidden(window_of(d))
+    assert d.way.tops[0].wait_for_screen(second + 5) == std.u64.MAX && d.is_hidden(window_of(d)) && d.way.tops[0].wait_for_screen(second * 3) == std.u64.MAX
+    // It hears that it is still hidden, and then that it isn't.
+    for (states, want) in [([9u32], true), ([4], false)] {
+        let _ = hear(mut d, wish(d, 2, 0, 0, states))
+        assert d.is_hidden(window_of(d)) == want
+    }
+    d.way.tops[0].is_hidden = true
+    // Somebody took away what lay over it.
+    let _ = hear(mut d, [event(asked, 0, [77])])
+    assert !d.is_hidden(window_of(d)) && !d.busy(window_of(d))
+    // The last picture shows, but the compositor keeps both. The next one that it gives back is good news.
+    for l in mut d.way.tops[0].leaves { l.is_taken = true }
+    let _ = d.way.tops[0].wait_for_screen(5)
+    let _ = d.way.tops[0].wait_for_screen(second + 5)
+    assert d.is_hidden(window_of(d))
+    d.way.kinds.push(.Buffer)
+    d.way.tops[0].leaves[1].buffer = d.way.kinds.len().to_u32() - 1
+    let _ = hear(mut d, [event(d.way.tops[0].leaves[1].buffer, 0, [])])
+    assert !d.is_hidden(window_of(d))
+}
+
+@target(os: "linux")
+test "wayland: each window has its own size and scale, its mouse and its keyboard, until it is closed" {
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let (one, two) = (window_of(d), d.new_window("Other", 300, 200))
+        let _ = hear(mut d, wish(d, 1, 0, 0, []))
+        let events = hear(mut d, [event(d.way.tops[1].scaler, 0, [240]), event(d.way.tops[1].top, 0, [400, 300, 4, 4]), event(d.way.tops[1].shell, 0, [2])])
+        assert events.len() > 2 && events.view_of().all({ e => e.window == two }) && d.scale_of(one) == 1.0 && d.scale_of(two) == 2.0
+        assert (d.windows[0].width, d.windows[1].width, d.way.tops[1].answers) == (800, 800, .Some(2)) && d.way.tops[0].answers == .Some(1)
+        // Each picture goes to its own surface.
+        let _ = said(mut d)
+        d.begin(two, 0, 0, 1, 1)
+        d.put([7])
+        show(mut d)
+        assert said(mut d).any({ x => x.0 == two.id && x.1 == 1 }) && d.busy(two) && !d.busy(one)
+        // The mouse and the keyboard go from one to the other, and so does the caret.
+        let k = d.way.seat.keyboard
+        let events = hear(mut d, [mouse(d, 0, [5, one.id, 0, 0]), mouse(d, 1, [6, one.id]), mouse(d, 0, [7, two.id, 9 << 8, 0]), event(k, 1, [8, one.id, 0]), event(k, 2, [9, one.id]), event(k, 1, [10, two.id, 0]), event(k, 3, [11, 1, 30, 1])])
+        assert [e.window for e in events] == [one, one, two, one, one, two, two] && events[1].kind is .MouseLeft && events[6].kind is .Key { .. }
+        d.tell_caret(two, .Some((4, 8, 20)))
+        d.tell_caret(one, .None)
+        assert d.way.seat.writing.caret == .Some((2, 4, 10))
+        // Nobody hears of one that is gone, and nothing is left of it.
+        let (surface, top, shell) = (two.id, d.way.tops[1].top, d.way.tops[1].shell)
+        let _ = said(mut d)
+        d.close_window(two)
+        let gone = [x.0 for x in said(mut d) if x.1 == DESTROY]
+        assert gone.contains(surface) && gone.find_index({ x => x == top }) < gone.find_index({ x => x == shell }) && gone.find_index({ x => x == shell }) < gone.find_index({ x => x == surface })
+        assert d.windows.len() == 1 && d.way.tops.len() == 1 && d.way.seat.hand.over == 0 && d.way.goes.view_of().all({ g => g.1 })
+        assert hear(mut d, [event(k, 3, [12, 2, 30, 0]), mouse(d, 2, [3, 0, 0]), event(top, 1, []), event(surface, 0, [1])]).is_empty()
+    }
+}
+
+/// `wl_pointer` says this.
+priv fn mouse(d: Display, what: u16, words: [u32]) -> std.bytes.Bytes { event(d.way.seat.pointer, what, words) }
+
+test "wayland: the mouse, its wheel, and fingers on a touchpad" {
+    let d = desk()
+    let _ = hear(mut d, wish(d, 1, 0, 0, []))
+    let us = d.way.tops[0].surface
+    let events = hear(mut d, [mouse(d, 0, [5, us, 10 << 8, 20 << 8]), mouse(d, 2, [9, 0x0A80, 0x1400]), mouse(d, 3, [6, 10, 0x110, 1]), mouse(d, 3, [7, 11, 0x110, 0])])
+    assert events.len() == 3 && events[0].kind is .Mouse(m) && m.kind == .Move && m.x == 10.5 && m.y == 20.0
+    assert events[1].kind is .Mouse(m) && m.kind == .Down && m.buttons == 1 && m.clicks == 1 && events[2].kind is .Mouse(m) && m.kind == .Up && m.buttons == 0
+    // Half a click of a wheel, one and a half, and two whole ones.
+    let events = hear(mut d, [mouse(d, 9, [0, 60]), mouse(d, 4, [1, 0, 7 << 8]), mouse(d, 5, [])])
+    assert events.len() == 1 && events[0].kind is .Wheel { dy, mods, .. } && dy == 60.0 && mods == 0
+    let events = hear(mut d, [mouse(d, 9, [0, (-240i32).cast_unsigned()]), mouse(d, 5, [])])
+    assert events.len() == 1 && events[0].kind is .Wheel { dy, mods, .. } && dy == -240.0 && mods == page.NOTCH
+    // Fingers never click, however far they went.
+    for i in 0..5u32 {
+        let events = hear(mut d, [mouse(d, 6, [1]), mouse(d, 4, [100 + i * 10, 1, 10 << 8]), mouse(d, 5, [])])
+        assert events.len() == 1 && events[0].kind is .Wheel { dx, dy, mods, .. } && dx == 30.0 && dy == 0.0 && mods == 0
+    }
+    // When they let go it goes on, slower and slower, until it stands or something else happens.
+    let _ = hear(mut d, [mouse(d, 6, [1]), mouse(d, 7, [140, 1]), mouse(d, 5, [])])
+    let (events, now, far): (Vec<Event>, u64, f32) = ([], 1_000_000_000, 0.0)
+    while swing_on(mut d, mut events, now) < std.u64.MAX { now += 16_000_000 }
+    for e in events { if e.kind is .Wheel { dx, .. } { far += dx } }
+    // Thirty pixels in ten milliseconds, for 325 of them.
+    assert (far - 975.0).abs() < 25.0 && now < 3_000_000_000
+    d.way.seat.swing = .Some((1.0, 0.0, now))
+    let _ = hear(mut d, [mouse(d, 2, [200, 0, 0])])
+    assert d.way.seat.swing.is_none()
+}
+
+/// What the mouse and pens did.
+priv fn by_pen(events: Vec<Event>) -> str {
+    std.text.join([match e.kind { .Mouse(m) => "${page.MouseKind.name(page.MouseKind.index(m.kind))} ${m.x} ${m.button} ${m.buttons}${if m.pen is .Some(q) { " pen ${q.pressure} ${q.tilt_x} ${q.tilt_y}" } else { "" }}", .MouseLeft => "left", _ => "other" } for e in events], ", ")
+}
+
+test "wayland: a pen does what the mouse does, and says how hard it is pressed and how it leans" {
+    let d = desk()
+    let _ = hear(mut d, wish(d, 1, 0, 0, []))
+    let (us, seat, pen, rubber) = (d.way.tops[0].surface, d.way.kinds.find_index({ k => k == .Tablets }) ?? 0, FIRST_OFFER + 1, FIRST_OFFER + 2)
+    // A tablet, its two ends, and its buttons, which are for the desktop.
+    let _ = hear(mut d, [event(seat.to_u32(), 0, [FIRST_OFFER]), event(FIRST_OFFER, 0, [], "Wacom"), event(seat.to_u32(), 1, [pen]), event(pen, 0, [0x140]), event(pen, 4, []), event(seat.to_u32(), 1, [rubber]), event(rubber, 0, [0x141]), event(seat.to_u32(), 2, [FIRST_OFFER + 3]), event(FIRST_OFFER + 3, 3, [])])
+    let _ = hear(mut d, [mouse(d, 0, [5, us, 10 << 8, 0])])
+    let close = [event(pen, 6, [8, FIRST_OFFER, us]), event(pen, 10, [30 << 8, 0]), event(pen, 13, [20 << 8, (-10i32 << 8).cast_unsigned()]), event(pen, 18, [100])]
+    let draws = [event(pen, 8, [9]), event(pen, 11, [0x3333]), event(pen, 18, [101]), event(pen, 10, [31 << 8, 0]), event(pen, 11, [0xFFFF]), event(pen, 18, [102]), event(pen, 9, []), event(pen, 11, [0]), event(pen, 18, [103]), event(pen, 17, [10, 0x14C, 1]), event(pen, 17, [11, 0x14C, 0])]
+    assert by_pen(hear(mut d, close)) == "move 30.0 0 0 pen 0.0 20.0 -10.0"
+    // Of several moves the last one counts.
+    assert by_pen(hear(mut d, draws)) == "down 30.0 0 1 pen 0.0 20.0 -10.0, move 31.0 0 1 pen 1.0 20.0 -10.0, up 31.0 0 0 pen 1.0 20.0 -10.0, move 31.0 0 0 pen 0.0 20.0 -10.0, down 31.0 2 2 pen 0.0 20.0 -10.0, up 31.0 2 0 pen 0.0 20.0 -10.0"
+    assert d.way.seat.serial == 11 && d.way.seat.hand.id == pen
+    // The other end, while the mouse is still where it was.
+    assert by_pen(hear(mut d, [event(pen, 7, []), event(rubber, 6, [12, FIRST_OFFER, us]), event(rubber, 10, [40 << 8, 0]), event(rubber, 8, [13]), event(rubber, 18, [200]), event(rubber, 10, [41 << 8, 0]), event(rubber, 18, [201]), event(rubber, 9, []), event(rubber, 7, []), mouse(d, 2, [300, 11 << 8, 0])]))
+        == "left, down 40.0 5 32 pen 0.0 0.0 0.0, move 41.0 0 32 pen 0.0 0.0 0.0, up 41.0 5 0 pen 0.0 0.0 0.0, left, move 11.0 0 0"
+    // Its tablet is unplugged.
+    let _ = said(mut d)
+    assert by_pen(hear(mut d, [event(rubber, 5, []), event(rubber, 10, [0, 0])])) == "" && d.way.seat.hands.len() == 1 && said(mut d).any({ x => x.0 == rubber && x.1 == 1 })
+}
+
+test "wayland: with larger text the mouse is where it was, in fewer pixels" {
+    let d = desk()
+    let w = window_of(d)
+    d.enlarge(1.25)
+    assert d.scale_of(w) == 1.25 && d.windows[0].width == 800
+    let events = hear(mut d, [mouse(d, 0, [1, w.id, to_fixed(100.0), to_fixed(50.0)]), mouse(d, 5, [])])
+    assert events[0].kind is .Mouse(m) && m.x == 80.0 && m.y == 40.0
+    let _ = said(mut d)
+    // What we say to the compositor is in its own.
+    d.set_min_size(w, 500, 250)
+    assert said(mut d) == [(d.way.tops[0].top, 8, [500, 250])]
+}
+
+test "wayland: the pointers have the numbers of their shapes" {
+    for (cursor, shape) in [(css.Cursor.Auto, 1u8), (.None, 0), (.Pointer, 4), (.Wait, 6), (.NotAllowed, 15), (.EwResize, 26), (.NeResize, 20), (.ZoomOut, 34), (.Alias, 11), (.NoDrop, 14)] {
+        assert SHAPES[css.Cursor.index(cursor)] == shape
+    }
+    assert css.Cursor.index(.NoDrop) + 1 == SHAPES.len()
+}
+
+@target(os: "linux")
+test "wayland: the picture that a page has for the mouse pointer" {
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe, std.sys.Env.Test, std.sys.MemFs } {
+        let d = desk()
+        let w = window_of(d)
+        let _ = hear(mut d, [mouse(d, 0, [9, w.id, to_fixed(100.0), to_fixed(50.0)]), mouse(d, 5, [])])
+        show_pointer(mut d)
+        let _ = said(mut d)
+        let look = hemo.Look { name: .Move, across: 2, pixels: [1, 2, 3, 4], x: 1 }
+        d.set_pointer(w, look)
+        show_pointer(mut d)
+        let all = said(mut d)
+        assert all[all.len() - 1] == (d.way.seat.pointer, 0, [9, d.way.seat.hand.picture, 1, 0])
+        d.set_pointer(w, look)
+        show_pointer(mut d)
+        assert said(mut d).is_empty()
+        // Another one takes its place, and is the only one that we keep.
+        let old = d.way.seat.pointers[0].1
+        d.set_pointer(w, hemo.Look { pixels: [1, 2, 3, 5], ..look })
+        show_pointer(mut d)
+        assert d.way.seat.pointers.len() == 1 && said(mut d).any({ x => x.0 == old && x.1 == DESTROY })
+        d.set_cursor(w, .Move)
+        show_pointer(mut d)
+        assert said(mut d) == [(d.way.seat.hand.shapes, 1, [9, SHAPES[css.Cursor.index(.Move)].to_u32()])]
+    }
+}
+
+/// What fingers did, by the numbers that pages know them by.
+priv fn by_fingers(events: Vec<Event>) -> str {
+    std.text.join([if e.kind is .Mouse(m) { "${m.finger} ${page.MouseKind.name(page.MouseKind.index(m.kind))} ${m.x} ${m.y} ${m.buttons} ${m.clicks}" } else { "other" } for e in events], ", ")
+}
+
+test "wayland: an X server beside it hears which screen a window is on" {
+    let d = desk()
+    let first = d.way.outputs[0]
+    d.way.outputs[0] = Output { across: 2560, down: 1080, ..first }
+    let m = event(REGISTRY, 0, [900], "wl_output")
+    m.push_u32_le(4)
+    m.put_u32_le(4, m.len().to_u32() << 16)
+    let _ = hear(mut d, [m])
+    let place = d.way.outputs[1].place
+    let _ = hear(mut d, [event(place, 0, [2560, 0]), event(place, 1, [960, 540])])
+    // It counts two pixels for each of the compositor's.
+    assert d.middle_of(window_of(d), 7040) == (2560.0, 1080.0)
+    d.way.tops[0].screens = [d.way.outputs[1].id]
+    assert d.middle_of(window_of(d), 7040) == (6080.0, 540.0)
+}
+
+test "wayland: a finger on the screen has a number for as long as it is down" {
+    let d = desk()
+    let (us, t) = (d.way.tops[0].surface, d.way.seat.touch)
+    assert d.has_touch()
+    d.way.seat.swing = .Some((1.0, 0.0, 0))
+    // The compositor calls them 3 and 40. Moves of one that follow each other are one.
+    let down = event(t, 0, [5, 10, us, 3, 10 << 8, 20 << 8])
+    let all = [down.clone(), event(t, 0, [6, 11, us, 40, 60 << 8, 0]), event(t, 2, [12, 40, 90 << 8, 0]), event(t, 2, [13, 3, 25 << 8, 20 << 8]), event(t, 2, [14, 3, 30 << 8, 0x2880]), event(t, 3, [])]
+    assert by_fingers(hear(mut d, all)) == "1 down 10.0 20.0 1 1, 2 down 60.0 0.0 1 1, 2 move 90.0 0.0 1 1, 1 move 30.0 40.5 1 1"
+    assert d.way.seat.swing.is_none() && d.way.seat.serial == 6
+    // It goes up where it was, and the next one gets its number: twice at about the same place is a double tap. Nobody knows of a finger 9.
+    let again = event(t, 0, [9, 200, us, 7, 45 << 8, 45 << 8])
+    assert by_fingers(hear(mut d, [event(t, 0, [7, 100, us, 5, 40 << 8, 40 << 8]), event(t, 1, [8, 120, 5]), event(t, 1, [8, 120, 9]), again.clone()])) == "3 down 40.0 40.0 1 1, 3 up 40.0 40.0 0 1, 3 down 45.0 45.0 1 2"
+    // The compositor has them now, for a gesture of its own.
+    assert by_fingers(hear(mut d, [event(t, 4, []), event(t, 2, [300, 3, 0, 0])])) == "1 gone 30.0 40.5 0 2, 2 gone 90.0 0.0 0 2, 3 gone 45.0 45.0 0 2"
+    // Nobody has eleven.
+    let many = hear(mut d, [event(t, 0, [5, 900, us, 100 + i, i << 8, 0]) for i in 0..11u32])
+    assert many.len() == 10 && many[9].kind is .Mouse(m) && m.finger == 10 && m.x == 9.0
+    // A screen that was unplugged leaves none behind.
+    let events = hear(mut d, [event(global(d, "wl_seat"), 0, [3])])
+    assert events.len() == 11 && events[10].kind is .Rescaled && !d.has_touch() && [f for f in d.fingers if f.is_some()].is_empty()
+}
+
+/// Shows a picture of the window, which the compositor reads at once, and answers what we said about it.
+priv fn show_one(mut d: Display) -> Vec<(u32, u16, Vec<u32>)> needs { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+    d.begin(Window { id: d.way.tops[0].surface }, 0, 0, 1, 1)
+    show(mut d)
+    for l in mut d.way.tops[0].leaves { l.is_taken = false }
+    said(mut d)
+}
+
+@target(os: "linux")
+test "wayland: a window without a frame has a shadow, and is made larger by that" {
+    let size = (800u32, 600u32)
+    for (at, want) in [((400.0f32, -3.0f32), 1u32), ((400.0, 601.0), 2), ((-1.0, 300.0), 4), ((800.0, 300.0), 8), ((-3.0, 12.0), 5), ((790.0, -2.0), 9), ((-2.0, 595.0), 6), ((811.0, 611.0), 10)] {
+        assert edge_at(at, size) == want
+    }
+    let pixels = shade_pixels()
+    // Nothing at its outer end, the most in the middle, and between two corners the same everywhere.
+    assert pixels[0] == 0 && pixels[(SIDE * 64 + 64).to_u64()] >> 24 == 139 && pixels[(SIDE * 20 + 63).to_u64()] == pixels[(SIDE * 20 + 64).to_u64()]
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let w = Window { id: d.way.tops[0].surface }
+        let _ = hear(mut d, wish(d, 1, 0, 0, []))
+        let _ = said(mut d)
+        // The piece at the right begins above the window's own edge, which covers it, and takes the mouse 12 pixels far.
+        let (all, buffer, (surface, place, view)) = (show_one(mut d), d.way.tops[0].shade.buffer, d.way.tops[0].shade.pieces[4])
+        assert all.contains((d.way.tops[0].shell, 3, [0, 0, 800, 600])) && all.contains((place, 1, [768, 32])) && all.contains((view, 2, [64, 536])) && all.contains((surface, 1, [buffer, 0, 0]))
+        assert all.any({ x => x.1 == 1 && x.2 == [(-780i32).cast_unsigned(), (-44i32).cast_unsigned(), 824, 624] })
+        let events = hear(mut d, [mouse(d, 0, [5, surface, 40 << 8, 100 << 8]), mouse(d, 4, [9, 0, 10 << 8]), mouse(d, 5, []), mouse(d, 3, [6, 10, 0x111, 1]), mouse(d, 3, [7, 11, 0x110, 1])])
+        assert events.is_empty() && d.way.seat.hand.at == (808.0, 132.0) && said(mut d) == [(d.way.tops[0].top, 6, [global(d, "wl_seat"), 7, 8])]
+        let events = hear(mut d, [mouse(d, 0, [8, w.id, 799 << 8, 5 << 8])])
+        assert events.len() == 1 && events[0].kind is .Mouse(m) && m.x == 799.0 && d.way.seat.hand.edge == 0
+        // KWin 6.8 goes on telling the window of it, which is as good.
+        let events = hear(mut d, [mouse(d, 2, [12, (-4i32 << 8).cast_unsigned(), 300 << 8]), mouse(d, 3, [9, 13, 0x110, 1]), mouse(d, 2, [14, 5 << 8, 6 << 8])])
+        assert events.len() == 2 && events[0].kind is .MouseLeft && said(mut d) == [(d.way.tops[0].top, 6, [global(d, "wl_seat"), 9, 4])] && events[1].kind is .Mouse(m) && m.x == 5.0 && d.way.seat.hand.edge == 0
+        // KWin 6.3 takes it over the shadow while it holds something from the window, which the page goes on hearing of.
+        let events = hear(mut d, [mouse(d, 3, [10, 15, 0x110, 1]), mouse(d, 1, [11, w.id]), mouse(d, 0, [11, surface, 40 << 8, 100 << 8]), mouse(d, 3, [12, 16, 0x110, 0]), mouse(d, 2, [17, 41 << 8, 100 << 8])])
+        assert events.len() == 4 && events[2].kind is .Mouse(m) && m.kind == .Move && m.buttons == 1 && m.x == 808.0 && events[3].kind is .Mouse(m) && m.kind == .Up && d.way.seat.hand.edge == 8
+        // Whoever had it meanwhile doesn't say when the button went up.
+        let events = hear(mut d, [mouse(d, 0, [13, w.id, 9 << 8, 9 << 8]), mouse(d, 3, [14, 18, 0x110, 1]), mouse(d, 1, [15, w.id]), mouse(d, 0, [16, w.id, 9 << 8, 9 << 8])])
+        assert events[events.len() - 1].kind is .Mouse(m) && m.buttons == 0
+        // GNOME goes there and back as well, and counts on.
+        let events = hear(mut d, [mouse(d, 3, [17, 19, 0x110, 1]), mouse(d, 1, [18, w.id]), mouse(d, 0, [19, surface, 40 << 8, 100 << 8]), mouse(d, 1, [20, surface]), mouse(d, 0, [21, w.id, 900 << 8, 9 << 8]), mouse(d, 3, [22, 20, 0x110, 0])])
+        let held = [if e.kind is .Mouse(m) { "${m.x} ${m.buttons}" } else { "left" } for e in events]
+        assert std.text.join(held, ", ") == "9.0 1, left, 808.0 1, left, 900.0 1, 900.0 0"
+        let _ = hear(mut d, [mouse(d, 0, [24, w.id, 9 << 8, 9 << 8])])
+        // A game that has it for itself hears of its buttons, however far it went.
+        d.way.seat.lock = 99
+        d.way.seat.hand.at = (5000.0, 9.0)
+        assert hear(mut d, [mouse(d, 3, [17, 19, 0x110, 1])]).len() == 1
+        d.way.seat.lock = 0
+        let t = d.way.seat.touch
+        let _ = said(mut d)
+        assert hear(mut d, [event(t, 0, [9, 10, d.way.tops[0].shade.pieces[0].0, 3, 30 << 8, 30 << 8]), event(t, 1, [10, 11, 3])]).is_empty() && said(mut d) == [(d.way.tops[0].top, 6, [global(d, "wl_seat"), 9, 5])]
+        // In the left half of the screen only the right edge is free, in all of its length, and none of a large window.
+        let _ = hear(mut d, wish(d, 2, 960, 1048, [4, 7, 8, 5]))
+        let all = show_one(mut d)
+        assert all.contains((place, 1, [928, 0])) && all.contains((view, 2, [64, 1048])) && all.count({ x => x.1 == 1 && x.2 == [0, 0, 0] }) == 7
+        let _ = hear(mut d, [mouse(d, 0, [12, surface, 40 << 8, 5 << 8])])
+        assert d.way.seat.hand.at == (968.0, 5.0) && d.way.seat.hand.edge == 8
+        let _ = hear(mut d, wish(d, 3, 1920, 1048, [1, 4]))
+        assert show_one(mut d).filter({ x => x.1 == 1 && x.2 == [0, 0, 0] }) == [(surface, 1, [0, 0, 0])]
+        for l in mut d.way.tops[0].leaves { l.sheet.close() }
+        // A page that was below the window before it had a shadow stays above that.
+        let (d, sheet) = (desk(), hemo.Sheet.new())
+        let _ = hear(mut d, wish(d, 1, 0, 0, []))
+        assert sheet.grow(600 * 800)
+        d.show_page(window_of(d), hemo.SheetPicture { page: 5, fd: sheet.fd, lies: hemo.Lies { across: 800, high: 600 }, new: [] }, hemo.ui.Part.of(0, 0, 800, 600))
+        let order = [x.0 for x in show_one(mut d) if x.1 == 3 && x.2 == [d.way.tops[0].surface]]
+        assert order.len() == 12 && order.view_of()[10..] == [h.place for h in d.way.tops[0].through.page.halves]
+        for l in mut d.way.tops[0].leaves { l.sheet.close() }
+        sheet.close()
+        // The desktop draws a frame.
+        let d = desk()
+        let frame = d.way.kinds.find_index({ k => k == .Frame }) ?? 0
+        let _ = hear(mut d, [event(frame.to_u32(), 0, [2]), wish(d, 1, 0, 0, [])[0].clone(), wish(d, 1, 0, 0, [])[1].clone()])
+        let _ = show_one(mut d)
+        assert d.frame(window_of(d)) == (false, false) && d.way.tops[0].shade.pieces.is_empty()
+        for l in mut d.way.tops[0].leaves { l.sheet.close() }
+    }
+}
+
+@target(os: "linux")
+test "wayland: Plasma's word for a window that fills the screen isn't a frame, and the shadow goes when there is one" {
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let (w, frame, shell) = (window_of(d), d.way.tops[0].frame, d.way.tops[0].shell)
+        let _ = hear(mut d, wish(d, 1, 800, 600, []))
+        let _ = show_one(mut d)
+        // It fills the screen, comes back, and then the user wants a frame of the desktop around it.
+        for (serial, mode, size, states, bare) in [(2u32, DESKTOP_DOES, (1920u32, 1080u32), [2u32], true), (3, WE_DO, (800, 600), [4], true), (4, DESKTOP_DOES, (820, 640), [4], false)] {
+            let _ = hear(mut d, [event(frame, 0, [mode])])
+            let _ = hear(mut d, wish(d, serial, size.0, size.1, states))
+            let _ = said(mut d)
+            let all = show_one(mut d)
+            // The desktop has to know how large it is without the shadow, which is attached or taken away.
+            assert d.frame(w).0 == bare && all.contains((shell, 3, [0, 0, size.0, size.1]))
+            assert all.count({ x => x.1 == 1 && x.2 == [d.way.tops[0].shade.buffer, 0, 0] }) == if mode == WE_DO { 8 } else { 0 }
+            assert all.count({ x => x.1 == 1 && x.2 == [0, 0, 0] }) == if mode == WE_DO { 0 } else { 8 }
+        }
+        for l in mut d.way.tops[0].leaves { l.sheet.close() }
+    }
+}
+
+/// The desktop can do these with windows, by the numbers of `xdg_toplevel.wm_capabilities`.
+priv fn tell_can(mut d: Display, t: u64, all: [u32]) -> Vec<Event> {
+    let words: Vec<u32> = [all.len().to_u32() * 4]
+    for x in all { words.push(x) }
+    hear(mut d, [event(d.way.tops[t].top, 3, words)])
+}
+
+@target(os: "linux")
+test "wayland: we draw the frame, but not where the desktop lays the windows out" {
+    let d = desk()
+    let (w, frame) = (window_of(d), d.way.tops[0].frame)
+    // Plasma asks who does it, and hears that we do.
+    let two = d.new_window("Two", 300, 200)
+    assert said(mut d).contains((d.way.tops[1].frame, 1, [WE_DO])) && d.frame(two) == (true, false)
+    let events = tell_can(mut d, 0, [1, 2, 3, 4])
+    assert events.len() == 1 && events[0].kind is .Framed && said(mut d).is_empty() && d.can(w, "minimize") && d.can(w, "maximize")
+    // In sway a window can only fill the screen. What it says about the frame counts, and the next one hears of it at once.
+    let _ = tell_can(mut d, 0, [3])
+    assert said(mut d) == [(frame, 1, [DESKTOP_DOES])] && !d.can(w, "minimize") && !d.can(w, "maximize") && d.frame(Window { id: 0 }) == (false, false)
+    let _ = hear(mut d, [event(frame, 0, [DESKTOP_DOES])])
+    assert d.frame(w) == (false, false) && d.free_edges(w) == 0
+    let three = d.new_window("Three", 300, 200)
+    assert said(mut d).contains((d.way.tops[2].frame, 1, [DESKTOP_DOES])) && d.frame(three) == (false, false)
+}
+
+@target(os: "linux")
+test "wayland: a window has round corners between edges that are free, and says that they let something through" {
+    // Alone, in the left half of the screen, in the quarter below at the right, and large.
+    let cases: Vec<(Vec<u32>, u32)> = [([], 15), ([5, 7, 8], 8), ([6, 8], 5), ([1], 0)]
+    for (states, free) in cases {
+        provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+            let d = desk()
+            let w = window_of(d)
+            let _ = hear(mut d, wish(d, 1, 800, 600, states))
+            let _ = said(mut d)
+            assert d.free_edges(w) == free && show_one(mut d).count({ x => x.1 == 2 && x.2.len() == 4 && x.2.view_of()[2..] == [ROUND, ROUND] }) == if free != 0 { 4 } else { 0 }
+            for l in mut d.way.tops[0].leaves { l.sheet.close() }
+        }
+    }
+}
+
+/// A keymap with a German key, a Russian one after it, a number pad and the keys for the modifiers.
+const SMALL_KEYMAP: str = """
+    xkb_keymap {
+    xkb_keycodes "(unnamed)" { minimum = 8; maximum = 708;
+        <AD01> = 24; <AC11> = 48; <LFSH> = 50; <LCTL> = 37; <LALT> = 64; <KP7> = 79; <LVL3> = 92; <NMLK> = 77; <LWIN> = 133; <I500> = 500; <CAPS> = 66; <SPCE> = 65;
+        indicator 1 = "Caps Lock"; alias <LatQ> = <AD01>;
+    };
+    xkb_types "(unnamed)" { virtual_modifiers NumLock,Alt,LevelThree,Nobody;
+        type "ONE_LEVEL" { modifiers= none; level_name[1]= "Any"; };
+        type "TWO_LEVEL" { modifiers= Shift; map[Shift]= 2; };
+        type "ALPHABETIC" { modifiers= Shift+Lock; map[Shift]= 2; map[Lock]= Level2; }; // a comment
+        type "KEYPAD" { modifiers= Shift+NumLock; map[NumLock]= 2; map[Nobody]= 2; };
+        type "FOUR_LEVEL_SEMIALPHABETIC" { modifiers= Shift+Lock+LevelThree; map[Shift]= 2; map[Lock]= 2; map[LevelThree]= 3; map[Shift+LevelThree]= 4;
+            map[Lock+LevelThree]= 3; preserve[Lock+LevelThree]= Lock; level_name[4]= "Shift AltGr"; };
+    };
+    xkb_compatibility "(unnamed)" { interpret.useModMapMods= AnyLevel; interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier= LevelThree; action= SetMods(modifiers=LevelThree); };
+        interpret Num_Lock+AnyOf(all) { virtualModifier= NumLock; }; indicator "Caps Lock" { whichModState= Locked; modifiers= Lock; };
+    };
+    xkb_symbols "(unnamed)" { name[Group1]="German"; name[2]="Russian";
+        key <LatQ> { symbols[Group1]= [ q, Q, at, Greek_OMEGA ], symbols[Group2]= [ Cyrillic_shorti, Cyrillic_SHORTI ] };
+        key <AC11> { type[1]= "FOUR_LEVEL_SEMIALPHABETIC", symbols[1]= [ adiaeresis, Adiaeresis, dead_circumflex, U1E9E ], actions[1]= [ NoAction(), {SetMods(modifiers=Lock), NoAction()} ] };
+        key <SPCE> { [ { space, 0x41 }, NoSymbol, U20AC ], groupsClamp };
+        key <KP7> { [ KP_Home, KP_7 ] }; key <LFSH> { [ Shift_L ] }; key <LCTL> { [ Control_L ] }; key <CAPS> { [ Caps_Lock ] }; key <I500> { [ XF86Tools ] };
+        key <LALT> { [ Alt_L, Meta_L ] }; key <LWIN> { [ Super_L ] }; key <NMLK> { [ Num_Lock ] }; key <LVL3> { [ ISO_Level3_Shift ] };
+        modifier_map Shift { <LFSH> }; modifier_map Lock { <CAPS> }; modifier_map Control { <LCTL> }; modifier_map Mod1 { <LALT> };
+        modifier_map Mod2 { <NMLK> }; modifier_map Mod4 { <LWIN> }; modifier_map Mod5 { <LVL3> };
+    }; };
+    """
+
+test "wayland: a keymap in words" {
+    let k = Keyboard { map: read_keymap(SMALL_KEYMAP), ..Keyboard.new() }
+    let second_group: u32 = 1 << 13
+    assert typed(mut k, [(24, 0), (24, SHIFT_BIT), (24, LOCK_BIT), (24, LEVEL3_BIT), (24, LEVEL3_BIT | SHIFT_BIT)]) == "qQQ@Ω"
+    assert typed(mut k, [(24, second_group), (24, second_group | LOCK_BIT), (48, 0), (48, LEVEL3_BIT | SHIFT_BIT)]) == "йЙäẞ"
+    assert typed(mut k, [(48, LEVEL3_BIT), (24, 0), (48, LEVEL3_BIT), (65, second_group), (79, NUM_BIT)]) == "^q^7"
+    assert k.turn(79, 0, true).key == "Home" && k.turn(64, 0, true).mods == page.ALT && k.turn(133, 0, true).mods == page.META && k.turn(50, 0, true).key == "Shift"
+    // Cut off anywhere, or with something else in it, it is as much as was understood.
+    for n in 0..SMALL_KEYMAP.len() { assert read_keymap(SMALL_KEYMAP[..n]).keys.len() == 256 }
+    for sign in ["", "{", "[", "=", "\"", "<", "9999999999999999999999"] { assert read_keymap(SMALL_KEYMAP.replace("]", sign)).keys.len() == 256 }
+}
+
+test "wayland: keys" {
+    let d = desk()
+    d.keyboard.map = read_keymap(SMALL_KEYMAP)
+    let k = d.way.seat.keyboard
+    let events = hear(mut d, [event(k, 1, [1, d.way.tops[0].surface, 0]), event(k, 4, [2, 1, 0, 0, 1]), event(k, 3, [3, 100, 16, 1])])
+    assert events.len() == 2 && events[0].kind is .Focused(on) && on && events[1].kind is .Key { press, raw } && press.text == "Й" && press.code == "KeyQ" && raw.code == 24
+    // It is held down, until it isn't or the window has no keyboard any more.
+    assert d.way.seat.held == .Some(24) && d.way.seat.serial == 3
+    let _ = hear(mut d, [event(k, 3, [4, 120, 42, 1]), event(k, 5, [0, 300])])
+    assert d.way.seat.held == .Some(24) && d.way.seat.pace == 0 && d.way.seat.delay == 300_000_000
+    // The mouse comes and goes, but the layout stays.
+    let events = hear(mut d, [mouse(d, 0, [5, d.way.tops[0].surface, 0, 0]), event(k, 3, [5, 130, 16, 0])])
+    assert events[events.len() - 1].kind is .Key { press, .. } && press.key == "Й"
+    let events = hear(mut d, [event(k, 2, [6, d.way.tops[0].surface]), event(k, 3, [7, 1, 500, 1])])
+    assert d.way.seat.held.is_none() && events.len() == 1 && events[0].kind is .Focused(on) && !on
+    // Shift may be up again by the time the wheel turns.
+    let events = hear(mut d, [mouse(d, 4, [1, 0, 10 << 8]), mouse(d, 5, [])])
+    assert events.len() == 1 && events[0].kind is .Wheel { mods, .. } && mods == 0
+}
+
+test "wayland: an input method" {
+    let d = desk()
+    let w = Window { id: d.way.tops[0].surface }
+    let id = d.way.seat.writing.id
+    d.tell_caret(w, .Some((10, 20, 16)))
+    assert d.has_method() && said(mut d).is_empty()
+    let _ = hear(mut d, [event(id, 0, [w.id])])
+    assert said(mut d) == [(id, 1, []), (id, 5, [0, 0]), (id, 6, [10, 20, 1, 16]), (id, 7, [])]
+    let draft = event(id, 2, [], "にほ")
+    draft.push_u32_le(3)
+    draft.push_u32_le(3)
+    draft.put_u32_le(4, 2 | draft.len().to_u32() << 16)
+    let events = hear(mut d, [draft.clone(), event(id, 5, [1])])
+    assert events.len() == 1 && events[0].kind is .Method(.Draft { text, at }) && text == "にほ" && at == 1
+    let events = hear(mut d, [event(id, 3, [], "日本"), event(id, 5, [1])])
+    assert events.len() == 1 && events[0].kind is .Method(.Text(text)) && text == "日本"
+    // The user clicked elsewhere: what is on its way still is about the place before.
+    d.leave_method()
+    assert said(mut d) == [(id, 2, []), (id, 7, []), (id, 1, []), (id, 5, [0, 0]), (id, 6, [10, 20, 1, 16]), (id, 7, [])]
+    assert hear(mut d, [draft.clone(), event(id, 5, [1])]).is_empty() && hear(mut d, [draft, event(id, 5, [2])]).is_empty()
+    d.tell_caret(w, .Some((10, 20, 16)))
+    assert said(mut d).is_empty()
+    d.tell_caret(w, .None)
+    assert said(mut d) == [(id, 2, []), (id, 7, [])]
+    // A tap brings the keyboard on the screen: in GNOME when it hears once more of a field that it knows. It has other keys for a password.
+    d.tell_caret(w, .Some((10, 20, 16)), .Secret, true)
+    assert said(mut d) == [(id, 1, []), (id, 5, [0xC0, 8]), (id, 6, [10, 20, 1, 16]), (id, 7, []), (id, 1, []), (id, 5, [0xC0, 8]), (id, 6, [10, 20, 1, 16]), (id, 7, [])]
+    d.tell_caret(w, .Some((10, 20, 16)), .Secret, true)
+    assert said(mut d) == [(id, 1, []), (id, 5, [0xC0, 8]), (id, 6, [10, 20, 1, 16]), (id, 7, [])]
+    d.tell_caret(w, .Some((10, 20, 16)), .Email)
+    assert said(mut d) == [(id, 1, []), (id, 5, [0, 6]), (id, 6, [10, 20, 1, 16]), (id, 7, [])]
+}
+
+test "wayland: GNOME lifts the same field on a second tap" {
+    let d = desk()
+    d.way.is_gnome = true
+    let w = Window { id: d.way.tops[0].surface }
+    let id = d.way.seat.writing.id
+    let _ = hear(mut d, [event(id, 0, [w.id])])
+    d.tell_caret(w, .Some((100, 740, 24)), .Text, true)
+    d.tell_caret(w, .None)
+    d.tell_caret(w, .Some((100, 740, 24)), .Text, true)
+    let places = [m.2.clone() for m in said(mut d) if m.0 == id && m.1 == 6]
+    assert places == [[100, 740, 1, 24], [99, 740, 2, 24], [100, 740, 1, 24], [99, 740, 2, 24]]
+}
+
+test "wayland: a picture is there for other programs, and a text along with it" {
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let d = desk()
+        for (text, count) in [("", 3u64), ("words", 6)] {
+            d.offer(page.Clip { text: text.clone(), image: b"PNG" }, .Clipboard)
+            assert said(mut d).len() == count
+        }
+    }
+}
+
+test "wayland: copying, and what is dropped" {
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let d = desk()
+        let (seat, offer) = (d.way.seat.data, FIRST_OFFER)
+        d.way.seat.pastes = d.way.tops[0].surface
+        d.offer(page.Clip { text: "héllo", html: "<b>héllo</b>" }, .Clipboard)
+        let ours = d.way.seat.source
+        assert said(mut d).len() == 6 && ours != 0
+        // The other side of the pipes is us, too.
+        let _ = hear(mut d, [event(seat, 0, [offer]), event(offer, 0, [], "text/html"), event(offer, 0, [], "UTF8_STRING"), event(seat, 5, [offer])])
+        let events: Vec<Event> = []
+        // What never came of an earlier paste holds up nothing.
+        paste_way(mut d, mut events, .Clipboard)
+        let early = [p.fd for p in d.way.seat.pipes]
+        for (fd, _) in std.mem.take(mut d.way.goes) { std.sys.close_raw(fd) }
+        paste_way(mut d, mut events, .Clipboard)
+        assert early.len() == 2 && d.way.seat.pipes.len() == 2 && d.way.seat.spent == early
+        for fd in std.mem.take(mut d.way.seat.spent) { std.sys.close_raw(fd) }
+        let _ = said(mut d)
+        let ends: Vec<i32> = []
+        for kind in ["UTF8_STRING", "text/html"] {
+            let (end, _) = d.way.goes.try_remove(0) ?? (-1, false)
+            d.way.came.push(end)
+            ends.push(end)
+            let _ = hear(mut d, [event(ours, 1, [], kind)])
+        }
+        assert d.way.seat.pipes.len() == 4
+        work_pipes(mut d, mut events)
+        assert events.is_empty() && d.way.seat.spent == ends
+        for end in ends { std.sys.close_raw(end) }
+        work_pipes(mut d, mut events)
+        assert events.len() == 1 && events[0].kind is .Pasted(clip) && clip.text == "héllo" && clip.html == "<b>héllo</b>" && d.way.seat.pipes.is_empty()
+        // Files come with their names as a text. A list without any is no more than that text.
+        for (list, want) in [("file:///tmp/a%20b\r\n", 1u64), ("https://a.example/\r\n", 0)] {
+            events = []
+            d.way.seat.got = page.Clip { text: "" }
+            d.way.seat.pastes = d.way.tops[0].surface
+            for (is_list, said) in [(true, list.clone()), (false, "a b".clone())] {
+                let ends = std.sys.PipePair { read: -1, write: -1 }
+                std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC) catch { std.os.Errno { .. } => assert false }
+                let _ = std.os.write_raw_all(ends.write, std.bytes.of_str(said)) catch { std.os.Errno { .. } => () }
+                std.sys.close_raw(ends.write)
+                d.way.seat.pipes.push(Pipe { fd: ends.read, is_list, data: std.bytes.Bytes.new() })
+            }
+            while events.is_empty() { work_pipes(mut d, mut events) }
+            assert match events[0].kind { .PastedFiles { paths, clip } => paths == ["/tmp/a b"] && clip.text == "a b" && want == 1, .Pasted(clip) => clip.text == "a b" && want == 0, _ => false }
+            for fd in std.mem.take(mut d.way.seat.spent) { std.sys.close_raw(fd) }
+        }
+        d.way.seat.spent = []
+        // KWin says twice that it is over, and somebody may still want what was there. We say goodbye once, or the compositor hangs up.
+        let _ = said(mut d)
+        d.way.came.push(99)
+        let _ = hear(mut d, [event(ours, 2, []), event(ours, 2, []), event(ours, 1, [], "UTF8_STRING")])
+        assert d.clipboard.text == "" && said(mut d) == [(ours, 1, [])] && d.way.came.is_empty() && d.way.seat.spent.contains(99)
+        let _ = hear(mut d, [event(DISPLAY, 1, [ours])])
+        assert d.way.ended.is_empty() && new_object(mut d, .Nothing) == ours
+
+        let files = offer + 1
+        let _ = hear(mut d, [event(seat, 0, [files]), event(files, 0, [], FILES), event(seat, 1, [9, d.way.tops[0].surface, 5 << 8, 6 << 8, files]), event(files, 2, [1])])
+        let _ = said(mut d)
+        d.way.seat.spent = []
+        know_files(mut d, mut events, "file:///a%20b\r\n")
+        let events = hear(mut d, [event(seat, 3, [1, 7 << 8, 8 << 8]), event(seat, 4, []), event(seat, 2, [])])
+        assert events.len() == 1 && events[0].kind is .Files { x, y, paths, dropped, .. } && x == 7.0 && y == 8.0 && dropped && paths == ["/a b"]
+        assert said(mut d) == [(files, 3, []), (files, 2, [])] && d.drag.is_none() && d.way.seat.offers.len() == 1
+
+        let words = offer + 2
+        let _ = hear(mut d, [event(seat, 0, [words]), event(words, 0, [], "text/plain"), event(seat, 1, [9, d.way.tops[0].surface, 0, 0, words])])
+        // It has no files, so we ask for the text.
+        ask_way_files(mut d, mut events)
+        assert d.way.goes.is_empty() && d.due == 0
+        ask_way_files(mut d, mut events)
+        let (end, _) = d.way.goes.try_remove(0) ?? (-1, false)
+        let _ = std.os.Libc.write(end, "file:///etc/hosts") ?? 0
+        std.sys.close_raw(end)
+        assert hear(mut d, [event(seat, 4, [])]).is_empty()
+        events.clear()
+        work_pipes(mut d, mut events)
+        assert events.len() == 1 && events[0].kind is .Files { paths, text, dropped, .. } && paths.is_empty() && text == "file:///etc/hosts" && dropped && d.drag.is_none()
+    }
+}
+
+@target(os: "linux")
+test "wayland: a tab goes from window to window, and nowhere" {
+    provide { hemo.Paper, std.os.Libc } {
+        let d = desk()
+        let (one, two) = (window_of(d), d.new_window("Other", 300, 200))
+        let (seat, offer) = (d.way.seat.data, FIRST_OFFER)
+        d.way.seat.serial = 7
+        d.way.seat.pressed = (12.0, 4.0)
+        let _ = said(mut d)
+        // The last time the desktop itself takes it, and wants to know what it is.
+        d.clipboard = page.Clip { text: "secret" }
+        for (lands, end) in [(true, 4u16), (false, 2), (false, 4)] {
+            // With a picture of it, which goes when it does, and without.
+            let pixels: Vec<u32> = if lands { [1, 2] } else { [] }
+            d.larger = 2.0
+            assert d.give(one, desk.Load { is_tab: true }, desk.Spot { x: 5.0, y: 2.5, width: 2.0, height: 1.0 }, if lands { 2 } else { 0 }, pixels)
+            d.larger = 1.0
+            let all = said(mut d)
+            let source = all[0].2[0]
+            let start = all.find_index({ x => x.0 == seat && x.1 == 0 }) ?? 0
+            let picture = all[start].2[2]
+            assert all[start].2 == [source, one.id, picture, 7] && all[2] == (source, 2, [2]) && (picture != 0) == lands && all[all.len() - 1] == (if lands { (picture, 6, []) } else { (seat, 0, [source, one.id, 0, 7]) })
+            let events = hear(mut d, [event(seat, 0, [offer]), event(offer, 0, [], TAB), event(seat, 1, [9, two.id, 5 << 8, 6 << 8, offer]), event(offer, 2, [2]), event(seat, 3, [1, 7 << 8, 8 << 8])])
+            assert events.len() == 1 && events[0].window == two && events[0].kind is .Carried { x, y, dropped } && x == 7.0 && y == 8.0 && !dropped
+            assert said(mut d).any({ x => x == (offer, 4, [2, 2]) }) && all.any({ x => x == (picture, 10, [(-2i32).cast_unsigned(), 1]) }) == lands && all.any({ x => x.1 == 2 && x.2 == [4u32, 2] }) == lands
+            if lands {
+                let events = hear(mut d, [event(seat, 4, []), event(seat, 2, []), event(source, 3, []), event(source, 4, [])])
+                assert events.len() == 1 && events[0].kind is .Carried { x, dropped, .. } && x == 7.0 && dropped
+                let all = said(mut d)
+                assert all.view_of()[..3] == [(offer, 3, []), (offer, 2, []), (source, 1, [])] && all.len() == 6 && all[5] == (picture, 0, []) && d.drag.is_none()
+            } else {
+                d.way.came.push(-1)
+                let events = hear(mut d, [event(seat, 2, []), event(source, 1, [], TAB), event(source, end, [])])
+                assert d.way.seat.pipes.len() == 1 && d.way.seat.pipes[0].data.is_empty()
+                d.way.seat.pipes.truncate(0)
+                assert events.len() == 2 && events[0].window == two && events[0].kind is .MouseLeft && events[1].window == one && events[1].kind is .LetGo
+                assert said(mut d) == [(offer, 2, []), (source, 1, [])] && d.way.seat.offers.is_empty()
+            }
+        }
+        // One of another program stays there.
+        let events = hear(mut d, [event(seat, 0, [offer]), event(offer, 0, [], TAB), event(seat, 1, [9, two.id, 5 << 8, 6 << 8, offer]), event(seat, 4, [])])
+        assert events.is_empty() && said(mut d).is_empty()
+        let d = Display.new(-1)
+        assert !d.give(one, desk.Load { is_tab: true }, desk.Spot { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 0, [])
+    }
+}
+
+@target(os: "linux")
+test "wayland: what somebody drags out of a page goes to other programs, and comes back" {
+    provide { hemo.Paper, std.os.Libc } {
+        let d = desk()
+        let (one, seat, offer, none) = (window_of(d), d.way.seat.data, FIRST_OFFER, desk.Spot { x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
+        // There is nothing in it for others.
+        assert !d.give(one, desk.Load { name: "Some" }, none, 0, [])
+        let _ = said(mut d)
+        assert d.give(one, desk.Load { files: ["/tmp/a ö.png"], url: "https://a.example/ö.png", text: "https://a.example/a", html: "<b>a</b>" }, none, 0, [])
+        let all = said(mut d)
+        let source = all[0].2[0]
+        assert all.count({ x => x.0 == source && x.1 == 0 }) == 5 && all.any({ x => x == (source, 2, [1]) }) && !d.give(one, desk.Load { text: "another" }, none, 0, [])
+        for (kind, want) in [("text/uri-list", "file:///tmp/a%20%C3%B6.png\r\n"), ("text/plain", "https://a.example/a"), ("text/html", "$HTML_HEAD<b>a</b>")] {
+            d.way.came.push(-1)
+            assert hear(mut d, [event(source, 1, [], kind)]).is_empty() && std.text.from_utf8_lossy(d.way.seat.pipes[0].data) == want
+            d.way.seat.pipes.truncate(0)
+        }
+        // Over the window that it came from it is like that of any other program.
+        assert hear(mut d, [event(seat, 0, [offer]), event(offer, 0, [], "text/uri-list"), event(seat, 1, [9, one.id, 5 << 8, 6 << 8, offer]), event(offer, 2, [1])]).is_empty()
+        assert said(mut d).any({ x => x == (offer, 4, [1, 1]) }) && d.drag is .Some(g) && !g.is_tab
+        let events = hear(mut d, [event(seat, 2, []), event(source, 4, [])])
+        assert events.len() == 2 && events[0].kind is .MouseLeft && events[1].window == one && events[1].kind is .LetGo && d.way.seat.given.text == "" && d.way.seat.carried.is_empty()
+        // A link is no file.
+        let link = desk.Load { url: "https://a.example/", name: "Å", text: "https://a.example/" }
+        assert kinds_of(link) == ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "text/x-moz-url"] && given_as(link, "text/x-moz-url").len() == 40 && given_as(link, "text/x-moz-url")[36..] == [10u8, 0, 0xC5, 0]
+    }
+}
+
+@target(os: "linux")
+test "wayland: a drag of a picture without pixels has no picture of its own" {
+    provide { hemo.Paper, std.os.Libc } {
+        let d = desk()
+        let (one, seat) = (window_of(d), d.way.seat.data)
+        let _ = said(mut d)
+        assert d.give(one, desk.Load { text: "a" }, desk.Spot { x: 0.0, y: 0.0, width: 1.0, height: 0.0 }, 1, [])
+        let all = said(mut d)
+        let source = all[0].2[0]
+        assert all.any({ x => x.0 == seat && x.1 == 0 && x.2.len() == 4 && x.2[0] == source && x.2[1] == one.id && x.2[2] == 0 }) && d.way.seat.carried == [source]
+    }
+}
+
+@target(os: "linux")
+test "wayland: whatever the compositor sends, nothing traps" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let d = desk()
+    d.keyboard.map = read_keymap(SMALL_KEYMAP)
+    let other = d.new_window("Other", 300, 200)
+    for _ in 0..600 {
+        if r.below(100) == 0 {
+            provide { hemo.Paper, std.os.Libc } { d.close_window(other) }
+            other = d.new_window("Other", 300, 200)
+        }
+        let to = if r.below(8) == 0 { FIRST_OFFER + r.below(3).to_u32() } else { r.below(d.way.kinds.len()).to_u32() }
+        // The end of everything comes seldom enough.
+        if to == DISPLAY && r.below(20) != 0 { continue }
+        let words: Vec<u32> = []
+        for _ in 0..r.below(8) { words.push(match r.below(5) { 0 => d.way.tops[r.below(d.way.tops.len())].surface, 1 => FIRST_OFFER + r.below(3).to_u32(), 2 => r.next().to_u32(), _ => r.below(12).to_u32() }) }
+        let _ = hear(mut d, [event(to, r.below(10).to_u16(), words, if r.below(3) == 0 { FILES } else { "" })])
+        if r.below(10) == 0 { d.tell_caret(Window { id: d.way.tops[0].surface }, .Some((1, 2, 3))) }
+        if r.below(10) == 0 { d.leave_method() }
+        // It may say that numbers are free that aren't.
+        assert d.windows.len() <= 2 && d.way.tops.len() <= 2
+        d.outbox.clear()
+    }
+}
+
+test "wayland: fingers that pinch turn the wheel with Ctrl" {
+    let d = desk()
+    let (pinch, turned) = (d.way.seat.pinch, 0.0f32)
+    let _ = hear(mut d, [mouse(d, 0, [5, d.way.tops[0].surface, 0, 0])])
+    assert pinch != 0
+    for apart in [1.0f32, 1.5, 2.0, 1.0] {
+        let events = hear(mut d, [event(pinch, 1, [5, 0, 0, to_fixed(apart), 0])])
+        assert events.len() == 1 && events[0].kind is .Wheel { dx, dy, mods, .. } && dx == 0.0 && mods == page.CONTROL | page.PINCH && (dy < 0.0) == (apart > 1.0)
+        if events[0].kind is .Wheel { dy, .. } { turned += dy }
+    }
+    assert turned.abs() < 0.01
+}
+
+test "wayland: a film goes to GNOME as it was unpacked, and to others in pixels" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, hemo.Win32, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 4, 3, []))
+        let (w, sheet, shm) = (window_of(d), hemo.Sheet.new(), global(d, "wl_shm"))
+        assert sheet.grow(64)
+        let _ = hear(mut d, [event(shm, 0, [OPAQUE]), event(shm, 0, [PLANES])])
+        assert d.way.knows_planes && !d.takes_planes()
+        has_too(mut d, 99, "gtk_shell1", 5)
+        assert d.takes_planes() && global(d, "gtk_shell1") == 0
+        d.place_film(w, .Some(FilmSpot { left: 0.0, top: 0.0, width: 4.0, height: 4.0, seen: hemo.ui.Part { x0: 0, y0: 0, x1: 4, y1: 3 } }))
+        d.show_film(w, hemo.FilmPicture { page: 5, tray: 2, fd: sheet.fd, from: 8, width: 4, height: 2, planes: true })
+        // Eight bytes of brightness and two of each colour, in rows of four and two.
+        let all = said(mut d)
+        assert all.any({ s => s.0 == shm && s.1 == 0 && s.2[1] == 32 + 12 }) && all.any({ s => s.2.len() == 6 && s.2[1..] == [32, 4, 2, 4, PLANES] })
+        d.show_film(w, hemo.FilmPicture { page: 5, tray: 3, fd: sheet.fd, from: 8, width: 4, height: 2 })
+        assert said(mut d).any({ s => s.2.len() == 6 && s.2[1..] == [32, 4, 2, 16, OPAQUE] })
+        sheet.close()
+        d.close_window(w)
+    }
+}
+
+test "wayland: the first picture of a window has the format of those that let a page through, and says that it is opaque" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 4, 3, []))
+        let w = window_of(d)
+        d.begin(w, 0, 0, 4, 3)
+        for y in 0..3u32 { d.put([y, y, y, y]) }
+        show(mut d)
+        assert said(mut d).any({ s => s.2.len() == 6 && s.2[1..] == [0, 4, 3, 16, SEE_THROUGH] }) && d.way.tops[0].solid == .Some((4, 3, [0, 0, 0, 0], true))
+        // In Hyprland nothing goes below it.
+        let m = event(REGISTRY, 0, [99], "hyprland_surface_manager_v1")
+        m.push_u32_le(2)
+        m.put_u32_le(4, m.len().to_u32() << 16)
+        assert d.shows_below() && d.shows_page(w, hemo.ui.Part.of(0, 0, 9, 9))
+        let _ = hear(mut d, [m])
+        assert !d.shows_below() && !d.shows_page(w, hemo.ui.Part.of(0, 0, 9, 9))
+        d.close_window(w)
+    }
+}
+
+test "wayland: a film has a surface below the window, and moves together with the window's picture" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, hemo.Win32, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 4, 3, []))
+        let (w, sheet) = (window_of(d), hemo.Sheet.new())
+        assert d.shows_below() && sheet.grow(64)
+        let spot = FilmSpot { left: 1.0, top: 1.0, width: 2.0, height: 4.0, seen: hemo.ui.Part { x0: 1, y0: 1, x1: 3, y1: 3 } }
+        let x = hemo.FilmPicture { page: 5, tray: 2, fd: sheet.fd, from: 8, width: 2, height: 2 }
+        // Without a place it doesn't show.
+        d.show_film(w, x)
+        assert d.way.tops[0].film.surface == 0
+        d.place_film(w, .Some(spot))
+        d.show_film(w, x)
+        let (film, all) = ((d.way.tops[0].film.surface, d.way.tops[0].film.place, d.way.tops[0].film.view), said(mut d))
+        assert d.film_takes(w, 5, 2) && !d.film_takes(w, 4, 2) && film.0 != 0
+        // The upper half of it, below the window, and all of that waits for the picture of the window.
+        let wants: Vec<(u32, u16, Vec<u32>)> = [(film.1, 3, [w.id]), (film.1, 1, [1, 1]), (film.2, 1, [0, 0, 512, 256]), (film.2, 2, [2, 2]), (film.0, COMMIT, [])]
+        for want in wants { assert all.contains(want) }
+        assert !all.any({ s => s.0 == film.1 && s.1 == 5 })
+        d.begin(w, 0, 0, 4, 3)
+        for y in 0..3u32 { d.put([y, y, y, y]) }
+        show(mut d)
+        let after = said(mut d)
+        // That lets something through, but only there. From then on the film goes by itself.
+        assert after[after.len() - 1] == (film.1, 5, []) && after.any({ s => s.0 == w.id && s.1 == 4 }) && d.way.tops[0].leaves[d.way.tops[0].front].format == SEE_THROUGH
+        d.show_film(w, hemo.FilmPicture { tray: 3, from: 12, ..x })
+        let next = said(mut d)
+        assert next[next.len() - 1] == (film.0, COMMIT, []) && !next.any({ s => s.0 == w.id }) && d.film_takes(w, 5, 2) && d.film_takes(w, 5, 3)
+        // The compositor has read the first one.
+        let _ = hear(mut d, [event(d.way.tops[0].film.leaves[0].buffer, 0, [])])
+        assert !d.film_takes(w, 5, 2) && d.film_takes(w, 5, 3)
+        // It is over once the window has a picture without a hole.
+        let _ = hear(mut d, [event(d.way.tops[0].next, 0, [0])])
+        d.place_film(w, .None)
+        assert d.way.tops[0].film.surface != 0
+        d.begin(w, 0, 0, 4, 3)
+        for y in 0..3u32 { d.put([y, y, y, y]) }
+        show(mut d)
+        assert d.way.tops[0].film.surface == 0 && !d.film_takes(w, 5, 3) && (d.way.tops[0].solid ?? (0, 0, [1i32; 4], true)).2 == [0, 0, 0, 0]
+        sheet.close()
+        d.close_window(w)
+    }
+}
+
+test "wayland: a film below a page that lies below the window goes along with that, and the window needs no other picture" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, hemo.Win32, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 9, 16, []))
+        let (w, sheet) = (window_of(d), hemo.Sheet.new())
+        assert sheet.grow(200)
+        // Six rows of four pixels show, and there is room for as many more: five of them in the one surface, and the last one in the other. A row further on these are four and two.
+        let (l, at) = (hemo.Lies { across: 4, high: 6, from: 100, first: 3, spare: 6 }, hemo.ui.Part.of(2, 3, 4, 6))
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: [] }, at)
+        d.begin(w, 0, 0, 9, 16)
+        for y in 0..16u32 { d.put([y; 9]) }
+        show(mut d)
+        let _ = said(mut d)
+        let x = hemo.FilmPicture { page: 5, tray: 2, fd: sheet.fd, from: 8, width: 2, height: 4 }
+        // Its rows in the window, how far the page has gone, and where the two surfaces are open for it.
+        for (y0, y1, down, open) in [(5u32, 9u32, 0i32, [[1u32, 2, 2, 3], [1, 0, 2, 1]]), (4, 8, 1, [[1, 1, 2, 3], [1, 0, 2, 1]]), (0, 0, 5, [[0, 0, 0, 0], [0, 0, 0, 0]])] {
+            drawn(mut d)
+            d.place_film(w, if y0 < y1 { .Some(FilmSpot { left: 3.0, top: y0.to_f32(), width: 2.0, height: 4.0, seen: hemo.ui.Part { x0: 3, y0, x1: 5, y1 } }) } else { .None })
+            if y0 < y1 { d.show_film(w, x) }
+            let (film, surface) = (d.way.tops[0].film.place, d.way.tops[0].film.surface)
+            d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l.moved(down), new: [] }, at)
+            show(mut d)
+            let (all, u) = (said(mut d), d.way.tops[0].through.page.upper)
+            for (k, want) in [(u, open[0]), (1 - u, open[1])] {
+                let (us, place) = (d.way.tops[0].through.page.halves[k].surface, d.way.tops[0].through.page.halves[k].place)
+                if all.find_index({ s => s.0 == us && s.1 == 4 }) is .Some(i) { assert all[i - 2].2 == [0, 0, 4, 12] && all[i - 1] == (all[i].2[0], 2, want.to_vec()) } else { assert want == [0, 0, 0, 0] || down == 1 }
+                // The film is below both.
+                if down == 0 {
+                    let (one, other) = (all.find_index({ s => s.0 == film && s.1 == 3 }) ?? 999, all.find_index({ s => s.0 == place && s.1 == 3 }) ?? 0)
+                    assert one < other
+                }
+            }
+            // All of it shows with one commit of the window, which has the picture that it had. After that the film goes by itself, or away.
+            let i = all.find_index({ s => s.0 == w.id && s.1 == COMMIT }) ?? 0
+            assert !all.any({ s => s.0 == w.id && s.1 == 1 }) && all[i + 1] == (if y0 < y1 { (film, 5, []) } else { (d.way.tops[0].film.view, 0, []) }) || y0 == y1 && all[i + 2] == (film, DESTROY, []) && all[i + 3] == (surface, DESTROY, [])
+            assert (d.way.tops[0].solid ?? (0, 0, [0; 4], true)).2 == [2, 3, 6, 9] && (d.way.tops[0].film.surface != 0) == (y0 < y1)
+        }
+        // Another film elsewhere, and nothing new of the page.
+        drawn(mut d)
+        d.place_film(w, .Some(FilmSpot { left: 2.0, top: 3.0, width: 1.0, height: 1.0, seen: hemo.ui.Part { x0: 2, y0: 3, x1: 3, y1: 4 } }))
+        d.show_film(w, x)
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l.moved(5), new: [] }, at)
+        show(mut d)
+        assert said(mut d).any({ s => s.1 == 2 && s.2 == [0u32, 0, 1, 1] })
+        sheet.close()
+        d.close_window(w)
+    }
+}
+
+test "wayland: a page below the window shows what is in its memory however it scrolls, and the compositor takes no more than what is new" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 9, 16, []))
+        let (w, sheet, r) = (window_of(d), hemo.Sheet.new(), std.rand.seeded(5))
+        assert d.shows_page(w, hemo.ui.Part.of(2, 3, 3, 12)) && sheet.grow(64)
+        // Twelve rows of three pixels: as the page shows them, as they lie in its memory, and what the compositor has of that for each of the two surfaces.
+        let (across, high) = (3u32, 12u32)
+        let l = hemo.Lies { across, high, from: 8, first: 0 }
+        let (page_, memory, copies) = (Vec.filled<u32>(36, 0), Vec.filled<u32>(36, 0), [Vec.filled<u32>(36, 0), Vec.filled<u32>(36, 0)])
+        let (places, sources, own): ([(u32, u32); 2], [(u32, u32); 2], Vec<hemo.ui.Part>) = ([(0, 0), (0, 0)], [(0, 0), (0, 0)], [])
+        for step in 0..400u32 {
+            // It goes up or down by some rows, but for two pixels that stay where they are. Then something changes elsewhere.
+            let by = if step == 0 || r.below(9) == 0 { 0 } else if r.below(3) == 0 { high - 1 - r.below(3).to_u32() } else { 1 + r.below(3).to_u32() }
+            let parts: Vec<(u32, u32, u32, u32)> = if step == 0 { [(0, 0, across, high)] } else { [] }
+            if by > 0 {
+                let (is_down, old) = (r.below(40) > step.to_u64() / 10, page_.clone())
+                for y in 0..high { for x in 0..across {
+                    let from = if is_down { y + by } else { y + high - by }
+                    let stays = y == 4 && x > 0
+                    if stays { page_[(y * across + x).to_u64()] = old[(y * across + x).to_u64()] } else if is_down && from < high { page_[(y * across + x).to_u64()] = old[(from * across + x).to_u64()] } else if !is_down && from >= high { page_[(y * across + x).to_u64()] = old[((from - high) * across + x).to_u64()] }
+                } }
+                l.first = (l.first + if is_down { by } else { high - by }) % high
+                let was = if is_down { if by <= 4 { 4 - by } else { high } } else { 4 + by }
+                parts = [if is_down { (0, high - by, across, high) } else { (0, 0, across, by) }, (1, 4, across, 5)]
+                if was < high { parts.push((1, was, across, was + 1)) }
+            }
+            if r.below(3) == 0 {
+                let y0 = r.below(high.to_u64()).to_u32()
+                parts.push((r.below(2).to_u32(), y0, across, std.num.min(y0 + 1 + r.below(8).to_u32(), high)))
+            }
+            // Now and then the window has room for fewer rows than the picture has, and hears nothing of what is new beyond those.
+            let seen = if step / 50 % 2 == 1 { 7u32 } else { high }
+            let news = step % 50 == 0 || by > 0 || parts.any({ p => p.1 < seen })
+            let (new, fresh): (Vec<(u32, u32, u32, u32)>, u64) = ([], 0)
+            for (x0, y0, x1, y1) in parts {
+                for y in y0..y1 { for x in x0..x1 { if !(y == 4 && x > 0) || step == 0 { page_[(y * across + x).to_u64()] = 1000 * step + y * across + x } } }
+                new.append_move(l.spots(x0, y0, x1, y1))
+                fresh += ((x1 - x0) * (y1 - y0)).to_u64()
+            }
+            for y in 0..high { for x in 0..across { memory[((l.first + y) % high * across + x).to_u64()] = page_[(y * across + x).to_u64()] } }
+            // Somebody may want to know when the next picture begins. That was before this one.
+            let waited = step % 3 == 2
+            if waited {
+                d.way.tops[0].wants_beat = true
+                show(mut d)
+                d.way.tops[0].wants_beat = false
+                let _ = said(mut d)
+            }
+            let at = hemo.ui.Part.of(2, 3, across, seen)
+            let upper = d.way.tops[0].through.page.upper
+            if d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new }, at) is .Some(x) { own = x.clone() }
+            show(mut d)
+            let (all, taken) = (said(mut d), 0u64)
+            for k in 0..2 {
+                let (surface, place, view) = (d.way.tops[0].through.page.halves[k].surface, d.way.tops[0].through.page.halves[k].place, d.way.tops[0].through.page.halves[k].view)
+                let is_there = all.any({ s => s.0 == surface && s.1 == 1 })
+                for s in all {
+                    if s.0 == surface && s.1 == 9 {
+                        assert is_there && s.2[0] + s.2[2] <= across && s.2[1] + s.2[3] <= high
+                        taken += (s.2[2] * s.2[3]).to_u64()
+                        for y in s.2[1]..s.2[1] + s.2[3] { for x in s.2[0]..s.2[0] + s.2[2] { copies[k][(y * across + x).to_u64()] = memory[(y * across + x).to_u64()] } }
+                    }
+                    if s.0 == place && s.1 == 1 { places[k] = (s.2[0], s.2[1]) }
+                    if s.0 == view && s.1 == 1 { sources[k] = (s.2[1] / 256, s.2[3] / 256) }
+                }
+            }
+            // The window's own picture stays as it is.
+            assert !all.any({ s => s.0 == w.id && s.1 == 1 }) && all.any({ s => s == (w.id, COMMIT, []) }) == news && d.reads_page(w) == (taken > 0)
+            // Nobody has to take the pixels of the window once more for that.
+            assert !all.any({ s => s.0 == w.id && s.1 is 2 | 9 })
+            // Up to two rows more go from one surface to the other, or all if they change their places. And what the window had no room for comes later.
+            assert taken <= fresh + 2 * across.to_u64() || step % 50 == 0 || step / 50 % 2 == 1 || d.way.tops[0].through.page.upper != upper
+            let shown = Vec.filled<u32>(36, 0)
+            for k in 0..2 { for y in 0..sources[k].1 { for x in 0..across { shown[((places[k].1 - 3 + y) * across + x).to_u64()] = copies[k][((sources[k].0 + y) * across + x).to_u64()] } } }
+            // A row that neither has the window draws itself, over them.
+            for o in own { for y in o.y0 - 3..o.y1 - 3 { for x in 0..across { shown[(y * across + x).to_u64()] = page_[(y * across + x).to_u64()] } } }
+            assert shown.view_of()[..(seen * across).to_u64()] == page_.view_of()[..(seen * across).to_u64()] && places[0].0 == 2 && places[1].0 == 2
+            // It says that it has read them, or only that a picture was drawn. That may be an older one.
+            let buffers = [h.buffer for h in d.way.tops[0].through.page.halves]
+            if step % 2 == 0 { for b in buffers { let _ = hear(mut d, [event(b, 0, [])]) } }
+            assert step % 2 == 1 || !d.reads_page(w)
+            if d.reads_page(w) {
+                let (next, asked) = (d.way.tops[0].next, d.way.tops[0].through.asked)
+                assert all.any({ s => s == (w.id, 3, [asked]) }) && (next != asked) == waited
+                let _ = hear(mut d, [event(next, 0, [0])])
+                assert d.reads_page(w) == waited
+                if waited { let _ = hear(mut d, [event(asked, 0, [0])]) }
+            }
+            if d.way.tops[0].next != 0 { let _ = hear(mut d, [event(d.way.tops[0].next, 0, [0])]) }
+            assert !d.reads_page(w) && !d.busy(w)
+        }
+        // Nobody asks for more than a picture has that is smaller by now.
+        for (wide, tall) in [(across - 1, high), (across, high - 1)] {
+            d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: hemo.Lies { across: wide, high: tall }, new: [] }, hemo.ui.Part.of(2, 3, across, high))
+            show(mut d)
+            assert said(mut d).is_empty()
+        }
+        // It goes away with the next picture of the window, and not before that.
+        d.end_page(w)
+        show(mut d)
+        assert d.way.tops[0].through.page.halves.len() == 2 && said(mut d).is_empty()
+        d.begin(w, 0, 0, 9, 16)
+        for y in 0..16u32 { d.put([y; 9]) }
+        show(mut d)
+        assert d.way.tops[0].through.page.halves.is_empty() && (d.way.tops[0].solid ?? (0, 0, [1i32; 4], true)).2 == [0, 0, 0, 0]
+        sheet.close()
+        d.close_window(w)
+    }
+}
+
+test "wayland: what scrolls in a box has two surfaces of its own below the page, wherever that is, and the compositor takes only its new rows" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 12, 18, []))
+        let (w, sheet, r, at) = (window_of(d), hemo.Sheet.new(), std.rand.seeded(6), hemo.ui.Part.of(2, 3, 8, 12))
+        assert sheet.grow(400)
+        // Seven rows of five pixels show, and five more have room. Each has its number in the memory, and `top` is the first that shows. Its corner may be beyond the edges of the view.
+        let (m, top, x, y) = (hemo.Lies { across: 5, high: 7, from: 100, spare: 5 }, 50i32, 1i32, 2i32)
+        let (memory, copies) = (Vec.filled<i32>(12, 0), [Vec.filled<i32>(12, 0), Vec.filled<i32>(12, 0)])
+        let (places, sources, own): ([(u32, u32); 2], [[u32; 4]; 2], Vec<hemo.ui.Part>) = ([(0, 0); 2], [[0; 4]; 2], [])
+        for step in 0..500u32 {
+            let (has_box, was, moves) = (step % 40 < 36, d.way.tops[0].through.box.upper, step % 40 == 0 || r.below(6) == 0)
+            let by = if r.below(9) == 0 { 20 } else { r.below(7).to_i32() - 3 }
+            top += by
+            m = m.moved(by)
+            if moves { x = r.below(6).to_i32() - 2; y = r.below(18).to_i32() - 6 }
+            let (new, fresh): (Vec<(u32, u32, u32, u32)>, u64) = ([], 0)
+            // Some of those below are painted ahead.
+            for k in 0..7 + r.below(4).to_u32() {
+                let i = (m.first + k) % 12
+                if memory[i] == top + k.to_i32() && step % 40 != 0 { continue }
+                memory[i] = top + k.to_i32()
+                new.push((0, i, 5, i + 1))
+                fresh += 1
+            }
+            let box: Option<hemo.BoxPicture> = if has_box { .Some(hemo.BoxPicture { lies: m, x, y, new }) } else { .None }
+            let seen = hemo.ui.Part.at(x, y, 5, 7).on(at)
+            if d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: hemo.Lies { across: 8, high: 12 }, new: [], box }, at) is .Some(x) { own = x.clone() }
+            show(mut d)
+            let (all, taken) = (said(mut d), 0u64)
+            let halves = [(h.surface, h.place, h.view) for h in d.way.tops[0].through.box.halves]
+            for k in 0..halves.len() { for s in all {
+                if s.0 == halves[k].0 && s.1 == 1 && s.2[0] == 0 { copies[k] = Vec.filled<i32>(12, 0) }
+                if s.0 == halves[k].0 && s.1 == 9 {
+                    assert (s.2[0], s.2[2]) == (0, 5) && s.2[1] + s.2[3] <= 12
+                    taken += s.2[3].to_u64()
+                    for i in s.2[1]..s.2[1] + s.2[3] { copies[k][i] = memory[i] }
+                }
+                if s.0 == halves[k].1 && s.1 == 1 { places[k] = (s.2[0], s.2[1]) }
+                if s.0 == halves[k].2 && s.1 == 1 { sources[k] = [s.2[0] / 256, s.2[1] / 256, s.2[2] / 256, s.2[3] / 256] }
+            } }
+            // The window draws a row or two between the two itself now and then, and all of it where that is very little.
+            let is_own = seen is .Some(p) && p.y1 - p.y0 < 3
+            assert own.fold(0u32, { sum, o => sum + o.y1 - o.y0 }) <= if has_box { 2 } else { 0 } && (!has_box || !is_own || own.len() == 1)
+            if has_box && !is_own && seen is .Some(p) {
+                // Those that were painted ahead are new for the compositor once they come in, and so are those that were beyond the edge of the view until now. As many go from one to the other.
+                assert taken <= fresh + 2 * by.abs().to_u64() + 2 || moves || p.y1 - p.y0 < 7 || d.way.tops[0].through.box.upper != was
+                for k in 0..2 { assert (step, places[k].0, sources[k][0].to_i32(), sources[k][2]) == (step, p.x0, p.x0.to_i32() - 2 - x, p.x1 - p.x0) }
+                for i in p.y0..p.y1 {
+                    if own.any({ o => i >= o.y0 && i < o.y1 }) { continue }
+                    let k = if i >= places[0].1 && i < places[0].1 + sources[0][3] { 0u64 } else { 1 }
+                    assert i >= places[k].1 && i < places[k].1 + sources[k][3] && (step, copies[k][sources[k][1] + i - places[k].1]) == (step, top + i.to_i32() - 3 - y)
+                }
+                // Where it is the page isn't opaque.
+                assert d.way.tops[0].through.page.halves.any({ h => h.open is .Some(o) && o[1] != [0; 4] })
+            }
+            if step == 0 {
+                let order = [s.0 for s in all if s.1 == 3 && s.2 == [w.id]]
+                assert order[order.len() - 4..].to_vec() == [halves[0].1, halves[1].1, d.way.tops[0].through.page.halves[0].place, d.way.tops[0].through.page.halves[1].place]
+            }
+            for b in [h.buffer for h in d.way.tops[0].through.box.halves] { let _ = hear(mut d, [event(b, 0, [])]) }
+            for b in [h.buffer for h in d.way.tops[0].through.page.halves] { let _ = hear(mut d, [event(b, 0, [])]) }
+            if d.way.tops[0].next != 0 { let _ = hear(mut d, [event(d.way.tops[0].next, 0, [0])]) }
+            assert !d.reads_page(w)
+        }
+        // It goes away with the page.
+        d.end_page(w)
+        d.begin(w, 0, 0, 12, 18)
+        for y in 0..18u32 { d.put([y; 12]) }
+        show(mut d)
+        assert d.way.tops[0].through.box.halves.is_empty() && d.way.tops[0].through.box.shown.is_none()
+        sheet.close()
+        d.close_window(w)
+    }
+}
+
+test "wayland: a page paints no more over what the compositor took twice until that has drawn the second one" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 9, 16, []))
+        let (w, sheet) = (window_of(d), hemo.Sheet.new())
+        assert sheet.grow(64)
+        let (l, at) = (hemo.Lies { across: 3, high: 12, from: 8, first: 0 }, hemo.ui.Part.of(2, 3, 3, 12))
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: l.spots(0, 0, 3, 12) }, at)
+        show(mut d)
+        drawn(mut d)
+        // Somebody asks when the screen begins with its next picture, and then there is one of ours. So the answer comes before that one was read, and another one goes out.
+        d.way.tops[0].wants_beat = true
+        show(mut d)
+        d.way.tops[0].wants_beat = false
+        let beat = d.way.tops[0].next
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: l.spots(0, 2, 3, 3) }, at)
+        show(mut d)
+        assert d.reads_page(w) && d.busy(w)
+        let _ = hear(mut d, [event(beat, 0, [0])])
+        assert d.reads_page(w) && !d.busy(w)
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: l.spots(0, 7, 3, 9) }, at)
+        show(mut d)
+        // This is about the first of the two.
+        for b in [h.buffer for h in d.way.tops[0].through.page.halves] { let _ = hear(mut d, [event(b, 0, [])]) }
+        assert d.reads_page(w)
+        drawn(mut d)
+        assert !d.reads_page(w)
+        // From then on its word is enough again.
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: l.spots(0, 1, 3, 2) }, at)
+        show(mut d)
+        assert d.reads_page(w)
+        for b in [h.buffer for h in d.way.tops[0].through.page.halves] { let _ = hear(mut d, [event(b, 0, [])]) }
+        assert !d.reads_page(w)
+    }
+}
+
+test "wayland: no part of a page goes on to other rows in the same place and size, as a desktop with a graphics card paints nothing anew for that" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let (d, sheet, r) = (desk(), hemo.Sheet.new(), std.rand.seeded(3))
+        let _ = hear(mut d, wish(d, 1, 900, 700, []))
+        let w = window_of(d)
+        assert sheet.grow(200 * 200)
+        // So many rows are in the memory, and so many show.
+        for (rows, seen) in [(140u32, 100u32), (100, 100), (103, 100), (101, 100), (140, 3)] {
+            // From which row of the window on, from which one of the memory, and how many each of the two showed last.
+            let (first, was, moved) = (0u32, [[0u32; 3]; 2], 0u32)
+            for step in 0..400u32 {
+                first = (first + [0u32, 1, rows - 1, 7, rows - 30, 2, rows - 2][r.below(7)]) % rows
+                let new: Vec<(u32, u32, u32, u32)> = if r.below(3) == 0 { [(0, 5, 90, 9)] } else { [] }
+                d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: hemo.Lies { across: 90, high: 100, spare: rows - 100, first }, new }, hemo.ui.Part.of(3, 5, 90, seen))
+                show(mut d)
+                let all = said(mut d)
+                for k in 0..2 {
+                    let (place, view_) = (d.way.tops[0].through.page.halves[k].place, d.way.tops[0].through.page.halves[k].view)
+                    let (at, from) = (all.find({ s => s.0 == place && s.1 == 1 }), all.find({ s => s.0 == view_ && s.1 == 1 }))
+                    if at is .Some(a) && from is .Some(f) {
+                        let now = [a.2[1], f.2[1] / 256, f.2[3] / 256]
+                        assert now[2] > 0 && now[1] + now[2] <= rows
+                        if now[1] != was[k][1] {
+                            moved += 1
+                            assert step == 0 || (now[0], now[2]) != (was[k][0], was[k][2])
+                        }
+                        was[k] = now
+                    }
+                }
+                drawn(mut d)
+            }
+            assert moved > 300
+        }
+        sheet.close()
+        d.close_window(w)
+    }
+}
+
+test "wayland: what stays while the page below the window goes on lies over the rest of it" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        let _ = hear(mut d, wish(d, 1, 9, 16, []))
+        let (w, sheet) = (window_of(d), hemo.Sheet.new())
+        assert sheet.grow(100)
+        // Six rows of four pixels show, and there is room for as many more.
+        let (l, at) = (hemo.Lies { across: 4, high: 6, from: 10, first: 3, spare: 6 }, hemo.ui.Part.of(2, 3, 4, 6))
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: [] }, at)
+        show(mut d)
+        drawn(mut d)
+        let _ = said(mut d)
+        // Two rows further on: a head stays, and a bar at the right, of which the window has no room for all. What lies below something goes up with the rest.
+        let some = [hemo.Stay { x: 1, y: -2, width: 2, height: 4, from: 60, across: 5 }, hemo.Stay { x: 0, y: 0, width: 4, height: 1, from: 22, across: 4 }, hemo.Stay { x: 3, y: 1, width: 1, height: 9, from: 29, across: 7 }]
+        // How far the page is, when it painted that, where the first one is, whether that is news for the compositor, and which rows of it show where.
+        for (down, came, y, is_new, from, rows, place) in [(2i32, 1.0f64, -2i32, true, 2u32, 2u32, 3u32), (3, 1.0, 1, false, 0, 4, 4), (3, 2.0, 4, true, 0, 2, 7)] {
+            let stays = [hemo.Stay { y, ..some[0] }, some[1], some[2]].to_vec()
+            d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l.moved(down), new: [], stays: stays.clone(), came }, at)
+            show(mut d)
+            let (all, covers) = (said(mut d), [(h.surface, h.place, h.view, h.buffer) for h in d.way.tops[0].through.covers])
+            assert ends_late(d, all) && covers.len() == 3 && all.any({ s => s.0 == d.way.tops[0].through.page.halves[d.way.tops[0].through.page.upper].view && s.1 == 1 && s.2[1] == (3 + down.cast_unsigned()) * 256 })
+            for (k, spot, part) in [(0u64, [3u32, place], [0u32, from, 2, rows]), (1, [2, 3], [0, 0, 4, 1]), (2, [5, 4], [0, 0, 1, 5])] {
+                let ((surface, at_, view_, buffer), a) = (covers[k], stays[k])
+                // Where it begins, how large it is, and how far it is from one row to the next.
+                assert all.any({ s => s.2.len() == 6 && s.2[..5] == [buffer, a.from.to_u32() * 4, a.width, a.height, a.across * 4] }) == is_new
+                assert all.any({ s => s.0 == surface && s.1 == 1 && s.2[0] == buffer }) == is_new && all.any({ s => s.0 == surface && s.1 == 9 && s.2 == [0, 0, a.width, a.height] }) == is_new
+                assert d.way.tops[0].through.covers[k].is_taken == is_new
+                assert all.any({ s => s.0 == at_ && s.1 == 1 && s.2 == spot }) && all.any({ s => s.0 == view_ && s.1 == 1 && s.2 == [part[0], part[1] * 256, part[2] * 256, part[3] * 256] }) && all.any({ s => s.0 == view_ && s.1 == 2 && s.2 == part[2..] }) && all.any({ s => s.0 == surface && s.1 == COMMIT })
+            }
+            // Nothing is new.
+            d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l.moved(down), new: [], stays, came }, at)
+            show(mut d)
+            assert said(mut d).is_empty()
+            // The compositor says of each when it has read it.
+            for buffer in [h.buffer for h in d.way.tops[0].through.page.halves] { let _ = hear(mut d, [event(buffer, 0, [])]) }
+            for (_, _, _, buffer) in covers {
+                assert d.reads_page(w) == is_new
+                let _ = hear(mut d, [event(buffer, 0, [])])
+            }
+            assert !d.reads_page(w)
+        }
+        // One that is out of the view is gone, and nobody finds it below the window.
+        let covers = [(h.surface, h.place, h.buffer) for h in d.way.tops[0].through.covers]
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l.moved(3), new: [], stays: [hemo.Stay { y: 6, ..some[0] }, some[1], some[2]].to_vec(), came: 2.0 }, at)
+        show(mut d)
+        assert said(mut d).any({ s => s.0 == covers[0].0 && s.1 == 1 && s.2[0] == 0 }) && d.way.tops[0].through.covers[0].buffer == 0 && d.way.tops[0].through.covers[1].buffer == covers[1].2
+        // The page is where the picture is, and that lies elsewhere in the memory.
+        let old = [h.buffer for h in d.way.tops[0].through.page.halves]
+        d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: hemo.Lies { from: 20, ..l }, new: [] }, at)
+        show(mut d)
+        let all = said(mut d)
+        assert ends_late(d, all) && old.all({ b => all.any({ s => s == (b, DESTROY, []) }) })
+        for (surface, _, _) in covers[1..] { assert all.any({ s => s.0 == surface && s.1 == 1 && s.2[0] == 0 }) && all.any({ s => s.0 == surface && s.1 == COMMIT }) }
+        assert d.way.tops[0].through.covers.all({ h => h.buffer == 0 }) && d.way.tops[0].through.stays.is_empty()
+        d.end_page(w)
+        d.begin(w, 0, 0, 9, 16)
+        for y in 0..16u32 { d.put([y; 9]) }
+        show(mut d)
+        assert d.way.tops[0].through.covers.is_empty()
+        sheet.close()
+        d.close_window(w)
+    }
+}
+
+/// What that object was told last with this message.
+priv fn last_words_to(all: Vec<(u32, u16, Vec<u32>)>, id: u32, what: u16) -> Vec<f32> { if all.find({ s => s.0 == id && s.1 == what }) is .Some(s) { [n.to_f32() for n in s.2] } else { [] } }
+
+test "wayland: at every scale each pixel of a page is there once, on whole points of the compositor, and the window hears of those that it has to draw" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let r = std.rand.seeded(11)
+        // In 120ths, and how many pixels are a whole number of points then.
+        for (scale, n) in [(120u32, 1u32), (150, 5), (160, 4), (180, 3), (192, 8), (210, 7), (240, 2), (300, 5), (126, 21), (60, 1), (121, 0)] {
+            let (d, sheet) = (desk(), hemo.Sheet.new())
+            let _ = hear(mut d, wish(d, 1, 900, 700, []))
+            let _ = hear(mut d, [event(d.way.tops[0].scaler, 0, [scale])])
+            let (w, k) = (window_of(d), scale.to_f32() / 120.0)
+            assert grid(own_scale(d, w)) == n && d.shows_page(w, hemo.ui.Part.of(3, 5, 400, 300)) == (n > 0) && sheet.grow(200 * 200)
+            let (across, spare, shown_last) = (90u32, if scale % 7 == 0 { 0u32 } else { 40 }, 0u64)
+            for _ in 0..80 {
+                let at = hemo.ui.Part.of(r.below(30).to_u32(), r.below(60).to_u32(), 50 + r.below(40).to_u32(), 50 + r.below(50).to_u32())
+                let l = hemo.Lies { across, high: 100, spare, first: r.below(300).to_u32() }
+                let stays: Vec<hemo.Stay> = if r.below(4) == 0 { [hemo.Stay { x: 10, y: r.below(130).to_i32() - 20, width: 30, height: 11, from: 77, across }] } else { [] }
+                if !d.shows_page(w, at) { continue }
+                let own = d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: [(0, 0, 1, 1)], stays: stays.clone(), came: 1.0 }, at) ?? []
+                // Nothing is new after that, or only beyond the view, so the window has nothing to draw.
+                assert d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: [], stays: stays.clone(), came: 1.0 }, at).is_none()
+                assert d.show_page(w, hemo.SheetPicture { page: 5, fd: sheet.fd, lies: l, new: l.spots(0, at.y1 - at.y0, across, l.high + spare), stays: stays.clone(), came: 1.0 }, at).is_none()
+                show(mut d)
+                let (all, rows) = (said(mut d), l.rows().to_u32())
+                // Where each of the two is in the window, in pixels, and which part of the memory it shows.
+                let spots: Vec<(hemo.ui.Part, u32, u32)> = []
+                for h in d.way.tops[0].through.page.halves {
+                    let (place, from, size) = (last_words_to(all, h.place, 1), last_words_to(all, h.view, 1), last_words_to(all, h.view, 2))
+                    let ends = [place[0] * k, place[1] * k, (place[0] + size[0]) * k, (place[1] + size[1]) * k]
+                    assert ends.all({ x => (x - x.round()).abs() < 0.01 }) && ((ends[2] - ends[0]) * 256.0 - from[2]).abs() < 0.01 && ((ends[3] - ends[1]) * 256.0 - from[3]).abs() < 0.01
+                    let (x0, y0, x1, y1) = (ends[0].round().to_u32(), ends[1].round().to_u32(), ends[2].round().to_u32(), ends[3].round().to_u32())
+                    assert x0 < x1 && y0 < y1 && from[0] + from[2] <= across.to_f32() * 256.0 && from[1] + from[3] <= rows.to_f32() * 256.0
+                    spots.push((hemo.ui.Part { x0, y0, x1, y1 }, (from[0] / 256.0).to_u32(), (from[1] / 256.0).to_u32()))
+                }
+                for y in at.y0..at.y1 { for x in at.x0..at.x1 {
+                    let here = hemo.ui.Part.of(x, y, 1, 1)
+                    if own.any({ o => o.of_both(here).is_some() }) { continue }
+                    // Both can have some rows, but the same ones.
+                    let there = spots.filter { s => s.0.of_both(here).is_some() }
+                    assert !there.is_empty()
+                    for (p, left, top) in there { assert (left + x - p.x0, top + y - p.y0) == (x - at.x0, (l.first + y - at.y0) % rows) }
+                    shown_last += 1
+                } }
+                // What stays has a surface of its own only where a point is a pixel, and otherwise the window draws it. It draws no more than a few rows and columns besides.
+                for a in stays { if hemo.ui.Part.at(10, a.y, 30, 11).on(at) is .Some(p) { assert (n == 1) != own.contains(p) } }
+                let much = 0u32
+                for o in own { much += (o.x1 - o.x0) * (o.y1 - o.y0) }
+                assert much <= 5 * n * (at.x1 - at.x0) + 2 * n * (at.y1 - at.y0) + 30 * 11
+                // The compositor takes whole rows, or what lies beside the page would be new for ever.
+                assert d.way.tops[0].through.page.halves.all({ h => h.stale.all({ s => s.x0 == 0 && s.x1 == across || s.y1 == 1 }) })
+                drawn(mut d)
+            }
+            assert (shown_last > 0) == (n > 0)
+            sheet.close()
+        }
+    }
+}
+
+test "wayland: a page lies below the window only where the compositor has a copy of what it shows" {
+    if !std.os.linux() { return }
+    provide { hemo.Paper, std.os.Libc, Memory, std.Unsafe } {
+        let d = desk()
+        d.way.copies = false
+        let _ = hear(mut d, wish(d, 1, 9, 16, []))
+        let w = window_of(d)
+        // It keeps each of the two pictures until there is the other one.
+        for k in 0..4u32 {
+            d.begin(w, 0, 0, 9, 16)
+            for y in 0..16u32 { d.put([y; 9]) }
+            show(mut d)
+            drawn(mut d)
+            if k > 0 { let _ = hear(mut d, [event(d.way.tops[0].leaves[1 - d.way.tops[0].front].buffer, 0, [])]) }
+            assert !d.shows_page(w, hemo.ui.Part.of(0, 0, 9, 9))
+        }
+        let _ = hear(mut d, [event(d.way.tops[0].leaves[d.way.tops[0].front].buffer, 0, [])])
+        assert d.shows_page(w, hemo.ui.Part.of(0, 0, 9, 9))
+        d.close_window(w)
+    }
+}

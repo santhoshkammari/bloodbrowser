@@ -1,0 +1,408 @@
+namespace web
+
+/// Sound and pictures that go from one place to another while they are made: streams with their tracks, and the nodes that Web Audio has for them.
+/// `$.use('live')` has for other parts:
+/// - `newTrack(kind, from, id)`: `from` says where it is from, and tracks that are copies of each other share it: `label`, `muted`, what `settings()`,
+///   `capabilities()` and `constrain(limits)` answer, and `ended()`, which hears that nobody needs it any more. Sound has the `rate`, and either calls all
+///   `ears` with `(left, right, rate)`. Pictures come from the `feed` with that number: `feeds.blood`. Microphones and cameras have the number `device`.
+///   With `play(el, volume, track)` it shows or sounds in an element by itself, and gives what `playing` gives. `listens(on)` hears whether there are ears.
+/// - `sourceOf(track)`: that `from`. `hear(from, left, right)`: gives it to all ears. `attend(track, changed)`: `changed()` is called when it is on or off now,
+///   or has ended. It gives what ends that.
+/// - `newStream(id, tracks)`, `isStream(value)`, `isTrack(value)`, `join(stream, track)` and `leave(stream, track)`, of which listeners hear.
+/// - `follow(track, heard, ended)`: sound from now on. `watch(track, seen, ended)`: `seen(isDark, its)` for each new picture, with what is in the VideoFrame if a script made
+///   it so. Both give what ends that.
+/// - `known(from)`: gets a `from` ready for its first track. With `isOurs` nobody but `see(from, its)` says that there is another picture.
+/// - `minds(stream, changed)`: `changed()` once it has other tracks. Gives what ends that.
+/// - `mute(from, on)`: nothing comes for a while. `finish(from)`: nothing comes any more.
+/// - `filmed(canvas, rate)`: a stream of what is on a canvas, with so many pictures a second at most. With 0 a script asks for each.
+/// - `played(el)`: a stream of what an element plays.
+/// - `playing(el, stream, volume)`: what an element plays. It has `roll(on)`, `loud(volume)`, `detach()` and `hasPictures`, and in `about(came)` what else
+///   `requestVideoFrameCallback` says of a picture that came with this time.
+pub const SOURCE_LIVE: str = r##"
+const { Set, Map, Symbol, TypeError, Math, Infinity, Float32Array, isObject, options, need, KEY, illegal, resolved } = $.use('base')
+const { Event, EventTarget, fire, handlers } = $.use('events')
+const { AudioNode, AudioContext, GainNode, MediaElementAudioSourceNode, hostOf, serve, keep, heard, SCRIPT, FILM } = $.use('audio')
+
+// --- Streams and tracks --------------------------------------------------------------------------
+
+// Those that bring something from outside, by the number of their microphone or feed.
+const sources = new Map
+let isTrack, isStream, follow, watch, attend, finish, sourceOf
+class MediaStreamTrack extends EventTarget {
+  #id
+  #kind
+  #from
+  #isOn = true
+  #hasEnded = false
+  #limits = {}
+  // What hears of each piece of sound, of each picture, and of changes to the track: `[f, ended]`.
+  #ears = new Set
+  #eyes = new Set
+  #friends = new Set
+  #hint = ''
+  constructor(key, kind, from, id) {
+    illegal(key)
+    super()
+    this.#id = id
+    this.#kind = kind
+    this.#from = from
+    from.tracks.add(this)
+  }
+  get kind() { return this.#kind }
+  get id() { return this.#id }
+  get label() { return this.#from.label }
+  get enabled() { return this.#isOn }
+  set enabled(on) {
+    if (this.#isOn === !!on) return
+    this.#isOn = !!on
+    for (const [f] of [...this.#friends]) f()
+  }
+  // What matters most to whoever sends it.
+  get contentHint() { return this.#hint }
+  set contentHint(hint) {
+    hint = `${hint}`
+    if (hint === this.#hint || hint && !(this.#kind === 'audio' ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text']).includes(hint)) return
+    this.#hint = hint
+    for (const [f] of [...this.#friends]) f()
+  }
+  get muted() { return !!this.#from.muted }
+  get readyState() { return this.#hasEnded ? 'ended' : 'live' }
+  stop() { this.#end() }
+  clone() {
+    const copy = newTrack(this.#kind, this.#from)
+    copy.#isOn = this.#isOn
+    copy.#hint = this.#hint
+    copy.#limits = this.#limits
+    copy.#hasEnded = this.#hasEnded
+    if (copy.#hasEnded) this.#from.tracks.delete(copy)
+    return copy
+  }
+  getSettings() { return this.#from.settings?.() ?? { channelCount: 2, sampleRate: this.#from.rate, sampleSize: 16 } }
+  getCapabilities() { return this.#from.capabilities?.() ?? {} }
+  getConstraints() { return this.#limits }
+  applyConstraints(limits = undefined) {
+    this.#limits = options(limits)
+    return this.#from.constrain?.(this.#limits) ?? resolved()
+  }
+  #end() {
+    if (this.#hasEnded) return
+    this.#hasEnded = true
+    const { tracks } = this.#from, all = [...this.#ears, ...this.#eyes, ...this.#friends]
+    tracks.delete(this)
+    for (const kind of [this.#ears, this.#eyes, this.#friends]) kind.clear()
+    this.#look()
+    for (const [, ended] of all) ended?.()
+    if (tracks.size) return
+    sources.delete(this.#from.device ?? this.#from.feed)
+    this.#from.ended?.()
+  }
+  // Whether somebody has to know of each picture.
+  #look() {
+    const { feed, listens, tracks } = this.#from
+    if (feed) $.watchFeed(feed, [...tracks].some(x => x.#eyes.size))
+    listens?.([...tracks].some(x => x.#ears.size))
+  }
+  static {
+    isTrack = value => isObject(value) && #from in value
+    sourceOf = track => track.#from
+    const add = (track, kind, f, ended) => {
+      if (track.#hasEnded) return () => {}
+      const both = [f, ended]
+      kind.add(both)
+      track.#look()
+      return () => {
+        kind.delete(both)
+        track.#look()
+      }
+    }
+    follow = (track, heard, ended) => add(track, track.#ears, heard, ended)
+    watch = (track, seen, ended) => add(track, track.#eyes, seen, ended)
+    // `changed()`: it is on or off now, or has ended.
+    attend = (track, changed) => add(track, track.#friends, changed, changed)
+    finish = from => {
+      for (const track of [...from.tracks]) {
+        track.#end()
+        fire(track, new Event('ended'))
+      }
+    }
+    MediaStreamTrack.hear = (from, left, right) => {
+      let silence
+      for (const track of [...from.tracks]) {
+        if (!track.#isOn && track.#ears.size) silence ??= new Float32Array(left.length)
+        for (const [heard] of [...track.#ears]) track.#isOn ? heard(left, right, from.rate) : heard(silence, silence, from.rate)
+      }
+    }
+    MediaStreamTrack.see = (from, its) => { for (const track of [...from.tracks]) for (const [seen] of [...track.#eyes]) seen(!track.#isOn, its) }
+  }
+}
+handlers(MediaStreamTrack, 'ended mute unmute')
+// Nobody else needs these two.
+const { hear, see } = MediaStreamTrack
+delete MediaStreamTrack.hear
+delete MediaStreamTrack.see
+
+class CanvasCaptureMediaStreamTrack extends MediaStreamTrack {
+  get canvas() { return sourceOf(this).canvas }
+  requestFrame() { $.filmNow(sourceOf(this).feed) }
+}
+
+const known = from => {
+  from.tracks ??= new Set
+  if (from.device || from.feed) sources.set(from.device ?? from.feed, from)
+  return from
+}
+const newTrack = (kind, from, id = $.uuid()) => new (from.canvas ? CanvasCaptureMediaStreamTrack : MediaStreamTrack)(KEY, kind, known(from), id)
+const mute = (from, on) => {
+  if (!!from.muted === on) return
+  from.muted = on
+  for (const track of [...from.tracks]) fire(track, new Event(on ? 'mute' : 'unmute'))
+}
+$.setHook($.hook('live'), (what, id, ...more) => {
+  if (what === 'captured' || what === 'devices') return $.loaded('devices')?.answered(id, what, more)
+  if (what === 'recorded') return $.loaded('recorder')?.recorded(id, ...more)
+  const from = sources.get(id)
+  if (!from) return
+  if (what === 'heard') {
+    const sound = new Float32Array(more[0].buffer)
+    hear(from, sound, sound)
+  } else if (what === 'fed') { if (!from.isOurs) see(from) }
+  else finish(from)
+})
+
+let newStream, join, leave, minds
+class MediaStream extends EventTarget {
+  #id = $.uuid()
+  #tracks = new Set
+  // What hears of other tracks in it.
+  #friends = new Set
+  constructor(from = undefined) {
+    super()
+    if (from === undefined) return
+    const all = isStream(from) ? from.#tracks : from
+    if (typeof all?.[Symbol.iterator] !== 'function' || typeof all === 'string') throw new TypeError('Failed to construct \'MediaStream\': Overload resolution failed.')
+    for (const track of [...all]) {
+      if (!isTrack(track)) throw new TypeError('Failed to construct \'MediaStream\': Failed to convert value to \'MediaStreamTrack\'.')
+      this.#tracks.add(track)
+    }
+  }
+  get id() { return this.#id }
+  get active() { return [...this.#tracks].some(x => x.readyState === 'live') }
+  getTracks() { return [...this.#tracks] }
+  getAudioTracks() { return this.#of('audio') }
+  getVideoTracks() { return this.#of('video') }
+  getTrackById(id) { return [...this.#tracks].find(x => x.id === `${id}`) ?? null }
+  addTrack(track) { this.#change('add', checked(track, 'addTrack')) }
+  removeTrack(track) { this.#change('delete', checked(track, 'removeTrack')) }
+  clone() { return new MediaStream([...this.#tracks].map(x => x.clone())) }
+  #of(kind) { return [...this.#tracks].filter(x => x.kind === kind) }
+  #change(how, track) {
+    const had = this.#tracks.size
+    this.#tracks[how](track)
+    if (this.#tracks.size === had) return false
+    for (const f of [...this.#friends]) f()
+    return true
+  }
+  static {
+    isStream = value => isObject(value) && #tracks in value
+    newStream = (id, tracks = []) => {
+      const stream = new MediaStream(tracks)
+      stream.#id = id
+      return stream
+    }
+    // The page didn't do that itself, so it hears of it.
+    join = (stream, track) => { if (stream.#change('add', track)) fire(stream, new MediaStreamTrackEvent('addtrack', { track })) }
+    leave = (stream, track) => { if (stream.#change('delete', track)) fire(stream, new MediaStreamTrackEvent('removetrack', { track })) }
+    minds = (stream, changed) => {
+      stream.#friends.add(changed)
+      return () => { stream.#friends.delete(changed) }
+    }
+  }
+}
+handlers(MediaStream, 'addtrack removetrack')
+const checked = (track, name) => {
+  if (!isTrack(track)) throw new TypeError(`Failed to execute '${name}' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.`)
+  return track
+}
+class MediaStreamTrackEvent extends Event {
+  #track
+  constructor(type, init) {
+    need(arguments, 2, 'construct \'MediaStreamTrackEvent\'')
+    super(type, init)
+    if (!isTrack(init?.track)) throw new TypeError('Failed to construct \'MediaStreamTrackEvent\': Required member is undefined.')
+    this.#track = init.track
+  }
+  get track() { return this.#track }
+}
+
+// --- Into a stream, and out of it ----------------------------------------------------------------
+
+const filmed = (canvas, rate = 60) => {
+  if (!(rate >= 0)) $.fail('NotSupportedError', `Failed to execute 'captureStream' on 'HTMLCanvasElement': The provided value ${rate} is not a valid frame rate.`)
+  const feed = $.newFeed(), from = {
+    label: '', canvas, feed,
+    settings: () => ({ aspectRatio: canvas.width / canvas.height, frameRate: rate, height: canvas.height, resizeMode: 'none', width: canvas.width }),
+    ended: () => $.dropFeed(feed),
+  }
+  // A picture may come a little early, or every other one would be too late.
+  try { $.filmCanvas(canvas, feed, rate ? 1000 / rate - 2 : Infinity) } catch (e) { $.dropFeed(feed); throw e }
+  return newStream($.uuid(), [newTrack('video', from)])
+}
+
+// The sound of an element goes through Web Audio from then on, and everybody hears it as before.
+const soundOf = el => {
+  const { stateOf, tellVolume } = $.use('media'), state = stateOf(el)
+  let node = heard.get(el)
+  if (!node) {
+    const context = new AudioContext, gain = new GainNode(context)
+    node = new MediaElementAudioSourceNode(context, { mediaElement: el })
+    node.connect(gain).connect(context.destination)
+    state.gain = gain.gain
+    tellVolume(el, state)
+  }
+  const out = new MediaStreamAudioDestinationNode(node.context)
+  node.connect(out)
+  return out.stream.getTracks()[0]
+}
+// There are tracks from when it is known what it plays until that is over, and others for the next film.
+const played = el => {
+  let stream, all = []
+  const over = () => {
+    for (const [track, isOurs] of all.splice(0)) {
+      isOurs ? finish(sourceOf(track)) : track.stop()
+      leave(stream, track)
+    }
+  }
+  const begin = () => {
+    const { stream: shown, width, height } = $.use('media').stateOf(el)
+    if (isStream(shown)) all = shown.getTracks().map(x => [x.clone(), false])
+    else {
+      const sounds = $.feedFilm(el, 0)
+      if (sounds === undefined) return stream ? [] : $.fail('SecurityError', 'Failed to execute \'captureStream\' on \'HTMLMediaElement\': Cannot capture from element with cross-origin data')
+      if (width) {
+        const feed = $.newFeed()
+        $.feedFilm(el, feed)
+        all.push([newTrack('video', { label: '', feed, settings: () => ({ aspectRatio: width / height, height, resizeMode: 'none', width }), ended: () => $.dropFeed(feed) }), true])
+      }
+      if (sounds) all.push([soundOf(el), true])
+    }
+    return all.map(x => x[0])
+  }
+  const isReady = () => $.use('media').stateOf(el).ready > 0
+  stream = newStream($.uuid(), isReady() ? begin() : [])
+  const renew = () => {
+    over()
+    for (const x of begin()) join(stream, x)
+  }
+  el.addEventListener('loadedmetadata', renew)
+  // From its end it goes on from the start.
+  el.addEventListener('play', () => { if (!all.length && isReady()) renew() })
+  for (const type of ['ended', 'emptied']) el.addEventListener(type, over)
+  return stream
+}
+
+// So many frames go on at a time.
+const PIECE = 1024
+class MediaStreamAudioDestinationNode extends AudioNode {
+  #stream
+  constructor(context, given = undefined) {
+    const from = { label: 'MediaStreamAudioDestinationNode', rate: 0 }
+    super(KEY, context, {
+      kind: SCRIPT, outputs: 0, setting: PIECE, mode: 'explicit', numbers: [0],
+      rule(name, value) { if (name === 'count' && value > 2) $.fail('NotSupportedError', 'This node can\'t have a channel count of more than two.') },
+    }, options(given))
+    from.rate = context.sampleRate
+    this.#stream = new MediaStream([newTrack('audio', from)])
+    serve(this, () => {
+      const host = hostOf(this)
+      if (from.tracks.size) hear(from, ...[0, this.channelCount - 1].map(c => new Float32Array($.soundTake(host, c).buffer)))
+      $.soundGive(host, [])
+    })
+  }
+  get stream() { return this.#stream }
+}
+
+// What comes is a bit ahead of what it is played for: contexts go on in turns, some hundredths of a second at a time.
+const LATE = 0.06
+class MediaStreamAudioSourceNode extends AudioNode {
+  #stream
+  constructor(context, given) {
+    need(arguments, 2, 'construct \'MediaStreamAudioSourceNode\'')
+    const stream = given?.mediaStream
+    if (!isStream(stream)) throw new TypeError('Failed to construct \'MediaStreamAudioSourceNode\': required member mediaStream is not of type \'MediaStream\'.')
+    const [track] = stream.getAudioTracks()
+    if (!track) $.fail('InvalidStateError', 'Failed to construct \'MediaStreamAudioSourceNode\': MediaStream has no audio track')
+    super(KEY, context, { kind: FILM, inputs: 0 })
+    this.#stream = stream
+    keep(this)
+    let next = 0, least = Infinity, since = 0, skips = 0
+    follow(track, (left, right, rate) => {
+      const now = context.currentTime, takes = left.length / rate
+      // One that stands still would have all of it afterwards.
+      if (context.state !== 'running') return
+      // It begins, or was left behind.
+      if (next < now) next = now + LATE
+      // After a moment in which the page was busy it comes in a heap, and all that follows would be late for good. So what was never needed in a second goes.
+      least = Math.min(least, next - now)
+      if (now > since + 1) {
+        skips = least > 2 * LATE ? least - LATE : 0
+        least = Infinity
+        since = now
+      }
+      if (skips > 0) return skips -= takes
+      $.soundPour(hostOf(this), next, rate, left, right)
+      next += takes
+    })
+  }
+  get mediaStream() { return this.#stream }
+}
+
+// A track in an element.
+const sounding = (el, track, volume) => {
+  const context = new AudioContext, gain = new GainNode(context, { gain: volume })
+  gain.connect(context.destination)
+  new MediaStreamAudioSourceNode(context, { mediaStream: new MediaStream([track]) }).connect(gain)
+  return {
+    roll: on => { on ? context.resume() : context.suspend() },
+    loud: volume => { gain.gain.value = volume },
+    detach: () => { context.close() },
+  }
+}
+const showing = (el, track) => {
+  const { feed } = sourceOf(track), show = () => $.viewFeed(el, feed, !track.enabled || track.readyState !== 'live'), off = attend(track, show)
+  show()
+  // What stood still goes on with the picture of now.
+  return { roll: on => { if (on) show() }, detach: () => { off(); $.viewFeed(el, 0, false) } }
+}
+const playing = (el, stream, volume) => {
+  // What plays now of each kind: the first track that still lives.
+  const parts = { audio: null, video: null }, all = () => [parts.audio, parts.video].filter(x => x)
+  let goes = false
+  const look = () => {
+    for (const kind of ['audio', 'video']) {
+      const track = stream.getTracks().find(x => x.kind === kind && x.readyState === 'live')
+      if (!track || parts[kind]?.track === track) continue
+      parts[kind]?.detach()
+      const { play } = sourceOf(track), part = play ? play(el, volume, track) : kind === 'audio' ? sounding(el, track, volume) : showing(el, track), off = attend(track, look)
+      parts[kind] = { ...part, track, detach: () => { off(); part.detach() } }
+      part.roll?.(goes)
+    }
+    if (all().length) $.endLive(el, !stream.active)
+  }
+  const off = minds(stream, look)
+  return {
+    duration: Infinity,
+    hasPictures: stream.getVideoTracks().some(x => x.readyState === 'live'),
+    isOpen: () => false,
+    begin: look,
+    roll: on => { goes = on; for (const x of all()) x.roll?.(on) },
+    loud: to => { volume = to; for (const x of all()) x.loud?.(to) },
+    about: came => parts.video && sourceOf(parts.video.track).about?.(came),
+    detach: () => { off(); for (const x of all()) x.detach() },
+  }
+}
+
+$.part({
+  MediaStream, MediaStreamTrack, MediaStreamTrackEvent, MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode,
+  CanvasCaptureMediaStreamTrack, newTrack, newStream, isStream, isTrack, join, leave, minds, follow, watch, mute, finish, playing, attend, sourceOf, hear, see, known, filmed, played,
+})
+"##

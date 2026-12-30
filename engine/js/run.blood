@@ -1,0 +1,670 @@
+/// Running code: the state of it, and how the page and builtins start scripts and functions.
+///
+/// The interpreter (`interpret.blood`) keeps calls between scripts in `Exec.frames` and never
+/// recurses for them. A builtin that calls a script does recurse: that is a nested `call`, during
+/// which nothing is collected and nothing pauses.
+///
+/// Collection happens at safepoints: when a script calls, and when it jumps back. Everything that
+/// matters then is on the stack below `Exec.top`, or in what `Exec.trace` and `Vm` know.
+namespace js
+
+/// The state of running code.
+pub struct Exec {
+    /// Registers of every running call, one after the other. Its length never changes.
+    pub stack: Vec<Value>
+    /// The first free place on the stack.
+    pub top: u32
+    /// `EXTRA` while a script of ours is loaded, otherwise 0.
+    extra: u32
+    /// Counts down at calls and at the end of loops. At 0, `run` answers `.Paused` when no builtin
+    /// waits for a script; otherwise it adds a little to `Vm.now` and goes on, so that a script
+    /// that waits for the clock ends.
+    pub fuel: u64
+    /// What was left of it when the script took a break only to see the time.
+    pub spare: u64 = 0
+
+    // --- The calls under way
+    /// How many there are, and a place for each, always as many as `CALLS`.
+    pub depth: u64 = 0
+    pub frames: Vec<Frame>
+    /// Of the innermost call: the instruction behind the one that runs, and where its registers
+    /// start. The interpreter keeps both to itself and writes `pc` before anyone could ask.
+    pub pc: u32
+    pub base: u32
+    /// `new.target` of the last call that has one, for its first instructions.
+    pub new_target: Value
+    /// What a call gives to the Blood code that waits for it.
+    pub result: Value
+    /// The function that goes on with the call of a builtin that has just answered `EMPTY`.
+    pub heir: Value
+    /// How many builtins wait for a script.
+    pub nesting: u32
+    /// The collector was due, and waits for them.
+    puts_off: bool = false
+    /// A stack read inside `Error.prepareStackTrace` gets the ordinary text.
+    preparing_stack: bool = false
+    /// How many bytes were in use when the first of them began to wait.
+    had: u64 = 0
+    /// Only the engine itself runs, which doesn't look at the page: then `turn` leaves the page of another realm where it is, and
+    /// whoever goes on with code of the page has it come first: `stay`. Two frames call each other thousands of times, and changing
+    /// places takes longer than most of these calls.
+    pub roams: bool = false
+    /// Where a call that ran out of fuel goes on.
+    pub paused_in: u8
+    /// A script took a break only to see the time, while another realm was at work than the one that it goes back to at its end: this one.
+    /// It goes on in a moment, so the page stays that is there.
+    pub away: Option<u8> = .None
+    /// Gets what comes out of the call that the event loop started, if anyone.
+    pub settles: Object
+
+    // --- What was compiled so far
+    // shortcut: only the last scripts can go (`drop_scripts`), give each its own lists if pages grow where one in the middle is dead
+    pub code: Vec<Word>
+    /// How long `code` is with what is parked in `naps`: where code compiled later goes.
+    pub code_len: u64 = 0
+    pub codes: Vec<Code>
+    /// What is packed of `code`, and how many of `codes` were looked at for that.
+    pub naps: Vec<Nap> = []
+    seen_unused: u64 = 0
+    pub sources: Vec<Source>
+    /// The last source for each `Source.hash`, plus 1. A page may bring thousands of texts for `eval`, and asks for each new one whether it was there.
+    texts: Map<u64, u32> = Map.new()
+    pub positions: Vec<u8>
+    pub handlers: Vec<Handler>
+    /// What instructions remember, and which of them do: `cache.blood`.
+    pub sites: Vec<Site> = []
+    learnt: Vec<u32> = []
+    pub answers: Answers = Answers {}
+    /// Where comparisons jump that lead too far for one word, by the place of the instruction.
+    pub far: Map<u32, u32>
+    /// Strings and other heap values that instructions mention, and property names.
+    pub consts: Vec<Value>
+    pub keys: Vec<Key>
+    /// The arrays of tagged templates, each made when it is first needed.
+    pub templates: Vec<Value>
+    /// Where a `switch` goes, by the bits of a number or of a string's key as a symbol.
+    pub switches: Vec<Map<u64, u32>>
+    pub literals: Vec<Literal>
+    pub names: Vec<ScopeNames>
+    pub shared: Vec<Shared>
+    /// What built-in scripts call as `$.name(..)`, behind the one that `READS_DATA`. With the empty bytes each is copied in one go: the processor needn't wait to read it again.
+    pub builtins: Vec<(Native, [u8; 3])>
+    /// The private names of the classes in built-in scripts, by script, class and name: `Vm.shared_private`.
+    pub hidden: Map<str, u32>
+    /// The bindings modules import: a cell and a slot.
+    pub imports: Vec<(Object, u32)>
+
+    /// `let`, `const` and classes at the top of scripts, by `Key.bits`: a cell and a slot.
+    pub lexical: Map<u32, (Object, ScopeName)>
+    /// Under this name, a class keeps the function that sets up fields.
+    pub fields_key: Key
+    /// An object with `undefined` in slot 0: where caches find properties that don't exist.
+    pub nothing: Object
+    /// How many bytes of code the last collection left.
+    pub code_kept: u64
+    /// What was compiled last, and what it imports and exports.
+    pub unit: CompiledUnit
+    pub module_info: Option<ModuleInfo>
+    /// The last `Module.turn`.
+    pub module_turn: u32
+    /// Runs the bodies of modules: `script/module.blood`.
+    pub run_modules: Value
+    /// Makes an iterator for `for await` out of an ordinary one: `script/generator.blood`.
+    pub from_sync: Value
+    /// What the statements with `using` call: `script/using.blood`.
+    pub using: Value
+    /// What `throw` threw last, with the code and the `pc` where. It is only compared, so nothing keeps it alive.
+    pub threw: (Value, u32, u32)
+}
+
+/// A call under way, and what happens when it ends.
+@derive(Copy)
+pub struct Frame {
+    /// The function that runs, in `Exec.codes`.
+    pub code: u32
+    /// The same as an object, for `caller`. A generator that goes on has none.
+    pub f: Object
+    /// Where the caller goes on: its next instruction, its registers, and where those end. In `Exec` they lie in another order, or the
+    /// compiler would copy two at once back from here, where they were written one by one a moment ago, and the processor waits for that.
+    pub pc: u32
+    /// The register of the caller for the result. `NOWHERE` when Blood code waits for it.
+    pub to: u32
+    pub base: u32
+    pub top: u32
+    /// How many arguments there were.
+    pub count: u32
+    pub kind: FrameKind
+    /// The realm of the caller.
+    pub realm: u8
+}
+
+/// What a call is for.
+@derive(Copy, Eq)
+pub enum FrameKind {
+    Plain
+    /// The same between functions of one realm, with a register for the result: `run_quick` ends these itself.
+    Near
+    /// `new`: the result is the new object unless the function returns another one.
+    Construct
+    /// Nobody looks at the result: a setter, or field initialisers.
+    Drop
+    /// The result counts as true or false.
+    Truth
+    /// A generator that a loop goes through: `Step` takes its values as they are.
+    Step
+    /// `next()` of an iterator that a loop goes through. The result is an object `{ value, done }`.
+    StepResult
+    /// The function that an `Op.Each` calls for an element.
+    Each
+    /// `Plain`, and the result is kept: `answers.blood`.
+    Asked
+}
+
+/// How many calls and rounds of loops a script gets until messages are looked at: a few milliseconds.
+pub const TURN: u64 = 100_000
+
+pub const STACK_SIZE: u64 = 1024 * 1024
+/// As many registers as an operand can name, and the few behind those that a call fills. There are so many more behind the stack, see
+/// `interpret`.
+const WINDOW: u64 = 65536 + 8
+/// Room at the end of the stack for the arguments of builtins that report the overflow.
+priv const STACK_RESERVE: u32 = 4096
+const MAX_FRAMES: u64 = 10_000
+/// A power of two, so that the interpreter needs no check, and enough for `EXTRA` more.
+const CALLS: u64 = 16_384
+/// How deep builtins and scripts may call each other. One level takes up to 4 KB of Blood's stack, so
+/// that is half of the usual 8 MB. In a debug build it takes up to 32 KB, and running away like this ends
+/// in a crash there.
+const MAX_WAITING: u32 = 800
+/// How much more of all that a script of ours gets when it is loaded: `run_builtin`.
+const EXTRA: u32 = 4096
+
+/// Whether the stack has no room for calls that end there.
+@inline(always)
+@overflow(wrap)
+fn Exec.is_full(x: Exec, end: u64) -> bool { end + STACK_RESERVE.to_u64() > STACK_SIZE + x.extra.to_u64() }
+
+/// `size`: `STACK_SIZE`, or 0 for one that stays empty.
+fn new_stack(size: u64) -> Vec<Value> { Vec.filled<Value>(if size == 0 { 0 } else { size + EXTRA.to_u64() + WINDOW }, ZERO) }
+
+fn new_frames(size: u64) -> Vec<Frame> { Vec.filled(if size == 0 { 0 } else { CALLS }, Frame { code: 0, f: NO_OBJECT, pc: 0, to: 0, base: 0, top: 0, count: 0, kind: .Plain, realm: 0 }) }
+
+pub fn Exec.new(stack: u64) -> Exec {
+    Exec {
+        stack: new_stack(stack), top: 0, extra: 0, fuel: 0xFFFF_FFFF_FFFF, frames: new_frames(stack), pc: 0, base: 0,
+        new_target: UNDEFINED, result: UNDEFINED, heir: UNDEFINED, nesting: 0, paused_in: 0, settles: NO_OBJECT, code: [], code_len: 0,
+        codes: [], sources: [], positions: [], handlers: [], far: Map.new(), consts: [], keys: [], templates: [], switches: [],
+        literals: [], names: [ScopeNames { names: [] }], shared: [], builtins: [(Native.Core(.Json(.Data)), [0, 0, 0])], hidden: Map.new(), imports: [], lexical: Map.new(),
+        fields_key: NO_KEY, nothing: NO_OBJECT, from_sync: UNDEFINED, using: UNDEFINED,
+        code_kept: 0, unit: CompiledUnit { slots: 0, unset: 0, names: 0, setup: 0, first_import: 0 }, module_info: .None, module_turn: 0,
+        run_modules: UNDEFINED, threw: (UNDEFINED, 0, 0),
+    }
+}
+
+pub fn Exec.trace(x: Exec, mut m: Marker) {
+    m.values(x.stack[..x.top.to_u64()])
+    m.values([x.new_target, x.result])
+    for a in x.answers.all { m.values([a.text, a.v]) }
+    for f in x.running() { m.object(f.f) }
+    m.object(x.settles)
+    for k in x.keys { m.key(k) }
+    for c in x.codes { m.key(c.name) }
+    for i in 0..x.literals.len() { for k in x.literals[i].names { m.key(k) } }
+    for i in 0..x.names.len() { for n in x.names[i].names { m.key(n.name) } }
+    for i in 0..x.shared.len() {
+        for k in x.shared[i].functions { m.key(k) }
+        for k in x.shared[i].vars { m.key(k) }
+    }
+    m.key(x.fields_key)
+    m.object(x.nothing)
+}
+
+/// The call that runs.
+@inline(always)
+fn Exec.called(x: Exec) -> Frame { x.frames[x.depth - 1] }
+
+/// All calls under way, the outermost first.
+fn Exec.running(x: Exec) -> [Frame] { x.frames[..x.depth] }
+
+@inline(always)
+fn Exec.enter(mut x: Exec, f: Frame) {
+    x.frames[x.depth] = f
+    x.depth += 1
+}
+
+fn Exec.extent(x: Exec) -> Extent {
+    Extent {
+        code: x.code_len, codes: x.codes.len(), positions: x.positions.len(), handlers: x.handlers.len(), consts: x.consts.len(), keys: x.keys.len(),
+        templates: x.templates.len(), switches: x.switches.len(), literals: x.literals.len(), names: x.names.len(), shared: x.shared.len(),
+    }
+}
+
+/// What belongs to one script: from where to where.
+fn Exec.part(x: Exec, source: u64) -> (Extent, Extent) {
+    (x.sources[source].before, if source + 1 < x.sources.len() { x.sources[source + 1].before } else { x.extent() })
+}
+
+/// Drops all that was compiled after that.
+fn Exec.cut(mut x: Exec, to: Extent) {
+    x.code.truncate(to.code)
+    x.code_len = std.num.min(x.code_len, to.code)
+    x.codes.truncate(to.codes)
+    x.positions.truncate(to.positions)
+    x.handlers.truncate(to.handlers)
+    x.learnt.retain({ at => at < to.code })
+    if !x.far.is_empty() { x.far.retain { at, _ => at < to.code } }
+    x.consts.truncate(to.consts)
+    x.keys.truncate(to.keys)
+    x.templates.truncate(to.templates)
+    x.switches.truncate(to.switches)
+    x.literals.truncate(to.literals)
+    x.names.truncate(to.names)
+    x.shared.truncate(to.shared)
+    x.naps.retain({ n => n.to <= to.code })
+    x.answers = Answers {}
+    x.seen_unused = std.num.min(x.seen_unused, to.codes)
+}
+
+/// Lets go of the texts and constants of all scripts but the `used` ones: nobody can call a function of theirs any more.
+// shortcut: the instructions stay until all later scripts are gone, give them their own lists if pages keep loading different scripts
+fn Exec.forget_scripts(mut x: Exec, used: Bits) {
+    for i in 0..x.sources.len() {
+        if used.has(i.to_u32() + 1) || x.sources[i].is_gone { continue }
+        let (from, to) = x.part(i)
+        for k in from.consts..to.consts { x.consts[k] = UNDEFINED }
+        for k in from.templates..to.templates { x.templates[k] = UNDEFINED }
+        let (hash, like) = (x.sources[i].hash, x.sources[i].like)
+        x.sources[i] = Source { text: "", url: "", line: 0, base: "", terms: 0, module: NOWHERE, evaluated: false, before: from, builtin: false, hash, like, lines: [], is_gone: true }
+    }
+}
+
+/// Lets go of the last scripts, which nobody uses any more: `eval` and JSONP bring one after the other. `code` and `names` are the
+/// highest numbers in use.
+fn Exec.drop_scripts(mut x: Exec, code: u32, names: u32) {
+    let last = code
+    for f in x.running() { last = std.num.max(last, f.code) }
+    let keep = x.sources.len()
+    while keep > 0 {
+        let s: view Source = x.sources[keep - 1]
+        if s.module != NOWHERE || s.builtin || last.to_u64() >= s.before.codes || names.to_u64() >= s.before.names { break }
+        keep -= 1
+    }
+    if keep == x.sources.len() { return }
+    let i = x.sources.len()
+    while i > keep {
+        i -= 1
+        let (hash, like) = (x.sources[i].hash, x.sources[i].like)
+        if like != 0 { x.texts.insert(hash, like) } else if hash != 0 { let _ = x.texts.remove(hash) }
+    }
+    x.cut(x.sources[keep].before)
+    x.sources.truncate(keep)
+}
+
+/// Less than this isn't worth the time.
+const MIN_PACKED: u64 = 32 * 1024
+/// The same for instructions, and the most that the first call of a function has to unpack.
+const MIN_NAP: u64 = 1024
+const MAX_NAP: u64 = 8192
+
+/// As short as it gets: the packer leaves room at the end.
+priv fn packed_bytes(from: [u8]) -> Vec<u8> { std.compress.zstd.compress(from).view_of().to_vec() }
+
+/// The instructions in there.
+fn Nap.words(n: Nap) -> Vec<Word> {
+    let bytes: Vec<u8> = std.compress.zstd.decompress(n.packed, (n.to - n.from) * 8) ?? []
+    [Word.of(std.bytes.load_u64_le(bytes, k * 8)) for k in 0..bytes.len() / 8]
+}
+
+/// Packs the text of one script: hardly anybody asks for it once it is compiled. Whoever does gets it back until the next time. Answers whether there was one.
+pub fn Exec.pack(mut x: Exec) -> bool {
+    x.pack_text(x.sources.find_index({ s => !s.was_packed && s.text.len() >= MIN_PACKED }) ?? return false)
+    true
+}
+
+fn Exec.pack_text(mut x: Exec, source: u64) {
+    if x.sources[source].was_packed || x.sources[source].text.len() < MIN_PACKED { return }
+    x.sources[source].was_packed = true
+    let text = std.mem.take(mut x.sources[source].text)
+    if x.sources[source].packed.is_empty() { x.sources[source].packed = packed_bytes(text) }
+}
+
+/// Makes `Source.text` whole again.
+pub fn Exec.unpack(mut x: Exec, source: u64) {
+    if !x.sources[source].was_packed { return }
+    let bytes: Vec<u8> = std.compress.zstd.decompress(x.sources[source].packed, std.u32.MAX.to_u64()) ?? []
+    x.sources[source].text = bytes.into_str() ?? ""
+    x.sources[source].was_packed = false
+}
+
+/// Packs the instructions of some functions of one script that lie next to each other and that nobody has called: with most
+/// libraries, that is most of them. Answers whether there were any.
+pub fn Exec.pack_code(mut x: Exec) -> bool {
+    while x.seen_unused < x.codes.len() {
+        let first = x.seen_unused
+        let from = x.codes[first].start.to_u64()
+        let (next, to) = (first, from)
+        while next < x.codes.len() && x.codes[next].flags & CODE_UNUSED != 0 && x.codes[next].source == x.codes[first].source && to - from < MAX_NAP {
+            next += 1
+            to = if next < x.codes.len() { x.codes[next].start.to_u64() } else { x.code.len() }
+        }
+        x.seen_unused = std.num.max(next, first + 1)
+        if to - from < MIN_NAP { continue }
+        let bytes: Vec<u8> = Vec.with_capacity((to - from) * 8)
+        for w in x.code[from..to] { bytes.push_u64_le(w.bits()) }
+        x.naps.push(Nap { from, to, packed: packed_bytes(bytes) })
+        return true
+    }
+    false
+}
+
+/// The first call of a function.
+@inline(never)
+fn Exec.wake(mut x: Exec, code: u32) {
+    x.codes[code].flags &= ~CODE_UNUSED
+    let at = x.codes[code].start.to_u64()
+    let i = x.naps.find_index({ n => n.from <= at && at < n.to }) ?? return
+    x.unfold(x.naps.swap_remove(i) ?? return)
+}
+
+priv fn Exec.unfold(mut x: Exec, nap: Nap) {
+    x.make_code_room_to(nap.to)
+    let words = nap.words()
+    for k in 0..words.len() { x.code[nap.from + k] = words[k] }
+}
+
+/// Gives `code` room up to `to` words, with zeros in the holes.
+fn Exec.make_code_room_to(mut x: Exec, to: u64) {
+    if x.code.len() < to { x.code.append_move(Vec.filled(to - x.code.len(), Word.of(0))) }
+}
+
+/// Packs the range `from..to` of instructions into a nap.
+priv fn Exec.nap_range(mut x: Exec, from: u64, to: u64) {
+    let bytes: Vec<u8> = Vec.with_capacity((to - from) * 8)
+    for w in x.code[from..to] { bytes.push_u64_le(w.bits()) }
+    x.naps.push(Nap { from, to, packed: packed_bytes(bytes) })
+}
+
+/// Packs every instruction of the page into naps and lets go of the place that they took. Nothing may run.
+pub fn Exec.park(mut x: Exec) -> bool {
+    if x.codes.is_empty() { return false }
+    if x.code.is_empty() && !x.naps.is_empty() { return false }
+    x.forget_shapes()
+    // What was packed before has to be whole again, so that all can be packed together.
+    while x.naps.try_pop() is .Some(nap) { x.unfold(nap) }
+    if x.code.len() > x.code_len { x.code_len = x.code.len() }
+    if x.code_len == 0 { return false }
+    x.make_code_room_to(x.code_len)
+    let total = x.code_len
+    let group_from: u64 = 0
+    let group_to: u64 = 0
+    for i in 0..x.codes.len() {
+        let start = x.codes[i].start.to_u64()
+        let end = std.num.min(if i + 1 < x.codes.len() { x.codes[i + 1].start.to_u64() } else { total }, total)
+        if end <= start || start >= total { continue }
+        if group_to > group_from && end - group_from > MAX_NAP {
+            x.nap_range(group_from, group_to)
+            group_from = start
+            group_to = end
+        } else {
+            group_to = end
+        }
+    }
+    if group_to > group_from { x.nap_range(group_from, group_to) }
+    for c in mut x.codes { c.flags |= CODE_UNUSED }
+    x.seen_unused = x.codes.len()
+    true
+}
+
+/// How many bytes the code takes.
+fn Exec.code_size(x: Exec) -> u64 {
+    let packed: u64 = 0
+    for n in x.naps { packed += n.packed.len() }
+    x.code.len() * 8 + packed + x.positions.len() + x.sites.len() * 40 + x.consts.len() * 8
+}
+
+/// How a script ended.
+@derive(Copy)
+pub enum Outcome {
+    Done(Value)
+    Threw(Value)
+    /// It ran out of `Exec.fuel`. `resume` goes on with it.
+    Paused
+}
+
+/// Runs a function from the event loop, with nothing else running.
+pub fn run(mut p: page.Page, f: Value, this: Value, args: [Value]) -> Outcome {
+    let r = try lay_out(mut p, f, this, args)
+    if r is .Err(e) { return .Threw(e.value) }
+    run_start(mut p, .Call(args.len().to_u32()))
+}
+
+/// `run`, and settles `promise` with what comes out. What the function throws goes there, so nobody has to report it.
+pub fn run_settling(mut p: page.Page, f: Value, this: Value, args: [Value], promise: Object) -> Outcome {
+    if p.vm.exec.is_idle() {
+        p.vm.exec.settles = promise
+        return run(mut p, f, this, args)
+    }
+    settle_with(mut p, promise, run(mut p, f, this, args))
+    .Done(UNDEFINED)
+}
+
+/// Goes on with a call that waited for a promise: `value` is what it got, or what it throws.
+pub fn resume_waiter(mut p: page.Page, waiter: Object, value: Value, threw: bool) -> Outcome {
+    run_start(mut p, .Waiter { waiter, value, threw })
+}
+
+/// Goes on after `.Paused`. That it answers again may leave another page at work: `Exec.away`.
+pub fn resume(mut p: page.Page) -> Outcome {
+    if p.vm.exec.depth == 0 { return .Done(UNDEFINED) }
+    p.vm.exec.fuel = std.num.max(p.vm.exec.fuel, 1)
+    let home = std.mem.replace(mut p.vm.exec.away, .None) ?? p.vm.realm
+    p.vm.exec.roams = true
+    turn(mut p, p.vm.exec.paused_in)
+    let r = try drive(mut p)
+    if r is .Ok(.Paused) && p.vm.exec.spare != 0 && p.vm.realm != home {
+        p.vm.exec.paused_in = p.vm.realm
+        p.vm.exec.roams = false
+        settle(mut p)
+        p.vm.exec.away = .Some(home)
+        return .Paused
+    }
+    end_run(mut p, r, home)
+}
+
+/// `f.call(this, ...args)`
+pub fn call(mut p: page.Page, f: Value, this: Value, args: [Value]) -> Value fails { Throw } {
+    lay_out(mut p, f, this, args)?
+    nested(mut p, .Call(args.len().to_u32()))?
+}
+
+/// `Reflect.construct(f, args, new_target)`
+pub fn construct(mut p: page.Page, f: Value, args: [Value], new_target: Value) -> Object fails { Throw } {
+    lay_out(mut p, f, UNDEFINED, args)?
+    nested(mut p, .New { count: args.len().to_u32(), new_target })?.as_obj()
+}
+
+/// What Blood code can have the interpreter do.
+@derive(Copy)
+priv enum Start {
+    /// Calls what `lay_out` put on the stack, with so many arguments.
+    Call(u32)
+    New { count: u32, new_target: Value }
+    /// Goes on with a call that waits.
+    Waiter { waiter: Object, value: Value, threw: bool }
+}
+
+/// Puts a function, `this` and arguments on top of the stack.
+priv fn lay_out(mut p: page.Page, f: Value, this: Value, args: [Value]) fails { Throw } {
+    let at = p.vm.exec.top.to_u64()
+    if p.vm.exec.is_full(at + args.len()) { fail overflow_error(mut p) }
+    p.vm.exec.stack[at] = f
+    p.vm.exec.stack[at + 1] = this
+    for i in 0..args.len() { p.vm.exec.stack[at + 2 + i] = args[i] }
+}
+
+/// Whether nothing runs, not even something that paused.
+pub fn Exec.is_idle(x: Exec) -> bool { x.nesting == 0 && x.depth == 0 }
+
+/// Whether the modules of the page at work run for the first time, and nothing that they have left behind.
+pub fn Exec.runs_modules(x: Exec) -> bool { x.depth > 0 && x.frames[0].f.value() == x.run_modules }
+
+/// Starts something for the event loop.
+priv fn run_start(mut p: page.Page, start: Start) -> Outcome {
+    if !p.vm.exec.is_idle() {
+        let r = try nested(mut p, start)
+        return match r {
+            .Ok(v) => .Done(v)
+            .Err(e) => .Threw(e.value)
+        }
+    }
+    p.vm.exec.fuel = std.num.max(p.vm.exec.fuel, 1)
+    let home = p.vm.realm
+    p.vm.exec.roams = true
+    let r = try begin(mut p, start)
+    end_run(mut p, r, home)
+}
+
+/// Goes back to the realm that asked, and tells the event loop what came out.
+priv fn end_run(mut p: page.Page, r: Result<Halt, Throw>, home: u8) -> Outcome {
+    p.vm.exec.paused_in = p.vm.realm
+    p.vm.exec.roams = false
+    turn(mut p, home)
+    let outcome: Outcome = match r {
+        .Ok(.Paused) => { return .Paused }
+        .Ok(_) => .Done(p.vm.exec.result)
+        .Err(e) => .Threw(e.value)
+    }
+    p.vm.in_job = false
+    p.vm.exec.depth = 0
+    p.vm.exec.top = 0
+    // It would keep the last script in use.
+    p.vm.exec.new_target = UNDEFINED
+    p.vm.exec.result = UNDEFINED
+    let promise = p.vm.exec.settles
+    p.vm.exec.settles = NO_OBJECT
+    if promise.is_none() { return outcome }
+    settle_with(mut p, promise, outcome)
+    .Done(UNDEFINED)
+}
+
+priv fn settle_with(mut p: page.Page, promise: Object, outcome: Outcome) {
+    match outcome {
+        .Done(v) => resolve_promise(mut p, promise, v)
+        .Threw(e) => reject_promise(mut p, promise, e)
+        .Paused => {}
+    }
+}
+
+/// Runs something to its end while a builtin waits.
+priv fn nested(mut p: page.Page, start: Start) -> Value fails { Throw } {
+    if p.vm.exec.nesting >= MAX_WAITING + p.vm.exec.extra / 64 { fail overflow_error(mut p) }
+    let much = p.vm.live + p.vm.debt
+    // What was there before counts for nothing, or a page with large buffers could call nothing at all.
+    if p.vm.exec.nesting == 0 { p.vm.exec.had = much } else if p.vm.exec.extra == 0 && much > p.vm.exec.had + MAX_DEBT { fail range_error(mut p, "Out of memory") }
+    let (pc, base, top, realm) = (p.vm.exec.pc, p.vm.exec.base, p.vm.exec.top, p.vm.realm)
+    let before = p.vm.fresh.wait()
+    p.vm.exec.nesting += 1
+    let roams = std.mem.replace(mut p.vm.exec.roams, true)
+    let r = try begin(mut p, start)
+    p.vm.exec.roams = roams
+    if !roams { settle(mut p) }
+    p.vm.exec.nesting -= 1
+    p.vm.fresh.go_on(before, p.vm.exec.nesting > 0)
+    if p.vm.exec.puts_off && p.vm.exec.nesting == 0 {
+        p.vm.exec.puts_off = false
+        p.vm.debt_limit /= 4
+    }
+    assert p.vm.realm == realm
+    p.vm.exec.pc = pc
+    p.vm.exec.base = base
+    p.vm.exec.top = top
+    if r is .Err(e) { fail e }
+    let v = p.vm.exec.result
+    // It would stay in use otherwise, until the next call.
+    p.vm.exec.result = UNDEFINED
+    v
+}
+
+/// Does what Blood code asked for, up to the end or until the fuel is gone.
+priv fn begin(mut p: page.Page, start: Start) -> Halt fails { Throw } {
+    let depth = p.vm.exec.depth
+    let at = p.vm.exec.top
+    p.vm.exec.result = UNDEFINED
+    let r = try {
+        match start {
+            .Call(n) => {
+                p.vm.exec.top = at + FIRST_PARAMETER + n
+                begin_call(mut p, at, n, NOWHERE, .Plain)?
+            }
+            .New { count, new_target } => {
+                p.vm.exec.top = at + FIRST_PARAMETER + count
+                begin_new(mut p, at, count, NOWHERE, new_target)?
+            }
+            .Waiter { waiter, value, threw } => begin_waiter(mut p, waiter, value, threw, at, NOWHERE)?
+        }
+    }
+    if r is .Err(e) {
+        if p.vm.exec.depth == depth { fail e }
+        // It went wrong inside a function that has just been resumed.
+        match unwind(mut p, e.value) {
+            .Caught => {}
+            .Ended => { return .Done }
+            .Lost => { fail e }
+        }
+    }
+    if p.vm.exec.depth == depth { .Done } else { drive(mut p)? }
+}
+
+/// Runs until the call that Blood code waits for has ended, or the fuel is gone. Elements that other threads have, too, are in reach meanwhile, unless a script further out has
+/// that hold.
+priv fn drive(mut p: page.Page) -> Halt fails { Throw } {
+    let r = if p.vm.reach == 0 { Option<Result<Halt, Throw>>.None } else { with_commons(p.vm.reach, { c => try drive_with(mut p, .Some(c)) }) }
+    (r ?? try drive_with(mut p, .None))?
+}
+
+priv fn drive_with(mut p: page.Page, commons: Option<view Commons>) -> Halt fails { Throw } {
+    loop {
+        let r = try interpret(mut p, commons)
+        if r is .Ok(halt) { return halt }
+        if r is .Err(e) {
+            match unwind(mut p, e.value) {
+                .Caught => {}
+                .Ended => { return .Done }
+                .Lost => { fail e }
+            }
+        }
+    }
+}
+
+// --- Safepoints ---------------------------------------------------------------------------------
+
+/// Counts a call or a jump back to `pc`. Answers whether the script has to pause there.
+@inline(always)
+@overflow(wrap)
+priv fn tick(mut p: page.Page, pc: u64) -> bool {
+    p.vm.exec.fuel -= 1
+    if p.vm.exec.fuel != 0 && p.vm.debt < p.vm.debt_limit { return false }
+    rest(mut p, pc)
+}
+
+@cold
+priv fn rest(mut p: page.Page, pc: u64) -> bool {
+    p.vm.exec.pc = pc.to_u32()
+    let alone = p.vm.exec.nesting == 0
+    if p.vm.debt >= p.vm.debt_limit {
+        let limit = p.vm.debt_limit
+        // While a builtin waits only what came since can go. Most likely it is through soon, and the collector finds much more then.
+        let puts_off = !alone && !p.vm.exec.puts_off && limit != 0
+        if puts_off { p.vm.debt_limit = 4 * limit } else { collect_within(mut p) }
+        p.vm.exec.puts_off = puts_off
+        // Tests set the limit to 0, to collect every time.
+        if limit == 0 { p.vm.debt_limit = 0 }
+    }
+    if p.vm.exec.fuel != 0 { return false }
+    if alone { return true }
+    // Less than it took. A clock that runs ahead with every such script makes the timers late that are set by it.
+    p.vm.now += 1.0
+    p.vm.heard = p.vm.heard.wrapping_add(1)
+    p.vm.exec.fuel = 100_000
+    false
+}

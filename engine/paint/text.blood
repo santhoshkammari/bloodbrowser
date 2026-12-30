@@ -1,0 +1,423 @@
+/// Putting glyphs on the canvas.
+namespace paint
+
+/// The pixels of a screen, which letters are made for.
+@derive(Copy)
+pub struct Grid {
+    /// How many there are to one of the page. 0 for letters that aren't made for a screen: pictures, paper.
+    pub scale: f32 = 0.0
+    /// There are few of them, and letters go to whole rows.
+    pub sharp: bool = false
+    /// Letters use their three colours one by one.
+    pub stripes: Stripes = .None
+    pub strength: Strength = Strength {}
+}
+
+/// How letters are made easier to read than by the part of each pixel that they cover: `font.stronger`. Windows lets people choose.
+@derive(Copy, Eq, bind.Pack)
+pub struct Strength {
+    pub contrast: f32 = 0.0
+    pub gamma: f32 = 1.0
+    /// Bars are as thick as whole rows, and each stripe of a pixel gets a third from itself and from both beside it, as on Windows.
+    pub whole: bool = false
+    /// Each edge of a letter moves outwards by a part of its size, and light ink covers more than dark ink: that is how macOS draws, for all programs.
+    pub grows: bool = false
+}
+
+/// What letters in Chrome's windows show on Linux.
+pub const ON_LINUX: Strength = Strength { contrast: 0.244, gamma: 1.178 }
+
+/// The colours of a pixel that stand side by side, from the left.
+// shortcut: for screens that have them above each other letters stay grey, let `font.Fonts.mask` spread them downwards once somebody has one
+@derive(Copy, Eq, bind.Pack)
+pub enum Stripes { None, Rgb, Bgr }
+
+/// Larger letters don't use stripes, as in Chrome.
+const MAX_STRIPED: f32 = 48.0
+
+/// Glyphs larger than this, in pixels, aren't worth keeping.
+const MAX_GLYPH: f32 = 96.0
+
+/// Up to this size they begin at a quarter of a pixel, as in Chrome.
+const MAX_STEPPED: f32 = 256.0
+
+/// Draws glyphs with the pen starting at `(x, y)` on the baseline. Those that have colours of their own only take from
+/// `color` how much shows through.
+pub fn Canvas.draw_glyphs(mut c: Canvas, mut fonts: font.Fonts, glyphs: [font.Glyph], size: f32, x: f32, y: f32, color: css.Color) {
+    c.put_glyphs(mut fonts, glyphs, size, x, y, color, false)
+}
+
+/// The same for a shadow: everything is in `color`.
+pub fn Canvas.shade_glyphs(mut c: Canvas, mut fonts: font.Fonts, glyphs: [font.Glyph], size: f32, x: f32, y: f32, color: css.Color) {
+    c.put_glyphs(mut fonts, glyphs, size, x, y, color, true)
+}
+
+/// Draws a line along the edge of glyphs, half of its width inside. Those with colours of their own appear as they are.
+pub fn Canvas.stroke_glyphs(mut c: Canvas, mut fonts: font.Fonts, glyphs: [font.Glyph], size: f32, x: f32, y: f32, width: f32, color: css.Color) {
+    if !(width > 0.0) || color.rgba & 255 == 0 { return }
+    let pen = x
+    for i in 0..glyphs.len {
+        let g = glyphs[i]
+        if fonts.has_colors(g.face) { c.draw_glyphs(mut fonts, glyphs[i..i + 1], size, pen, y, color) } else if !fonts.is_unseen(g.face) {
+            let path = Path.new()
+            path.add_path(fonts.outline(g.face, g.id, size), Matrix { e: pen + g.x, f: y + g.y, ..IDENTITY })
+            c.stroke_path(path, Stroke { width, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [], dash_offset: 0.0 }, .Color(color))
+        }
+        pen += g.advance
+    }
+}
+
+priv fn Canvas.put_glyphs(mut c: Canvas, mut fonts: font.Fonts, glyphs: [font.Glyph], size: f32, x: f32, y: f32, color: css.Color, flat: bool) {
+    let m = c.now.matrix
+    let clip = c.now.clip
+    if premultiply(color) == 0 || clip.is_empty() || !(size > 0.0) { return }
+    let wide: f32 = 1.0
+    if c.way != .Keep { for g in glyphs { wide += g.advance } }
+    // The middle of the letters, which is on their ground even where others stick out.
+    let color = c.toned(Rect { x, y: y - size * 0.5, w: wide, h: size * 0.5 }, color)
+    let ink = premultiply(color)
+    // On paper these say what the pictures in the text stand for, too.
+    if c.on_paper() { c.write_glyphs(glyphs, size, x, y, color) }
+    // In a layer with larger pixels a letter stands where it does on the screen. On whole rows of that layer its shadow would lie some pixels too high or too low, and elsewhere for
+    // each part of the page that is painted.
+    let n = c.coarse()
+    let height = size * m.a
+    let k = hypot(m.a, m.b).max(hypot(m.c, m.d))
+    let (stepped, low) = (m.is_upright() && (m.a - m.d).abs() <= m.a * 1.0e-4 && height * n <= MAX_STEPPED, height * n <= MAX_GLYPH)
+    let kept = stepped && height <= MAX_GLYPH && (n == 1.0 || !c.grid.strength.grows)
+    let (grid, plain, (steps, step)) = (c.grid, if n == 1.0 { Grid { stripes: .None, ..c.grid } } else { Grid {} }, ink_steps(color))
+    if height > MAX_STRIPED || c.layers.any({ l => l.ground == .Unknown }) { grid = plain }
+    let pen = x
+    for g in glyphs {
+        let (px, py) = m.apply(pen + g.x, y + g.y)
+        let at = Matrix { e: pen + g.x, f: y + g.y, ..IDENTITY }
+        pen += g.advance
+        // Far out of sight, a glyph needn't even be looked up. Neither if it has no place at all.
+        let far = (2.0 * k * (size + g.advance.abs())).min(1.0e6)
+        if !(px > clip.x0.to_f32() - far && px < clip.x1.to_f32() + far && py > clip.y0.to_f32() - far && py < clip.y1.to_f32() + far) {
+            continue
+        }
+        if fonts.is_unseen(g.face) { continue }
+        if fonts.has_colors(g.face) && c.draw_colored(mut fonts, g, size, at.e, at.f, color, flat) || c.on_paper() { continue }
+        // At a quarter of a pixel of the screen, and on a whole row.
+        let (x, y) = ((px * n * 4.0 + 0.5).floor() / (4.0 * n), if low { to_whole(py * n) / n } else { py })
+        if !kept {
+            let path = fonts.outline(g.face, g.id, size, if c.grid.strength.grows { k * n } else { 0.0 })
+            let place = m.after(at)
+            if stepped {
+                place.e = x
+                place.f = y
+            }
+            let area = touched(place.bounds(path.bounds()), clip)
+            if area.is_empty() { continue }
+            begin(mut c.raster, area)
+            c.raster.add(path, place)
+            fill_raster(mut c, .NonZero, .Color(color))
+            continue
+        }
+        let (left, top) = (x.floor(), y.floor())
+        let right = ((x - left) * 256.0).to_u8()
+        if grid.stripes != .None && c.put_stripes(fonts.mask(g.face, g.id, height, right, grid, steps), left.to_i32(), top.to_i32(), ink) { continue }
+        let mask = fonts.mask(g.face, g.id, height, right, plain, step, ((y - top) * 256.0).to_u8())
+        let (left, top) = (left.to_i32() + mask.left, top.to_i32() + mask.top)
+        let area = Area { x0: left, y0: top, x1: left + mask.width.to_i32(), y1: top + mask.height.to_i32() }.meet(clip)
+        if area.is_empty() { continue }
+        c.drawn = c.drawn.join(area)
+        let (n, wide) = (area.width(), mask.width.to_u64())
+        let from = (area.y0 - top).to_u64() * wide + (area.x0 - left).to_u64()
+        if c.now.masked {
+            for i in 0..area.height() {
+                let row = from + i * wide
+                put_covered(mut c.bitmap, mut c.room.cover, current(c.masks, c.now), area.y0 + i.to_i32(), area.x0, mask.cover.view_of()[row..row + n], ink)
+            }
+            continue
+        }
+        let stride = c.bitmap.width.to_u64()
+        let first = area.y0.to_u64() * stride + area.x0.to_u64()
+        let last = first + (area.height() - 1) * stride + n
+        put_mask(mut c.bitmap.pixels.view_of_mut(), first, stride, last, mask.cover.view_of()[from..], wide, n, ink)
+    }
+}
+
+/// On which of eight steps from black to white the red, green and blue of a colour are, three bits each, and the grey that is as light as those steps.
+priv fn ink_steps(c: css.Color) -> (u16, u16) {
+    let (r, g, b) = (c.rgba >> 29, c.rgba >> 21 & 7, c.rgba >> 13 & 7)
+    ((r << 6 | g << 3 | b).to_u16(), ((r * 54 + g * 183 + b * 19) * 255 / 7 >> 13).to_u16())
+}
+
+/// Puts a letter on the stripes of the pixels, with the pen at `(x, y)`. Answers whether it could: where something shows through from behind,
+/// as its corners tell, nobody knows yet what its colours lie on.
+priv fn Canvas.put_stripes(mut c: Canvas, mask: font.Mask, x: i32, y: i32, ink: u32) -> bool {
+    let (left, top) = (x + mask.left, y + mask.top)
+    let area = Area { x0: left, y0: top, x1: left + mask.width.to_i32(), y1: top + mask.height.to_i32() }.meet(c.now.clip)
+    if area.is_empty() { return true }
+    let (n, stride) = (area.width(), c.bitmap.width.to_u64())
+    let (first, last) = (area.y0.to_u64() * stride + area.x0.to_u64(), (area.y1 - 1).to_u64() * stride + area.x0.to_u64())
+    for i in [first, first + n - 1, last, last + n - 1] { if c.bitmap.pixels[i] >> 24 != 255 { return false } }
+    c.drawn = c.drawn.join(area)
+    make_room(mut c.room.colors, n)
+    for line in area.y0..area.y1 {
+        let at = line.to_u64() * stride + area.x0.to_u64()
+        let colors = mask.colors.view_of()[(line - top).to_u64() * mask.width.to_u64() + (area.x0 - left).to_u64()..]
+        if current(c.masks, c.now) is .Some(m) {
+            let open = m.open[(line - m.area.y0).to_u64()]
+            if area.x0 < open.0 || area.x1 > open.1 {
+                let cover = m.row(line, area.x0, n)
+                for i in 0..n { c.room.colors[i] = times(colors[i], cover[i].to_u32()) }
+                put_each(mut c.bitmap.pixels.view_of_mut(), at, c.room.colors, n, ink)
+                continue
+            }
+        }
+        put_each(mut c.bitmap.pixels.view_of_mut(), at, colors, n, ink)
+    }
+    true
+}
+
+/// Puts a colour on the `n` pixels from `at` on, on each of their channels as much as that of `part` says.
+@overflow(wrap)
+priv fn put_each(mut pixels: [u32], at: u64, part: [u32], n: u64, color: u32) {
+    let ink = std.simd.u32x8.splat(color)
+    let i: u64 = 0
+    while i + 8 <= n {
+        each8(std.simd.u32x8.load_slice(pixels, at + i), std.simd.u32x8.load_slice(part, i), ink).store_slice(mut pixels, at + i)
+        i += 8
+    }
+    if i == n || pixels.len < 8 { return }
+    // The rest with some pixels around it, which get nothing and stay.
+    if at + i + 8 <= pixels.len && i + 8 <= part.len {
+        let rest = std.simd.u32x8.load_slice(part, i) & std.simd.u32x8.load_slice(FIRST, 8 - (n - i))
+        each8(std.simd.u32x8.load_slice(pixels, at + i), rest, ink).store_slice(mut pixels, at + i)
+        return
+    }
+    let (from, rest) = (std.num.min(at + i, pixels.len - 8), [0u32; 8])
+    for k in i..n { rest[at + k - from] = part[k] }
+    each8(std.simd.u32x8.load_slice(pixels, from), std.simd.u32x8.from_array(rest), ink).store_slice(mut pixels, from)
+}
+
+/// Eight of these from the right place on let through as many as somebody wants, and then none.
+priv const FIRST: [u32; 16] = [std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX, 0, 0, 0, 0, 0, 0, 0, 0]
+
+@inline(always)
+@overflow(wrap)
+priv fn each8(below: simd<u32, 8>, part: simd<u32, 8>, ink: simd<u32, 8>) -> simd<u32, 8> {
+    let (low, whole) = (std.simd.u32x8.splat(0x00FF_00FF), std.simd.u16x16.splat(255))
+    let alpha = halves(ink >> 24 | (ink >> 24) << 16)
+    let (red, green) = (halves(part & low), halves(part >> 8 & low))
+    let odd = scaled16(halves(ink & low), red) + scaled16(halves(below & low), whole - scaled16(alpha, red))
+    let even = scaled16(halves(ink >> 8 & low), green) + scaled16(halves(below >> 8 & low), whole - scaled16(alpha, green))
+    of_halves(odd) | of_halves(even) << 8
+}
+
+/// `a` times `b / 255`, both up to 255.
+@inline(always)
+@overflow(wrap)
+priv fn scaled16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    let x = a * b + std.simd.u16x16.splat(128)
+    (x + (x >> 8)) >> 8
+}
+
+@inline(always)
+priv fn halves(v: simd<u32, 8>) -> simd<u16, 16> {
+    let room: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut room, 0)
+    std.simd.u16x16.load(room, 0)
+}
+
+@inline(always)
+priv fn of_halves(v: simd<u16, 16>) -> simd<u32, 8> {
+    let room: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(v, mut room, 0)
+    std.simd.u32x8.load(room, 0)
+}
+
+/// Draws a glyph that has colours of its own, or only its shape if `flat`, with the pen at `(x, y)`. Answers whether it has.
+priv fn Canvas.draw_colored(mut c: Canvas, mut fonts: font.Fonts, g: font.Glyph, size: f32, x: f32, y: f32, color: css.Color, flat: bool) -> bool {
+    let shows = (color.rgba & 255).to_f32() / 255.0
+    let ink = css.Color { rgba: color.rgba | 255 }
+    let whole = size * fonts.scale(g.face)
+    let s = fonts.stamp(g.face, g.id)
+    if s.picture.width > 0 {
+        let (left, base, m, n) = (x, y, c.now.matrix, c.coarse())
+        if m.is_upright() && m.a != 0.0 && m.d != 0.0 {
+            // The pen is where it is for other glyphs.
+            left = (((x * m.a + m.e) * n * 4.0 + 0.5).floor() / 4.0 / n - m.e) / m.a
+            base = (to_whole((y * m.d + m.f) * n) / n - m.f) / m.d
+        }
+        // On 64ths of a pixel it lies the same way at any place.
+        let to = Rect { x: left + (s.place.x * whole * 64.0).round() / 64.0, y: base + (s.place.y * whole * 64.0).round() / 64.0, w: s.place.w * whole, h: s.place.h * whole }
+        let from = s.picture.area().rect()
+        if flat {
+            c.draw_bitmap(s.picture.inked(premultiply(ink)), from, to, shows, false)
+        } else {
+            c.draw_bitmap(s.picture, from, to, shows, false)
+        }
+        return true
+    }
+    if fonts.has_graph(g.face, g.id) {
+        c.draw_graph(mut fonts, g, size, x, y, ink, shows, flat)
+        return true
+    }
+    let layers = fonts.layers(g.face, g.id)
+    if layers.is_empty() { return false }
+    // They cover each other, so they fade as one.
+    let aside = shows < 1.0
+    if aside { c.push_layer(shows, []) }
+    c.save()
+    c.translate(x, y)
+    for (glyph, own) in layers {
+        let path = fonts.outline(g.face, glyph, size)
+        c.fill_path(path, .NonZero, .Color(if flat { ink } else { own ?? ink }))
+    }
+    c.restore()
+    if aside { c.pop_layer() }
+    true
+}
+
+/// The largest font size, in pixels, that glyphs with a graph are drawn in. Larger ones are stretched, and so are those
+/// whose steps cover more pixels than the other number.
+const MAX_GRAPH: f32 = 1024.0
+const MAX_COVERED: u64 = 1 << 29
+
+/// Draws a glyph whose colours are a graph. They are drawn once in each size and colour, and kept.
+priv fn Canvas.draw_graph(mut c: Canvas, mut fonts: font.Fonts, g: font.Glyph, size: f32, x: f32, y: f32, ink: css.Color, shows: f32, flat: bool) {
+    let (m, n) = (c.now.matrix, c.coarse())
+    let exact = m.is_upright() && (m.a - m.d).abs() <= m.a * 1.0e-4 && !c.on_paper() && size * m.a <= MAX_GRAPH && n == 1.0
+    // On paper they are pictures with some pixels to spare.
+    let k = if exact { m.a } else if c.on_paper() { 4.0f32 } else { (hypot(m.a, m.b).max(hypot(m.c, m.d)) * n).min(MAX_GRAPH / size) }
+    let (px, py) = m.apply(x, y)
+    let quarters = if exact { (px * 4.0).round().to_i32() } else { 0 }
+    let key = font.StampKey { face: g.face, glyph: g.id, size: (size * k).to_bits(), ink: ink.rgba, phase: (quarters & 3).to_u8() }
+    if !fonts.has_stamp(key) {
+        let s = graph_stamp(mut fonts, key, size * k, ink)
+        fonts.keep_stamp(key, move s)
+    }
+    let s = fonts.stamp_of(key)
+    if s.picture.width == 0 { return }
+    let from = s.picture.area().rect()
+    let to = if exact { Rect { x: (quarters >> 2).to_f32() + s.place.x, y: py.round() + s.place.y, ..s.place } }
+        else { Rect { x: x + s.place.x / k, y: y + s.place.y / k, w: s.place.w / k, h: s.place.h / k } }
+    if exact { c.now.matrix = IDENTITY }
+    if flat { c.draw_bitmap(s.picture.inked(premultiply(ink)), from, to, shows, false) } else { c.draw_bitmap(s.picture, from, to, shows, false) }
+    c.now.matrix = m
+}
+
+/// Draws a glyph aside, `size` pixels to the em. Its place is seen from the pen, in pixels.
+priv fn graph_stamp(mut fonts: font.Fonts, key: font.StampKey, size: f32, ink: css.Color) -> font.Stamp {
+    let d = fonts.dabs(key.face, key.glyph, ink)
+    let units = fonts.units(key.face)
+    // Outlines come with y down, and in the size that the face adjusts them to.
+    let own = units / fonts.scale(key.face)
+    let k = size / own
+    let b = graph_box(mut fonts, key.face, d, own)
+    // Pixels, with y down.
+    let shift = key.phase.to_f32() / 4.0
+    let (left, top) = ((b.x * k + shift).floor(), (-(b.y + b.h) * k).floor())
+    let (w, h) = (((b.x + b.w) * k + shift).ceil() - left, (-b.y * k).ceil() - top)
+    let nothing = font.Stamp { picture: new_bitmap(0, 0), place: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    if !(w > 0.0 && h > 0.0) || !(w * h * d.list.len().to_f32() < MAX_COVERED.to_f32()) { return nothing }
+    let c = Canvas.new(w.to_u32(), h.to_u32())
+    c.transform(Matrix { a: k, b: 0.0, c: 0.0, d: -k, e: shift - left, f: -top })
+    if d.bounds is .Some(r) { c.clip_rect(r) }
+    for x in d.list {
+        match x {
+            .Fill { glyph, place, brush, own: turned } => c.fill_turned(outline_up(mut fonts, key.face, glyph, own, place), .NonZero, brush, turned)
+            .Flood { brush, own: turned } => {
+                let all = Path.new()
+                all.add_rect(c.clip_bounds())
+                c.fill_turned(all, .NonZero, brush, turned)
+            }
+            .Clip { glyph, place } => {
+                c.save()
+                c.clip_path(outline_up(mut fonts, key.face, glyph, own, place), .NonZero)
+            }
+            .ClipBox { r, place } => {
+                let (box, all) = (Path.new(), Path.new())
+                box.add_rect(r)
+                all.add_path(box, place)
+                c.save()
+                c.clip_path(all, .NonZero)
+            }
+            .Unclip => c.restore()
+            .Aside => c.push_layer(1.0, [])
+            .Mix(how) => c.pop_mixed(how)
+        }
+    }
+    font.Stamp { picture: std.mem.replace(mut c.bitmap, new_bitmap(0, 0)), place: Rect { x: left, y: top, w, h } }
+}
+
+/// The box around a graph, in font units, with y up.
+priv fn graph_box(mut fonts: font.Fonts, face: u32, d: font.Dabs, own: f32) -> Rect {
+    if d.bounds is .Some(b) { return b }
+    let all = Path.new()
+    for x in d.list {
+        let (glyph, place) = match x { .Fill { glyph, place, .. } => (glyph, place), .Clip { glyph, place } => (glyph, place), _ => continue }
+        all.add_rect(outline_up(mut fonts, face, glyph, own, place).bounds())
+    }
+    all.bounds()
+}
+
+/// The box around the ink of a glyph that has colours of its own, seen from the pen. Nothing for others.
+pub fn colored_box(mut fonts: font.Fonts, g: font.Glyph, size: f32) -> Option<Rect> {
+    if !fonts.has_colors(g.face) { return .None }
+    let whole = size * fonts.scale(g.face)
+    let s = fonts.stamp(g.face, g.id)
+    if s.picture.width > 0 { return .Some(Rect { x: s.place.x * whole, y: s.place.y * whole, w: s.place.w * whole, h: s.place.h * whole }) }
+    if fonts.has_graph(g.face, g.id) {
+        let own = fonts.units(g.face) / fonts.scale(g.face)
+        let (b, k) = (graph_box(mut fonts, g.face, fonts.dabs(g.face, g.id, css.BLACK), own), size / own)
+        return .Some(Rect { x: b.x * k, y: -(b.y + b.h) * k, w: b.w * k, h: b.h * k })
+    }
+    let all = Path.new()
+    for (glyph, _) in fonts.layers(g.face, g.id) { all.add_path(fonts.outline(g.face, glyph, size), IDENTITY) }
+    if all.points.is_empty() { .None } else { .Some(all.bounds()) }
+}
+
+/// An outline in font units, with y up, under a transform.
+priv fn outline_up(mut fonts: font.Fonts, face: u32, glyph: u32, size: f32, m: Matrix) -> Path {
+    let out = Path.new()
+    out.add_path(fonts.outline(face, glyph, size), m.after(Matrix { d: -1.0, ..IDENTITY }))
+    out
+}
+
+/// The shape of a picture in one colour.
+priv fn Bitmap.inked(b: Bitmap, ink: u32) -> Bitmap {
+    Bitmap { width: b.width, height: b.height, pixels: [times(ink, p >> 24) for p in b.pixels], opaque: false }
+}
+
+/// Puts one colour on rows of `n` pixels, as much as `cover` says. The rows start at `first`,
+/// `stride` apart, and the last ends at `last`; those of `cover` are `wide` apart.
+@overflow(wrap)
+priv fn put_mask(mut pixels: [u32], first: u64, stride: u64, last: u64, cover: [u8], wide: u64, n: u64, color: u32) {
+    let v = std.simd.u32x8.splat(color)
+    let rest = n % 8
+    let row: u64 = 0
+    let at = first
+    while at < last {
+        let i: u64 = 0
+        while i + 8 <= n {
+            let k = std.bytes.load_u64_le(cover, row + i)
+            if k != 0 { over8(std.simd.u32x8.load_slice(pixels, at + i), times8(v, cover8(cover, row + i))).store_slice(mut pixels, at + i) }
+            i += 8
+        }
+        if rest != 0 {
+            // Eight again, if there are as many: those after the end get no coverage and stay.
+            if at + i + 8 <= pixels.len && row + i + 8 <= cover.len {
+                let k = std.bytes.load_u64_le(cover, row + i) & ((1 << (rest * 8)) - 1)
+                if k != 0 { over8(std.simd.u32x8.load_slice(pixels, at + i), times8(v, lanes_of(k))).store_slice(mut pixels, at + i) }
+            } else {
+                for j in i..n { pixels[at + j] = over(pixels[at + j], times(color, cover[row + j].to_u32())) }
+            }
+        }
+        row += wide
+        at += stride
+    }
+}
+
+/// The eight bytes of `k`, one to a lane.
+@inline(always)
+@overflow(wrap)
+priv fn lanes_of(k: u64) -> simd<u32, 8> {
+    let (low, high) = (k.to_u32(), (k >> 32).to_u32())
+    let both = std.simd.u32x8.from_array([low, low, low, low, high, high, high, high])
+    (both >> std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24])) & std.simd.u32x8.splat(255)
+}

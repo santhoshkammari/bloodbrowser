@@ -1,0 +1,290 @@
+namespace htm
+
+/// Parses a document that comes in pieces of `step` bytes.
+priv fn load(mut d: dom.Dom, text: str, step: u64) {
+    let p = Parser.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + step, text.len())
+        while !text.is_char_boundary(end) { end += 1 }
+        p.feed(text[at..end])
+        while p.run(mut d, true) is .Script(_) {}
+        at = end
+    }
+    p.end()
+    while p.run(mut d, true) is .Script(_) {}
+}
+
+/// The HTML of the tree that `text` makes. It must not matter in which pieces the text comes.
+priv fn page(text: str) -> str {
+    let whole = ""
+    for step in [1u64, 5, 1_000_000] {
+        let d = dom.Dom.new()
+        load(mut d, text, step)
+        let now = serialize(d, dom.DOCUMENT, false)
+        assert whole == "" || now == whole
+        whole = now
+    }
+    whole
+}
+
+/// Like `page`, for what is in the body.
+priv fn body(text: str) -> str {
+    page("<!doctype html>$text").replace("<!DOCTYPE html><html><head></head><body>", "").replace("</body></html>", "")
+}
+
+priv fn inside(context: str, text: str) -> str {
+    let d = dom.Dom.new()
+    let n = d.new_element(context)
+    let made = parse_fragment(mut d, n, text)
+    serialize(d, made, false)
+}
+
+test "nothing loads in what a script doesn't want" {
+    let d = dom.Dom.new()
+    let n = d.new_element("p")
+    let rules: Set<str> = Set.new()
+    let _ = rules.insert("+div")
+    let made = parse_inside(mut d, n, "<div><b><img src=x onerror=y></b></div><img src=z>", false, false, mut rules)
+    assert serialize(d, made, false) == "<img src=\"z\">"
+    assert !d.nodes.any({ x => x.attrs.any({ a => a.name == "onerror" }) })
+}
+
+test "MathML and SVG around a piece of HTML count with a prefix, too" {
+    for (name, space, is_html) in [("m:mi", dom.Space.Math, true), ("m:mrow", .Math, false), ("s:title", .Svg, true), ("s:g", .Svg, false)] {
+        let d = dom.Dom.new()
+        let n = d.new_element_in(name, space)
+        d.nodes[n.i].flags |= dom.PREFIXED
+        let made = d.nodes[parse_fragment(mut d, n, "<x></x>").i].first
+        assert "$name ${d.nodes[made.i].space == .Html}" == "$name $is_html"
+    }
+}
+
+test "every document has a head and a body" {
+    assert page("") == "<html><head></head><body></body></html>"
+    assert page(" <title>a<b</title> x") == "<html><head><title>a&lt;b</title> </head><body>x</body></html>"
+    assert page("<p>x</body><!--a--></html><!--b-->").ends_with("<p>x</p></body><!--a--></html><!--b-->")
+    assert page("<frameset><frame></frameset>") == "<html><head></head><frameset><frame></frameset></html>"
+}
+
+test "misnested tags" {
+    assert body("<p>1<b>2<i>3</b>4</i>5</p>") == "<p>1<b>2<i>3</i></b><i>4</i>5</p>"
+    assert body("<b>1<p>2</b>3</p>") == "<b>1</b><p><b>2</b>3</p>"
+    assert body("<a>1<p>2<a>3") == "<a>1</a><p><a>2</a><a>3</a></p>"
+    assert body("<p><b><b><b><b>x<p>y") == "<p><b><b><b><b>x</b></b></b></b></p><p><b><b><b>y</b></b></b></p>"
+    assert body("<li>a<li>b<dl><dt>c<dd>d") == "<li>a</li><li>b<dl><dt>c</dt><dd>d</dd></dl></li>"
+}
+
+test "a template with a name for fills the place that has it" {
+    assert body("<p><?start name=\"a\"?>old <b>x</b><?end?> z</p><template for=a>new <i>y</i></template>w") == "<p>new <i>y</i> z</p>w"
+    // One mark, a range without an end, one range in another, and the end of the document in the middle.
+    assert body("<p>1<?marker name='a'>3</p><template for=a>2</template>") == "<p>123</p>"
+    assert body("<p>1<?start name='a'>3</p><template for=a>2</template>") == "<p>12</p>"
+    assert body("<p><?start name='a'>1<?start name='b'>2<?end>3<?end>4</p><template for=a>x</template>") == "<p>x4</p>"
+    assert body("<p><?start name='a'>old<?end></p><template for=a>new") == "<p>new</p>"
+    // The first of that name counts, and those in the head are found from the body.
+    assert body("<i><?marker name='a'></i><b><?marker name='a'></b><template for=a>1</template><template for=a>2</template>") == "<i>1</i><b>2</b>"
+    assert page("<head><?start name='t'><title>a</title><?end></head><body><template for=t><title>b</title></template>") == "<html><head><title>b</title></head><body></body></html>"
+    // Without a place it is a template like any other, and so it is one that is in another.
+    for other in ["<template for=\"a\">x</template>", "<div><template for=\"b\">x</template></div><?marker name=\"b\"?>", "<?marker name=\"a\" name=\"b\"?><template for=\"a\">x</template>"] { assert body("<p></p>$other") == "<p></p>$other" }
+    // What comes goes by where it ends up.
+    assert body("<table><tr><?marker name='c'></table><template for=c><td>1<td>2</template>") == "<table><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"
+    assert body("<svg><g><?marker name='s'></g></svg><template for=s><lineargradient/><p>no</template><p>yes") == "<svg><g><linearGradient></linearGradient>no</g></svg><p>yes</p>"
+    assert body("<svg><?marker name='s'></svg><template for=s><g>a<p>b</p>c</g></template>") == "<svg><g>abc</g></svg>"
+    assert inside("div", "<p><?marker name='a'></p><template for=a>x</template>") == "<p>x</p>"
+}
+
+test "what doesn't belong into a table goes before it" {
+    assert body("<table><b><tr><td>aaa</td></tr>bbb</table>ccc")
+        == "<b></b><b>bbb</b><table><tbody><tr><td>aaa</td></tr></tbody></table><b>ccc</b>"
+    assert body("<table> <tr> x<td>y") == " x<table> <tbody><tr><td>y</td></tr></tbody></table>"
+    assert body("<table><input type=hidden><input><td>1<table><td>2")
+        == "<input><table><input type=\"hidden\"><tbody><tr><td>1<table><tbody><tr><td>2</td></tr></tbody></table></td></tr></tbody></table>"
+}
+
+test "a select takes any content" {
+    assert body("<select><button><b>x</b></button><hr><option>1<option>2<optgroup><option>3<input>")
+        == "<select><button><b>x</b></button><hr><option>1</option><option>2</option><optgroup><option>3</option></optgroup></select><input>"
+}
+
+test "a select shows its chosen option" {
+    let page = body("<select><button><selectedcontent></button><option>1<option selected>2<i>y</i><script>z</script><option>3")
+    assert page.starts_with("<select><button><selectedcontent>2<i>y</i></selectedcontent></button><option>1</option>")
+}
+
+test "a control in a table belongs to the form before it" {
+    let d = dom.Dom.new()
+    load(mut d, "<table><form id=f><tr><td><input id=a></form></table><input id=b>", 9)
+    let form = d.by_id("f", dom.DOCUMENT)
+    let a = d.by_id("a", dom.DOCUMENT)
+    assert !d.is_inside(a, form) && d.form_of(a) == form && d.form_of(d.by_id("b", dom.DOCUMENT)).is_none()
+}
+
+test "character references" {
+    assert body("&notit; &notin; &amp &AMP; &foo; &;&") == "¬it; ∉ &amp; &amp; &amp;foo; &amp;;&amp;"
+    assert body("<p a='&lt=1&copy2&copy;&copy' b=?x&amp;y>") == "<p a=\"&amp;lt=1&amp;copy2©©\" b=\"?x&amp;y\"></p>"
+    assert body("&#x41;&#66;&#128;&#0;&#xD800;&#x110000;&#99999999999;&#x;&#") == "AB€\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}&amp;#x;&amp;#"
+    assert body("&NotEqualTilde;&ZeroWidthSpace;&zwnj;&AElig") == "≂̸\u{200B}\u{200C}Æ"
+}
+
+test "tags in all shapes" {
+    assert body("<DIV Class=A cLASS=b x = 'y' z/w=>1</DIV junk=1>2") == "<div class=\"A\" x=\"y\" z=\"\" w=\"\">1</div>2"
+    assert body("a<b a=\"1\"c=2 =d>") == "a<b a=\"1\" c=\"2\" =d=\"\"></b>"
+    assert body("1 < 2 </> </1> <1") == "1 &lt; 2  <!--1--> &lt;1"
+    assert body("x<div a='") == "x" && body("x</div") == "x"
+    assert body("a\r\nb\rc\u{0}d") == "a\nb\ncd"
+}
+
+test "comments, declarations and processing instructions" {
+    assert body("0<!-->1<!--->2<!--a--b--!>3<!-- <!-- -->4") == "0<!---->1<!---->2<!--a--b-->3<!-- <!-- -->4"
+    assert body("0<!x><!--a--") == "0<!--x--><!--a-->"
+    assert body("0<?a b?><?1><?xml x?>") == "0<?a b?><!--?1--><!--?xml x?-->"
+    assert body("0<![CDATA[x]]>") == "0<!--[CDATA[x]]-->"
+}
+
+test "raw text ends only at its own end tag" {
+    assert body("<textarea>\n<b>&lt;</b></textareax></TEXTAREA >x") == "<textarea>&lt;b&gt;&lt;&lt;/b&gt;&lt;/textareax&gt;</textarea>x"
+    assert body("0<script>'</b>'<!--<script></script>--></script>x") == "0<script>'</b>'<!--<script></script>--></script>x"
+    assert body("0<style><!--</style>x") == "0<style><!--</style>x"
+    assert body("<pre>\n\na</pre><plaintext></plaintext>") == "<pre>\na</pre><plaintext></plaintext></plaintext>"
+}
+
+test "SVG and MathML" {
+    assert body("<svg VIEWBOX=x><lineargradient/><path></path><![CDATA[<a>]]><foreignobject><p>x</p></foreignobject></svg>y")
+        == "<svg viewBox=\"x\"><linearGradient></linearGradient><path></path>&lt;a&gt;<foreignObject><p>x</p></foreignObject></svg>y"
+    assert body("<svg><g><p>x") == "<svg><g></g></svg><p>x</p>"
+    assert body("<math definitionurl=a><mi><b>x</b></mi><mo><mglyph></mo>")
+        == "<math definitionURL=\"a\"><mi><b>x</b></mi><mo><mglyph></mglyph></mo></math>"
+    let d = dom.Dom.new()
+    load(mut d, "<svg><title><a>", 9)
+    let svg = d.nodes[d.body().i].first
+    let title = d.nodes[svg.i].first
+    assert d.nodes[title.i].space == .Svg && d.nodes[d.nodes[title.i].first.i].space == .Html
+}
+
+test "templates and shadow roots" {
+    assert body("0<template><td>1<td>2</template>x") == "0<template><td>1</td><td>2</td></template>x"
+    assert body("<table><template><tr></template><tr>") == "<table><template><tr></tr></template><tbody><tr></tr></tbody></table>"
+    let d = dom.Dom.new()
+    load(mut d, "<div><template shadowrootmode=open><p>1</p><slot></slot></template>2</div>", 7)
+    let div = d.nodes[d.body().i].first
+    let root = d.nodes[div.i].shadow
+    assert serialize(d, div, true) == "<div>2</div>" && serialize(d, root, false) == "<p>1</p><slot></slot>"
+    assert d.nodes[root.i].host == div && d.is_connected(root)
+}
+
+test "a doctype decides about quirks" {
+    let cases = [
+        ("<!doctype html>", false), ("", true), ("<!doctype>", true), ("<!DOCTYPE html SYSTEM 'about:legacy-compat'>", false),
+        ("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">", true),
+        ("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">", false),
+        ("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 3.2//EN\">", true), ("<!doctype html public 'x>", true),
+    ]
+    for c in cases {
+        let d = dom.Dom.new()
+        load(mut d, c.0, 3)
+        assert d.quirks == c.1 && d.limited_quirks == c.0.contains("loose.dtd")
+    }
+    // The old rules let a table stay in its paragraph.
+    assert page("<p><table>").contains("<p><table></table></p>") && body("<p><table>") == "<p></p><table></table>"
+}
+
+test "innerHTML depends on what is around it" {
+    assert inside("div", "<td>x</td><b>y") == "x<b>y</b>" && inside("tr", "<td>x</td><b>y") == "<td>x</td><b>y</b>"
+    assert inside("title", "<b>&amp;</title>") == "&lt;b&gt;&amp;&lt;/title&gt;" && inside("style", "</style>") == "&lt;/style&gt;"
+    assert inside("table", "<tr>") == "<tbody><tr></tr></tbody>" && inside("template", "<tr>") == "<tr></tr>"
+    assert inside("html", "x") == "<head></head><body>x</body>" && inside("select", "<input>x") == "x"
+}
+
+test "printing puts back what it can" {
+    let d = dom.Dom.new()
+    let p = d.new_element("p")
+    d.set_attr(p, "title", "<\"&\u{A0}>")
+    d.append(p, d.new_text("<\"&\u{A0}>é"))
+    d.append(p, d.new_element("br"))
+    assert serialize(d, p, true) == "<p title=\"&lt;&quot;&amp;&nbsp;&gt;\">&lt;\"&amp;&nbsp;&gt;é<br></p>"
+    let t = parse_fragment(mut d, p, "<template>a<template>b</template></template><i>c")
+    assert serialize(d, t, false) == "<template>a<template>b</template></template><i>c</i>"
+    assert serialize(d, d.nodes[t.i].first, false) == "a<template>b</template>"
+}
+
+test "nesting has a limit" {
+    let d = dom.Dom.new()
+    load(mut d, "${"<div>".repeat(2000)}x${"</div>".repeat(2000)}<p>y", 1000)
+    let deepest = 0
+    let n = d.following(dom.DOCUMENT, dom.DOCUMENT)
+    while n.is_some() {
+        deepest = std.num.max(deepest, d.path(n).len())
+        n = d.following(n, dom.DOCUMENT)
+    }
+    assert deepest < 520 && d.text_content(d.body()) == "xy"
+}
+
+test "a run of characters is one change" {
+    let d = dom.Dom.new()
+    let p = Parser.new()
+    p.feed("<p>")
+    let _ = p.run(mut d, true)
+    d.watching = true
+    p.feed("a&amp;b<1c</x>d")
+    let _ = p.run(mut d, true)
+    p.feed("e")
+    let _ = p.run(mut d, true)
+    assert d.changes.len() == 3 && d.changes[0] is .Children { .. }
+    assert d.changes[1] is .Text { old, .. } && old == "a&b<1c" && d.changes[2] is .Text { old: before, .. } && before == "a&b<1cd"
+}
+
+test "a parser that lets go of what it has read still knows its line" {
+    let d = dom.Dom.new()
+    let p = Parser.new()
+    p.feed("<p>a\n\n</p>")
+    let _ = p.run(mut d, true)
+    p.let_go()
+    assert p.tokens.input.text == "" && p.line() == 3
+    p.feed("\n<p>b</p>")
+    p.end()
+    let _ = p.run(mut d, true)
+    assert p.tokens.input.text == ""
+    assert p.line() == 4 && serialize(d, dom.DOCUMENT, false).ends_with("<p>a\n\n</p>\n<p>b</p></body></html>")
+}
+
+/// Real pages with bytes that were changed, dropped or added.
+priv fn damaged(mut r: std.rand.Rng, base: [u8]) -> Vec<u8> {
+    let b = base.to_vec()
+    for _ in 0..r.below(10) + 1 {
+        match r.below(5) {
+            0 => if !b.is_empty() { b[r.below(b.len())] = r.below(256).to_u8() }
+            1 => if !b.is_empty() { b[r.below(b.len())] ^= 1u8 << r.below(8).to_u8() }
+            2 => if !b.is_empty() { b[r.below(b.len())] = [60u8, 62, 38, 59, 34, 39, 0, 255][r.below(8)] }
+            3 => for _ in 0..r.below(12) + 1 { b.push(r.below(256).to_u8()) }
+            _ => if !b.is_empty() { b.truncate(r.below(b.len()) + 1) }
+        }
+    }
+    b
+}
+
+test "damaged pages never trap, and print what they hold" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pages: [Vec<u8>; 2] = [
+        std.bytes.of_str("<!doctype html><html><head><title>a&amp;b</title><style>p{color:red}</style><script>let x='</b>'</script></head><body><div class=x id=y data-a='1'>text<!--c--><table><tr><td>1</table><svg><path d='M0 0'/></svg><template><p>z</p></template>&notin;<textarea>\n</textarea></div></body></html>"),
+        std.bytes.of_str("<p>1<b>2<i>3</b>4</i>5<select><option>a<option>b</select><math><mi>x</mi></math><?marker name=a?><template for=a><td>1</template>"),
+    ]
+    for _ in 0..80 {
+        let b = damaged(mut r, pages[r.below(2)])
+        let text = std.text.from_utf8_lossy(b)
+        let d = dom.Dom.new()
+        let p = Parser.new()
+        p.feed(text.clone())
+        while p.run(mut d, true) is .Script(_) {}
+        p.end()
+        while p.run(mut d, true) is .Script(_) {}
+        let _ = serialize(d, dom.DOCUMENT, false)
+        if r.below(2) == 0 {
+            let f = dom.Dom.new()
+            let context = ["div", "table", "select", "svg", "template"][r.below(5)].clone()
+            let n = f.new_element(context)
+            let _ = parse_fragment(mut f, n, text)
+            let _ = serialize(f, n, false)
+        }
+    }
+}

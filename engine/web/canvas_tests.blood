@@ -1,0 +1,247 @@
+namespace web
+
+/// A canvas of 4 by 2 pixels.
+priv fn small_board(mut p: page.Page) -> u32 {
+    let proto = p.vm.new_object()
+    let id = p.web.api.drawing.boards.add(Board.default())
+    let _ = p.vm.add_obj(proto, .Host { class: BOARD, id }, js.EXTENSIBLE)
+    assert resize_board(mut p, id, 4, 2)
+    id
+}
+
+test "pixels go in and out of a canvas" {
+    let p = page.Page.new()
+    let id = small_board(mut p)
+    let bytes: Vec<u8> = [255, 0, 0, 255, 200, 100, 50, 128]
+    // Two pixels, one row, at (1, 1).
+    put_pixels(mut p.web.api.drawing.boards.cells[id], bytes, [2, 1, 1, 1, 0, 0, 2, 1])
+    let b: view paint.Bitmap = p.web.api.drawing.boards.cells[id].canvas.bitmap
+    assert b.pixels[5] == 0xFFFF_0000 && b.pixels[4] == 0 && b.pixels[7] == 0
+    let back = read_pixels(b, 1, 1, 3, 2)
+    assert back.slice(0, 4) == [255, 0, 0, 255] && back[7] == 128 && back.slice(8, 24).all({ x => x == 0 })
+    // Outside of it there is nothing.
+    assert read_pixels(b, -5, -5, 2, 2).all({ x => x == 0 })
+}
+
+priv fn mixed(name: str) -> u32 { paint.mix_pixel(0xFFFF_0000, 0x8000_0080, word_place(MIXES, name) ?? 0) }
+
+test "to rub something out takes the same away as the numbers say" {
+    for s in 0..256u32 { for d in 0..256u32 {
+        let out = (d.to_f32() / 255.0 * (1.0 - s.to_f32() / 255.0) * 255.0).round().to_u32()
+        assert paint.mix_pixel(d * 0x0101_0101, s << 24, 6) == out * 0x0101_0101
+    } }
+}
+
+test "colours mix the way the standard says" {
+    // Half transparent blue on red.
+    let half_blue: u32 = 0x8000_0080
+    assert mixed("source-over") == 0xFF7F_0080
+    assert mixed("destination-out") == 0x7F7F_0000
+    assert mixed("copy") == half_blue
+    assert mixed("destination-in") == 0x8080_0000
+    assert mixed("lighter") == 0xFFFF_0080
+    // Nothing blue is left of red times blue.
+    assert mixed("multiply") == 0xFF7F_0000
+    assert paint.mix_pixel(0, half_blue, word_place(MIXES, "multiply") ?? 0) == half_blue
+}
+
+test "arcs go the right way round" {
+    let path = paint.Path.new()
+    add_arc(mut path, paint.IDENTITY, (0.0, 0.0), (10.0, 10.0), 0.0, 0.0, TURN / 4.0, false)
+    let n = path.points.len()
+    assert path.commands.len() == 2 && path.points[n - 2].abs() < 0.001 && (path.points[n - 1] - 10.0).abs() < 0.001
+    let back = paint.Path.new()
+    add_arc(mut back, paint.IDENTITY, (0.0, 0.0), (10.0, 10.0), 0.0, 0.0, TURN / 4.0, true)
+    // Three quarters of the circle.
+    assert back.commands.len() == 4
+}
+
+test "an image that repeats" {
+    let tile = paint.Bitmap { width: 2, height: 1, pixels: [1, 2], opaque: true }
+    assert tile.tiled(-1, 0, 4, 1).pixels == [2, 1, 2, 1]
+}
+
+test "files of pictures" {
+    let b = paint.Bitmap { width: 2, height: 1, pixels: [0xFFFF_0000, 0], opaque: false }
+    let (bytes, type) = encode_picture(b, .None, "image/png", 1.0)
+    assert type == "image/png"
+    let .Some(back) = paint.Bitmap.decode(bytes) else { assert false }
+    assert back.width == 2 && back.pixels == b.pixels && !back.opaque
+    assert paint.Bitmap.decode(b"nonsense").is_none()
+}
+
+test "slow frames leave less and less room for the next, until one is quick or the page rests" {
+    let p = page.Page.new()
+    p.vm.now = 5000.0
+    let after = [std.u64.MAX, 2_000_000_000, 1_000_000_000, SLOW, SLOW]
+    for room in after {
+        assert room_to_draw(mut p) == room
+        p.web.api.drawing.work = 1_000_000_000
+        end_drawing(mut p)
+    }
+    // What the frame took so far counts.
+    p.web.api.drawing.work = 100_000_000
+    assert room_to_draw(mut p) == SLOW - 100_000_000
+    end_drawing(mut p)
+    assert room_to_draw(mut p) == std.u64.MAX
+    p.web.api.drawing.work = 4_000_000_000
+    end_drawing(mut p)
+    assert room_to_draw(mut p) == SLOW
+    p.vm.now += 1001.0
+    assert room_to_draw(mut p) == std.u64.MAX
+}
+
+test "canvases that a script lets go don't pile up, and only those on the page are painted" {
+    let p = page_with("<p id=here></p>")
+    let make = "last = document.createElement('canvas'); last.width = last.height = 1000; last.getContext('2d').fillRect(0, 0, 9, 9)"
+    for _ in 0..20 {
+        let _ = ran(mut p, make)
+        // It is in use each time.
+        js.collect_new(mut p)
+    }
+    assert p.web.api.drawing.size() < 40 << 20
+    assert !has_new_canvas(p) && show_canvases(mut p).is_empty() && p.images.nodes.is_empty()
+    let _ = ran(mut p, "here.append(last)")
+    // As long as nobody looks, that is no news for long, and nothing is drawn.
+    assert has_new_canvas(p) && show_canvases(mut p, false).is_empty() && !has_new_canvas(p) && p.images.nodes.is_empty()
+    assert show_canvases(mut p).len() == 1 && p.images.nodes.len() == 1 && !has_new_canvas(p)
+}
+
+test "a canvas that is too large has no pixels, whatever is done with it" {
+    let p = page_with("")
+    let make = "const c = document.createElement('canvas'), g = c.getContext('2d'), other = document.createElement('canvas').getContext('2d'); c.width = c.height = 65536"
+    let use = "g.fillRect(65535, 65535, 1, 1); g.clearRect(1, 1, 2, 2); g.globalCompositeOperation = 'copy'; g.fillRect(5, 5, 9, 9); other.drawImage(c, 0, 0)"
+    assert ran(mut p, "$make; $use; [g.getImageData(65535, 65535, 1, 1).data, c.toDataURL(), c.toDataURL('image/jpeg'), c.width].join() == '0,0,0,0,data:,,data:,,65536'") == "true"
+    assert ran(mut p, "g.reset(); createImageBitmap(c, 0, 0, 5, 5).then(x => x.width, e => e.name)").contains("InvalidStateError")
+}
+
+test "a canvas that nobody looks at until the end has the same picture" {
+    let p = page_with("")
+    let _ = ran(mut p, r##"
+        // The picture after some random steps. `looks`: at a pixel after each of them.
+        draw = (seed, looks) => {
+            const r = n => (seed = seed * 48271 % 0x7FFFFFFF, seed % n), c = document.createElement('canvas'), g = c.getContext('2d', { alpha: r(4) > 0 })
+            c.width = 40; c.height = 30
+            const some = g.createImageData(5, 5); some.data.fill(200)
+            for (let i = 0; i < 40; i++) {
+                const [x, y, w, h] = [r(40) - 5, r(30) - 5, r(30), r(20)], round = () => { g.beginPath(); g.arc(x, y, w / 2, 0, 1 + r(6)) }
+                switch ([0, 0, 0, 1, 1, 2, 2, 3, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 21, 21][r(28)]) {
+                    case 0: g.save(); break
+                    case 1: g.restore(); break
+                    case 2: round(); g.clip(); break
+                    case 3: g.clearRect(x, y, w, h); break
+                    case 5: g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, 40, 30); break
+                    case 6: g.translate(x / 9, y / 9); break
+                    case 7: g.scale(1 + w / 30, 1 - h / 50); break
+                    case 8: g.rotate(w / 9); break
+                    case 9: g.fillStyle = `rgb(${r(256)} ${r(256)} ${r(256)} / ${r(5) / 4})`; break
+                    case 10: g.strokeStyle = ['red', 'blue', '#0f08'][r(3)]; g.lineWidth = r(6); g.setLineDash(r(2) ? [3, 2] : []); break
+                    case 11: g.globalAlpha = r(5) / 4; break
+                    case 12: g.globalCompositeOperation = ['source-over', 'source-over', 'xor', 'copy'][r(4)]; break
+                    case 13: g.shadowColor = r(2) ? 'black' : 'transparent'; g.shadowOffsetX = 2; break
+                    case 14: g.drawImage(c, x, y, w, h); break
+                    case 15: g.putImageData(some, y, x); break
+                    case 16: g.fillText('hemo', x, y + 9); break
+                    case 17: g.scale(0, 1); break
+                    case 18: round(); g.stroke(); break
+                    case 19: g.strokeRect(x, y, w, h); break
+                    case 20: round(); g.fill('evenodd'); break
+                    default: g.fillRect(x, y, w, h)
+                }
+                if (looks) g.getImageData(0, 0, 1, 1)
+            }
+            return g.getImageData(0, 0, 40, 30).data.join()
+        }"##)
+    assert ran(mut p, "[...Array(300).keys()].filter(i => draw(i + 1, true) !== draw(i + 1, false)).join()") == ""
+    // Most of them show something.
+    assert ran(mut p, "[...Array(300).keys()].filter(i => /[1-9]/.test(draw(i + 1, false))).length > 150") == "true"
+}
+
+/// How far a channel of these pixels is from the one of others at most.
+priv fn furthest(a: paint.Bitmap, b: paint.Bitmap) -> u32 {
+    let out: u32 = 0
+    for i in 0..a.pixels.len() { for k in 0..4u32 { out = std.num.max(out, ((a.pixels[i] >> (8 * k) & 255).to_i32() - (b.pixels[i] >> (8 * k) & 255).to_i32()).abs().to_u32()) } }
+    out
+}
+
+test "clearRect takes away as much as somebody who rubs out the same rectangle" {
+    let p = page_with("")
+    // The same on two canvases, with edges between pixels, under transforms and through clips.
+    let _ = ran(mut p, r##"
+        var all = [true, true, false, false].map(alpha => { const c = document.createElement('canvas'); c.getContext('2d', { alpha }); return c }), step = (seed, opaque, clips) => {
+            const [one, two] = all.slice(opaque ? 2 : 0)
+            for (const c of [one, two]) {
+                let s = seed; const r = n => (s = s * 48271 % 0x7FFFFFFF) / 0x7FFFFFFF * n
+                c.width = 50; c.height = 40
+                const g = c.getContext('2d')
+                g.fillStyle = `rgb(${r(256)} ${r(256)} ${r(256)} / ${.3 + r(.7)})`; g.fillRect(0, 0, 40, 40); g.fillStyle = 'red'; g.fillRect(20, 5, 20.5, 30)
+                if (clips) { g.beginPath(); g.arc(25, 20, 9 + r(9), 0, 7); g.clip() }
+                if (seed % 3) g.setTransform(1.5, 0, 0, 1.25, r(2), r(2)); if (seed % 4 === 1) g.rotate(r(1))
+                // Whatever else the pen is like, that doesn't count.
+                g.globalAlpha = r(1); g.shadowColor = 'blue'; g.shadowOffsetX = 5; g.globalCompositeOperation = ['source-over', 'xor', 'copy'][seed % 3]
+                const box = seed % 5 ? [r(20), r(20), r(30) - 5, r(30) - 5] : [3, 4, 20, 10]
+                if (c === one) g.clearRect(...box)
+                else { g.globalAlpha = 1; g.shadowColor = 'transparent'; g.globalCompositeOperation = opaque ? 'source-over' : 'destination-out'; g.fillStyle = 'black'; g.fillRect(...box) }
+            }
+        }"##)
+    for seed in 1..200u64 {
+        let _ = ran(mut p, "step($seed, ${seed % 7 == 0}, ${seed % 2 == 0})")
+        let i = if seed % 7 == 0 { 2 } else { 0 }
+        for k in 0..2 { draw_now(mut p, (i + k).to_u32()) }
+        let (a, b) = (p.web.api.drawing.boards.cells[i].canvas.bitmap.clone(), p.web.api.drawing.boards.cells[i + 1].canvas.bitmap.clone())
+        // What a clip cuts is rounded once instead of twice, and a colour goes another way than nothing along edges that lean.
+        assert "$seed: ${furthest(a, b) <= (if seed % 2 == 0 || seed % 4 == 1 { 1u32 } else { 0 })}" == "$seed: true"
+        assert a.opaque == (seed % 7 == 0) && a.opaque == b.opaque
+    }
+}
+
+test "the page takes only what changed of a canvas, and has the same picture" {
+    let p = page_with("<canvas id=c width=60 height=50></canvas>")
+    let _ = ran(mut p, r##"
+        var g = c.getContext('2d'), seed = 5, r = n => (seed = seed * 48271 % 0x7FFFFFFF, seed % n)
+        const some = g.createImageData(4, 4); some.data.fill(170)
+        const dot = document.createElement('canvas'); dot.width = dot.height = 6; dot.getContext('2d').fillRect(1, 1, 4, 4)
+        var step = () => {
+            const [x, y, w, h] = [r(70) - 5, r(60) - 5, r(15), r(12)]
+            g.globalCompositeOperation = ['source-over', 'source-over', 'lighter', 'destination-out', 'source-in', 'multiply'][r(40) ? r(4) : 4 + r(2)]
+            g.fillStyle = `rgb(${r(256)} ${r(256)} ${r(256)} / ${.5 + r(5) / 10})`; g.shadowColor = r(9) ? 'transparent' : 'green'; g.shadowBlur = 3; g.filter = r(30) ? 'none' : 'blur(1px)'
+            switch (r(9)) {
+                case 0: g.save(); g.beginPath(); g.arc(x, y, w, 0, 7); g.clip(); break
+                case 1: g.restore(); break
+                case 2: case 3: g.clearRect(x + .5, y, w, h); break
+                case 4: g.putImageData(some, x, y); break
+                case 5: case 6: g.drawImage(dot, x, y, w, h); break
+                case 7: g.fillText('x', x, y); break
+                default: g.beginPath(); g.moveTo(x, y); g.lineTo(x + w, y + h); g.stroke(); g.fillRect(y, x, w, h)
+            }
+        }"##)
+    assert show_canvases(mut p).len() == 1
+    let (n, few) = (p.web.api.drawing.boards.cells[0].node, 0u64)
+    for round in 0..400u64 {
+        let before = p.images.nodes.get_cloned(n.i) ?? paint.Bitmap.default()
+        let _ = ran(mut p, "for (let i = 0; i < ${1 + round % 4}; i++) step()")
+        let parts: Vec<paint.Rect> = []
+        for (_, all) in show_canvases(mut p) { parts = if all.is_empty() { [paint.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }] } else { all.clone() } }
+        let now = p.images.nodes.get_cloned(n.i) ?? paint.Bitmap.default()
+        assert now.pixels.len() == 3000 && p.web.api.drawing.boards.cells[0].canvas.bitmap.pixels.is_empty()
+        let size: f32 = 0.0
+        for a in parts { size += a.w * a.h }
+        if size < 0.3 { few += 1 }
+        // Nothing changed anywhere else.
+        for i in 0..3000u64 {
+            let (x, y) = (((i % 60).to_f32() + 0.5) / 60.0, ((i / 60).to_f32() + 0.5) / 50.0)
+            assert now.pixels[i] == before.pixels[i] || parts.any({ a => x > a.x && x < a.x + a.w && y > a.y && y < a.y + a.h })
+        }
+    }
+    assert few > 200
+    let _ = ran(mut p, "for (const [x, y] of [[2147483647, 0], [0, 2147483647], [-2147483648, -2147483648]]) g.putImageData(some, x, y)")
+    assert show_canvases(mut p).is_empty()
+}
+
+test "what is saved while a canvas is emptied comes back after that" {
+    let p = page_with("")
+    assert ran(mut p, r##"
+        const g = document.createElement('canvas').getContext('2d'), all = [0, 0, 300, 150], at = (x, y) => g.getImageData(x, y, 1, 1).data[3]
+        g.fillRect(...all); g.save(); g.clearRect(...all); g.beginPath(); g.rect(0, 0, 5, 5); g.clip(); g.fillRect(...all)
+        const within = [at(1, 1), at(9, 9)]; g.restore(); g.fillRect(...all); [...within, at(9, 9)].join()"##) == "255,0,255"
+}

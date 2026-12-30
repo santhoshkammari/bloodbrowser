@@ -1,0 +1,398 @@
+namespace web
+
+/// ResizeObserver and IntersectionObserver: what the page calls once layout is done for a frame. And `CaretPosition`.
+pub const SOURCE_SIGHT: str = r##"
+const {
+  List, WeakMap, Set, TypeError, RangeError, define, isObject, options, word, KEY, illegal, Object, Math, Infinity, Number,
+} = $.use('base')
+const { fire, report } = $.use('events')
+const window = globalThis
+const { document } = window
+
+// Gives a class properties that a private object has.
+const shows = (Class, names, of) => {
+  for (const name of names) define(Class.prototype, name, { get() { return of(this)[name] }, enumerable: true, configurable: true })
+}
+const needElement = (target, method, Class) => {
+  if (!$.isElement(target)) throw new TypeError(`Failed to execute '${method}' on '${Class}': parameter 1 is not of type 'Element'.`)
+}
+const needCallback = (f, Class) => {
+  if (typeof f !== 'function') throw new TypeError(`Failed to construct '${Class}': parameter 1 is not of type 'Function'.`)
+}
+const tell = (f, self, entries) => {
+  const out = []
+  for (let i = 0; i < entries.length; i++) $.put(out, i, entries[i])
+  try { $.call(f, self, out, self) } catch (error) { report(error) }
+}
+
+// Elements of other pages are watched there. `twinOf` gives the observer that does it for one of ours, or nothing for
+// our own elements.
+const twins = new WeakMap
+const twinOf = (self, target, make) => {
+  const far = $.farWindow(target)
+  if (!far) return null
+  let mine = twins.get(self)
+  if (!mine) twins.set(self, mine = new WeakMap)
+  let twin = mine.get(far)
+  if (!twin) mine.set(far, twin = make(far))
+  return twin
+}
+const unobserveFar = (self, target) => {
+  const far = $.farWindow(target)
+  if (!far) return false
+  twins.get(self)?.get(far)?.unobserve(target)
+  return true
+}
+const endTwins = self => {
+  const mine = twins.get(self)
+  if (!mine) return
+  twins.delete(self)
+  const windows = $.observed(mine)
+  for (let i = 0; i < windows.length; i++) mine.get(windows[i]).disconnect()
+}
+
+// A live element keeps its observers, not the other way round. Even a callback that mentions its own element can go with it.
+const observing = new WeakMap
+class Targets extends WeakMap {
+  #all
+  #who
+  constructor(all, who) { super(); this.#all = all; this.#who = who }
+  set(target, seen) {
+    super.set(target, seen)
+    let held = observing.get(target)
+    if (!held) observing.set(target, held = new Set)
+    held.add(this.#who)
+    this.#all.set(this.#who, true)
+    $.wakeFrame()
+  }
+  delete(target) {
+    if (!super.delete(target)) return
+    const held = observing.get(target)
+    held.delete(this.#who)
+    if (!held.size) observing.delete(target)
+    if (!$.observed(this, true)) this.#all.delete(this.#who)
+  }
+  clear() {
+    const targets = $.observed(this)
+    for (let i = 0; i < targets.length; i++) this.delete(targets[i])
+  }
+}
+
+// --- Sizes ----------------------------------------------------------------------------------------
+
+class ResizeObserverSize {
+  #x
+  constructor(key, inlineSize, blockSize) {
+    illegal(key)
+    this.#x = { inlineSize, blockSize }
+  }
+  static { shows(this, ['inlineSize', 'blockSize'], size => size.#x) }
+}
+
+class ResizeObserverEntry {
+  #x
+  constructor(key, target, [width, height, outerWidth, outerHeight, left, top, scale, , isDown]) {
+    illegal(key)
+    // In a box whose lines run down.
+    const list = (w, h) => Object.freeze([isDown ? new ResizeObserverSize(KEY, h, w) : new ResizeObserverSize(KEY, w, h)])
+    this.#x = {
+      target, contentRect: $.rect(left, top, width, height), contentBoxSize: list(width, height),
+      borderBoxSize: list(outerWidth, outerHeight),
+      devicePixelContentBoxSize: list(Math.round(width * scale), Math.round(height * scale)),
+    }
+  }
+  static { shows(this, ['target', 'contentRect', 'borderBoxSize', 'contentBoxSize', 'devicePixelContentBoxSize'], entry => entry.#x) }
+}
+
+const BOXES = ['content-box', 'border-box', 'device-pixel-content-box']
+const resizers = new WeakMap
+
+class ResizeObserver {
+  #f
+  // For each element which box counts, and its size as the callback knows it.
+  #seen = new Targets(resizers, this)
+  constructor(f) {
+    needCallback(f, 'ResizeObserver')
+    this.#f = f
+  }
+  #twin(target) { return twinOf(this, target, far => new far.ResizeObserver(entries => tell(this.#f, this, entries))) }
+  observe(target, init = undefined) {
+    const twin = this.#twin(target)
+    if (twin) return twin.observe(target, init)
+    needElement(target, 'observe', 'ResizeObserver')
+    const { box = 'content-box' } = options(init), what = word(box, BOXES, 'ResizeObserverBoxOptions')
+    // Some components ask for the same again whenever they are told.
+    if (this.#seen.get(target)?.box === what) return
+    this.#seen.delete(target)
+    // No size is equal to nothing, so the first is always news.
+    this.#seen.set(target, { box: what, width: undefined, height: undefined })
+  }
+  unobserve(target) {
+    if (unobserveFar(this, target)) return
+    needElement(target, 'unobserve', 'ResizeObserver')
+    this.#seen.delete(target)
+  }
+  disconnect() {
+    endTwins(this)
+    this.#seen.clear()
+  }
+
+  static {
+    // Tells everyone about elements deeper than `depth`. Answers how deep the highest one was, or
+    // whether some had to wait.
+    const round = depth => {
+      const due = new List
+      let highest = Infinity, waits = false
+      const all = $.observed(resizers)
+      for (let i = 0; i < all.length; i++) {
+        const observer = all[i], targets = $.observed(observer.#seen)
+        const entries = new List
+        for (let j = 0; j < targets.length; j++) {
+          const target = targets[j], seen = observer.#seen.get(target)
+          const sizes = $.sizesOf(target, BOXES.indexOf(seen.box), seen.width, seen.height)
+          if (sizes === null) continue
+          if (!sizes) {
+            // It went into another page, and is watched there from now on.
+            observer.#seen.delete(target)
+            observer.#twin(target)?.observe(target, { box: seen.box })
+            continue
+          }
+          const [width, height, outerWidth, outerHeight, , , scale, level] = sizes
+          const [w, h] = seen.box === 'border-box' ? [outerWidth, outerHeight]
+            : seen.box === 'content-box' ? [width, height] : [Math.round(width * scale), Math.round(height * scale)]
+          if (level <= depth) {
+            waits = true
+            continue
+          }
+          seen.width = w
+          seen.height = h
+          highest = Math.min(highest, level)
+          entries.push([target, seen, new ResizeObserverEntry(KEY, target, sizes)])
+        }
+        if (entries.length) due.push([observer, entries])
+      }
+      for (const [observer, all] of due) {
+        // Whoever was told before may have ended some of it.
+        const entries = all.filter(([target, seen]) => observer.#seen.get(target) === seen).map(x => x[2])
+        if (entries.length) tell(observer.#f, observer, entries)
+      }
+      return due.length ? highest : waits
+    }
+    this.look = () => {
+      let depth = -1
+      while (typeof (depth = round(depth)) === 'number');
+      if (!depth) return
+      // The rest comes with the next frame, also where nothing else asks for one.
+      $.wakeFrame()
+      fire(window, 'error', { message: 'ResizeObserver loop completed with undelivered notifications.' })
+    }
+  }
+}
+const lookAtSizes = ResizeObserver.look
+delete ResizeObserver.look
+
+// --- Visibility -----------------------------------------------------------------------------------
+
+class IntersectionObserverEntry {
+  #x
+  constructor(init) {
+    this.#x = options(init)
+  }
+  static {
+    shows(this, ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'isVisible', 'intersectionRatio', 'target'], entry => entry.#x)
+  }
+}
+
+// `'10px 5%'`: four pairs of a number and whether it is a percentage, from the top clockwise.
+const margins = (value, name) => {
+  const out = new List
+  for (const part of `${value}`.trim().split(/\s+/)) {
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(part) ?? (part === '' || /^[+-]?0+$/.test(part) ? [0, 0, 'px'] : null)
+    if (!m) $.fail('SyntaxError', `Failed to construct 'IntersectionObserver': ${name} must be specified in pixels or percent.`)
+    out.push([+m[1], m[2] === '%'])
+  }
+  if (out.length > 4) $.fail('SyntaxError', `Failed to construct 'IntersectionObserver': Extra text found at the end of ${name}.`)
+  const [top, right = top, bottom = top, left = right] = out
+  return [top, right, bottom, left]
+}
+const marginText = list => list.map(([n, percent]) => `${n}${percent ? '%' : 'px'}`).join(' ')
+
+const watchers = new WeakMap
+
+class IntersectionObserver {
+  #f
+  #root
+  #margin
+  #scrollMargin
+  // The same for the helpers, if it is anything.
+  #slack
+  #thresholds
+  // How much of each element may be in sight without anything new for the callback: from one threshold up to the next. Out of sight
+  // it is less than nothing.
+  #seen = new Targets(watchers, this)
+  #entries = new List
+  #telling = false
+  // So many milliseconds are between two looks, and whether it wants to know what lies over its elements.
+  #delay
+  #minds
+  constructor(f, init = undefined) {
+    needCallback(f, 'IntersectionObserver')
+    const { root = null, rootMargin = '0px', scrollMargin = '0px', threshold = 0, delay = 0, trackVisibility = false } = options(init)
+    if (root !== null && !$.isElement(root) && root !== window.document && !$.farWindow(root)) throw new TypeError('Failed to construct \'IntersectionObserver\': Failed to read the \'root\' property from \'IntersectionObserverInit\': The provided value is not of type \'(Document or Element)\'.')
+    this.#f = f
+    this.#root = root
+    this.#margin = margins(rootMargin, 'rootMargin')
+    this.#scrollMargin = margins(scrollMargin, 'scrollMargin')
+    this.#slack = this.#scrollMargin.some(([n]) => n) ? marginText(this.#scrollMargin) : ''
+    const list = new List
+    for (const x of isObject(threshold) ? threshold : [threshold]) {
+      const n = Number(x)
+      if (n !== n) throw new TypeError('Failed to construct \'IntersectionObserver\': The provided double value is non-finite.')
+      if (n < 0 || n > 1) throw new RangeError('Failed to construct \'IntersectionObserver\': Threshold values must be numbers between 0 and 1')
+      list.push(n)
+    }
+    if (!list.length) list.push(0)
+    this.#thresholds = Object.freeze([...list.sort((a, b) => a - b)])
+    this.#delay = delay | 0
+    this.#minds = !!trackVisibility
+    if (this.#minds && this.#delay < 100) $.fail('NotSupportedError', 'Failed to construct \'IntersectionObserver\': \'trackVisibility\' needs a \'delay\' of 100 at least.')
+    if (this.#minds) $.mindCover()
+  }
+  get root() { return this.#root }
+  get rootMargin() { return marginText(this.#margin) }
+  get scrollMargin() { return marginText(this.#scrollMargin) }
+  get thresholds() { return this.#thresholds }
+  get delay() { return this.#delay }
+  get trackVisibility() { return this.#minds }
+
+  #twin(target) {
+    return twinOf(this, target, far => new far.IntersectionObserver(entries => tell(this.#f, this, entries), {
+      root: this.#root && $.farWindow(this.#root) ? this.#root : null, rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, threshold: this.#thresholds, delay: this.#delay, trackVisibility: this.#minds,
+    }))
+  }
+  observe(target) {
+    const twin = this.#twin(target)
+    if (twin) return twin.observe(target)
+    needElement(target, 'observe', 'IntersectionObserver')
+    if (this.#seen.has(target)) return
+    this.#seen.set(target, { from: 0, to: 0, time: -Infinity, isVisible: false })
+  }
+  unobserve(target) {
+    if (unobserveFar(this, target)) return
+    needElement(target, 'unobserve', 'IntersectionObserver')
+    this.#seen.delete(target)
+    this.#entries = this.#entries.filter(entry => entry.target !== target)
+  }
+  disconnect() {
+    endTwins(this)
+    this.#seen.clear()
+    this.#entries = new List
+  }
+  takeRecords() {
+    const list = this.#entries, out = []
+    this.#entries = new List
+    for (let i = 0; i < list.length; i++) $.put(out, i, list[i])
+    return out
+  }
+
+  static {
+    const { takeRecords } = this.prototype
+    // The timer for those that don't look yet.
+    let waits = 0
+    this.look = () => {
+      const time = $.now()
+      let rest = Infinity
+      const all = $.observed(watchers)
+      if (all.length) $.lookAnew()
+      for (let i = 0; i < all.length; i++) {
+        const observer = all[i], targets = $.observed(observer.#seen)
+        const root = observer.#root, slack = observer.#slack, { area, bounds } = around(root, observer.#margin, slack), steps = observer.#thresholds, delay = observer.#delay, minds = observer.#minds
+        for (let j = 0; j < targets.length; j++) {
+          const target = targets[j], seen = observer.#seen.get(target)
+          if (delay && time < seen.time + delay) {
+            rest = Math.min(rest, seen.time + delay - time)
+            continue
+          }
+          seen.time = time
+          // No share is this large, so there is always an answer.
+          const now = $.sightOf(target, root, area[0], area[1], area[2], area[3], minds ? 3 : seen.from, minds ? 3 : seen.to, slack)
+          if (now === undefined) continue
+          if (now === null) {
+            // It went into another page, and is watched there from now on.
+            observer.#seen.delete(target)
+            observer.#twin(target)?.observe(target)
+            continue
+          }
+          const [x, y, width, height, left, top, right, bottom, ratio] = now
+          let index = 0
+          while (index < steps.length && steps[index] <= ratio) index++
+          const from = index ? steps[index - 1] : -2, to = steps[index] ?? 2, isVisible = minds && index > 0 && $.isClear(target, left, top, right, bottom)
+          if (from === seen.from && to === seen.to && isVisible === seen.isVisible) continue
+          seen.from = from
+          seen.to = to
+          seen.isVisible = isVisible
+          observer.#entries.push(new IntersectionObserverEntry({
+            time, target, rootBounds: bounds && (ratio < -1 ? $.rect(0, 0, 0, 0) : $.rect(bounds[0], bounds[1], bounds[2], bounds[3])),
+            boundingClientRect: $.rect(x, y, width, height), intersectionRect: $.rect(left, top, right - left, bottom - top),
+            isIntersecting: index > 0, isVisible, intersectionRatio: Math.max(0, ratio),
+          }))
+        }
+        if (!observer.#entries.length || observer.#telling) continue
+        observer.#telling = true
+        $.afterFrame(() => {
+          observer.#telling = false
+          const entries = $.call(takeRecords, observer)
+          if (entries.length) tell(observer.#f, observer, entries)
+        })
+      }
+      if (all.length) $.lookAnew()
+      if (rest < Infinity && !waits) waits = $.timer(() => {
+        waits = 0
+        $.wakeFrame()
+      }, rest)
+    }
+  }
+}
+const lookAround = IntersectionObserver.look
+delete IntersectionObserver.look
+
+// The sides of `root` with the margin around it, or of the window, as far as the frames on the way show it: left, top, right and bottom. And the
+// rectangle that `root` is, or the window, without `slack`: from a frame of another origin nobody may know that, and its margin doesn't count.
+const around = (root, margin, slack) => {
+  const [left, top, width, height, x, y, right, bottom, isOurs, ...far] = $.rootArea(root, slack)
+  // In whole pixels, as in Chrome: the test has the table. The line that -20% and -80% leave of the height is never less than nothing then, and finds the heading that somebody reads.
+  const by = margin.map(([n, percent], i) => !isOurs ? 0 : percent ? Math.trunc(n / 100 * (i % 2 ? width : height)) : Math.floor(n))
+  const from = [far[0] - by[3], far[1] - by[0]]
+  return {
+    area: [Math.max(from[0], x), Math.max(from[1], y), Math.min(Math.max(far[2] + by[1], from[0]), right), Math.min(Math.max(far[3] + by[2], from[1]), bottom)],
+    bounds: isOurs ? [(root ? left : 0) - by[3], (root ? top : 0) - by[0], Math.max(width + by[1] + by[3], 0), Math.max(height + by[0] + by[2], 0)] : null,
+  }
+}
+
+$.setHook($.hook('laidOut'), () => {
+  if ($.observed(resizers, true)) lookAtSizes()
+  if ($.observed(watchers, true)) lookAround()
+})
+
+class CaretPosition {
+  #node
+  #offset
+  constructor(key, node, offset) {
+    illegal(key)
+    this.#node = node
+    this.#offset = offset
+  }
+  get offsetNode() { return this.#node }
+  get offset() { return this.#offset }
+  getClientRect() {
+    const range = document.createRange()
+    // In a field the place is one in what somebody typed.
+    try { range.setStart(this.#node, this.#offset) } catch { return this.#node.getBoundingClientRect() }
+    return range.getClientRects()[0] ?? range.getBoundingClientRect()
+  }
+}
+
+$.part({
+  ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, CaretPosition, caretAt: (node, offset) => new CaretPosition(KEY, node, offset),
+})
+"##

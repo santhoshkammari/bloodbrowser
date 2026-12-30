@@ -1,0 +1,174 @@
+/// What the user wants gone: where they were, and what sites keep on this computer.
+namespace hemo
+
+/// Of what sites keep: all that the user has there, what changed since then in seconds since 1970, what one origin has, or all of another user.
+pub enum Share { All, Since(i64), Of(str), User(u32) }
+
+/// Where the profile has that: in each a file or a folder for every origin, by `file_name`.
+priv const KEPT: [str; 4] = ["storage", "databases", "caches", "workers"]
+
+/// Nobody can tell which records of an unreadable file to remove. A request to clear them all includes that file.
+priv fn Profile.clear_kept(mut p: Profile, folder: str, names: [str]) needs { std.sys.Fs } {
+    if folder == "" { return }
+    for name in names {
+        let file = "$folder/$name"
+        std.sys.Fs.remove("$file.kept") ?? ()
+        if p.leave_alone.contains(file) { std.sys.Fs.remove(file) ?? (); p.leave_alone.retain({ x => x != file }) }
+    }
+}
+
+/// Forgets where the user was since then, in seconds since 1970, or ever with 0.
+pub fn Browser.forget_history(mut b: Browser, since: i64) needs { Machine } {
+    // The answers tell it, too.
+    b.net.forget_answers()
+    b.let_keep()
+    if since == 0 { b.profile.clear_kept(b.profile.folder.clone(), ["history", "trails", "forms", "tabs"]) }
+    let gone = b.profile.forget_since(since)
+    // Open tabs stay where they are, but can't go back there.
+    for t in mut b.tabs {
+        if !t.is_own() { continue }
+        let i: u64 = 0
+        while i < t.visits.len() {
+            if i == t.at || since > 0 && !gone.contains(t.visits[i].url) { i += 1; continue }
+            let _ = t.visits.try_remove(i)
+            if i < t.at { t.at -= 1 }
+        }
+    }
+    for id in [t.id for t in b.tabs] { b.tell_length(id) }
+    b.closed.retain({ p => since > 0 && !p.0.visits.any({ v => gone.contains(v.0) }) })
+    for number in [p.number for p in b.pages if p.role is .Resting(id) && b.tab(id) is .Some(t) && b.tabs[t].is_own()] { b.drop_page(number) }
+    b.forget_downloads(since)
+    b.news.push(.Tabs)
+    b.save()
+    // Whoever hears that it is gone can rely on that, also if the computer stops right then.
+    b.let_keep()
+    if b.profile.own != "" { clean_leftovers(b.profile.own) }
+}
+
+/// Forgets what sites keep, and signs the user out of them. Pages that are open go on with what they know until they load again.
+pub fn Browser.forget_data(mut b: Browser, share: Share) needs { Machine } {
+    if !(share is .User(_)) { b.net.forget_answers() }
+    match share {
+        .All | .Since(_) => {
+            let since = if share is .Since(at) { at } else { 0 }
+            if since == 0 {
+                b.profile.clear_kept(b.profile.folder.clone(), ["https-only", "lookers", "trails"])
+                for folder in [b.profile.folder_of_user(s.user()) for s in b.profile.spaces if s.id == 0 || s.is_apart] { b.profile.clear_kept(folder, ["cookies", GUESTS]) }
+            }
+            for s in b.profile.spaces { b.net.clear_cookies("", since, s.user()); b.net.forget_logins("", s.user()) }
+            b.net.clear_https("", since)
+            b.profile.trails.retain { x => since > 0 && x.last < since }
+        }
+        .User(user) => b.net.drop_user(user)
+        .Of(owner) => {
+            let (user, origin, _) = owner_parts(owner)
+            b.net.forget_logins(origin, user)
+            if is_ours(user) && (try url.parse(origin, .None)) is .Ok(u) && u.host is .Some(host) && host != "" { b.net.clear_https(host) }
+            // Its links could tell it who comes back.
+            let mark = dom.mark_of(origin)
+            b.profile.trails.retain { x => x.from != mark }
+            for (top, c) in b.cookies_of(owner) { let _ = b.net.set_cookie(net.Cookie { expires: .Some(0), ..c.clone() }, user, top) }
+        }
+    }
+    b.profile.places_changed = true
+    // By what a website calls the camera it would know the user again.
+    if !(share is .User(_)) && b.profile.folder != "" { std.sys.Fs.remove("${b.profile.folder}/devices") ?? () }
+    b.forget_storage(share)
+    b.let_keep()
+    if b.profile.own != "" { clean_leftovers(b.profile.own) }
+}
+
+/// The same only for what scripts keep.
+fn Browser.forget_storage(mut b: Browser, share: Share) needs { Machine } {
+    // Then everything has a file, and the time of the file tells when it changed. Other users leave none.
+    if !(share is .User(_)) { b.save() }
+    b.let_keep()
+    let gone: Set<str> = Set.new()
+    let homes: Set<str> = Set.new()
+    for s in b.profile.spaces { let _ = homes.insert(b.profile.folder_of_user(s.user())) }
+    for home in homes.items_view() { for kind in KEPT {
+        if home == "" { break }
+        for e in std.sys.Fs.list("$home/$kind") ?? [] {
+            if temp_is_live(e.name) { continue }
+            let path = "$home/$kind/${e.name}"
+            let goes = match share { .All => true, .Since(since) => newest(path).1 >= since, .Of(owner) => e.name == file_name(owner) || goes_with(owner_at(kind, path), owner), .User(_) => false }
+            if !goes { continue }
+            std.sys.Fs.remove_tree(path) ?? std.sys.Fs.remove(path) ?? ()
+            let _ = gone.insert("$kind/${e.name}")
+        }
+    } }
+    for owner in b.profile.local.keys() {
+        if !share.has("storage", owner, gone) { continue }
+        let _ = b.profile.local.remove(owner)
+        let _ = b.profile.changed.remove(owner)
+        b.tell_stored(owner)
+    }
+    for t in mut b.tabs { for owner in t.session.keys() { if !(share is .Since(_)) && share.has("", owner, gone) { let _ = t.session.remove(owner) } } }
+    b.drop_databases([d.owner.clone() for d in b.databases.all if share.has("databases", d.owner, gone)])
+    b.caches.retain({ s => !share.has("caches", s.owner, gone) })
+    b.unregister_services([s.owner.clone() for s in b.services if share.has("workers", s.owner, gone)])
+    if !(share is .User(_)) { b.save() }
+    if b.profile.own != "" { clean_leftovers(b.profile.own) }
+}
+
+/// Whether what an origin has in one of `KEPT` goes. `gone`: the files that went already.
+priv fn Share.has(share: Share, kind: str, owner: str, gone: Set<str>) -> bool {
+    match share { .All => is_ours(owner_parts(owner).0), .Of(x) => goes_with(owner, x), .Since(_) => gone.contains("$kind/${file_name(owner)}"), .User(user) => owner_parts(owner).0 == user }
+}
+
+/// Whether what somebody has goes with a website: that itself, and as with its cookies what it has in the pages of others, and others in its own.
+priv fn goes_with(owner: str, website: str) -> bool {
+    let ((user, origin, around), (mine, own, _)) = (owner_parts(owner), owner_parts(website))
+    owner == website || around != "" && user == mine && (around == site_around(own) || site_around(origin) == site_around(own))
+}
+
+priv fn site_around(origin: str) -> str { if (try url.parse(origin, .None)) is .Ok(u) { net.site(u) } else { origin.clone() } }
+
+/// Who has a file or a folder in one of `KEPT`. That stands at its beginning: behind the number of the format, and in a database behind a length, too.
+// shortcut: whoever deletes what one website keeps waits until all files were looked into, have their names say it once somebody has very many
+priv fn owner_at(kind: str, path: str) -> str needs { std.sys.Fs } {
+    let (all, start) = (if kind == "databases" { std.sys.Fs.list(path) ?? [] } else { [] }, std.bytes.Bytes.new())
+    let file = if kind == "caches" { "$path/index" } else if all.is_empty() { path.clone() } else { "$path/${all[0].name}" }
+    let fd = std.sys.Fs.open(file, .Read) ?? return ""
+    let _ = std.sys.Fs.read_at(fd, 0, 8192, mut start) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    let r = bind.reader(start) ?? return ""
+    r.at = match kind { "storage" => 0, "databases" => 5, _ => 1 }
+    let owner: str = bind.Pack.unpack(start, mut r) catch { std.Malformed { .. } => return "" }
+    owner
+}
+
+/// The size of a file, or of all in a folder, and when the last of it changed.
+priv fn newest(path: str) -> (u64, i64) needs { std.sys.Fs } {
+    let (size, last) = (0u64, 0i64)
+    let files: Vec<str> = [path.clone()]
+    for e in std.sys.Fs.list(path) ?? [] { files.push("$path/${e.name}") }
+    for file in files {
+        let about = std.sys.Fs.stat(file) ?? continue
+        if about.kind is .Dir { continue }
+        size += about.len
+        last = std.num.max(last, about.modified.ns / SECOND.to_i64())
+    }
+    (size, last)
+}
+
+/// The cookies that the pages of an origin get, and with the site of the other one what that website has as a guest of others, and others with it.
+priv fn Browser.cookies_of(b: Browser, owner: str) -> Vec<(str, net.Cookie)> needs { std.sys.Clock } {
+    let (user, origin, _) = owner_parts(owner)
+    let u = url.parse(origin, .None) catch { url.BadUrl { .. } => return [] }
+    let all = [("", c.clone()) for c in b.net.cookies_for(u, user)]
+    all.append_move(b.net.guest_cookies(user, .Some(u)))
+    all
+}
+
+/// How many cookies there are for the pages of an origin, and how many bytes else are kept for them.
+pub fn Browser.kept_for(mut b: Browser, owner: str) -> (u64, u64) needs { Machine } {
+    b.save()
+    b.let_keep()
+    let (sum, all): (u64, Vec<str>) = (0, [owner.clone()])
+    // Others in its pages count as far as they are there right now.
+    for p in b.pages { if !all.contains(p.storage) && goes_with(p.storage, owner) { all.push(p.storage.clone()) } }
+    let home = b.profile.folder_for(owner)
+    for kind in KEPT { if home != "" { for x in all { sum += newest("$home/$kind/${file_name(x)}").0 } } }
+    (b.cookies_of(owner).len(), sum)
+}

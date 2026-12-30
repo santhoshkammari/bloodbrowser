@@ -1,0 +1,761 @@
+/// Values as bytes, and back: what `structuredClone`, `postMessage`, `history.state` and IndexedDB make
+/// copies with. Neither direction calls itself, so that deeply nested data can't use up the stack.
+namespace web
+
+/// A value as bytes, and what bytes can't hold: the objects that a message hands over.
+pub struct Packed {
+    pub bytes: Vec<u8> = []
+    pub objects: Vec<js.Value> = []
+    /// The Blobs in it with parts of the user's files, which are only there for as long as the page is.
+    pub lent: Vec<js.Value> = []
+}
+
+// What comes next in the bytes.
+const C_UNDEFINED: u8 = 0
+const C_NULL: u8 = 1
+const C_FALSE: u8 = 2
+const C_TRUE: u8 = 3
+const C_NUMBER: u8 = 4
+const C_ASCII: u8 = 5
+const C_WIDE: u8 = 6
+const C_BIGINT: u8 = 7
+/// An object that came before, by its number.
+const C_AGAIN: u8 = 8
+/// One of `Packed.objects`.
+const C_GIVEN: u8 = 9
+/// Keys and values, up to `C_END`. A key is text, or a number for an index.
+const C_OBJECT: u8 = 10
+/// The length, that many elements, then keys and values as in an object.
+const C_ARRAY: u8 = 11
+/// A place in an array without an element.
+const C_HOLE: u8 = 12
+const C_END: u8 = 13
+const C_DATE: u8 = 14
+const C_REGEXP: u8 = 15
+const C_MAP: u8 = 16
+const C_SET: u8 = 17
+const C_BUFFER: u8 = 18
+/// The kind, where it starts and its length in elements, then its buffer.
+const C_VIEW: u8 = 19
+/// The class, message, stack and cause.
+const C_ERROR: u8 = 20
+/// `Object(1)`, `Object("a")` and so on, around the value that follows.
+const C_BOXED: u8 = 21
+const C_BLOB: u8 = 22
+/// An object of a class of ours: its place in `OURS`, then what makes another one.
+const C_OURS: u8 = 23
+/// An ImageBitmap: width, height, whether it is opaque, and its pixels.
+const C_BITMAP: u8 = 24
+/// An array that has few of its elements: the length, then keys and values as in an object.
+const C_SPARSE: u8 = 25
+/// A DOMRect: whether it is a DOMRectReadOnly, and its four numbers.
+const C_RECT: u8 = 26
+/// An ArrayBuffer that `resize` can change: how long it can get, then the rest as in `C_BUFFER`.
+const C_RESIZABLE: u8 = 27
+/// The same when it can get longer than `js.MAX_BUFFER`: how long it can get, as 64 bits, then the rest as in `C_BUFFER`.
+const C_WIDE_RESIZABLE: u8 = 28
+/// A SharedArrayBuffer: `Vm.share_mark`, its number (`Vm.share`), 1 if it can grow and 2 if it is the memory of a WebAssembly module, how long it is, and how long it can
+/// get. It means nothing in another process.
+const C_SHARED: u8 = 29
+/// A DOMException: how many values it has in `items` after the first, and those.
+const C_EXCEPTION: u8 = 30
+/// A Blob with parts of the user's files in it: its bytes, how many parts there are, and for each the number of the file, in front of which byte it stands, where it
+/// begins, and where it ends. Then the rest as in `C_BLOB`.
+const C_LENT: u8 = 31
+
+/// Classes of built-in scripts whose objects can be copied: the part, the class, and the functions of the part
+/// that take one to pieces and make one of them.
+priv const OURS: [(str, str, str, str); 24] = [
+    ("canvas", "ImageData", "wholeImage", "imageOf"), ("blob", "FileList", "filesOf", "makeFileList"), ("crypto", "CryptoKey", "keyParts", "keyOf"),
+    ("geometry", "DOMPoint", "partsOf", "pointFrom"), ("geometry", "DOMPointReadOnly", "partsOf", "fixedPointFrom"), ("geometry", "DOMMatrix", "partsOf", "matrixFrom"),
+    ("geometry", "DOMMatrixReadOnly", "partsOf", "fixedMatrixFrom"), ("geometry", "DOMQuad", "partsOf", "quadFrom"),
+    ("files", "FileSystemFileHandle", "handleParts", "handleFrom"), ("files", "FileSystemDirectoryHandle", "handleParts", "handleFrom"),
+    ("wasm", "Module", "moduleParts", "moduleFrom"), ("canvas", "OffscreenCanvas", "canvasParts", "canvasFrom"), ("wasm", "Memory", "memoryParts", "memoryFrom"),
+    ("streams", "ReadableStream", "streamParts", "readableFrom"), ("streams", "WritableStream", "streamParts", "writableFrom"),
+    ("streams", "TransformStream", "streamParts", "transformFrom"), ("rtc", "RTCCertificate", "certificateParts", "certificateFrom"),
+    ("coded", "Order", "orderParts", "orderFrom"), ("coded", "RTCEncodedVideoFrame", "frameParts", "frameFrom"), ("coded", "RTCEncodedAudioFrame", "frameParts", "frameFrom"),
+    ("frames", "VideoFrame", "frameParts", "frameFrom"), ("frames", "AudioData", "soundParts", "soundFrom"), ("frames", "EncodedVideoChunk", "videoParts", "videoFrom"),
+    ("frames", "EncodedAudioChunk", "audioParts", "audioFrom"),
+]
+
+/// What tells that a message comes from this process.
+pub fn share_mark(mut p: page.Page) -> u64 {
+    if p.vm.share_mark == 0 { p.vm.share_mark = std.bytes.load_u64_le(random_bytes(mut p, 8), 0) | 1 }
+    p.vm.share_mark
+}
+
+/// Work that is left to do while packing.
+priv enum Packing {
+    Value(js.Value)
+    /// The properties of an object from the key at `at` on.
+    Props { o: js.Object, keys: Vec<js.Key>, at: u64 }
+    /// The elements of an array.
+    Items { o: js.Object, at: u64 }
+    Values { all: Vec<js.Value>, at: u64 }
+}
+
+/// Copies `v` into bytes. `transfer` has what goes along instead of being copied: buffers lose their
+/// bytes, and anything else ends up in `Packed.objects`. `kept`: the copy may outlive all pages, which not everything can.
+pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value], kept: bool) -> Packed fails { js.Throw } {
+    let out = Packed {}
+    let seen: Map<u32, u32> = Map.new()
+    let given: Map<u32, u32> = Map.new()
+    for x in transfer {
+        if p.vm.objs[x.obj_or_none().id].kind is .Buffer(id) {
+            if p.vm.buffers.cells[id].shared { fail not_cloneable(mut p, x) }
+            if p.vm.buffers.cells[id].kept { fail js.type_error(mut p, "The ArrayBuffer of a WebAssembly.Memory can't be transferred") }
+            continue
+        }
+        if p.vm.objs[x.obj_or_none().id].kind is .Host { class: BITMAP, .. } { continue }
+        given.insert(x.index(), out.objects.len().to_u32())
+        out.objects.push(x)
+    }
+    let work: Vec<Packing> = [.Value(v)]
+    while work.try_pop() is .Some(next) {
+        match move next {
+            .Value(x) => {
+                if kept && (is_passing(mut p, x) || js.shared_cell(p.vm, x).is_some()) { fail not_cloneable(mut p, x) }
+                pack_value(mut p, x, mut out, mut seen, given, mut work)?
+            }
+            .Values { all, at } => {
+                if at == all.len() { continue }
+                let x = all[at]
+                work.push(.Values { all: move all, at: at + 1 })
+                work.push(.Value(x))
+            }
+            .Items { o, at } => {
+                if at < p.vm.objs[o.id].items.len() {
+                    let x = p.vm.objs[o.id].items[at]
+                    work.push(.Items { o, at: at + 1 })
+                    if x == js.EMPTY { out.bytes.push(C_HOLE) } else { work.push(.Value(x)) }
+                } else {
+                    let keys = [k for k in clone_keys(mut p, o)? if !k.is_index()]
+                    work.push(.Props { o, keys: move keys, at: 0 })
+                }
+            }
+            .Props { o, keys, at } => {
+                if at == keys.len() {
+                    out.bytes.push(C_END)
+                    continue
+                }
+                let k = keys[at]
+                work.push(.Props { o, keys: move keys, at: at + 1 })
+                // A getter that ran before may have deleted it.
+                if js.get_own(mut p, o, k)?.is_none() { continue }
+                let x = js.get(mut p, o, k)?
+                if k.is_index() {
+                    out.bytes.push(C_NUMBER)
+                    out.bytes.push_u32_le(k.index())
+                } else {
+                    let name = p.vm.key_str(k)
+                    pack_text(mut p, name, mut out.bytes)
+                }
+                work.push(.Value(x))
+            }
+        }
+    }
+    for x in transfer {
+        if p.vm.objs[x.obj_or_none().id].kind is .Buffer(id) && p.vm.buffers.cells[id].detached { fail dom_error(mut p, "DataCloneError", "An ArrayBuffer is detached and could not be cloned.") }
+        if p.vm.objs[x.obj_or_none().id].kind is .Host { class: BITMAP, id } && p.web.api.drawing.bitmaps.cells[id].width == 0 { fail dom_error(mut p, "DataCloneError", "An ImageBitmap is detached and could not be cloned.") }
+    }
+    for x in transfer {
+        detach(mut p, x)
+        close_bitmap(mut p, x.obj_or_none())
+    }
+    out
+}
+
+/// The own properties that a copy gets: those that a `for` loop would list.
+priv fn clone_keys(mut p: page.Page, o: js.Object) -> Vec<js.Key> fails { js.Throw } {
+    let out: Vec<js.Key> = []
+    for k in js.own_keys(mut p, o)? {
+        if p.vm.is_symbol_key(k) { continue }
+        if js.get_own(mut p, o, k)? is .Some(d) && d.flags & js.ENUMERABLE != 0 { out.push(k) }
+    }
+    out
+}
+
+priv fn pack_text(mut p: page.Page, s: js.Str, mut out: Vec<u8>) {
+    p.vm.flatten(s)
+    if p.vm.strs[s.id].chars is .Ascii(text) {
+        out.push(C_ASCII)
+        out.push_u32_le(text.len().to_u32())
+        out.push_str(text)
+        return
+    }
+    let units = p.vm.units(s)
+    out.push(C_WIDE)
+    out.push_u32_le(units.len().to_u32())
+    for u in units { out.push_u16_le(u) }
+}
+
+/// Colours as bytes, and back. Workers send whole pictures, 60 a second.
+priv fn color_bytes(colors: [u32]) -> Vec<u8> {
+    let out = Vec.filled<u8>(colors.len() * 4, 0)
+    let i: u64 = 0
+    while i + 8 <= colors.len() {
+        std.simd.u32x8.store(std.simd.u32x8.load_slice(colors, i), mut out, i * 4)
+        i += 8
+    }
+    for k in i..colors.len() { std.bytes.store_u32_le_slice(mut out, k * 4, colors[k]) }
+    out
+}
+
+priv fn colors_in(bytes: [u8]) -> Vec<u32> {
+    let out = Vec.filled<u32>(bytes.len() / 4, 0)
+    let i: u64 = 0
+    while i + 8 <= out.len() {
+        std.simd.u32x8.store_slice(std.simd.u32x8.load(bytes, i * 4), mut out, i)
+        i += 8
+    }
+    for k in i..out.len() { out[k] = std.bytes.load_u32_le(bytes, k * 4) }
+    out
+}
+
+priv fn pack_number(x: f64, mut out: Vec<u8>) {
+    out.push(C_NUMBER)
+    out.push_u64_le(x.to_bits())
+}
+
+priv fn pack_value(
+    mut p: page.Page, v: js.Value, mut out: Packed, mut seen: Map<u32, u32>, given: Map<u32, u32>, mut work: Vec<Packing>,
+) fails { js.Throw } {
+    match v.type() {
+        .Undefined => out.bytes.push(C_UNDEFINED)
+        .Null => out.bytes.push(C_NULL)
+        .Boolean => out.bytes.push(if v == js.TRUE { C_TRUE } else { C_FALSE })
+        .Number => pack_number(v.as_num(), mut out.bytes)
+        .String => pack_text(mut p, v.as_str(), mut out.bytes)
+        .Symbol => { fail not_cloneable(mut p, v) }
+        .BigInt => {
+            let digits = p.vm.bigint(v).to_str()
+            out.bytes.push(C_BIGINT)
+            out.bytes.push_u32_le(digits.len().to_u32())
+            out.bytes.push_str(digits)
+        }
+        .Object => pack_object(mut p, v.as_obj(), mut out, mut seen, given, mut work)?
+    }
+}
+
+priv fn pack_object(
+    mut p: page.Page, o: js.Object, mut out: Packed, mut seen: Map<u32, u32>, given: Map<u32, u32>, mut work: Vec<Packing>,
+) fails { js.Throw } {
+    if seen.get_cloned(o.id) is .Some(i) {
+        out.bytes.push(C_AGAIN)
+        out.bytes.push_u32_le(i)
+        return
+    }
+    seen.insert(o.id, seen.len().to_u32())
+    if given.get_cloned(o.id) is .Some(i) {
+        out.bytes.push(C_GIVEN)
+        out.bytes.push_u32_le(i)
+        return
+    }
+    let whole = o.value()
+    match p.vm.objs[o.id].kind {
+        .Plain | .Arguments { .. } | .Host { class: TARGET, .. } => {
+            if our_parts(mut p, o)? is .Some((i, parts)) {
+                out.bytes.push(C_OURS)
+                out.bytes.push(i.to_u8())
+                work.push(.Value(parts))
+                return
+            }
+            if !(p.vm.objs[o.id].kind is .Plain | .Arguments { .. }) { fail not_cloneable(mut p, whole) }
+            out.bytes.push(C_OBJECT)
+            work.push(.Props { o, keys: clone_keys(mut p, o)?, at: 0 })
+        }
+        .Array => {
+            out.bytes.push(C_ARRAY)
+            out.bytes.push_u32_le(p.vm.objs[o.id].items.len().to_u32())
+            work.push(.Items { o, at: 0 })
+        }
+        .SlowArray(_) => {
+            out.bytes.push(C_SPARSE)
+            out.bytes.push_u32_le(p.vm.array_length(o).to_u32())
+            work.push(.Props { o, keys: clone_keys(mut p, o)?, at: 0 })
+        }
+        .Date(t) => {
+            out.bytes.push(C_DATE)
+            pack_number(t, mut out.bytes)
+        }
+        .RegExp(id) => {
+            let (source, flags) = regexp_parts(mut p, id)
+            out.bytes.push(C_REGEXP)
+            pack_text(mut p, source, mut out.bytes)
+            pack_text(mut p, p.vm.new_str(move flags), mut out.bytes)
+        }
+        .Map(_) | .Set(_) => {
+            let is_map = p.vm.objs[o.id].kind is .Map(_)
+            let all: Vec<js.Value> = []
+            for (k, v) in table_entries(p, o) {
+                all.push(k)
+                if is_map { all.push(v) }
+            }
+            out.bytes.push(if is_map { C_MAP } else { C_SET })
+            out.bytes.push_u32_le(all.len().to_u32())
+            work.push(.Values { all: move all, at: 0 })
+        }
+        .Buffer(id) => {
+            if p.vm.buffers.cells[id].detached { fail not_cloneable(mut p, whole) }
+            if p.vm.buffers.cells[id].shared {
+                if !p.opening.isolated { fail dom_error(mut p, "DataCloneError", "SharedArrayBuffer transfer requires self.crossOriginIsolated.") }
+                let number = p.vm.share(id) ?? fail dom_error(mut p, "DataCloneError", "There is no room to share so much memory.")
+                out.bytes.push(C_SHARED)
+                out.bytes.push_u64_le(share_mark(mut p))
+                out.bytes.push_u64_le(number)
+                out.bytes.push((if p.vm.objs[o.id].items.is_empty() { 1u8 } else { 0 }) | if p.vm.buffers.cells[id].kept { 2 } else { 0 })
+                out.bytes.push_u64_le(p.vm.length_of(o, id))
+                out.bytes.push_u64_le(p.vm.buffers.cells[id].max)
+                return
+            }
+            let bytes = bytes_in(p, whole) ?? []
+            let max = p.vm.buffers.cells[id].max
+            if max == js.FIXED_LENGTH { out.bytes.push(C_BUFFER) } else if max > js.MAX_BUFFER {
+                out.bytes.push(C_WIDE_RESIZABLE)
+                out.bytes.push_u64_le(max)
+            } else {
+                out.bytes.push(C_RESIZABLE)
+                out.bytes.push_u32_le(max.to_u32())
+            }
+            out.bytes.push_u32_le(bytes.len().to_u32())
+            out.bytes.push_bytes(bytes)
+        }
+        .View(w) => {
+            if p.vm.view_room(w).is_none() { fail not_cloneable(mut p, whole) }
+            out.bytes.push(C_VIEW)
+            out.bytes.push(view_number(w.kind))
+            out.bytes.push_u32_le(w.offset)
+            out.bytes.push_u32_le(w.len)
+            work.push(.Value(w.buffer.value()))
+        }
+        .Error => {
+            if is_exception(p, whole) {
+                let all: Vec<js.Value> = [x for x in p.vm.objs[o.id].items]
+                let _ = all.try_remove(0)
+                out.bytes.push(C_EXCEPTION)
+                out.bytes.push(all.len().to_u8())
+                work.push(.Values { all: move all, at: 0 })
+                return
+            }
+            let name = js.get_name(mut p, o, .Name)?
+            let class = if name.is_str() { ERROR_CLASSES.find_index({ x => js.error_name(x) == p.vm.text(name.as_str()) }) ?? 0 } else { 0 }
+            out.bytes.push(C_ERROR)
+            out.bytes.push(class.to_u8())
+            // Of these only what is data.
+            let all: Vec<js.Value> = []
+            for k in [js.Name.Message.key(), js.Name.Stack.key(), js.Name.Cause.key()] {
+                let own = p.vm.own_slot(o, k)
+                all.push(if own is .Some(d) && d.flags & js.ACCESSOR == 0 { if k == js.Name.Message.key() { js.to_str(mut p, d.value)?.value() } else { d.value } } else { js.UNDEFINED })
+            }
+            if all[1].is_undefined() { all[1] = text_value(mut p, error_stack(mut p, o)) }
+            work.push(.Values { all: move all, at: 0 })
+        }
+        .Boolean(b) => pack_boxed(js.Value.bool(b), mut out.bytes, mut work)
+        .Number(x) => pack_boxed(js.Value.num(x), mut out.bytes, mut work)
+        .String(s) => pack_boxed(s.value(), mut out.bytes, mut work)
+        .BigIntObject(big) => pack_boxed(js.Value.bigint(big), mut out.bytes, mut work)
+        .Host { class: BLOB, .. } => {
+            let items = p.vm.objs[o.id].items.clone()
+            let (bytes, lent) = load_in(mut p, items[0])
+            out.bytes.push(if lent.is_empty() { C_BLOB } else { C_LENT })
+            out.bytes.push_u32_le(bytes.len().to_u32())
+            out.bytes.push_bytes(bytes)
+            if !lent.is_empty() {
+                out.lent.push(o.value())
+                out.bytes.push_u32_le(lent.len().to_u32())
+                for x in lent {
+                    out.bytes.push_u32_le(x.id.len().to_u32())
+                    out.bytes.push_str(x.id)
+                    for n in [x.at, x.from, x.to] { out.bytes.push_u64_le(n) }
+                }
+            }
+            work.push(.Values { all: [items[1], items.get_cloned(2) ?? js.UNDEFINED, items.get_cloned(3) ?? js.UNDEFINED], at: 0 })
+        }
+        .Host { class: BITMAP, id } => {
+            let b: view paint.Bitmap = p.web.api.drawing.bitmaps.cells[id]
+            if b.width == 0 { fail dom_error(mut p, "DataCloneError", "An ImageBitmap is detached and could not be cloned.") }
+            if b.secret { fail dom_error(mut p, "DataCloneError", "Non-origin-clean ImageBitmap cannot be cloned.") }
+            out.bytes.push(C_BITMAP)
+            out.bytes.push_u32_le(b.width)
+            out.bytes.push_u32_le(b.height)
+            // 2 is one whose colours have no alpha in them.
+            let plain = p.web.api.drawing.plain.get_view(id)
+            out.bytes.push(if plain is .Some(_) { 2 } else if b.opaque { 1 } else { 0 })
+            out.bytes.push_bytes(color_bytes(if plain is .Some(all) { all.view_of() } else { b.pixels.view_of() }))
+        }
+        .Host { class: RECT, .. } => {
+            out.bytes.push(C_RECT)
+            out.bytes.push(if p.vm.proto_of(o) == p.web.proto(.DOMRectReadOnly) { 1 } else { 0 })
+            for v in p.vm.objs[o.id].items { pack_number(v.as_num(), mut out.bytes) }
+        }
+        _ => { fail not_cloneable(mut p, whole) }
+    }
+}
+
+/// The place in `OURS` of the class of an object. There is no such object before its part ran.
+/// The place of its class in `OURS`, and what it is made of. Nothing for an object without a class of ours. Only the page that made it
+/// knows that.
+priv fn our_parts(mut p: page.Page, o: js.Object) -> Option<(u64, js.Value)> fails { js.Throw } {
+    let home = go_to(mut p, o)
+    if !is_ours(p, o) {
+        come_home(mut p, home)
+        return .None
+    }
+    let r = try {
+        let i = our_class(mut p, o) ?? fail not_cloneable(mut p, o.value())
+        let take = part_value(mut p, OURS[i].0, OURS[i].2)
+        (i, js.call(mut p, take, js.UNDEFINED, [o.value()])?)
+    }
+    come_home(mut p, home)
+    .Some(r?)
+}
+
+/// Whether it is a `WebAssembly.Module`, a memory, a frame of a call, or something of WebCodecs, which can go to other pages but not into a storage.
+priv fn is_passing(mut p: page.Page, v: js.Value) -> bool { v.is_obj() && is_ours(p, v.as_obj()) && our_class(mut p, v.as_obj()) is .Some(i) && (OURS[i].0 is "wasm" | "coded" | "frames") }
+
+priv fn our_class(mut p: page.Page, o: js.Object) -> Option<u64> {
+    for i in 0..OURS.len() {
+        if !p.web.api.parts[find_part(OURS[i].0) ?? 0].is_obj() { continue }
+        let proto = part_proto(mut p, OURS[i].0, OURS[i].1)
+        let at = p.vm.proto_of(o)
+        while at.is_some() && at != proto { at = p.vm.proto_of(at) }
+        if at.is_some() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pack_boxed(v: js.Value, mut out: Vec<u8>, mut work: Vec<Packing>) {
+    out.push(C_BOXED)
+    work.push(.Value(v))
+}
+
+priv fn not_cloneable(mut p: page.Page, v: js.Value) -> js.Throw {
+    let what = shown(mut p, v)
+    dom_error(mut p, "DataCloneError", "$what could not be cloned.")
+}
+
+/// A value for the message of an exception.
+priv fn shown(mut p: page.Page, v: js.Value) -> str {
+    if v.is_symbol() { return p.vm.key_text(v.as_key()) }
+    if p.vm.is_callable(v) { return "function" }
+    let own: Option<js.Desc> = if v.is_obj() { p.vm.own_slot(p.vm.proto_of(v.as_obj()), js.Name.Constructor.key()) } else { .None }
+    let name: Option<js.Desc> = if own is .Some(d) && d.value.is_obj() { p.vm.own_slot(d.value.as_obj(), js.Name.Name.key()) } else { .None }
+    if name is .Some(d) && d.value.is_str() { "#<${p.vm.text(d.value.as_str())}>" } else { "#<Object>" }
+}
+
+const ERROR_CLASSES: [js.Proto; 7] = [
+    .Error, .EvalError, .RangeError, .ReferenceError, .SyntaxError, .TypeError, .UriError,
+]
+
+const VIEW_KINDS: [js.ViewKind; 13] = [
+    .Data, .I8, .U8, .U8Clamped, .I16, .U16, .I32, .U32, .F16, .F32, .F64, .I64, .U64,
+]
+
+priv fn view_number(kind: js.ViewKind) -> u8 { (VIEW_KINDS.find_index({ k => k == kind }) ?? 0).to_u8() }
+
+// --- Back ---------------------------------------------------------------------------------------
+
+/// An object that still misses something.
+@derive(Copy)
+priv struct Open {
+    o: js.Object
+    what: Opening
+    /// How many values are still to come.
+    left: u32
+    /// Where the next one goes: a property, or the key of a Map's entry.
+    key: js.Key
+    held: js.Value
+}
+
+@derive(Copy, Eq)
+priv enum Opening { Props, Items, Map, Set, View, Error, Exception, Boxed, Blob, Ours }
+
+/// The value that `pack` made these bytes from. Bytes that it didn't make give `None`: some come from
+/// other processes.
+pub fn unpack(mut p: page.Page, packed: Packed) -> Option<js.Value> {
+    let r = std.bytes.Reader.new(packed.bytes)
+    let made: Vec<js.Object> = []
+    let open: Vec<Open> = []
+    loop {
+        let v = unpack_one(mut p, mut r, packed.objects, mut made, mut open)? ?? continue
+        // Hand it to whoever waits for it. That may be all that one waited for, and so on.
+        loop {
+            if open.is_empty() { return .Some(v) }
+            let top = open.len() - 1
+            let was = open[top].o
+            if deliver(mut p, mut r, mut open[top], v)? { break }
+            v = open[top].o.value()
+            if v != was.value() && made.find_index({ o => o == was }) is .Some(i) { made[i] = v.as_obj() }
+            open.truncate(top)
+        }
+    }
+}
+
+/// The next value, or `None` inside when it is an object whose parts come next. `None` outside when
+/// the bytes are broken.
+priv fn unpack_one(
+    mut p: page.Page, mut r: std.bytes.Reader, objects: [js.Value], mut made: Vec<js.Object>, mut open: Vec<Open>,
+) -> Option<Option<js.Value>> {
+    let tag = r.u8()?
+    let plain: js.Value = match tag {
+        C_UNDEFINED => js.UNDEFINED
+        C_NULL => js.NULL
+        C_FALSE => js.FALSE
+        C_TRUE => js.TRUE
+        C_HOLE => js.EMPTY
+        C_NUMBER => js.Value.num(std.f64.from_bits(r.u64_le()?))
+        C_ASCII | C_WIDE => unpack_text(mut p, mut r, tag)?.value()
+        C_BIGINT => {
+            let n = r.u32_le()?
+            let digits = std.bytes.to_str(r.take(n.to_u64())?) ?? return .None
+            p.vm.new_bigint(std.bigint.BigInt.parse(digits) ?? return .None)
+        }
+        C_AGAIN => {
+            let i = r.u32_le()?
+            if i >= made.len() { return .None }
+            made[i].value()
+        }
+        C_GIVEN => {
+            let i = r.u32_le()?
+            if i >= objects.len() { return .None }
+            made.push(objects[i].obj_or_none())
+            objects[i]
+        }
+        _ => {
+            let (o, what, left) = unpack_object(mut p, mut r, tag)?
+            made.push(o)
+            if left == 0 { return .Some(.Some(o.value())) }
+            let next = Open { o, what, left, key: js.NO_KEY, held: if what == .Ours { js.Value.int(r.u8()?.to_u64()) } else { js.UNDEFINED } }
+            if what == .Props && !next_key(mut p, mut r, mut next)? { return .Some(.Some(o.value())) }
+            open.push(next)
+            return .Some(.None)
+        }
+    }
+    .Some(.Some(plain))
+}
+
+priv fn unpack_text(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Option<js.Str> {
+    let n = r.u32_le()?.to_u64()
+    if tag == C_ASCII {
+        let text = std.bytes.to_str(r.take(n)?) ?? return .None
+        return .Some(p.vm.new_str(move text))
+    }
+    let bytes = r.take(n * 2)?
+    .Some(p.vm.new_wide([std.bytes.load_u16_le(bytes, i * 2) for i in 0..n]))
+}
+
+/// Makes the object that `tag` begins, and says how many values it waits for.
+priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Option<(js.Object, Opening, u32)> {
+    .Some(match tag {
+        C_OBJECT => (p.vm.new_object(), .Props, 1)
+        C_ARRAY => {
+            let n = r.u32_le()?
+            if n > r.remaining() { return .None }
+            let o = p.vm.new_array([])
+            (o, if n == 0 { Opening.Props } else { .Items }, std.num.max(n, 1))
+        }
+        C_SPARSE => {
+            let o = p.vm.new_array([])
+            let _ = p.vm.resize_array(o, r.u32_le()?.to_u64())
+            (o, .Props, 1)
+        }
+        C_RECT => {
+            let fixed = r.u8()? == 1
+            let all: Vec<f64> = []
+            for _ in 0..4u64 {
+                if r.u8()? != C_NUMBER { return .None }
+                all.push(std.f64.from_bits(r.u64_le()?))
+            }
+            (new_rect(mut p, p.web.proto(if fixed { .DOMRectReadOnly } else { .DOMRect }), all[0], all[1], all[2], all[3]).as_obj(), .Props, 0)
+        }
+        C_DATE => {
+            if r.u8()? != C_NUMBER { return .None }
+            let t = std.f64.from_bits(r.u64_le()?)
+            (p.vm.new_kind(.Date, .Date(t)), .Props, 0)
+        }
+        C_REGEXP => {
+            let first = r.u8()?
+            let source = unpack_text(mut p, mut r, first)?
+            let second = r.u8()?
+            let flags = unpack_text(mut p, mut r, second)?
+            let made = try js.new_regexp(mut p, source, flags)
+            match made { .Ok(o) => (o, .Props, 0), .Err(_) => { return .None } }
+        }
+        C_MAP => (new_table(mut p, true), .Map, r.u32_le()?)
+        C_SET => (new_table(mut p, false), .Set, r.u32_le()?)
+        C_BUFFER => {
+            let n = r.u32_le()?
+            let bytes = copy_bytes(r.take(n.to_u64())?)
+            (p.vm.new_buffer(move bytes), .Props, 0)
+        }
+        C_RESIZABLE | C_WIDE_RESIZABLE => {
+            let max = if tag == C_WIDE_RESIZABLE { r.u64_le()? } else { r.u32_le()?.to_u64() }
+            let n = r.u32_le()?.to_u64()
+            if n > max || max > (if tag == C_WIDE_RESIZABLE { wasm.MAX_PAGES * 65536 } else { js.MAX_BUFFER }) { return .None }
+            let bytes = copy_bytes(r.take(n)?)
+            let o = p.vm.new_buffer(move bytes)
+            if p.vm.objs[o.id].kind is .Buffer(id) { p.vm.buffers.cells[id].max = max }
+            (o, .Props, 0)
+        }
+        C_SHARED => {
+            let (mark, number, flags, n, max) = (r.u64_le()?, r.u64_le()?, r.u8()?, r.u64_le()?, r.u64_le()?)
+            if mark != p.vm.share_mark { return .None }
+            let cell = p.vm.shared_by(number, n, max, flags & 2 != 0)?
+            let grows = flags & 1 != 0
+            let o = p.vm.new_shared(cell, grows)
+            if !grows { p.vm.objs[o.id].items = [js.Value.int(n)] }
+            if p.vm.buffers.cells[cell].kept { p.vm.objs[o.id].flags &= ~js.EXTENSIBLE }
+            (o, .Props, 0)
+        }
+        C_VIEW => {
+            let kind = r.u8()?
+            if kind >= VIEW_KINDS.len() { return .None }
+            let offset = r.u32_le()?
+            let len = r.u32_le()?
+            (new_view(mut p, VIEW_KINDS[kind], offset, len), .View, 1)
+        }
+        C_ERROR => {
+            let class = r.u8()?
+            if class >= ERROR_CLASSES.len() { return .None }
+            (js.new_error(mut p, ERROR_CLASSES[class], "").value.as_obj(), .Error, 3)
+        }
+        C_EXCEPTION => {
+            let n = r.u8()?
+            if n != 3 && n != 5 { return .None }
+            (p.vm.add_obj(p.web.proto(if n == 5 { .QuotaExceededError } else { .DOMException }), .Error, js.EXTENSIBLE), .Exception, n.to_u32())
+        }
+        // What it is follows from the value.
+        C_BOXED => (p.vm.new_object(), .Boxed, 1)
+        C_BLOB => {
+            let n = r.u32_le()?
+            let bytes = copy_bytes(r.take(n.to_u64())?)
+            let o = p.vm.new_object()
+            p.vm.objs[o.id].items = [new_bytes(mut p, move bytes)]
+            (o, .Blob, 3)
+        }
+        C_LENT => {
+            let n = r.u32_le()?
+            let (bytes, lent): (Vec<u8>, Vec<page.LentPart>) = (copy_bytes(r.take(n.to_u64())?), [])
+            for _ in 0..r.u32_le()? {
+                let size = r.u32_le()?
+                let id = std.text.from_utf8_lossy(r.take(size.to_u64())?)
+                let (at, from, to) = (r.u64_le()?, r.u64_le()?, r.u64_le()?)
+                if from > to || to >= 1 << 53 { return .None }
+                lent.push(page.LentPart { at, id, from, to })
+            }
+            if lent.is_empty() { return .None }
+            let (data, o) = (load_value(mut p, bytes, lent), p.vm.new_object())
+            p.vm.objs[o.id].items = [data]
+            (o, .Blob, 3)
+        }
+        C_OURS => (p.vm.new_object(), .Ours, 1)
+        C_BITMAP => {
+            let (width, height, kind) = (r.u32_le()?, r.u32_le()?, r.u8()?)
+            if width.to_u64() * height.to_u64() > MAX_BOARD { return .None }
+            let bytes = r.take(width.to_u64() * height.to_u64() * 4)?
+            let pixels = colors_in(bytes)
+            let proto = part_proto(mut p, "canvas", "ImageBitmap")
+            let plain: Vec<u32> = []
+            let b = if kind == 2 {
+                plain = move pixels
+                multiplied(plain, width, height)
+            } else { paint.Bitmap { width, height, pixels: move pixels, opaque: kind == 1 } }
+            (new_bitmap(mut p, proto, move b, move plain).as_obj(), .Props, 0)
+        }
+        _ => { return .None }
+    })
+}
+
+/// Reads the key of the next property. Answers `false` at the end of the object.
+priv fn next_key(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open) -> Option<bool> {
+    let tag = r.u8()?
+    if tag == C_END { return .Some(false) }
+    x.key = if tag == C_NUMBER {
+        js.Key.from_index(r.u32_le()? & 0x7FFF_FFFF)
+    } else if tag == C_ASCII || tag == C_WIDE {
+        p.vm.key_of(unpack_text(mut p, mut r, tag)?)
+    } else {
+        return .None
+    }
+    .Some(true)
+}
+
+/// Gives `x` the value it waits for. Answers whether it waits for another one.
+priv fn deliver(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open, v: js.Value) -> Option<bool> {
+    let o = x.o
+    x.left -= 1
+    match x.what {
+        .Props => {
+            x.left = 1
+            let _ = try js.create_data(mut p, o, x.key, v)
+            return next_key(mut p, mut r, mut x)
+        }
+        .Items => {
+            p.vm.push_element(o, v)
+            if x.left == 0 {
+                x.what = .Props
+                x.left = 1
+                return next_key(mut p, mut r, mut x)
+            }
+        }
+        .Map => {
+            if x.left % 2 == 1 { x.held = v } else { table_put(mut p, o, x.held, v) }
+        }
+        .Set => table_put(mut p, o, v, v)
+        .View => { if !fit_view(mut p, o, v) { return .None } }
+        .Error => {
+            if x.left == 1 {
+                // As `js.error_stack` keeps it.
+                if v.is_str() { p.vm.objs[o.id].items = [v, v] }
+                return .Some(true)
+            }
+            let k = if x.left == 2 { js.Name.Message.key() } else { js.Name.Cause.key() }
+            if !v.is_undefined() { p.vm.define(o, k, v, js.HIDDEN) } else if x.left == 2 { let _ = try js.delete(mut p, o, k) }
+        }
+        .Exception => {
+            let n = p.vm.objs[o.id].items.len()
+            if n < 4 && !v.is_str() || n >= 4 && !v.is_num() && v != js.NULL { return .None }
+            // The first is there twice: see `new_exception`.
+            if n == 0 { p.vm.objs[o.id].items.push(v) }
+            p.vm.objs[o.id].items.push(v)
+        }
+        .Boxed => {
+            let made = try js.to_object(mut p, v)
+            let .Ok(boxed) = made else { return .None }
+            // `o` has its number already, so it becomes what `boxed` is.
+            p.vm.objs[o.id].kind = p.vm.objs[boxed.id].kind
+            p.vm.note_change(o)
+            p.vm.objs[o.id].flags = p.vm.objs[boxed.id].flags
+            p.vm.replace_proto(o, p.vm.proto_of(boxed))
+        }
+        .Blob => {
+            // The first is its type, which everybody has.
+            if x.left == 2 && !v.is_str() { return .None }
+            if !v.is_undefined() { p.vm.objs[o.id].items.push(v) }
+            p.vm.note_change(o)
+            if x.left == 0 {
+                let is_file = p.vm.objs[o.id].items.len() > 2
+                p.vm.make_host(o, BLOB, 0)
+                let proto = part_proto(mut p, "blob", if is_file { "File" } else { "Blob" })
+                p.vm.replace_proto(o, proto)
+            }
+        }
+        .Ours => {
+            let i = x.held.as_num().to_u64()
+            if i >= OURS.len() { return .None }
+            let make = part_value(mut p, OURS[i].0, OURS[i].3)
+            let made = try js.call(mut p, make, js.UNDEFINED, [v])
+            let .Ok(whole) = made else { return .None }
+            if !whole.is_obj() { return .None }
+            x.o = whole.as_obj()
+        }
+    }
+    .Some(x.left > 0)
+}
+
+/// `structuredClone(v)`, without a transfer list. `kept`: see `pack`.
+pub fn clone_value(mut p: page.Page, v: js.Value, kept: bool) -> js.Value fails { js.Throw } {
+    if !v.is_obj() && !v.is_symbol() { return v }
+    let packed = pack(mut p, v, [], kept)?
+    unpack(mut p, packed) ?? fail dom_error(mut p, "DataCloneError", "The value could not be cloned.")
+}

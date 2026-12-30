@@ -1,0 +1,220 @@
+/// Putting pixels on a window: through memory shared with the server where that works, and over
+/// the socket where it doesn't.
+namespace hemo.window
+
+/// The C library's part in sharing memory, and in sending descriptors. Numbers of 64 bits are addresses.
+extern service Memory {
+    fn shmget(key: i32, size: u64, flags: i32) -> i32 fails { std.os.Errno } = "shmget"
+    fn shmat(id: i32, at: u64, flags: i32) -> std.ffi.MutPtr<u32> = "shmat"
+    fn shmdt(memory: std.ffi.MutPtr<u32>) -> i32 = "shmdt"
+    fn shmctl(id: i32, command: i32, argument: u64) -> i32 = "shmctl"
+    fn put(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy"
+    fn get(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+    fn copy(to: u64, from: u64, bytes: u64) -> u64 = "memcpy"
+    fn sendmsg(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+}
+
+/// Memory that the server reads pictures from.
+struct Shared {
+    /// Its number on the server, or 0 for none.
+    id: u32
+    memory: std.ffi.MutPtr<u32>
+    /// In pixels, like `used`: the pictures in it that the server may still read are all before that.
+    size: u64
+    used: u64
+    /// How many pictures the server hasn't finished with.
+    waiting: u64
+    /// What we wrote in it for the server to find.
+    mark: u32
+    /// The server found it.
+    ready: bool
+    /// The server doesn't share memory with us, as in a container.
+    refused: bool
+}
+
+fn Shared.new() -> Shared {
+    Shared {
+        id: 0, memory: std.ffi.MutPtr.null<u32>(), size: 0, used: 0, waiting: 0, mark: 0, ready: false, refused: false,
+    }
+}
+
+/// The server saw this pixel at the start of the memory `id`.
+fn Shared.check(mut s: Shared, id: u32, seen: u32) {
+    // It may be about memory that was too small in the meantime.
+    if id != s.id { return }
+    s.ready = seen & 0xFF_FFFF == s.mark
+    s.refused = !s.ready
+}
+
+/// The server is done with a picture in the memory `id`.
+fn Shared.finished(mut s: Shared, id: u32) {
+    if id == s.id { s.waiting = s.waiting.saturating_sub(1) }
+    if s.waiting == 0 { s.used = 0 }
+}
+
+/// Whether the server is still working on what was drawn. Better collect changes then, and draw them
+/// together when it is done, which `fd` tells.
+pub fn Display.busy(d: Display, w: Window) -> bool { d.way.find(w.id) is .Some(t) && d.way.tops[t].is_busy() || d.shared.waiting > 0 || d.outbox.len() - d.sent > 256 * 1024 }
+
+/// Whether nobody sees the window, so that nothing has to be drawn for now. Pages don't have to wait for that.
+pub fn Display.is_hidden(d: Display, w: Window) -> bool {
+    if std.os.target() is .MacOs | .Windows { return pane_of(d, w.id) is .Some(k) && d.desk.panes[k].is_shown && !d.desk.panes[k].about.seen }
+    if d.way.is_on { return d.way.find(w.id) is .Some(t) && d.way.tops[t].is_hidden }
+    find(d, w.id) is .Some(i) && (d.windows[i].is_covered || d.windows[i].is_minimized)
+}
+
+/// The format of pictures: whole pixels, one after the other.
+const Z_PIXMAP: u8 = 2
+
+/// A picture that comes row by row.
+@derive(Copy)
+struct Drawing {
+    window: u32 = 0
+    x: u32 = 0
+    y: u32 = 0
+    width: u64 = 0
+    rows: u64 = 0
+    /// How many of them came.
+    row: u64 = 0
+    /// Its address in the shared memory, if it goes there, and how many pixels a row has in there.
+    from: Option<u64> = .None
+    across: u64 = 0
+    /// What draws it on X, and up to which row of the window and from which on it lets a shadow through.
+    ink: Ink = Ink {}
+    upper: u64 = 0
+    lower: u64 = std.u64.MAX
+}
+
+/// Starts a picture on a window, with its top left corner at (x, y), in device pixels. `put` brings its rows, from the first to the
+/// last. What lies outside of the window is left out.
+pub fn Display.begin(mut d: Display, w: Window, x: u32, y: u32, width: u32, height: u32) needs { Memory, std.Unsafe, hemo.Paper, std.os.Libc } {
+    d.drawing = Drawing {}
+    let .Some(i) = find(d, w.id) else { return }
+    let width = std.num.min(width, d.windows[i].width.saturating_sub(x)).to_u64()
+    let rows = std.num.min(height, d.windows[i].height.saturating_sub(y)).to_u64()
+    if width == 0 || rows == 0 { return }
+    let (window, ink) = (content_of(d.windows[i]), ink_of(d, d.windows[i]))
+    d.drawing = Drawing { window, x, y, width, rows, across: width, ink }
+    if !(std.os.target() is .MacOs | .Windows) {
+        if d.way.find(w.id) is .Some(t) { return begin_leaf(mut d, t) }
+        if d.free_edges(w) != 0 {
+            let r = (ROUND.to_f32() * d.windows[i].scale).ceil().to_u64()
+            d.drawing.upper = r
+            d.drawing.lower = d.windows[i].height.to_u64().saturating_sub(r)
+        }
+    }
+    let size = width * rows
+    if std.os.target() is .Windows { if d.shared.used + size > d.shared.size { grow_sheet(mut d, d.shared.used + size) } } else if d.shared.size < size && !d.shared.refused { share(mut d, size) }
+    if !d.shared.ready || d.shared.refused || d.shared.used + size > d.shared.size { return }
+    d.drawing.from = .Some(d.shared.memory.raw() + d.shared.used * 4)
+    if std.os.target() is .MacOs | .Windows {
+        begin_pane(mut d, w.id)
+        want(mut d, .Put { id: w.id, area: desk.Area { x, y, width: width.to_u32(), height: rows.to_u32() }, from: d.shared.used })
+        d.shared.used += size
+        return
+    }
+    let area = pair(width.to_u16(), rows.to_u16())
+    let tell_when_done: u32 = 1
+    let how = ink.depth.to_u32() | (Z_PIXMAP.to_u32() << 8) | (tell_when_done << 16)
+    let shm = extension(d, "MIT-SHM").opcode
+    let offset = (d.shared.used * 4).to_u32()
+    // The rows are there before anybody sends this.
+    request(mut d, shm, SHM_PUT_IMAGE, [window, ink.gc, area, 0, area, pair(x.to_u16(), y.to_u16()), how, d.shared.id, offset], [])
+    d.shared.used += size
+    d.shared.waiting += 1
+}
+
+/// The next row of a picture: `0xAARRGGBB`, premultiplied, and opaque but at round corners.
+pub fn Display.put(mut d: Display, pixels: [u32]) needs { hemo.Paper } {
+    let g = d.drawing
+    if g.row >= g.rows || pixels.len() < g.width { return }
+    let y = g.y.to_u64() + g.row
+    if y < g.upper || y >= g.lower { put_row(mut d, g, shade_below(d, g, pixels)) } else { put_row(mut d, g, pixels) }
+}
+
+priv fn put_row(mut d: Display, g: Drawing, pixels: [u32]) needs { hemo.Paper } {
+    d.drawing.row += 1
+    if g.from is .Some(from) {
+        let _ = hemo.Paper.put(from + g.row * g.across * 4, pixels[..g.width], g.width * 4)
+        return
+    }
+    let room = std.num.max((d.max_request - 28) / (g.width * 4), 1)
+    if g.row % room == 0 {
+        let count = std.num.min(room, g.rows - g.row)
+        let words = [g.window, g.ink.gc, pair(g.width.to_u16(), count.to_u16()), pair(g.x.to_u16(), (g.y.to_u64() + g.row).to_u16()), g.ink.depth.to_u32() << 8]
+        start_request(mut d, PUT_IMAGE, Z_PIXMAP, words, g.width * count * 4)
+    }
+    for p in pixels[..g.width] { d.outbox.push_u32_le(p) }
+}
+
+/// Whether the server tells when it is done with what was drawn. Only then `slide` knows what the window shows.
+pub fn Display.can_slide(d: Display, w: Window) -> bool { if std.os.target() is .MacOs | .Windows { !d.is_unseen(w) } else if d.way.find(w.id) is .Some(t) { d.way.tops[t].can_slide() } else { d.shared.ready && !d.shared.refused } }
+
+/// Moves what a window shows by so many pixels to the right and down, but changes only these parts of it: x, y, width and height, in device
+/// pixels. The server does that without the pixels going anywhere. Answers what comes from outside of the window and has to be drawn; the
+/// server tells of that by `EventKind.Exposed`.
+pub fn Display.slide(mut d: Display, w: Window, right: i32, down: i32, parts: [(u32, u32, u32, u32)]) -> Vec<hemo.ui.Part> needs { hemo.Paper, std.os.Libc, Memory } {
+    let .Some(i) = find(d, w.id) else { return [] }
+    if std.os.target() is .MacOs | .Windows { return slide_pane(mut d, w.id, right, down, [hemo.ui.Part.of(x, y, width, height) for (x, y, width, height) in parts]) }
+    if d.way.find(w.id) is .Some(t) { return slide_leaf(mut d, t, right, down, [hemo.ui.Part.of(x, y, width, height) for (x, y, width, height) in parts]) }
+    let (content, sliding) = (content_of(d.windows[i]), ink_of(d, d.windows[i]).sliding)
+    let clip: Vec<u32> = [sliding, 0]
+    for (x, y, width, height) in parts { clip.append_move([pair(x.to_u16(), y.to_u16()), pair(width.to_u16(), height.to_u16())]) }
+    request(mut d, SET_CLIP, 0, clip, [])
+    let to = pair((right.cast_unsigned() & 0xFFFF).to_u16(), (down.cast_unsigned() & 0xFFFF).to_u16())
+    request(mut d, COPY_AREA, 0, [content, content, sliding, 0, to, pair(d.windows[i].width.to_u16(), d.windows[i].height.to_u16())], [])
+    d.slid = d.sequence
+    []
+}
+
+/// Gets memory for at least `size` pixels and offers it to the server. Until the server has it,
+/// pictures go over the socket.
+priv fn share(mut d: Display, size: u64) needs { Memory, std.Unsafe } {
+    let shm = extension(d, "MIT-SHM").opcode
+    if d.shared.id != 0 {
+        // Requests are carried out in order, so the server has read what is in there by then.
+        request(mut d, shm, SHM_DETACH, [d.shared.id], [])
+        let _ = Memory.shmdt(d.shared.memory)
+        d.shared = Shared.new()
+    }
+    // Room to grow, so that resizing a window doesn't come back here every time.
+    let size = size + size / 2
+    let private_key: i32 = 0
+    let create_for_us_only: i32 = 0x180 | 0x200
+    let remove: i32 = 0
+    let id = try {
+        if shm == 0 || size * 4 > 0x7FFF_FFFF { fail std.os.Errno { code: std.os.ENOMEM } }
+        Memory.shmget(private_key, size * 4, create_for_us_only)?
+    } catch {
+        std.os.Errno { .. } => {
+            d.shared.refused = true
+            return
+        }
+    }
+    let memory = Memory.shmat(id, 0, 0)
+    // From here on it is gone as soon as nobody has it any more. Linux still lets the server in.
+    let _ = Memory.shmctl(id, remove, 0)
+    if memory.raw() == std.u64.MAX {
+        d.shared.refused = true
+        return
+    }
+    d.shared.id = new_id(mut d)
+    d.shared.memory = memory
+    d.shared.size = size
+    let read_only: u32 = 1
+    request(mut d, shm, SHM_ATTACH, [d.shared.id, id.to_u32(), read_only], [])
+
+    // In a container our number may be that of another program's memory. So the server copies one
+    // pixel from there and tells us which it was. Addresses differ from run to run.
+    d.shared.mark = (memory.raw() >> 12).to_u32() & 0xFF_FFFF
+    memory.write(d.shared.mark)
+    let pixmap = new_id(mut d)
+    let one = pair(1, 1)
+    request(mut d, CREATE_PIXMAP, d.screen.depth, [pixmap, d.screen.root, one], [])
+    let how = d.screen.depth.to_u32() | (Z_PIXMAP.to_u32() << 8)
+    request(mut d, shm, SHM_PUT_IMAGE, [pixmap, d.gc, one, 0, one, 0, how, d.shared.id, 0], [])
+    let every_bit: u32 = 0xFFFF_FFFF
+    ask(mut d, .Attached(d.shared.id), GET_IMAGE, Z_PIXMAP, [pixmap, 0, one, every_bit], [])
+    request(mut d, FREE_PIXMAP, 0, [pixmap], [])
+}

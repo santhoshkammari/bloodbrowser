@@ -1,0 +1,313 @@
+/// Finding text the way a reader sees it: across elements, whatever the case and the accents, with any white space
+/// for a space. Paragraphs are searched one by one.
+namespace layout
+
+pub struct Found {
+    /// Where each find begins and ends, in reading order.
+    pub places: Vec<(Place, Place)>
+    /// The same for `PaintState.marks`.
+    pub marks: Map<u32, Vec<(u32, u32)>>
+}
+
+/// Where a letter comes from: the bytes of its text node.
+@derive(Copy)
+priv struct Letter {
+    node: dom.NodeId
+    from: u32
+    to: u32
+}
+
+/// What the lines of boxes and the texts in drawings show: the letters, and where each comes from.
+priv struct Seen {
+    text: Vec<u32> = []
+    letters: Vec<Letter> = []
+}
+
+/// The forms that are compared, `js.Vm.search_letters`, of the characters met so far: from where to where each stands in `parts`.
+priv struct Forms {
+    known: Map<u32, (u64, u64)> = Map.new()
+    parts: Vec<u32> = []
+}
+
+/// Nobody goes through more.
+const MAX_FOUND: u64 = 10_000
+/// Between two paragraphs. No letter has this number.
+priv const GAP: u32 = 0xFFFF_FFFF
+
+/// Where a page says `text`. A space at either end counts as well.
+pub fn find(t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, mut vm: js.Vm, text: str) -> Found {
+    let out = Found { places: [], marks: Map.new() }
+    let forms = Forms {}
+    let wanted = folded(text, mut vm, mut forms)
+    if wanted.is_empty() || wanted == [32] { return out }
+    if std.text.is_whitespace(text.decode_char(0).c) { wanted.insert(0, 32) ?? () }
+    let seen = Seen {}
+    for b in 1..t.boxes.len() {
+        seen.letters.clear()
+        seen.text.clear()
+        seen.add_box(t, d, c, mut fonts, BoxId { i: b.to_u32() })
+        if seen.text.is_empty() { continue }
+        let all = seen.folded(mut vm, mut forms)
+        let i: u64 = 0
+        while all.next(wanted, i, false, false) is .Some(at) {
+            if i == 0 && !is_reachable(d, c, all.letters.view_of()[at..at + wanted.len()]) { break }
+            i = at + wanted.len()
+            note_find(mut out, all.letters.view_of()[at..i])
+            if out.places.len() >= MAX_FOUND { return out }
+        }
+    }
+    out
+}
+
+/// Whether the user can get at these letters: not in what is `inert`, as all behind a dialog is, nor in what only a script can open again.
+priv fn is_reachable(d: dom.Dom, c: css.Css, part: [Letter]) -> bool {
+    let at = dom.NONE
+    for x in part { if x.node.is_some() { at = x.node } }
+    if at.is_some() && !d.is_element(at) { at = d.outer_element(at) }
+    if at.is_none() || css.is_inert(c, d, at) { return at.is_none() }
+    while at.is_some() {
+        if c.style(at).content_visibility == .Hidden && !std.text.eq_ignore_ascii_case(d.attr_or_empty(at, "hidden"), "until-found") { return false }
+        at = d.outer_element(at)
+    }
+    true
+}
+
+/// A word that shows, and the parts of texts that it is from: their nodes, and from where to where they go in bytes.
+pub struct Written { pub text: str, pub parts: Vec<(u32, u32, u32)> }
+
+/// The words in an element, which can be a field, as somebody reads them.
+pub fn words_in(t: Tree, d: dom.Dom, c: css.Css, root: dom.NodeId) -> Vec<Written> {
+    let (out, seen): (Vec<Written>, Seen) = ([], Seen {})
+    for x in t.boxes {
+        if x.lines.len == 0 || x.kind == .Marker || !d.is_inside(x.node, root) { continue }
+        seen.text.clear()
+        seen.letters.clear()
+        seen.add_lines(t, c, x.lines)
+        for (from, to) in spell.words(seen.text) {
+            let w = Written { text: spell.written(seen.text.view_of()[from..to]), parts: [] }
+            for l in seen.letters.view_of()[from..to] {
+                let n = w.parts.len()
+                if n > 0 && w.parts[n - 1].0 == l.node.i { w.parts[n - 1].2 = l.to } else { w.parts.push((l.node.i, l.from, l.to)) }
+            }
+            out.push(move w)
+        }
+    }
+    out
+}
+
+/// A text that the address of a page is about: from the words `from` on, up to the words `to` if there are any, right behind the words
+/// `before` and right before `behind`.
+pub struct Aim {
+    pub before: str = ""
+    pub from: str
+    pub to: str = ""
+    pub behind: str = ""
+}
+
+/// More letters than this no part of it has.
+priv const MAX_AIM: u64 = 1000
+
+/// Where the first such text of the document is, by whole words. What stands before and behind it may be in other paragraphs.
+pub fn find_aim(t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, mut vm: js.Vm, aim: Aim) -> Option<(Place, Place)> {
+    let forms = Forms {}
+    let before = folded(aim.before, mut vm, mut forms)
+    let from = folded(aim.from, mut vm, mut forms)
+    let to = folded(aim.to, mut vm, mut forms)
+    let behind = folded(aim.behind, mut vm, mut forms)
+    if from.is_empty() || [before.len(), from.len(), to.len(), behind.len()].any({ n => n > MAX_AIM }) { return .None }
+    let all = Seen {}
+    for b in 1..t.boxes.len() {
+        let n = t.boxes[b].node
+        if !d.is_element(n) || !d.is_text_field(n) { all.add_box(t, d, c, mut fonts, BoxId { i: b.to_u32() }) }
+    }
+    all = all.folded(mut vm, mut forms)
+    let seen: [u32] = all.text
+    let at: u64 = 0
+    // Where the next `from` and the next `behind` are, so that nobody looks for one twice.
+    let (known_from, known_behind) = (0u64, 0u64)
+    loop {
+        let ends = !to.is_empty() || behind.is_empty()
+        let start: u64 = 0
+        if before.is_empty() {
+            start = all.next(from, at, true, ends)?
+            at = start + 1
+        } else {
+            let first = all.next(before, at, true, false)?
+            at = first + 1
+            start = past_spaces(seen, first + before.len())
+            if known_from < start { known_from = all.next(from, start, false, ends)? }
+            if known_from != start { continue }
+        }
+        let end = start + from.len()
+        loop {
+            if !to.is_empty() { end = all.next(to, end, true, behind.is_empty())? + to.len() }
+            if !behind.is_empty() {
+                let next = past_spaces(seen, end)
+                if known_behind <= next { known_behind = all.next(behind, next, false, true)? }
+                if known_behind != next { if to.is_empty() { break } else { continue } }
+            }
+            let part = [x for x in all.letters.view_of()[start..end] if x.node.is_some() && d.is_text(x.node)]
+            if part.is_empty() || !is_reachable(d, c, part) { break }
+            let (first, last) = (part[0], part[part.len() - 1])
+            return .Some((Place { node: first.node, at: first.from }, Place { node: last.node, at: last.to }))
+        }
+    }
+    .None
+}
+
+/// Where `wanted` comes next, from letter `at` on. With `starts` and `ends` it only counts where a word starts and ends.
+priv fn Seen.next(s: Seen, wanted: [u32], at: u64, starts: bool, ends: bool) -> Option<u64> {
+    let seen: [u32] = s.text
+    let i = at
+    while i + wanted.len <= seen.len {
+        let n: u64 = 0
+        while n < wanted.len && seen[i + n] == wanted[n] { n += 1 }
+        if n == wanted.len && !s.is_inside(i) && !s.is_inside(i + n) && (!starts || is_edge(seen, i)) && (!ends || is_edge(seen, i + n)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether letter `i` belongs to the one before it: the `i` of `ﬁ`, and the sign that makes が of か.
+priv fn Seen.is_inside(s: Seen, i: u64) -> bool {
+    if i == 0 || i >= s.text.len() { return false }
+    let (a, b) = (s.letters[i - 1], s.letters[i])
+    s.text[i] is 0x3099 | 0x309A || b.node.is_some() && a.node == b.node && a.from == b.from
+}
+
+priv fn past_spaces(seen: [u32], at: u64) -> u64 {
+    let i = at
+    while i < seen.len && seen[i] is 32 | GAP { i += 1 }
+    i
+}
+
+/// Whether a word can start or end before letter `i`: neither inside of one, nor at the sign in `he's` or `3.5`.
+priv fn is_edge(seen: [u32], i: u64) -> bool {
+    if i == 0 { return true }
+    let (a, b) = (letter_kind(seen, i - 1), letter_kind(seen, i))
+    if a == 0 || b == 0 || a > 2 && b > 2 { return true }
+    if a < 3 && b < 3 { return false }
+    // A sign holds together what is the same on both sides.
+    let (side, sign, other) = if a < 3 { (a, b, letter_kind(seen, i + 1)) } else { (b, a, if i < 2 { 0u8 } else { letter_kind(seen, i - 2) }) }
+    side != other || sign == 4 && side != 2
+}
+
+/// 1 for a letter, 2 for a digit, 3 for a sign that can stand inside of a word, 4 for one that can in a number, and 0 for all else.
+priv fn letter_kind(seen: [u32], i: u64) -> u8 {
+    if i >= seen.len { return 0 }
+    let c = seen[i]
+    if c >= '0' && c <= '9' { return 2 }
+    if c is '\'' | 0x2019 | '.' { return 3 }
+    if c == ',' { return 4 }
+    let x = std.text.Char.check(c) ?? return 0
+    if c == '_' || std.text.is_alphanumeric(x) && !is_whole(c) { 1 } else { 0 }
+}
+
+/// Whether each of these signs is a word by itself, as far as anybody can tell without a dictionary: those of Chinese, Japanese, Thai and Khmer.
+priv fn is_whole(c: u32) -> bool { c >= 0x0E00 && c < 0x0F00 || c >= 0x1780 && c < 0x1800 || c >= 0x3040 && c < 0xA000 || c >= 0xF900 && c < 0xFB00 || c >= 0x20000 }
+
+/// Adds what a box itself shows: its lines, or each text of a drawing. A gap comes behind them.
+priv fn Seen.add_box(mut s: Seen, t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, b: BoxId) {
+    let x = t.boxes[b.i]
+    if x.lines.len > 0 && x.kind != .Marker {
+        s.add_lines(t, c, x.lines)
+        s.add_gap()
+    }
+    if !d.is_element(x.node) || !d.is_tag(x.node, .Svg) { return }
+    let Some((root, w, h, _)) = t.drawing_of(d, c, x.node) else { return }
+    for (_, text) in paint.texts_drawn(d, c, mut fonts, root, w, h, root) {
+        for r in text.runs {
+            let at: u64 = 0
+            while at < r.text.len() && r.look.visible {
+                let end = next_char(r.text, at)
+                s.add(r.text.decode_char(at).c, Letter { node: r.source, from: r.places[at], to: r.places[end] })
+                at = end
+            }
+        }
+        s.add_gap()
+    }
+}
+
+priv fn Seen.add_gap(mut s: Seen) {
+    s.text.push(GAP)
+    s.letters.push(Letter { node: dom.NONE, from: 0, to: 0 })
+}
+
+/// Adds what lines show. Between two of them is a space, unless one hangs there already.
+priv fn Seen.add_lines(mut s: Seen, t: Tree, c: css.Css, lines: Range) {
+    for i in lines.from..lines.from + lines.len {
+        let runs = t.lines[i].runs
+        for r in runs.from..runs.from + runs.len {
+            let run: view Run = t.runs[r]
+            // What only a stylesheet says is no part of the text, as in Chrome.
+            if c.styles[run.style].visibility != .Visible || t.boxes[run.parent.i].pseudo is .Before | .After { continue }
+            let at: u64 = 0
+            for x in run.text.chars() {
+                let end = next_char(run.text, at)
+                s.add(x, Letter { node: run.node, from: source_at(run, at), to: source_at(run, end) })
+                at = end
+            }
+        }
+        // A long word can go on in the next line.
+        let next = if i + 1 < lines.from + lines.len && t.lines[i + 1].runs.len > 0 { source_at(t.runs[t.lines[i + 1].runs.from], 0) } else { 0 }
+        if s.letters.len() > 0 && next > 0 && s.letters[s.letters.len() - 1].to == next && s.letters[s.letters.len() - 1].node == t.runs[t.lines[i + 1].runs.from].node { continue }
+        if i + 1 < lines.from + lines.len { s.add(' ', Letter { node: dom.NONE, from: 0, to: 0 }) }
+    }
+}
+
+/// The text that somebody looks for, in the form that is compared.
+priv fn folded(text: str, mut vm: js.Vm, mut forms: Forms) -> Vec<u32> {
+    let s = Seen {}
+    for c in text.chars() { s.add(c, Letter { node: dom.NONE, from: 0, to: 0 }) }
+    s.folded(mut vm, mut forms).text
+}
+
+/// Adds a letter, but no space after a space.
+priv fn Seen.add(mut s: Seen, c: u32, of: Letter) {
+    let is_space = if std.text.Char.check(c) is .Some(x) { std.text.is_whitespace(x) } else { true }
+    if is_space && (s.text.is_empty() || s.text[s.text.len() - 1] is 32 | GAP) { return }
+    s.text.push(if is_space { 32 } else { c })
+    s.letters.push(of)
+}
+
+/// The same in the form that is compared. What has none, such as an accent, goes with the letter before it.
+priv fn Seen.folded(s: Seen, mut vm: js.Vm, mut forms: Forms) -> Seen {
+    let out = Seen {}
+    for i in 0..s.text.len() {
+        let (c, of) = (s.text[i], s.letters[i])
+        if c is 32 | GAP {
+            // Two spaces may have had something between them that doesn't show.
+            if c == 32 && out.text.len() > 0 && out.text[out.text.len() - 1] is 32 | GAP { continue }
+            out.text.push(c)
+            out.letters.push(of)
+            continue
+        }
+        if !forms.known.contains(c) {
+            let from = forms.parts.len()
+            vm.search_letters(c, mut forms.parts)
+            forms.known.insert(c, (from, forms.parts.len()))
+        }
+        let (from, to) = forms.known.get_cloned(c) ?? (0, 0)
+        for k in from..to {
+            out.text.push(forms.parts[k])
+            out.letters.push(of)
+        }
+        let last = out.letters.len()
+        if from == to && last > 0 && out.letters[last - 1].node == of.node { out.letters[last - 1].to = of.to }
+    }
+    out
+}
+
+priv fn note_find(mut out: Found, part: [Letter]) {
+    let (first, last) = (part[0], part[part.len() - 1])
+    out.places.push((Place { node: first.node, at: first.from }, Place { node: last.node, at: last.to }))
+    let i: u64 = 0
+    while i < part.len() {
+        let from = i
+        while i < part.len() && part[i].node == part[from].node { i += 1 }
+        let n = part[from].node.i
+        if n == 0 { continue }
+        let k = out.marks.ensure(n, [])
+        out.marks.push_at(k, (part[from].from, part[i - 1].to))
+    }
+}

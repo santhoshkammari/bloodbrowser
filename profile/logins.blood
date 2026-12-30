@@ -1,0 +1,367 @@
+/// Passwords that the user saved, and what pages get of them. They lie sealed in the file `logins` of the profile, and their key in the keyring of the
+/// desktop, or beside them where there is none. On Windows it lies there, too, but sealed by the system. The browser process alone knows them: a page gets one once the user picked it there, for exactly
+/// the origin that it was saved for. No command tells agents of them, nothing is offered where an agent is, and without a window nobody opens the file.
+namespace hemo
+
+@derive(bind.Pack)
+struct Login {
+    /// `https://www.example.com`
+    origin: str
+    name: str
+    password: str
+    /// When it was used last, in seconds since 1970.
+    used: i64
+}
+
+@derive(bind.Pack)
+priv struct Logins { list: Vec<Login> }
+
+/// What is saved, as far as anybody needed it yet.
+struct Vault {
+    list: Vec<Login> = []
+    is_open: bool = false
+    /// The window is asked for the key, or has none for what is there.
+    is_waiting: bool = false
+    is_locked: bool = false
+    /// Nothing until somebody needs it, and whether it comes from the keyring.
+    key: Option<[u8; 32]> = .None
+    from_keyring: bool = false
+    /// The page that waits for what fits, where its field is, and whether that is for a new password: then it gets the one in `made`.
+    wants: Option<(u32, paint.Rect, bool)> = .None
+    made: Option<Made> = .None
+    /// The page and the click for which a list opened last, and what its rows are if they are no names to sign in with.
+    offered: u32 = 0
+    offered_at: u64 = 0
+    rows: Vec<Vec<(str, str)>> = []
+}
+
+/// The last password that we made up, for a page and the name that stood there. For the next account it is another one.
+priv struct Made { page: u32, name: str, password: str, is_sent: bool = false }
+
+/// A sign-in that went out. The window asks whether to save it once it looks as if it worked: then the page doesn't ask for a password any more.
+pub struct Offer {
+    login: Login
+    is_new: bool
+    /// Another password is saved for this name.
+    pub is_other: bool = false
+    due: u64
+    /// Its page was asked, and the user is.
+    is_checked: bool = false
+    pub is_shown: bool = false
+}
+
+pub fn Offer.host(o: Offer) -> str { host_in(o.login.origin) }
+
+/// What has no server, such as `about:blank`, stays as it is.
+fn host_in(origin: str) -> str { origin[(origin.find("//") ?? return origin.clone()) + 2..].clone() }
+
+pub fn Offer.name(o: Offer) -> str { o.login.name.clone() }
+
+/// Longer ones are no names and passwords.
+priv const MOST_LETTERS: u64 = 1000
+/// So long after the last click or key a sign-in still counts as the user's.
+priv const SIGNING: u64 = 60 * SECOND
+priv const NONCE: u64 = 12
+
+/// Whether a page may have to do with saved passwords. An agent in the tab would read them there.
+fn Browser.may_sign_in(b: Browser, t: u64, i: u64) -> bool {
+    b.has_window(t) && !b.is_driven && b.profile.own != "" && is_safe(b.pages[i].origin) && b.tabs[t].is_own() && !b.host.joined.said.any({ x => x.0 == b.tabs[t].id && x.2 })
+}
+
+/// The user clicked into a field where somebody signs in, or makes up a password with `room` for so many letters and with this name. Each click opens the
+/// list once at most and right away, or a page could put it where they click next.
+fn Browser.hear_login(mut b: Browser, id: u32, number: u32, place: paint.Rect, room: u32, name: str) needs { Machine } {
+    let (t, i) = (b.tab(id) ?? return, b.page(number) ?? return)
+    if !b.may_list(t, i) { return }
+    if room != 0 {
+        if !b.keeps_logins(t, b.pages[i].origin, name) { return }
+        // One that they didn't use yet will do, also for the field where they repeat it.
+        let old = if b.vault.made is .Some(m) && m.page == number && !m.is_sent && m.password.len() <= room.to_u64() { m.password.clone() } else { "" }
+        b.vault.made = .Some(Made { page: number, name: name.clone(), password: if old == "" { made_up(room) } else { old } })
+    }
+    b.vault.wants = .Some((number, place, room != 0))
+    // Only what belongs into this list has to wait for the keyring: `give_key`.
+    let (has_keys, has_logins) = (if b.wish_at_field(number) is .Some(k) { b.look_for_own(k) } else { true }, b.open_vault() || b.vault.is_locked)
+    if has_keys && has_logins { b.offer_logins() }
+}
+
+/// Whether anything is saved for this origin: not in a private window, and not where the user said never.
+priv fn Browser.keeps_logins(b: Browser, t: u64, origin: str, name: str) -> bool { b.profile.folder != "" && name.len() <= MOST_LETTERS && b.grant(t, origin, "password") != "denied" }
+
+/// A new password of at most `room` letters. Websites that want a capital, a digit or a sign find them among its first eight letters, and none of them
+/// looks like another one.
+priv fn made_up(room: u32) -> str needs { std.sys.Random } {
+    let (random, letters, out) = (std.sys.Random.bytes(40) ?? [], "abcdefghjkmnpqrstuvwxyz", "")
+    if random.len() != 40 { return "" }
+    for i in 0..std.num.min(room, 20).to_u64() {
+        let pick = random[2 * i].to_u64() * 256 + random[2 * i + 1].to_u64()
+        out.push(if i % 7 == 6 { "-" } else if i == 5 { "${2 + pick % 8}" } else { letters[pick % 23..pick % 23 + 1] })
+    }
+    "${out[..1].upper()}${out[1..]}"
+}
+
+/// Shows what is saved for the page that waits for it.
+priv fn Browser.offer_logins(mut b: Browser) {
+    let .Some((number, place, is_new)) = std.mem.replace(mut b.vault.wants, .None) else { return }
+    let i = b.page(number) ?? return
+    let made = if is_new && b.vault.made is .Some(m) { m.password.clone() } else { "" }
+    let mine = [l.clone() for l in b.vault.list if !is_new && l.origin == b.pages[i].origin]
+    let keys: Vec<str> = if !is_new && b.wish_at_field(number) is .Some(k) { [x.1.clone() for x in b.ceremonies[k].own] } else { [] }
+    if mine.is_empty() && keys.is_empty() && made == "" { return }
+    mine.sort_by_key({ l => -l.used })
+    b.show_list(number, place, keys, [l.name.clone() for l in mine], made, [])
+}
+
+/// Opens the list in the window, at this field of a page.
+fn Browser.show_list(mut b: Browser, number: u32, place: paint.Rect, keys: Vec<str>, names: Vec<str>, made: str, cards: Vec<(str, str)>) {
+    let (i, (top, _)) = (b.page(number) ?? return, b.top_of(number) ?? return)
+    b.vault.offered = number
+    b.vault.offered_at = b.pages[i].touched
+    b.tell_at(number, page.ItemArea { x: place.x, y: place.y, width: place.w, height: place.h }, .Logins { page: number, top, host: if top == number { "" } else { host_in(b.pages[i].origin) }, place, keys: keys.clone(), names: names.clone(), made: made.clone(), cards: cards.clone() })
+}
+
+/// The user picked one of the names for this page.
+pub fn Browser.pick_login(mut b: Browser, number: u32, name: str) needs { Machine } {
+    let (i, (_, id)) = (b.page(number) ?? return, b.top_of(number) ?? return)
+    if !b.may_sign_in(b.tab(id) ?? return, i) { return }
+    let k = b.vault.list.find_index({ l => l.origin == b.pages[i].origin && l.name == name }) ?? return
+    b.vault.list[k].used = wall_seconds()
+    b.pages[i].has_login = true
+    b.pages[i].send(.Login { name: name.clone(), password: b.vault.list[k].password.clone() })
+    // A private window leaves no trace.
+    if b.profile.folder != "" { b.save_vault() }
+}
+
+/// The user takes the password that we made up for this page. It is saved at once, as they never saw it anywhere else, but in place of another one only
+/// when it goes out.
+pub fn Browser.pick_new(mut b: Browser, number: u32) needs { Machine } {
+    let (i, (_, id)) = (b.page(number) ?? return, b.top_of(number) ?? return)
+    let .Some(m) = b.vault.made.clone() else { return }
+    if m.page != number || !b.vault.is_open || !b.may_sign_in(b.tab(id) ?? return, i) { return }
+    let origin = b.pages[i].origin.clone()
+    if !b.vault.list.any({ l => l.origin == origin && l.name == m.name }) { b.put_login(Login { origin, name: m.name.clone(), password: m.password.clone(), used: wall_seconds() }) }
+    b.pages[i].has_login = true
+    b.pages[i].send(.Login { name: "", password: m.password.clone() })
+}
+
+/// Saves a password in place of the one that this name had.
+priv fn Browser.put_login(mut b: Browser, l: Login) needs { Machine } {
+    b.vault.list.retain({ x => x.origin != l.origin || x.name != l.name })
+    b.vault.list.push(l.clone())
+    b.save_vault()
+}
+
+/// An agent comes into a tab. What the user picked there and nobody has sent yet is none of its business.
+fn Browser.take_logins(mut b: Browser, t: u64) {
+    b.tabs[t].offer = .None
+    for n in b.all_in(b.tabs[t].live) {
+        let i = b.page(n) ?? continue
+        if std.mem.replace(mut b.pages[i].has_login, false) { b.pages[i].send(.Login { name: "", password: "" }) }
+    }
+}
+
+/// A page says that a sign-in went out.
+fn Browser.hear_signed_in(mut b: Browser, id: u32, number: u32, name: str, password: str, is_new: bool) needs { Machine } {
+    let (t, i) = (b.tab(id) ?? return, b.page(number) ?? return)
+    let (origin, now) = (b.pages[i].origin.clone(), std.sys.Clock.now())
+    let is_ours = b.pages[i].touched != 0 && now < b.pages[i].touched + SIGNING
+    if !is_ours || !b.may_sign_in(t, i) || password == "" || password.len() > MOST_LETTERS || !b.keeps_logins(t, origin, name) { return }
+    let l = Login { origin, name: name.clone(), password: password.clone(), used: wall_seconds() }
+    if b.vault.is_open && b.vault.made is .Some(m) && m.page == number && m.password == password {
+        // They decided about it when they took it, and only now its name is sure.
+        b.vault.made = .Some(Made { is_sent: true, ..m.clone() })
+        b.vault.list.retain({ x => x.origin != l.origin || x.password != password })
+        return b.put_login(Login { name: b.name_for(l), ..l.clone() })
+    }
+    b.tabs[t].offer = .Some(Offer { login: move l, is_new, due: now + SECOND })
+}
+
+/// The name for a new password. Whoever puts it in place of an older one rarely says theirs: then it is the only one that is saved there.
+priv fn Browser.name_for(b: Browser, l: Login) -> str {
+    let all = [x.name.clone() for x in b.vault.list if x.origin == l.origin]
+    if l.name == "" && all.len() == 1 { all[0].clone() } else { l.name.clone() }
+}
+
+/// Looks after the sign-ins that went out, once their pages had a moment for the answer.
+fn Browser.tend_offers(mut b: Browser, now: u64) needs { Machine } {
+    for t in 0..b.tabs.len() {
+        let .Some(o) = b.tabs[t].offer.clone() else { continue }
+        if o.is_checked || o.due > now || b.tabs[t].loading || !b.open_vault() { continue }
+        if o.is_new { o.login.name = b.name_for(o.login) }
+        let known = b.vault.list.find_index({ l => l.origin == o.login.origin && l.name == o.login.name })
+        if known is .Some(k) && b.vault.list[k].password == o.login.password {
+            b.tabs[t].offer = .None
+            continue
+        }
+        b.tabs[t].offer = .Some(Offer { is_other: known.is_some(), is_checked: true, ..o.clone() })
+        b.send(b.tabs[t].live, .HasLogin)
+    }
+}
+
+/// When the next of them is due. One that waits for its page or the key comes up again with that.
+fn Browser.next_offer(b: Browser) -> u64 {
+    let due = std.u64.MAX
+    for t in b.tabs { if t.offer is .Some(o) && !o.is_checked && !t.loading && !b.vault.is_waiting && !b.vault.is_locked { due = std.num.min(due, o.due) } }
+    due
+}
+
+/// Whether the page of a tab still asks for a password. Then the last one was wrong, or it wants another one first.
+fn Browser.hear_has_login(mut b: Browser, id: u32, number: u32, on: bool) {
+    let (t, i) = (b.tab(id) ?? return, b.page(number) ?? return)
+    let .Some(o) = b.tabs[t].offer.clone() else { return }
+    if !o.is_checked || o.is_shown || b.tabs[t].live != number { return }
+    b.tabs[t].offer = if on && b.pages[i].origin == o.login.origin { .None } else { .Some(Offer { is_shown: true, ..o }) }
+    b.news.push(.Tabs)
+}
+
+/// The user answers the question in a tab: `save`, `never`, or anything else for now.
+pub fn Browser.keep_login(mut b: Browser, id: u32, said: str) needs { Machine } {
+    let t = b.tab(id) ?? return
+    let .Some(o) = std.mem.replace(mut b.tabs[t].offer, .None) else { return }
+    if o.is_shown && said == "save" { b.put_login(o.login) }
+    if o.is_shown && said == "never" { b.refuse_logins(t, o.login.origin) }
+    b.news.push(.Tabs)
+}
+
+// --- For the list in the window -----------------------------------------------------------------
+
+/// The origins and names of those with all these words, by origin. Nothing if they can't be had: then `News.WantsKey` may bring them, unless
+/// `is_locked`.
+pub fn Browser.saved_logins(mut b: Browser, words: str) -> Option<Vec<(str, str)>> needs { Machine } {
+    if !b.open_vault() { return .None }
+    let all = [(l.origin.clone(), l.name.clone()) for l in b.vault.list if words.lower().split_whitespace().all({ w => l.origin.contains(w) || l.name.lower().contains(w) })]
+    all.sort()
+    .Some(all)
+}
+
+/// Where the key is, as a sentence for people.
+pub fn Browser.key_place(b: Browser) -> str {
+    if b.vault.is_locked { return "${if std.os.macos() { "Your Keychain" } else if std.os.windows() { "The key to them" } else { "Your keyring" }} is closed, so nobody can read your passwords now, nor save one. After a new start of Hemoglobin it asks again." }
+    if b.vault.key.is_none() || b.vault.from_keyring { return "" }
+    "${if std.os.macos() { "Your Keychain doesn't have the key to them" } else if std.os.windows() { "Windows doesn't seal the key to them" } else { "This desktop has no keyring" }}. Whoever can read your files can read these passwords, too."
+}
+
+pub fn Browser.password_of(b: Browser, origin: str, name: str) -> str {
+    if b.vault.list.find_index({ l => l.origin == origin && l.name == name }) is .Some(i) { b.vault.list[i].password.clone() } else { "" }
+}
+
+pub fn Browser.forget_login(mut b: Browser, origin: str, name: str) needs { Machine } {
+    if !b.vault.is_open { return }
+    b.vault.list.retain({ l => l.origin != origin || l.name != name })
+    b.save_vault()
+}
+
+// --- The file -----------------------------------------------------------------------------------
+
+/// Whether what is saved is at hand. If it takes the key from the window first, `give_key` goes on.
+fn Browser.open_vault(mut b: Browser) -> bool needs { Machine } {
+    if b.vault.is_open || b.vault.is_locked || b.vault.is_waiting { return b.vault.is_open }
+    let file = std.sys.Fs.read("${b.profile.own}/logins") ?? []
+    if file.is_empty() { b.vault.is_open = true } else if file[0] == IN_KEYRING { b.want_key() } else {
+        b.vault.key = vault_key(std.sys.Fs.read("${b.profile.own}/logins.key") ?? [])
+        b.unseal(file)
+        // The first versions for macOS left it there.
+        if std.os.macos() && b.vault.is_open { b.want_key() }
+    }
+    b.vault.is_open
+}
+
+/// The first byte says where the key is.
+priv const BESIDE: u8 = 0
+priv const IN_KEYRING: u8 = 1
+
+priv fn Browser.want_key(mut b: Browser) {
+    b.vault.is_waiting = true
+    b.ask_keyring()
+}
+
+priv fn vault_key(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 32 { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[i] }
+    .Some(key)
+}
+
+/// Seals this for a file that begins with a byte of its kind.
+fn sealed(kind: u8, what: [u8], key: [u8; 32]) -> Option<std.bytes.Bytes> needs { std.sys.Random } {
+    let (random, nonce, out) = (std.sys.Random.bytes(NONCE) ?? [], [0u8; 12], std.bytes.Bytes.new())
+    if random.len() != NONCE { return .None }
+    for i in 0..NONCE { nonce[i] = random[i] }
+    out.push_byte(kind)
+    out.push_bytes(random)
+    if (try std.crypto.chacha20_poly1305_seal(key, nonce, [kind], what, mut out)).is_ok() { .Some(out) } else { .None }
+}
+
+/// What is in such a file, if this is its key.
+fn opened(file: [u8], key: [u8; 32]) -> Option<std.bytes.Bytes> {
+    let (nonce, out): ([u8; 12], std.bytes.Bytes) = ([0; 12], std.bytes.Bytes.new())
+    if file.len() <= 1 + NONCE { return .None }
+    for i in 0..NONCE { nonce[i] = file[1 + i] }
+    if (try std.crypto.chacha20_poly1305_open(key, nonce, file[..1], file[1 + NONCE..], mut out)).is_ok() { .Some(out) } else { .None }
+}
+
+priv fn Browser.unseal(mut b: Browser, file: [u8]) {
+    let found: Option<Logins> = if b.vault.key is .Some(key) && opened(file, key) is .Some(bytes) { (try unpack<Logins>(bytes)).ok() } else { .None }
+    b.vault.is_open = found.is_some()
+    // Nobody writes over what somebody may still open.
+    b.vault.is_locked = found.is_none()
+    if found is .Some(x) { b.vault.list = x.list.clone() }
+}
+
+/// The window has the key from the keyring, a new one if there was none, or nothing: there is no keyring, or the user keeps it closed.
+pub fn Browser.give_key(mut b: Browser, bytes: [u8]) needs { Machine } {
+    let key = vault_key(bytes)
+    // It may be for the passkeys alone.
+    if std.mem.replace(mut b.vault.is_waiting, false) { b.give_vault(key) }
+    b.hear_of_keyring(key)
+    b.offer_logins()
+}
+
+priv fn Browser.give_vault(mut b: Browser, key: Option<[u8; 32]>) needs { Machine } {
+    b.vault.key = key
+    b.vault.from_keyring = key.is_some()
+    let file = std.sys.Fs.read("${b.profile.own}/logins") ?? []
+    if b.vault.is_open {
+        // It is for the first one that the user saves.
+        if b.vault.key.is_none() { b.vault.key = b.key_beside() }
+        return b.save_vault()
+    }
+    b.unseal(file)
+}
+
+/// On a Mac the Keychain keeps the key for the version that put it there. The next one gets it from us, or macOS would ask the user for their password
+/// after each update.
+fn Browser.hand_key(mut b: Browser, program: str) needs { Machine } {
+    let .Some(key) = b.purse.key else { return }
+    if takes(program, "--keep-key", key) { return }
+    // Nobody knows what the Keychain has now.
+    b.purse.key = .None
+    b.vault.is_waiting = b.vault.from_keyring
+    b.give_key([])
+}
+
+/// A key for a desktop without a keyring. It keeps others from what they find in a copy of the file alone.
+priv fn Browser.key_beside(b: Browser) -> Option<[u8; 32]> needs { Machine } {
+    let path = "${b.profile.own}/logins.key"
+    let old = vault_key(std.sys.Fs.read(path) ?? [])
+    if old.is_some() { return old }
+    let made = std.sys.Random.bytes(32) ?? []
+    if (try std.sys.Fs.write_atomic(path, made)).is_err() { return .None }
+    vault_key(made)
+}
+
+/// The key on Windows, or a new one if there is none yet. Nothing if the system doesn't open it: the file is from another computer or user.
+pub fn Browser.key_by_windows(b: Browser) -> Vec<u8> needs { Machine } {
+    let path = "${b.profile.own}/logins.key"
+    let old = std.sys.Fs.read(path) ?? []
+    if old.len() > 32 { return sealed_by_windows(old, true) }
+    let made = std.sys.Random.bytes(32) ?? []
+    let sealed = sealed_by_windows(made, false)
+    if sealed.is_empty() || (try std.sys.Fs.write_atomic(path, sealed)).is_err() { [] } else { made }
+}
+
+fn Browser.save_vault(mut b: Browser) needs { Machine } {
+    let .Some(key) = b.vault.key else { return b.want_key() }
+    let file = sealed(if b.vault.from_keyring { IN_KEYRING } else { BESIDE }, pack(Logins { list: b.vault.list.clone() }), key)
+    if !(file is .Some(bytes) && (try std.sys.Fs.write_atomic("${b.profile.own}/logins", bytes)).is_ok()) { b.news.push(.Notice("The password could not be saved")) }
+}

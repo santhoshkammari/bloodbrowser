@@ -1,0 +1,345 @@
+/// The way from a styled document to a `Tree`.
+namespace layout
+
+/// Lays out the document for a view, from scratch. `css.Css.update` must have run. `Tree.update` does the same,
+/// but only what is needed after a change. `opens`: with what nobody sees, as `content-visibility` or a closed `<details>` hides it.
+/// `cuts`: into sheets, if it is for paper.
+pub fn layout(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, view: css.Viewport, opens: bool = false, cuts: bool = true) -> Tree {
+    let w = Work.new(d, c, images, std.mem.replace(mut fonts, font.Fonts.nothing()), view)
+    w.opens = opens
+    w.cuts = cuts
+    w.lay_out()
+    let _ = std.mem.replace(mut fonts, std.mem.replace(mut w.fonts, font.Fonts.nothing()))
+    std.mem.replace(mut w.t, Tree.new())
+}
+
+fn Work.lay_out(mut w: Work) {
+    let view = w.view
+    w.build()
+    let pane = view.pane ?? (view.width, view.height)
+    w.t.boxes[PAGE.i].width = pane.0
+    w.t.boxes[PAGE.i].height = pane.1
+    if view.print {
+        w.strip = Strip.new(true, 1, view.height, 0.0, [[view.height]])
+        w.t.sheets = 1
+    }
+    let html = w.t.boxes[PAGE.i].first
+    if html.is_some() && !w.is_out(html) {
+        let (width, height) = if w.info[PAGE.i].mode.is_vertical() { (view.height, view.width) } else { (view.width, view.height) }
+        w.place(html, Space { width, height: .Some(height) })
+        // Once more anyway.
+        if !w.misses.is_empty() { return }
+        w.t.boxes[html.i].x = w.align_block(html, PAGE, 0.0, width)
+        w.t.boxes[html.i].y = w.t.boxes[html.i].margin.top
+        // shortcut: paper isn't broken where lines run down, print such pages when somebody does
+        if view.print && w.cuts && !w.info[PAGE.i].mode.is_vertical() {
+            if !w.c.rooms.is_empty() {
+                w.strip.rooms = [(x.name, [x.sizes[0].1, x.sizes[1].1, x.sizes[2].1]) for x in w.c.rooms]
+                w.strip.name = w.sheet_name(html, false)
+                w.strip.restart()
+            }
+            w.break_page(html, Space { width, height: .Some(height) })
+        }
+        w.begin_pieces()
+        w.finish(html)
+        let (x, y) = w.relative_offset(html)
+        w.t.boxes[html.i].x += x
+        w.t.boxes[html.i].y += y
+        w.put_on_page(html, width, height)
+    }
+    // The containing block of each of these comes before it, so it has its size and place by then.
+    let hanging: u64 = 0
+    for i in 0..w.out.len() {
+        hanging = w.pass_hanging(hanging, i)
+        if !w.info[w.out[i].i].set { w.place_absolute(w.out[i]) }
+        if w.info[w.out[i].i].was.is_none() { w.stir(w.out[i]) }
+        // What is fixed shows on each sheet, as it is.
+        if view.print && w.cuts && w.block_style(w.out[i]).position != .Fixed && !w.info[w.out[i].i].set && !w.info[PAGE.i].mode.is_vertical() && w.goes_on(w.out[i]) {
+            let y = w.place_of(w.out[i]).1
+            let _ = w.break_up(w.out[i], At { pane: w.strip.at(y, 0).pane, y }, Tail {})
+        }
+        w.finish(w.out[i])
+        w.face(w.out[i], .HorizontalTb)
+    }
+    let _ = w.pass_hanging(hanging, w.out.len())
+    w.t.lines = std.mem.take(mut w.finished)
+    w.t.sized_up = Map.new()
+    w.t.boxes[PAGE.i].back = w.page_begins_back()
+    // On a phone the page's own scrollbars are gone as soon as it stands still.
+    w.t.still = view.still || view.touch
+    w.t.framed = view.framed
+    w.reach(PAGE)
+    w.t.note_page(shown_reach(w.t, w.d, w.c, w.info, PAGE), w.info[PAGE.i].reach)
+    if !view.print { w.t.height = w.t.height.max(view.height) }
+    w.note_anchors()
+    if view.print {
+        w.t.repeats = [(x.0, x.1.y) for x in w.repeats]
+        let last = w.strip.at(w.t.height - 0.5, 0).pane
+        w.t.sheets = last + 1
+        w.t.height = w.strip.edges[last + 1]
+        w.t.edges = w.strip.edges.slice(0, last.to_u64() + 2)
+        w.t.names = std.mem.take(mut w.strip.names)
+    }
+}
+
+/// Breaks the page over sheets of paper. Where that moves floats to the next one, it is laid out again so that lines go around them there.
+priv fn Work.break_page(mut w: Work, html: BoxId, space: Space) {
+    let (y, mine): (f32, Vec<u32>) = (w.t.boxes[html.i].y, [])
+    w.find_trims()
+    for round in 0..5u32 {
+        let before = Before { boxes: [], lines: [], out: [] }
+        let _ = w.note_places(html, mut before)
+        let _ = w.break_up(html, At { pane: 0, y }, Tail {})
+        w.settle_pushes()
+        if round == 4 || !w.push_floats(mut mine) { return }
+        w.put_back(before)
+        w.repeats.clear()
+        w.floated.clear()
+        w.strip.restart()
+        w.place(html, space)
+        w.t.boxes[html.i].y = y
+    }
+}
+
+/// Fills in how far the content of `b` and of everything in it reaches.
+fn Work.reach(mut w: Work, b: BoxId) {
+    // A box that kept its inside has this from the last time.
+    if w.info[b.i].was.is_none() || w.info[b.i].stirred {
+        let c = w.t.boxes[b.i].first
+        while c.is_some() {
+            w.reach(c)
+            c = w.t.boxes[c.i].next
+        }
+        w.info[b.i].reach = reach_inside(w.t, w.d, w.c, w.info, b, NO_BOX)
+    }
+    w.t.note_reach(w.c, b, w.info[b.i].reach)
+}
+
+/// The same at a time when the absolutely positioned boxes from `until` on have no place yet, and so don't count, with the
+/// finished lines in `Tree.lines`. `known` gets what was known about boxes that kept their inside, or are in one (`kept`), for
+/// whoever has to put that back.
+fn Work.reach_early(mut w: Work, b: BoxId, until: BoxId, kept: bool, mut known: Vec<(BoxId, Area)>) {
+    let keeps = w.info[b.i].was.is_some()
+    if !kept && keeps && !w.holds_absolute(b) { return }
+    if kept || keeps { known.push((b, w.info[b.i].reach)) }
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if !(w.is_out(c) && c.i >= until.i) { w.reach_early(c, until, kept || keeps, mut known) }
+        c = w.t.boxes[c.i].next
+    }
+    // In columns, some have their place before the boxes around them are finished.
+    let early = w.info[b.i].made.pieces.from == 0
+    if early { std.mem.swap(mut w.t.lines, mut w.finished) }
+    w.info[b.i].reach = reach_inside(w.t, w.d, w.c, w.info, b, until)
+    if early { std.mem.swap(mut w.t.lines, mut w.finished) }
+}
+
+priv fn Tree.note_reach(mut t: Tree, c: css.Css, b: BoxId, reach: Area) {
+    if b != PAGE { t.boxes[b.i].back = begins_back(c.styles[t.boxes[b.i].style]) }
+    let (width, height) = scroll_size(t.boxes[b.i], reach)
+    t.boxes[b.i].scroll_width = width
+    t.boxes[b.i].scroll_height = height
+}
+
+/// How large the content of a box is that reaches so far, with the padding box.
+fn scroll_size(x: Box, reach: Area) -> (f32, f32) {
+    let (left, top, right, bottom) = (x.border.left, x.border.top, x.width - x.border.right, x.height - x.border.bottom)
+    ((if x.back.0 { right - reach.left } else { reach.right - left }).max(right - left), (if x.back.1 { bottom - reach.top } else { reach.bottom - top }).max(bottom - top))
+}
+
+/// Notes how large the page is. `own`: how far its content reaches, however large the view is.
+priv fn Tree.note_page(mut t: Tree, reach: Area, own: Area) {
+    let size = scroll_size(t.boxes[PAGE.i], reach)
+    let (width, height, (from_right, from_bottom)) = (t.boxes[PAGE.i].width, t.boxes[PAGE.i].height, t.boxes[PAGE.i].back)
+    t.own = (if from_right { width - own.left } else { own.right }, if from_bottom { height - own.top } else { own.bottom })
+    t.width = size.0
+    t.height = size.1
+}
+
+/// Whether the content of a box with this style begins at the right, and at the bottom.
+fn begins_back(s: css.Style) -> (bool, bool) {
+    let (across, down) = s.ways().backs()
+    if !(s.display is .Flex | .InlineFlex) { return (across, down) }
+    let (turns, wraps) = (s.flex_direction is .RowReverse | .ColumnReverse, s.flex_wrap.goes_back())
+    // The main axis is the one across the page.
+    let main = s.flex_direction is .Row | .RowReverse != s.writing_mode.is_vertical()
+    (across != if main { turns } else { wraps }, down != if main { wraps } else { turns })
+}
+
+/// The same for the page.
+fn Work.page_begins_back(w: Work) -> (bool, bool) {
+    let n = page_leader(w.d, w.c)
+    if n.is_none() { (false, false) } else { w.c.style(n).ways().backs() }
+}
+
+/// The same for whatever is around these boxes, after a change of their transforms, which needs no layout. Answers whether it is still
+/// the same boxes that have more in them than they show, and which of them have more or less than before, as their scrollbars show.
+fn Tree.reach_again(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, moved: Vec<BoxId>) -> (bool, Vec<BoxId>) {
+    // How deep each of the boxes around them is.
+    let around: Map<u32, u32> = Map.new()
+    for b in moved {
+        let path: Vec<BoxId> = []
+        let up = t.boxes[b.i].parent
+        while up.is_some() && !around.contains(up.i) {
+            path.push(up)
+            up = t.boxes[up.i].parent
+        }
+        let depth = around.get_cloned(up.i) ?? 0
+        while path.try_pop() is .Some(x) {
+            depth += 1
+            around.insert(x.i, depth)
+        }
+    }
+    let (still, resized): (bool, Vec<BoxId>) = (true, [])
+    if around.is_empty() { return (still, resized) }
+    // From the inside out. Their numbers don't say that: a box on a line can have a smaller one than the piece that it is in.
+    let all = [(around.get_cloned(i) ?? 0, i) for i in around.keys()]
+    js.sort_by(mut all, { a, b => std.Ord.cmp(b, a) })
+    for (_, i) in all {
+        let (before, size) = (has_slide(t, d, c, BoxId { i }), (t.boxes[i].scroll_width, t.boxes[i].scroll_height))
+        m.info[i].reach = reach_inside(t, d, c, m.info, BoxId { i }, NO_BOX)
+        t.note_reach(c, BoxId { i }, m.info[i].reach)
+        still = still && before == has_slide(t, d, c, BoxId { i })
+        if before && size != (t.boxes[i].scroll_width, t.boxes[i].scroll_height) { resized.push(BoxId { i }) }
+    }
+    let height = t.height
+    t.note_page(shown_reach(t, d, c, m.info, PAGE), m.info[PAGE.i].reach)
+    if t.sheets > 0 { t.height = height }
+    (still, resized)
+}
+
+/// How far what shows of a box and of everything in it reaches, from the corner of the border box, before its transform.
+priv fn shown_reach(t: Tree, d: dom.Dom, c: css.Css, info: Vec<Info>, b: BoxId) -> Area {
+    let x: view Box = t.boxes[b.i]
+    let (reach, own) = (info[b.i].reach, Area { left: 0.0, top: 0.0, right: x.width, bottom: x.height })
+    if x.kind == .Inline {
+        // On paper, what sticks out of the last line needs no further sheet. The piece around blocks has nothing but these.
+        if t.sheets > 0 || info[b.i].parts_line { return reach }
+        // Where spaces may hang out of a line at its end, the line says how long it is.
+        if c.styles[info[b.i].text_style].white_space == .PreWrap { if info[b.i].mode.is_vertical() { own.bottom = own.bottom.min(1.0) } else { own.right = own.right.min(1.0) } }
+        return reach.join(own)
+    }
+    let kept = kept_in(c.styles[x.style])
+    if kept & css.CONTAIN_LAYOUT != 0 { return own }
+    let (cut_x, cut_y) = if kept & css.CONTAIN_PAINT != 0 { (true, true) } else { scrolls_in(t, d, c, b) }
+    // What shows outside of where it is cut off counts as well.
+    let (frame, border) = t.cut_frame(c, b, 0.0, 0.0)
+    let (all, cut) = (reach.join(own), frame.join(inset(frame, cut_edges(c.styles[x.style], x, border))))
+    Area {
+        left: if cut_x { all.left.max(cut.left) } else { all.left }, right: if cut_x { all.right.min(cut.right) } else { all.right },
+        top: if cut_y { all.top.max(cut.top) } else { all.top }, bottom: if cut_y { all.bottom.min(cut.bottom) } else { all.bottom },
+    }
+}
+
+/// How far the content of a box reaches, once that is known of the boxes in it. With a box `until`, the absolutely
+/// positioned ones from that on don't count.
+priv fn reach_inside(t: Tree, d: dom.Dom, c: css.Css, info: Vec<Info>, b: BoxId, until: BoxId) -> Area {
+    let x: view Box = t.boxes[b.i]
+    let (scrolls_x, scrolls_y) = scrolls_in(t, d, c, b)
+    let cuts = scrolls_x || scrolls_y
+    // Around what can be scrolled is the padding, but not around what is only cut off.
+    let scrolls = cuts && !(c.styles[x.style].overflow_x is .Visible | .Clip && c.styles[x.style].overflow_y is .Visible | .Clip)
+    let gap = if scrolls { x.padding } else { NO_GAP }
+    let port = Area { left: x.border.left, top: x.border.top, right: x.width - x.border.right, bottom: x.height - x.border.bottom }
+    // Its own size doesn't count here, for that can change without its content.
+    let out = if x.kind == .Inline { Area { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } } else { NO_AREA }
+    // All that is in the flow of what scrolls, with its margins and the padding around it. If that and the box have no width or no height
+    // together, it is nothing.
+    let flow = NO_AREA
+    // The margins of `<html>` stay apart from everything, too.
+    let (down, items, has_lines) = (!info[b.i].mode.is_vertical(), b == PAGE || info[b.i].role is .Flex | .InlineFlex, info[b.i].passage.is_some())
+    let in_columns = has_columns(c.styles[x.style]) || info[b.i].role is .Grid | .InlineGrid
+    // The line of a field doesn't scroll up and down, however high it is, but to both sides up to the padding. The hint in one doesn't at all.
+    let is_field = x.kind == .Replaced && d.is_tag(x.node, .Input)
+    let (is_line, is_text) = (is_field && d.is_text_field(x.node), x.kind == .Replaced && d.is_tag(x.node, .Textarea))
+    let ends = if is_line { x.padding } else { gap }
+    let around = if in_columns || is_text { NO_GAP } else if down { css.Edges { top: 0.0f32, bottom: 0.0f32, ..ends } } else { css.Edges { left: 0.0f32, right: 0.0f32, ..ends } }
+    // What a menu shows is cut off where there is no room for it.
+    let is_cut = x.kind == .Replaced && kind_of(d, x.node) is .Moment | .Menu
+    let count = if is_line && d.typed_value(x.node) == "" || is_cut || info[b.i].is_blank { 0u32 } else { x.lines.len }
+    let back = if b == PAGE { x.back } else { begins_back(c.styles[x.style]) }
+    for i in x.lines.from..x.lines.from + count {
+        let line = t.lines[i]
+        let reach = Area { left: line.x - around.left, top: line.y - around.top, right: line.x + line.width + around.right, bottom: line.y + line.height + around.bottom }
+        if is_field { reach = if down { Area { top: port.top, bottom: port.top, ..reach } } else { Area { left: port.left, right: port.left, ..reach } } }
+        if scrolls && !is_field { flow = flow.join(reach) } else { out = out.join(reach) }
+        if is_field || t.sheets > 0 { continue }
+        // The letters of the box itself may be higher than their line. All of them are as high. In text from the right a run begins with the spaces that hang.
+        for k in line.runs.from..line.runs.from + line.runs.len {
+            let r: view Run = t.runs[k]
+            if r.parent != b || r.width <= 0.0 { continue }
+            let from = r.x.max(0.0)
+            let letters = line.part(Area { left: from, top: r.y - r.ascent, right: from + r.width.min(1.0), bottom: r.y + r.descent })
+            out = out.join(if cuts || b == PAGE { letters.beyond(port, back) } else { letters })
+            break
+        }
+    }
+    if scrolls {
+        // How far it goes across the lines.
+        let flowed = if info[b.i].is_blank { 0.0 } else { info[b.i].content }
+        flow = flow.join(if down { Area { top: port.top, bottom: port.top + x.padding.top + flowed + gap.bottom, ..NO_AREA } }
+            else if axes_of(info[b.i].mode).back_y { Area { left: port.right - x.padding.right - flowed - gap.left, right: port.right, ..NO_AREA } }
+            else { Area { left: port.left, right: port.left + x.padding.left + flowed + gap.right, ..NO_AREA } })
+    }
+    if in_columns && (scrolls || has_columns(c.styles[x.style])) {
+        // And all the columns, along them, also for what scrolls around the box that has them.
+        let (wide, turned) = (info[b.i].wide, axes_of(info[b.i].mode).back_x != (c.styles[x.style].direction == .Rtl))
+        let all = if down {
+            if turned { Area { left: port.right - x.padding.right - wide - gap.left, right: port.right, ..NO_AREA } } else { Area { left: port.left, right: port.left + x.padding.left + wide + gap.right, ..NO_AREA } }
+        } else if turned { Area { top: port.bottom - x.padding.bottom - wide - gap.top, bottom: port.bottom, ..NO_AREA } } else { Area { top: port.top, bottom: port.top + x.padding.top + wide + gap.bottom, ..NO_AREA } }
+        if scrolls { flow = flow.join(all) } else { out = out.join(all) }
+    }
+    let i = x.first
+    while i.is_some() {
+        let inner: view Box = t.boxes[i.i]
+        let s: view css.Style = c.styles[inner.style]
+        let is_out = s.position is .Absolute | .Fixed
+        // Fixed boxes don't make the page longer, and what is in a drawing makes nothing longer.
+        if !(until.is_some() && i.i >= until.i && is_out) && !(b == PAGE && s.position == .Fixed) && x.kind != .Replaced {
+            let area = shown_reach(t, d, c, info, i).moved(inner.x, inner.y)
+            if s.transform != 0 && can_turn(s, inner.kind) { area = area.through(transform_of(c, s, inner.x, inner.y, inner.width, inner.height)) }
+            area = Area { left: bounded(area.left), top: bounded(area.top), right: bounded(area.right), bottom: bounded(area.bottom) }
+            out = out.join(if cuts || b == PAGE { area.beyond(port, back) } else if area.right <= area.left || area.bottom <= area.top { NO_AREA } else { area })
+            // Lines and columns have said how long they are.
+            if (scrolls || b == PAGE) && !is_out && !in_columns && !(has_lines && s.float == .None) {
+                // Margins count too, along the lines, or everywhere if they stay apart, and from where it is in the flow.
+                let (m, x0, y0) = (inner.margin, inner.x - info[i.i].moved.0, inner.y - info[i.i].moved.1)
+                if down || items {
+                    flow.left = flow.left.min(x0 - m.left - gap.left)
+                    flow.right = flow.right.max(x0 + inner.width + m.right + gap.right)
+                }
+                if !down || items {
+                    flow.top = flow.top.min(y0 - m.top - gap.top)
+                    flow.bottom = flow.bottom.max(y0 + inner.height + m.bottom + gap.bottom)
+                }
+            }
+        }
+        i = inner.next
+    }
+    let all = port.join(flow)
+    if all.right > all.left && all.bottom > all.top { out.join(flow) } else { out }
+}
+
+/// What of an area isn't before the start of the content that is seen through `port`. Nobody can scroll there.
+priv fn Area.beyond(a: Area, port: Area, back: (bool, bool)) -> Area {
+    let out = Area {
+        left: if back.0 { a.left.min(port.right) } else { a.left.max(port.left) }, right: if back.0 { a.right.min(port.right) } else { a.right.max(port.left) },
+        top: if back.1 { a.top.min(port.bottom) } else { a.top.max(port.top) }, bottom: if back.1 { a.bottom.min(port.bottom) } else { a.bottom.max(port.top) },
+    }
+    if out.right <= out.left || out.bottom <= out.top { NO_AREA } else { out }
+}
+
+/// Whether what sticks out of `b` is cut off or scrolls, from side to side and up and down. The window
+/// does that for `<html>`, and for `<body>` if `<html>` doesn't ask for anything.
+pub fn Work.scrolls(w: Work, b: BoxId) -> (bool, bool) { scrolls_in(w.t, w.d, w.c, b) }
+
+priv fn scrolls_in(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> (bool, bool) {
+    let x: view Box = t.boxes[b.i]
+    let s: view css.Style = c.styles[x.style]
+    if s.overflow_x == .Visible && s.overflow_y == .Visible { return (false, false) }
+    if x.node.is_some() && x.pseudo == .None && (d.is_tag(x.node, .Html) || d.is_tag(x.node, .Body)) {
+        let html: view css.Style = c.style(d.html())
+        if d.is_tag(x.node, .Html) || html.overflow_x == .Visible && html.overflow_y == .Visible && x.node == page_leader(d, c) { return (false, false) }
+    }
+    (s.overflow_x != .Visible, s.overflow_y != .Visible)
+}

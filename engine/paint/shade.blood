@@ -1,0 +1,224 @@
+/// Gradients: which colour each pixel of a row gets.
+namespace paint
+
+/// A gradient under a transform, ready to use. Its colours are in `Room.slopes`.
+@derive(Copy)
+priv struct Gradient {
+    pub kind: GradientKind
+    /// From pixels to the space of the gradient.
+    pub m: Matrix
+    pub spread: Spread
+    /// So much sooner than it says each part begins.
+    pub early: f32 = 0.0
+}
+
+/// A gradient between two stops: straight lines for blue, green, red and alpha.
+@derive(Copy)
+priv struct Slope {
+    pub from: f32
+    pub to: f32
+    /// At `from`, premultiplied, up to 255, and how much they change over the length of the gradient.
+    pub color: simd<f32, 4>
+    pub rise: simd<f32, 4>
+}
+
+@derive(Copy)
+priv enum GradientKind {
+    /// The position is x.
+    Linear
+    /// How far from the origin, counted from `r` on, where `way` is -1 if it goes inwards: both circles are around that.
+    Round { r: f32, way: f32 }
+    /// Between two circles. The first is around the origin, the second `dx`, `dy` from there and `dr`
+    /// larger.
+    Radial { dx: f32, dy: f32, r: f32, dr: f32 }
+    /// Around the origin, clockwise from `start`, in turns.
+    Conic { start: f32 }
+}
+
+/// Sends every point past the last colour, for gradients without a size.
+const PAST_THE_END: Matrix = Matrix { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 2.0, f: 0.0 }
+
+/// Prepares a gradient for shapes drawn with `m`. `None` when it has no colour anywhere.
+priv fn prepare(brush: Brush, m: Matrix, mut slopes: Vec<Slope>) -> Option<Gradient> {
+    let .Some(back) = m.inverse() else { return .None }
+    match brush {
+        .Linear { x0, y0, x1, y1, ramp } => {
+            let (dx, dy) = (x1 - x0, y1 - y0)
+            let square = dx * dx + dy * dy
+            let to = if square > 0.0 {
+                Matrix { a: dx / square, b: 0.0, c: dy / square, d: 0.0, e: -(x0 * dx + y0 * dy) / square, f: 0.0 }
+            } else {
+                PAST_THE_END
+            }
+            // A pixel with its middle on a sharp edge has the later colour, as in Chrome. By itself rounding makes such an edge ragged: up to a 4300th of a pixel on
+            // the largest screens.
+            let m = to.after(back)
+            let early = m.a.hypot(m.c) / 4000.0
+            if !take_apart(ramp, mut slopes, early) { return .None }
+            .Some(Gradient { kind: .Linear, m, spread: ramp.spread, early })
+        }
+        .Radial { x0, y0, r0, x1, y1, r1, squash, ramp } => {
+            let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0)
+            // In units of the larger distance, so that squares stay in reach.
+            let size = dx.abs().max(dy.abs()).max(dr.abs())
+            if !take_apart(ramp, mut slopes) { return .None }
+            if !(size > 0.0) { return .Some(Gradient { kind: .Linear, m: PAST_THE_END, spread: ramp.spread }) }
+            let k = 1.0 / size
+            let up = k / squash.max(1.0e-6)
+            let to = Matrix { a: k, b: 0.0, c: 0.0, d: up, e: -x0 * k, f: dy * k - y1 * up }
+            let kind: GradientKind = if (dx, dy) == (0.0, 0.0) { .Round { r: r0 * k, way: dr * k } } else { .Radial { dx: dx * k, dy: dy * k, r: r0 * k, dr: dr * k } }
+            .Some(Gradient { kind, m: to.after(back), spread: ramp.spread })
+        }
+        .Conic { x, y, angle, ramp } => {
+            let to = Matrix { e: -x, f: -y, ..IDENTITY }
+            if !take_apart(ramp, mut slopes) { return .None }
+            .Some(Gradient { kind: .Conic { start: angle / std.f32.TAU }, m: to.after(back), spread: ramp.spread })
+        }
+        .Color(_) | .Nothing => .None
+    }
+}
+
+/// Takes a ramp apart. The first slope is what comes before the first stop, and the last one what follows the last. Answers `false`
+/// when there is no colour.
+priv fn take_apart(ramp: Ramp, mut out: Vec<Slope>, early: f32 = 0.0) -> bool {
+    out.clear()
+    if ramp.stops.is_empty() { return false }
+    let (from, color, flat) = (0.0f32, lanes(ramp.stops[0].1), std.simd.f32x4.splat(0.0))
+    out.push(Slope { from: -1.0, to: from - early, color, rise: flat })
+    for i in 0..ramp.stops.len() {
+        let (at, next) = (ramp.stops[i].0.max(from).min(1.0), lanes(ramp.stops[i].1))
+        // Two at one place are a sharp edge.
+        if at > from {
+            let rise = (next - color) / std.simd.f32x4.splat(at - from)
+            out.push(Slope { from: from - early, to: at - early, color: color - rise * std.simd.f32x4.splat(early), rise })
+        }
+        from = at
+        color = next
+    }
+    out.push(Slope { from: from - early, to: 3.0, color, rise: flat })
+    true
+}
+
+/// The colours at these places.
+@inline(always)
+priv fn Slope.at(p: Slope, t: simd<f32, 8>) -> simd<u32, 8> {
+    let along = t - std.simd.f32x8.splat(p.from)
+    p.channel(0, along) | (p.channel(1, along) << 8) | (p.channel(2, along) << 16) | (p.channel(3, along) << 24)
+}
+
+/// `rounded8` takes the even one of two that are as near. A little more, and it is the upper one.
+@inline(always)
+priv fn Slope.channel(p: Slope, k: u64, along: simd<f32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.from_array(rounded8(along * std.simd.f32x8.splat(p.rise.lane(k)) + std.simd.f32x8.splat(p.color.lane(k) + 1.0e-5)))
+}
+
+/// Blue, green, red and alpha, premultiplied, up to 255.
+priv fn lanes(c: [f32; 4]) -> simd<f32, 4> {
+    let k = c[3] / 255.0
+    std.simd.f32x4.from_array([c[2] * k, c[1] * k, c[0] * k, c[3]])
+}
+
+/// Whole numbers from 0 up to 2^23, rounded. Adding 2^23 leaves them in the low bits.
+@inline(always)
+priv fn rounded8(v: simd<f32, 8>) -> [u32; 8] {
+    let b = (v + std.simd.f32x8.splat(8388608.0)).to_array()
+    [
+        b[0].to_bits() & 0x7F_FFFF, b[1].to_bits() & 0x7F_FFFF, b[2].to_bits() & 0x7F_FFFF, b[3].to_bits() & 0x7F_FFFF,
+        b[4].to_bits() & 0x7F_FFFF, b[5].to_bits() & 0x7F_FFFF, b[6].to_bits() & 0x7F_FFFF, b[7].to_bits() & 0x7F_FFFF,
+    ]
+}
+
+/// What is left after the whole number below. Past 2^22 there is no fraction to find.
+@inline(always)
+priv fn fraction8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let big = std.simd.f32x8.splat(12582912.0)
+    let f = v - ((v + big) - big)
+    std.simd.f32x8.select(f < std.simd.f32x8.splat(0.0), f + std.simd.f32x8.splat(1.0), f)
+}
+
+/// Colours for the pixels from `(x, y)` on. The length of `out` is a multiple of 8.
+@overflow(wrap)
+priv fn shade(g: Gradient, slopes: [Slope], mut out: [u32], x: i32, y: i32) {
+    let m = g.m
+    let (from_x, from_y) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+    let (u, v, far) = (m.a * from_x + m.c * from_y + m.e, m.b * from_x + m.d * from_y + m.f, m.g * from_x + m.h * from_y + m.i)
+    let (zero, one) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+    let steps = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    // The slope that the last pixels are in.
+    let j: u64 = 0
+    let i: u64 = 0
+    while out.len - i >= 8 {
+        let along = steps + std.simd.f32x8.splat(i.to_f32())
+        let px = std.simd.f32x8.splat(u) + along * std.simd.f32x8.splat(m.a)
+        let py = std.simd.f32x8.splat(v) + along * std.simd.f32x8.splat(m.b)
+        if m.leans() {
+            let near = std.simd.f32x8.splat(far) + along * std.simd.f32x8.splat(m.g)
+            px = px / near
+            py = py / near
+        }
+        let shown = std.simd.boolx8.splat(true)
+        let t = match g.kind {
+            .Linear => px
+            .Round { r, way } => ((px * px + py * py).sqrt() - std.simd.f32x8.splat(r)) * std.simd.f32x8.splat(way)
+            .Radial { dx, dy, r, dr } => {
+                // The circle through a point has radius r + t dr around t (dx, dy): a quadratic in t. The
+                // largest t with a radius above zero counts.
+                let grow = std.simd.f32x8.splat(dr)
+                let a = dx * dx + dy * dy - dr * dr
+                let b = px * std.simd.f32x8.splat(dx) + py * std.simd.f32x8.splat(dy) + std.simd.f32x8.splat(r * dr)
+                let c = px * px + py * py - std.simd.f32x8.splat(r * r)
+                let low = std.simd.f32x8.splat(-r)
+                if a.abs() < 1.0e-6 {
+                    let t = c / (b + b)
+                    shown = t * grow >= low
+                    t
+                } else {
+                    let d = b * b - c * std.simd.f32x8.splat(a)
+                    let root = d.max(zero).sqrt() * std.simd.f32x8.splat(if a < 0.0 { -1.0 } else { 1.0 })
+                    let k = std.simd.f32x8.splat(1.0 / a)
+                    let (far, near) = ((b + root) * k, (b - root) * k)
+                    let far_fits = far * grow >= low
+                    shown = (far_fits | (near * grow >= low)) & (d >= zero)
+                    std.simd.f32x8.select(far_fits, far, near)
+                }
+            }
+            .Conic { start } => {
+                // atan of the smaller side over the larger, in turns, then moved to its eighth of the circle.
+                let (w, h) = (px.abs(), py.abs())
+                let z = w.min(h) / w.max(h)
+                let s = z * z
+                let p = std.simd.f32x8.splat(-0.00620489581) * s + std.simd.f32x8.splat(0.0232787117)
+                p = p * s + std.simd.f32x8.splat(-0.051116584)
+                p = (p * s + std.simd.f32x8.splat(0.159029818)) * z
+                p = std.simd.f32x8.select(w > h, std.simd.f32x8.splat(0.25) - p, p)
+                p = std.simd.f32x8.select(py > zero, std.simd.f32x8.splat(0.5) - p, p)
+                p = std.simd.f32x8.select(px < zero, one - p, p)
+                fraction8(p - std.simd.f32x8.splat(start))
+            }
+        }
+        t = match g.spread {
+            .Pad => t
+            .Repeat => fraction8(t + std.simd.f32x8.splat(g.early)) - std.simd.f32x8.splat(g.early)
+            .Reflect => {
+                let half = fraction8(t * std.simd.f32x8.splat(0.5))
+                one - (half + half - one).abs()
+            }
+        }
+        // `max` answers its second argument when the first is no number.
+        t = t.max(std.simd.f32x8.splat(-1.0)).min(std.simd.f32x8.splat(2.0))
+        let most = -1.0f32
+        if !((t >= std.simd.f32x8.splat(slopes[j].from)) & (t < std.simd.f32x8.splat(slopes[j].to))).all() {
+            let least = t.reduce_min()
+            most = t.reduce_max()
+            while slopes[j].from > least { j -= 1 }
+            while slopes[j].to <= least { j += 1 }
+        }
+        let color = slopes[j].at(t)
+        while slopes[j].to <= most {
+            j += 1
+            color = std.simd.u32x8.select(t >= std.simd.f32x8.splat(slopes[j].from), slopes[j].at(t), color)
+        }
+        std.simd.u32x8.select(shown, color, std.simd.u32x8.splat(0)).store_slice(mut out, i)
+        i += 8
+    }
+}

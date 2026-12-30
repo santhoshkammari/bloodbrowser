@@ -1,0 +1,1243 @@
+namespace web
+
+/// `el.animate()`. This keeps the time of animations; `css` works out how elements look.
+// shortcut: the keyframes of what styles have in motion can be read but not changed, and `iterationComposite` is left out as in other
+// browsers, add that when a site needs it
+pub const SOURCE_ANIMATE: str = r##"
+const {
+  List, Map, WeakMap, TypeError, isObject, options, need, rejected, word, KEY, illegal, Math, Number, Symbol, Object, Infinity, NaN,
+} = $.use('base')
+const { EventTarget, fire, handlers } = $.use('events')
+const { CSSUnitValue, CSSNumericValue, CSSKeywordValue } = $.use('typed')
+const { getComputedStyle, AnimationPlaybackEvent, document, requestAnimationFrame } = globalThis
+
+const FILLS = ['none', 'forwards', 'backwards', 'both', 'auto'], DIRECTIONS = ['normal', 'reverse', 'alternate', 'alternate-reverse'], COMPOSITES = ['replace', 'add', 'accumulate']
+
+// Of timelines that go by scrolling: what `animation-timeline` would say, and the element that is about. `axis` is a word of it,
+// and `source` is there when a script gave it.
+const lines = new WeakMap
+const percent = n => new CSSUnitValue(n, 'percent')
+const pixels = n => n === undefined ? null : new CSSUnitValue(n, 'px')
+
+// Where such a timeline is, for a range on it. See `MotionHelper.Line`.
+const lineAt = (timeline, start = 'normal', end = 'normal') => {
+  const { text, node } = lines.get(timeline)
+  return node && $.line(text, node, start, end) || [null]
+}
+
+// When the clock of a timeline began, where that isn't when the page did.
+const origins = new WeakMap
+const originOf = line => origins.get(line) ?? 0
+
+class AnimationTimeline {
+  constructor(key) { illegal(key) }
+  get currentTime() {
+    if (!lines.has(this)) return $.clock() - originOf(this)
+    const [, now] = lineAt(this)
+    return now === undefined ? null : percent(now)
+  }
+  get duration() { return lines.has(this) ? percent(100) : null }
+}
+class DocumentTimeline extends AnimationTimeline {
+  constructor(init = undefined) {
+    super(KEY)
+    const { originTime = 0 } = options(init)
+    if (!Number.isFinite(Number(originTime))) throw new TypeError('Failed to construct \'DocumentTimeline\': originTime must be a finite number.')
+    if (Number(originTime)) origins.set(this, Number(originTime))
+  }
+}
+const timeline = new DocumentTimeline
+
+const AXES = ['block', 'inline', 'x', 'y']
+class ScrollTimeline extends AnimationTimeline {
+  constructor(init = undefined, key = undefined) {
+    super(KEY)
+    if (key === KEY) return
+    const { axis: given = 'block', source = document.scrollingElement } = options(init), axis = word(given, AXES, 'ScrollAxis')
+    if (source !== null && !$.isElement(source)) throw new TypeError('Failed to construct \'ScrollTimeline\': source is not an Element.')
+    lines.set(this, { text: `scroll(self ${axis})`, node: source, axis, source })
+  }
+  get source() {
+    const { source } = lines.get(this)
+    return source === undefined ? lineAt(this)[0] : source
+  }
+  get axis() { return lines.get(this).axis }
+}
+class ViewTimeline extends ScrollTimeline {
+  constructor(init = undefined) {
+    super(undefined, KEY)
+    if (init === KEY) return
+    const { axis: given = 'block', inset = 'auto', subject } = options(init), axis = word(given, AXES, 'ScrollAxis')
+    if (!$.isElement(subject)) throw new TypeError('Failed to construct \'ViewTimeline\': subject is not an Element.')
+    const all = typeof inset === 'object' ? [...inset] : [inset]
+    if (typeof inset === 'object' && (all.length < 1 || all.length > 2 || all.some(x => x instanceof CSSKeywordValue && x.value !== 'auto')))
+      throw new TypeError('Failed to construct \'ViewTimeline\': invalid inset.')
+    const text = $.lineText(`view(${axis} ${all.join(' ')})`, 'normal', 'normal', subject)
+    if (!text) throw new TypeError('Failed to construct \'ViewTimeline\': invalid inset.')
+    lines.set(this, { text: text[0], node: subject, axis })
+  }
+  get subject() { return lines.get(this).node }
+  get startOffset() { return pixels(lineAt(this)[5]) }
+  get endOffset() { return pixels(lineAt(this)[6]) }
+}
+
+// The object for a timeline that a style names. All animations share one with a name, which comes in front.
+const known = new WeakMap
+const styledLine = (words, node, id) => {
+  const [, name, text] = /^(--\S* )?(.*)$/.exec(words), key = `${name ?? id} ${text}`
+  if (!known.has(node)) known.set(node, new Map)
+  const had = known.get(node).get(key)
+  if (had) return had
+  const out = text.startsWith('view') ? new ViewTimeline(KEY) : new ScrollTimeline(undefined, KEY)
+  lines.set(out, { text, node, axis: AXES.find(x => text.includes(`${x})`) || text.includes(`${x} `)) ?? 'block' })
+  known.get(node).set(key, out)
+  return out
+}
+
+// One end of a range as text, and as scripts see it. Lengths in it go by the font of `el`.
+const rangeText = (value, isEnd, el) => {
+  if (isObject(value) && !(value instanceof CSSNumericValue)) {
+    const { rangeName, offset } = value
+    value = `${rangeName ?? ''} ${offset ?? ''}`.trim() || 'normal'
+  }
+  const text = isEnd ? $.lineText('auto', 'normal', `${value}`, el) : $.lineText('auto', `${value}`, 'normal', el)
+  if (!text) throw new TypeError(`'${value}' is not a valid range.`)
+  return text[isEnd ? 2 : 1]
+}
+const rangeOf = (text, isEnd) => {
+  if (text === 'normal') return text
+  const [, name, at] = /^([a-z]+(?:-[a-z]+)?(?![(a-z]))? ?(.*)$/.exec(text)
+  return { rangeName: name ?? null, offset: at.includes('(') ? at : CSSNumericValue.parse(at || (isEnd ? '100%' : '0%')) }
+}
+
+// The animation that an effect belongs to. `timingOf` is its timing as it is kept, and `easingOf` its timing function in full.
+const owners = new WeakMap
+let timingOf, easingOf
+const refresh = effect => { const a = owners.get(effect); if (a) renew(a) }
+
+// How long something with this timing takes, with the time before and after it.
+const lengthOf = t => Math.max(0, t.delay + ((t.duration === 'auto' ? 0 : t.duration) * t.iterations || 0) + t.endDelay)
+
+class AnimationEffect {
+  #timing
+  // The text of its timing function as scripts read it, which has fewer digits, and as one gave it.
+  #curve = ['linear', 'linear']
+  static {
+    timingOf = effect => effect.#timing
+    easingOf = effect => effect.#timing.easing === effect.#curve[0] ? effect.#curve[1] : effect.#timing.easing
+  }
+  constructor(key, timing) {
+    illegal(key)
+    this.#timing = { delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 }
+    this.updateTiming(timing)
+  }
+  getTiming() {
+    syncOwner(this)
+    return { ...this.#timing }
+  }
+  getComputedTiming() {
+    const t = this.getTiming(), owner = owners.get(this), [local, end, stops, rate] = owner ? timeOf(owner) : [null, null]
+    if (t.fill === 'auto') t.fill = 'none'
+    // On a timeline that isn't the clock it takes all of its range, and times only say how that is shared out.
+    let { delay, duration, endDelay } = t
+    if (end !== null) {
+      const all = lengthOf(t), share = duration === 'auto' || !all || all === Infinity ? 0 : end / all
+      duration = duration === 'auto' ? t.iterations && t.iterations !== Infinity ? end / t.iterations : 0 : share && duration * share
+      delay *= share
+      endDelay *= share
+    }
+    if (duration === 'auto') duration = 0
+    const active = duration * t.iterations || 0, unit = end === null ? x => x : x => x === null ? x : percent(x)
+    const out = { ...t, duration: unit(duration), activeDuration: unit(active), endTime: unit(Math.max(0, delay + active + endDelay)), localTime: unit(local), progress: null, currentIteration: null }
+    if (local === null) return out
+    const last = Math.max(0, delay + active + endDelay), from = Math.max(0, Math.min(delay, last)), to = Math.max(0, Math.min(delay + active, last)), back = rate < 0
+    const early = local < from || local === from && back && !stops, over = !early && (local > to || local === to && !back && !stops)
+    if (early ? t.fill !== 'backwards' && t.fill !== 'both' : over && t.fill !== 'forwards' && t.fill !== 'both') return out
+    const spent = Math.max(0, Math.min(local - delay, active)), all = t.iterationStart + (!duration ? early ? 0 : t.iterations : spent === active ? t.iterations : spent / duration)
+    const rest = all === Infinity ? t.iterationStart % 1 : all % 1, isWhole = !rest && !early && spent === active && !!t.iterations, part = isWhole ? 1 : rest
+    const round = all === Infinity ? all : Math.max(0, isWhole ? all - 1 : Math.floor(all))
+    const turned = t.direction === 'reverse' || t.direction === 'alternate' && round % 2 === 1 || t.direction === 'alternate-reverse' && !(round % 2 === 1)
+    out.currentIteration = round
+    out.progress = $.ease(easingOf(this), turned ? 1 - part : part, turned ? over : early)
+    return out
+  }
+  updateTiming(init = undefined) {
+    const { delay, direction, duration, easing, endDelay, fill, iterationStart, iterations } = options(init), t = this.#timing
+    const time = (value, name) => {
+      const n = Number(value)
+      if (!Number.isFinite(n)) throw new TypeError(`${name} must be a number.`)
+      return n
+    }
+    if (delay !== undefined) t.delay = time(delay, 'delay')
+    if (endDelay !== undefined) t.endDelay = time(endDelay, 'endDelay')
+    if (duration !== undefined) {
+      if (duration !== 'auto' && (typeof duration === 'string' || !(Number(duration) >= 0))) throw new TypeError('duration must be non-negative or auto')
+      t.duration = duration === 'auto' ? duration : Number(duration)
+    }
+    if (iterations !== undefined) {
+      if (!(Number(iterations) >= 0) || Number(iterations) === Infinity && owners.get(this)?.timeline?.duration) throw new TypeError('iterationCount must be non-negative, and finite when it goes by scrolling.')
+      t.iterations = Number(iterations)
+    }
+    if (iterationStart !== undefined) {
+      if (time(iterationStart, 'iterationStart') < 0) throw new TypeError('iterationStart must be non-negative.')
+      t.iterationStart = Number(iterationStart)
+    }
+    if (direction !== undefined) t.direction = word(direction, DIRECTIONS, 'PlaybackDirection')
+    if (fill !== undefined) t.fill = word(fill, FILLS, 'FillMode')
+    if (easing !== undefined) this.#curve = [t.easing = timed(easing), `${easing}`]
+    refresh(this)
+  }
+}
+
+// A timing function as it is read back, if it is one.
+const timed = value => {
+  const text = $.easingText(`${value}`)
+  if (!text) throw new TypeError(`'${value}' is not a valid value for easing`)
+  return text
+}
+
+const OTHERS = ['offset', 'easing', 'composite', 'computedOffset']
+
+// What reads values as a style does.
+let own
+const draft = () => own ??= document.createElement('i').style
+
+// The members of a frame that say something about it, and the values of the properties that can move. Others aren't even read.
+const readFrame = (x, each) => {
+  const { composite, easing, offset } = x, out = { composite, easing, offset, says: new List }
+  for (const name of Object.keys(x).sort()) {
+    if (name.startsWith('--') || name === 'cssOffset' || !/^(css|animation|transition|(offset|float|contain|direction|textCombineUpright|textOrientation|unicodeBidi|willChange|writingMode)$|.*-)/.test(name) && typeof draft()[name] === 'string' || name === 'cssFloat')
+      out.says.push([name, each(x[name])])
+  }
+  return out
+}
+
+// A value as it is read back, or undefined if it isn't one.
+const readValue = (name, value) => {
+  if (name.startsWith('--')) return `${value}`
+  const style = draft()
+  style.setProperty(cssName(name), `${value}`)
+  const text = style.getPropertyValue(cssName(name))
+  style.cssText = ''
+  return text || undefined
+}
+
+const many = x => isObject(x) && typeof x[Symbol.iterator] === 'function' ? [...x] : [x]
+
+// An offset as a number, if it is one, such as `'50%'` or `'calc(1 / 4)'`, or a place on a stretch of the timeline.
+const offsetOf = x => {
+  if (typeof x === 'number') return x
+  if (!isObject(x) || x instanceof CSSNumericValue) {
+    let value
+    try { value = isObject(x) ? x : CSSNumericValue.parse(`${x}`) } catch {}
+    const [unit] = value ? Object.keys(value.type()) : [null]
+    if (unit === undefined) return value.to('number').value
+    if (unit === 'percent') return value.to('percent').value / 100
+  }
+  const { rangeName, offset } = rangeOf(rangeText(x, false), false)
+  if (!rangeName || !(offset instanceof CSSUnitValue) || offset.unit !== 'percent') throw new TypeError('Offsets must be null, a number, or a named range with a percentage.')
+  return { rangeName, offset }
+}
+
+// Keyframes as a list, from either way to write them.
+const readFrames = value => {
+  if (value === null || value === undefined) return []
+  if (!isObject(value)) throw new TypeError('Keyframes must be an object or a list of them.')
+  let list, easings
+  if (typeof value[Symbol.iterator] === 'function') list = [...value].map(x => {
+    if (x !== null && x !== undefined && !isObject(x)) throw new TypeError('A keyframe must be an object.')
+    const { says, ...frame } = readFrame(x ?? {}, v => `${v}`)
+    for (const [name, v] of says) frame[name] = v
+    return frame
+  })
+  else {
+    const { says, composite, easing = 'linear', offset } = readFrame(value, v => many(v).map(x => `${x}`)), found = new List
+    for (const [name, values] of says) values.forEach((v, i) => {
+      const place = values.length === 1 ? 1 : i / (values.length - 1)
+      let frame = found.find(f => f.place === place)
+      if (!frame) found.push(frame = { place })
+      frame[name] = v
+    })
+    list = found.sort((a, b) => a.place - b.place)
+    // Offsets belong to the first ones, and then others are spread anew. The other two start over at their end.
+    const composites = composite === undefined ? [] : many(composite), offsets = offset === undefined ? [] : many(offset).map(x => x === null || x === undefined ? null : offsetOf(x))
+    easings = many(easing)
+    if (!easings.length) easings = ['linear']
+    list.forEach((x, i) => {
+      if (offsets.length) x.place = null
+      if (i < offsets.length) x.offset = offsets[i]
+      x.easing = easings[i % easings.length]
+      if (composites.length) x.composite = composites[i % composites.length]
+    })
+    for (const x of composites) word(x, [...COMPOSITES, 'auto'], 'CompositeOperationOrAuto')
+  }
+  // Frames without a place are spread evenly between those that have one.
+  const places = list.map(({ offset, place }) => (offset ?? null) === null ? place ?? null : offsetOf(offset)), last = places.length - 1
+  // Those on a stretch of the timeline have their place from there.
+  const pinned = places.map((x, i) => {
+    if (!isObject(x)) return null
+    places[i] = null
+    return x
+  })
+  for (const x of places) if (x !== null && !(x >= 0 && x <= 1)) throw new TypeError('Offsets must be null or in the range [0,1].')
+  if (last >= 0) {
+    places[last] ??= 1
+    places[0] ??= 0
+  }
+  for (let i = 0; i < last;) {
+    let next = i + 1
+    while (places[next] === null) next++
+    if (places[next] < places[i]) throw new TypeError('Offsets must be monotonically non-decreasing.')
+    for (let j = i + 1; j < next; j++) places[j] = places[i] + (places[next] - places[i]) * (j - i) / (next - i)
+    i = next
+  }
+  easings?.forEach(timed)
+  return list.map(({ composite, easing, offset, place, ...says }, i) => {
+    const frame = {
+      offset: pinned[i] ?? (offset === null || offset === undefined ? null : places[i]), computedOffset: places[i], easing: timed(easing ?? 'linear'),
+      composite: word(composite ?? 'auto', [...COMPOSITES, 'auto'], 'CompositeOperationOrAuto'),
+    }
+    for (const name of Object.keys(says)) {
+      const text = readValue(name, says[name])
+      if (text !== undefined) frame[name] = text
+    }
+    return frame
+  })
+}
+
+// `backgroundColor` to `background-color`
+const cssName = name => name === 'cssOffset' ? 'offset' : name === 'cssFloat' ? 'float' : name.startsWith('--') ? name : name.replace(/[A-Z]/g, x => `-${x.toLowerCase()}`)
+const namesOf = frame => Object.keys(frame).filter(name => !OTHERS.includes(name))
+
+// `background-color` to `backgroundColor`
+const scriptName = name => name === 'offset' ? 'cssOffset' : name === 'float' ? 'cssFloat' : name
+
+// The frames that a style gave, as `$.frames()` has them. Those at one place that go on the same way are one, and what later ones
+// say counts. Where the first or the last don't say all, the element as it is without them does.
+const styledFrames = (all, usual) => {
+  const out = new List
+  if (!all.length) return null
+  const [[, , , , ...plain], ...rows] = all
+  for (const [place, rangeName, easing, composite, ...says] of rows) {
+    const frame = { offset: rangeName ? { rangeName, offset: percent(place * 100) } : place, computedOffset: place, easing: easing || usual, composite }
+    const isBeside = x => isObject(x.offset) ? x.offset.rangeName === rangeName && x.offset.offset.value === place * 100 : !rangeName && x.offset === place
+    const same = out.find(x => isBeside(x) && x.easing === frame.easing && x.composite === composite) ?? frame
+    if (same === frame) out.push(frame)
+    for (let i = 0; i < says.length; i += 2) {
+      for (const x of out) if (isBeside(x)) delete x[scriptName(says[i])]
+      same[scriptName(says[i])] = says[i + 1]
+    }
+  }
+  const full = out.filter(x => namesOf(x).length)
+  for (const place of [0, 1]) {
+    const missing = new List
+    for (let i = 0; i < plain.length; i += 2) if (!full.some(x => x.offset === place && scriptName(plain[i]) in x)) missing.push([scriptName(plain[i]), plain[i + 1]])
+    if (!missing.length || !full.length) continue
+    let frame = full.find(x => x.offset === place && x.easing === usual && (x.composite === 'auto' || x.composite === 'replace'))
+    if (!frame) {
+      frame = { offset: place, computedOffset: place, easing: usual, composite: 'replace' }
+      full.splice(place ? full.length : 0, 0, frame)
+    }
+    for (const [name, value] of missing) frame[name] = value
+  }
+  return full
+}
+
+// The pseudo-element that a text means, the older ones with one colon, too.
+const pseudoOf = text => {
+  if (text === null || text === undefined) return null
+  if (/^:(before|after|first-line|first-letter)$/i.test(text)) text = `:${text}`
+  // These are elements of others, or none.
+  if (!/^::(?!(part|slotted|cue)\b)[-a-z]+(\(.*\))?$/i.test(text) || !$.cssSupports(`selector(${text})`)) $.fail('SyntaxError', `Failed to read the 'pseudoElement' property: '${text}' is not a valid pseudo-element.`)
+  return `${text}`.replace(/^[^(]+/, x => x.toLowerCase())
+}
+
+// What an effect does with the values below it, and a way to say so.
+let blendOf
+
+class KeyframeEffect extends AnimationEffect {
+  #target
+  #frames
+  #pseudo = null
+  #composite = 'replace'
+  static { blendOf = (effect, value = effect.#composite) => effect.#composite = value }
+  constructor(target, frames = undefined, init = undefined) {
+    const source = isObject(target) && #target in target ? target : null
+    super(KEY, source ? source.getTiming() : typeof init === 'number' ? { duration: init } : init)
+    if (source) {
+      this.#target = source.#target
+      this.#frames = source.getKeyframes().map(({ computedOffset, ...x }) => ({ computedOffset, ...x }))
+      this.#pseudo = source.#pseudo
+      this.#composite = source.#composite
+      return
+    }
+    if (target !== null && !$.isElement(target)) throw new TypeError('Failed to construct \'KeyframeEffect\': parameter 1 is not of type \'Element\'.')
+    this.#target = target
+    this.#frames = readFrames(frames)
+    const { pseudoElement = null, composite = 'replace' } = isObject(init) ? init : {}
+    this.#pseudo = pseudoOf(pseudoElement)
+    this.#composite = word(composite, COMPOSITES, 'CompositeOperation')
+  }
+  get target() { return this.#target }
+  set target(value) {
+    this.#target = value
+    refresh(this)
+  }
+  get pseudoElement() { return this.#pseudo }
+  set pseudoElement(value) {
+    this.#pseudo = pseudoOf(value)
+    refresh(this)
+  }
+  get composite() {
+    syncOwner(this)
+    return this.#composite
+  }
+  set composite(value) {
+    if (!COMPOSITES.includes(`${value}`)) return
+    this.#composite = `${value}`
+    refresh(this)
+  }
+  get iterationComposite() { return 'replace' }
+  getKeyframes() {
+    const owner = owners.get(this), styled = owner && framesOf(owner)
+    if (styled) this.#frames = styled
+    return this.#frames.map(x => isObject(x.offset) ? { ...x, computedOffset: owner ? placeOf(owner, x.offset) : null } : { ...x })
+  }
+  setKeyframes(frames) {
+    need(arguments, 1, 'execute \'setKeyframes\' on \'KeyframeEffect\'')
+    this.#frames = readFrames(frames)
+    refresh(this)
+  }
+}
+
+// Those of scripts that are over and still show their end, by element.
+const ended = new WeakMap
+// Animations of scripts that have a say in how their elements look, or will have.
+const lasting = new List
+
+// The elements where some may have to make way for later ones. That happens before the next picture, or as soon as time ends one.
+let crowded = new List, ticks = false
+const makeWay = () => {
+  const all = crowded
+  crowded = new List
+  for (const target of all) dropCovered(target)
+}
+const crowd = target => {
+  if (crowded.includes(target)) return
+  crowded.push(target)
+  if (!ticks && crowded.length === 1) requestAnimationFrame(makeWay)
+}
+
+// Once time ends one, all that are over by now hear of it, and then those make way that others cover, before scripts do anything. Without
+// `one` a frame looks what is over.
+const tick = one => {
+  ticks = true
+  // Its style may have had it stand still since.
+  if ([...styled.values()].includes(one)) styledMoves()
+  const over = new List, all = [...lasting, ...styled.values()]
+  // The engine may have let go of it already.
+  if (one && !all.includes(one)) all.push(one)
+  for (const a of all) {
+    const at = endOf(a)
+    if (at !== null) over.push([at, a])
+    // Its timer was a bit early.
+    else if (a === one) renew(a, true)
+  }
+  over.sort(([s, a], [t, b]) => s - t || rankOf(a) - rankOf(b))
+  for (const [, a] of over) renew(a, true)
+  ticks = false
+  makeWay()
+}
+
+// The frame that sees that something is over tells of it before its callbacks and its picture, and anybody else with a later task.
+let inFrame = false
+const framed = look => (...args) => {
+  inFrame = true
+  look(...args)
+  $.soon(() => { inFrame = false })
+}
+const tellNext = tell => inFrame ? $.soon(tell) : $.later(tell)
+
+// Those that are about to begin or to stand still do so with the frame that shows them, all at the same time, or with the next task where
+// nobody looks. A page that is busy would never show the first part of them.
+let waiting = new List
+const beginAll = () => {
+  const all = waiting
+  waiting = new List
+  for (const begin of all) begin()
+}
+$.setHook($.hook('began'), beginAll)
+
+// `adopt` makes an animation stand for something that a style has in motion, as `$.moves()` has it. `lose` tells it that this is over
+// before its time. `timeOf` gives its time as a number, and how long all of it is if that isn't up to the clock, and whether its
+// timeline is at an end. `look` sees whether it is over after something scrolled.
+let adopt, lose, timeOf, look, dropCovered, endOf, rankOf, renew, syncOwner, lasts, shows, homeOf, made = 0
+// The frames of one that a style set off, and where a place on a stretch of the timeline is from the start of the range to its end.
+let framesOf, placeOf
+
+// The steps are those of the standard. Times are numbers: milliseconds, or percentages of a timeline that goes by scrolling.
+class Animation extends EventTarget {
+  #name = ''
+  #effect
+  #timeline
+  #finished = $.promise()
+  #ready = $.promise()
+  // When it started, in the time of its timeline, and the time in it where it stands still, for one that is over too. Both are null
+  // while it is idle. On a timeline that goes by scrolling NaN is the start of its range.
+  #start = null
+  #hold = null
+  // The time in it when somebody looked at it last.
+  #before = null
+  // How fast it goes, and how fast once it is ready.
+  #rate = 1
+  #next = null
+  // `play` or `pause` until it is ready, and what the call for that has to know to be the right one.
+  #task = null
+  #ticket = null
+  // Its number in the engine, and what calls when it is over.
+  #id = 0
+  #timer = 0
+  // Whether a script had it go or stand still by itself. Until one does that is up to the style, whatever else scripts change.
+  #ruled = false
+  // What the engine knows: when it started, how fast it goes, where it stands still, and whether that is up to scripts.
+  #sent = []
+  // The end was told, or will be in a moment, and the event for it.
+  #told = false
+  #asked = false
+  #news = null
+  // Whether later ones took its place, or a script wants to keep it, and which one of all it is.
+  #state = 'active'
+  #order = ++made
+  // The effect it had when a style set it off. Then the engine moves it by itself, once it has seen the timeline.
+  #born = null
+  #usual = null
+  // The element whose style that is, or null for that of a pseudo-element.
+  #home = null
+  #unseen = false
+  // Where it begins and ends on its timeline.
+  #range = ['normal', 'normal']
+  static {
+    timeOf = a => {
+      const t = a.#seen()
+      if (!a.#isLine()) return [t, null, false, a.#rate]
+      return [t, a.#end(), !!a.#line()?.[4], a.#rate]
+    }
+    framesOf = a => a.#born && a.#born === a.#effect && a.#id ? styledFrames($.frames(a.#id), a.#usual) : null
+    placeOf = (a, { rangeName, offset }) => {
+      const line = a.#line(), at = line && lineAt(a.#timeline, `${rangeName} ${offset}`)
+      return line && line[3] > line[2] && !(lines.get(a.#timeline).text.startsWith('scroll')) ? (at[2] - line[2]) / (line[3] - line[2]) : null
+    }
+    look = a => {
+      if (!a.#isLine()) return
+      a.#sync()
+      if (a.#task) a.#begin()
+      a.#update()
+    }
+    homeOf = a => a.#home
+    adopt = (a, [id, target, pseudo, isTransition, , start, hold, duration, delay, iterations, direction, fill, easing, line, node, from, to, unseen, composite]) => {
+      const before = a.#timeline, kind = hold === null ? 'play' : 'pause', waits = unseen && line === 'auto'
+      const turns = a.#born && (a.#unseen && !a.#isLine() ? a.#task !== kind : a.#sent[2] === null !== (hold === null))
+      if (!a.#born) a.#born = a.#effect
+      a.#home = pseudo ? null : target
+      // The timing function of an animation is for the ways between its frames.
+      a.#usual = easing
+      const timing = { duration: duration < 0 ? line === 'auto' ? 0 : 'auto' : duration, delay, iterations, direction, fill, easing: isTransition ? easing : 'linear' }
+      // Not in one that a script gave it.
+      if (a.#born === a.#effect) {
+        for (const name of Object.keys(timing)) timingOf(a.#effect)[name] = timing[name]
+        blendOf(a.#effect, composite)
+      }
+      if (line === 'auto') { if (!a.#timeline || a.#isLine()) a.#timeline = timeline }
+      else {
+        const { text, node: about } = lines.get(a.#timeline) ?? {}
+        if (line === 'none') a.#timeline = null
+        else if (about !== node || !line.endsWith(text)) a.#timeline = styledLine(line, node, id)
+        if (a.#timeline) watchLines()
+      }
+      a.#range = [from, to]
+      a.#id = id
+      a.#sent = waits ? [] : [hold === null ? start : 0, a.#rate, hold, a.#ruled]
+      a.#start = hold === null && !waits ? start - originOf(a.#timeline) : null
+      // Where one stands still at its end that goes by scrolling is known only here.
+      a.#hold = hold ?? (waits ? 0 : !turns && a.#isLine() && a.#timeline === before ? a.#hold : null)
+      a.#unseen = unseen
+      if (turns || unseen && !a.#task) a.#await(kind)
+      if (!a.#task) a.#settle()
+      a.#wait()
+    }
+    // From then on it is like any other.
+    renew = (a, isOver) => a.#renew(isOver)
+    syncOwner = effect => { const a = owners.get(effect); if (a) a.#sync() }
+    // Whether it isn't over by itself.
+    lasts = a => {
+      const t = a.#at()
+      return t !== null && !a.#isOver(t)
+    }
+    // Whether it has a say in how its element looks now, or will have by itself.
+    shows = a => {
+      const t = a.#at(), rate = a.#rate, end = a.#end(), { delay, duration, iterations, fill } = timingOf(a.#effect)
+      if (t === null || a.#isLine()) return true
+      const held = x => Math.max(Math.min(x, end), 0), from = held(delay), to = held(delay + ((duration === 'auto' ? 0 : duration) * iterations || 0))
+      if (t < from || rate < 0 && t === from) return rate > 0 || fill === 'backwards' || fill === 'both'
+      return t < to || rate < 0 || fill === 'forwards' || fill === 'both'
+    }
+    lose = a => {
+      if (a.#phase() === 'idle') return
+      a.#stop()
+      a.#born = a.#usual = null
+    }
+    // One that is over and still shows its end makes way once later ones like it are about all of its properties. Pages that start one
+    // with every move of the mouse would collect them.
+    dropCovered = target => {
+      const all = ended.get(target).filter(a => a.#state !== 'removed' && a.#effect?.target === target && a.#timeline && !a.#isLine() && a.#phase() === 'finished'), covered = new List, over = new List
+      all.sort((a, b) => b.#order - a.#order)
+      for (const a of all) {
+        const names = $.longhands(target, a.#effect.getKeyframes().flatMap(namesOf).map(cssName)).map(name => `${a.#effect.pseudoElement} ${name}`)
+        if (a.#state === 'active' && names.length && names.every(name => covered.includes(name))) over.unshift(a)
+        else covered.push(...names)
+      }
+      for (const a of over) a.#remove()
+      ended.set(target, all)
+    }
+    // When its time was up, if it is and it still goes on.
+    endOf = a => {
+      const t = a.#at()
+      return a.#task || a.#hold !== null || a.#isLine() || t === null || !a.#isOver(t) ? null : a.#start + (a.#rate > 0 ? a.#end() / a.#rate : 0)
+    }
+    // Transitions come first, then animations of styles, and then those of scripts, the oldest of each before the others.
+    rankOf = a => a.#order + (a instanceof CSSTransition ? 0 : a instanceof CSSAnimation ? 1e12 : 2e12)
+  }
+  constructor(effect = null, line = undefined) {
+    super()
+    this.#effect = effect
+    this.#timeline = line === undefined ? timeline : line
+    if (this.#isLine()) watchLines()
+    const other = effect && owners.get(effect)
+    if (other) other.effect = null
+    if (effect) owners.set(effect, this)
+    $.handled(this.#finished)
+    $.resolve(this.#ready, this)
+  }
+  get id() { return this.#name }
+  set id(id) { this.#name = `${id}` }
+  get effect() { return this.#effect }
+  set effect(value) {
+    if (value === this.#effect) return
+    if (this.#effect) owners.delete(this.#effect)
+    const other = value && owners.get(value)
+    if (other) other.effect = null
+    this.#effect = value
+    if (value) owners.set(value, this)
+    this.#renew()
+  }
+  // Brings what is said here up to date with the style and the clock.
+  #sync() {
+    if (this.#born) styledMoves(this.#home)
+    if (endOf(this) !== null) this.#update()
+  }
+  get timeline() {
+    this.#sync()
+    return this.#timeline
+  }
+  set timeline(value) {
+    if (value === this.timeline) return
+    // Which frames there are is up to the timeline.
+    if (this.#id && !this.#born) {
+      $.halt(this.#id)
+      this.#id = 0
+    }
+    if (value && lines.has(value)) watchLines()
+    const t = this.#at(), end = this.#end(), way = t === null ? null : end ? t / end : 0, state = this.#phase(), wasLine = this.#isLine()
+    this.#timeline = value
+    if (this.#isLine()) {
+      this.#apply()
+      if (state === 'paused' && way !== null) {
+        this.#start = null
+        this.#hold = way * this.#end()
+      } else if (state !== 'idle') this.#align(way === null ? null : way * this.#end())
+    } else if (wasLine && way !== null) this.#seek(way * this.#end())
+    if (this.#start !== null) this.#hold = null
+    // It may have waited for a timeline.
+    if (this.#task) this.#await(this.#task)
+    this.#update()
+  }
+  get rangeStart() {
+    this.#sync()
+    return rangeOf(this.#range[0], false)
+  }
+  set rangeStart(value) { this.#setRange(0, value) }
+  get rangeEnd() {
+    this.#sync()
+    return rangeOf(this.#range[1], true)
+  }
+  set rangeEnd(value) { this.#setRange(1, value) }
+  #setRange(i, value) {
+    this.#sync()
+    const text = rangeText(value, i === 1, this.effect?.target)
+    if (text === this.#range[i]) return
+    const t = this.#seen(), start = this.#from()
+    this.#range[i] = text
+    if (!this.#isLine()) return
+    // What goes begins anew, and what is about to pause stays where it is.
+    if (this.#task === 'pause') this.#start = start
+    else if (this.#start !== null) this.#align(t)
+    this.#renew()
+  }
+  get pending() {
+    this.#sync()
+    return !!this.#task
+  }
+  get replaceState() { return this.#state }
+  get finished() { return #state in this ? this.#finished : rejected(new TypeError('Illegal invocation')) }
+  get ready() {
+    if (!(#state in this)) return rejected(new TypeError('Illegal invocation'))
+    this.#sync()
+    return this.#ready
+  }
+  get playState() {
+    this.#sync()
+    return this.#phase()
+  }
+  #phase() {
+    const t = this.#seen()
+    if (t === null && this.#start === null && !this.#task) return 'idle'
+    if (this.#task === 'pause' || this.#start === null && !this.#task) return 'paused'
+    return t !== null && this.#isOver(t, this.#next ?? this.#rate) ? 'finished' : 'running'
+  }
+  get overallProgress() {
+    const t = this.#at(), end = this.#end()
+    return !this.#effect || t === null ? null : end === 0 ? t < 0 ? 0 : 1 : end === Infinity ? 0 : Math.min(Math.max(t / end, 0), 1)
+  }
+  get startTime() {
+    this.#sync()
+    return this.#task === 'play' && this.#start !== this.#start ? null : this.#shown(this.#from())
+  }
+  set startTime(value) {
+    this.#sync()
+    const start = value === null ? null : this.#number(value)
+    if ((this.#phase() === 'paused') === (start !== null)) this.#ruled = true
+    if (start !== null && this.#now() === null) this.#hold = null
+    const t = this.#at()
+    this.#apply()
+    this.#start = start
+    if (start === null) this.#hold = t
+    else if (this.#rate) this.#hold = null
+    if (this.#task) this.#settle()
+    this.#update(true)
+  }
+  get currentTime() {
+    this.#sync()
+    return this.#shown(this.#seen())
+  }
+  set currentTime(value) {
+    this.#sync()
+    if (value === null) {
+      if (this.#seen() !== null) throw new TypeError('currentTime may not be changed from resolved to unresolved')
+      return
+    }
+    const t = this.#number(value)
+    this.#seek(t)
+    if (this.#task === 'pause') {
+      this.#hold = t
+      this.#apply()
+      this.#start = null
+      this.#settle()
+    }
+    this.#update(true)
+  }
+  get playbackRate() { return this.#rate }
+  set playbackRate(value) {
+    this.#sync()
+    const rate = Number(value), t = this.#at(), turns = rate < 0 !== this.#rate < 0
+    if (!Number.isFinite(rate)) throw new TypeError('The playback rate must be a finite number.')
+    this.#next = null
+    this.#rate = rate
+    // What goes by scrolling stays where it began, which is the other end once it goes the other way.
+    if (this.#isLine()) {
+      if (turns && this.#start) this.#start = this.#end() - this.#start
+    } else if (t !== null) return void (this.currentTime = t)
+    this.#update()
+  }
+
+  // Whether its timeline goes by scrolling.
+  #isLine() { return !!this.#timeline && lines.has(this.#timeline) }
+  // Where that is, or null while it goes nowhere.
+  #line() {
+    if (!this.#isLine()) return null
+    const at = lineAt(this.#timeline, this.#range[0], this.#range[1])
+    return at.length > 1 ? at : null
+  }
+  #now() { return this.#isLine() ? this.#line()?.[1] ?? null : this.#timeline ? $.clock() - originOf(this.#timeline) : null }
+  #from() {
+    if (this.#start === this.#start) return this.#start
+    const line = this.#line()
+    return line && line[this.#rate < 0 ? 3 : 2]
+  }
+  // The current time.
+  #at() {
+    if (this.#hold !== null) {
+      // It stands still from where it is first seen.
+      if (this.#hold !== this.#hold) {
+        const line = this.#line()
+        if (!line) return null
+        this.#hold = line[1] - line[2]
+      }
+      return this.#hold
+    }
+    const now = this.#start === null ? null : this.#now()
+    // Not -0.
+    return now === null ? null : (now - this.#from()) * this.#rate + 0
+  }
+  // The same as scripts see it. What waits to begin where its range does has the one from before until then.
+  #seen() { return this.#task === 'play' && this.#start !== this.#start ? this.#before : this.#at() }
+  #shown(t) { return t !== null && this.#isLine() ? percent(t) : t }
+  #number(value) {
+    const isTyped = value instanceof CSSNumericValue, isLine = this.#isLine()
+    if (isLine ? !isTyped || value.unit !== 'percent' : isTyped && !['s', 'ms', 'number'].includes(value.unit))
+      throw new TypeError(isLine ? 'Times must be percentages here.' : 'Times must be numbers or times here.')
+    return isTyped ? value.unit === 's' ? value.value * 1000 : value.value : Number(value)
+  }
+  #end() {
+    if (!this.#effect) return 0
+    if (!this.#isLine()) return lengthOf(timingOf(this.#effect))
+    const line = this.#line()
+    return line ? Math.max(line[3] - line[2], 0) : 100
+  }
+  // Sums of large times aren't exact.
+  #isOver(t, rate = this.#rate) { return rate > 0 ? t >= this.#end() - 1e-6 : rate < 0 && t <= 1e-6 }
+
+  #apply() {
+    this.#rate = this.#next ?? this.#rate
+    this.#next = null
+  }
+  // Puts it at a time.
+  #seek(t) {
+    const now = this.#now()
+    if (this.#hold !== null || this.#start === null || now === null || !this.#rate) this.#hold = t
+    else this.#start = now - t / this.#rate
+    if (now === null) this.#start = null
+    this.#before = null
+  }
+  // Has it begin where its range does, on a timeline that goes by scrolling. Until then its time is `t`.
+  #align(t) {
+    this.#start = NaN
+    this.#hold = null
+    this.#before = t
+    this.#await('play')
+  }
+  // Has `ready` wait until this begins or stands still, which takes a frame that shows it, and a timeline that goes somewhere.
+  #await(kind) {
+    if (!this.#task) {
+      this.#ready = $.promise()
+      $.handled(this.#ready)
+    }
+    this.#task = kind
+    const ticket = this.#ticket = {}
+    if (!waiting.length && !$.awaitFrame()) $.later(beginAll)
+    waiting.push(() => { if (this.#ticket === ticket) this.#begin() })
+  }
+  #begin() {
+    const now = this.#now(), rate = this.#next ?? this.#rate
+    if (now === null || this.#unseen && this.#isLine()) return
+    // What a style set off has begun by itself.
+    if (this.#unseen) {
+      this.#unseen = false
+      if (this.#task === 'play') [this.#start, this.#hold] = [now, null]
+      this.#sent = [this.#start === null ? 0 : now + originOf(this.#timeline), this.#rate, this.#hold, this.#ruled]
+    }
+    if (this.#task === 'pause') {
+      if (this.#start !== null && this.#hold === null) this.#hold = this.#at()
+      this.#start = null
+    } else if (this.#start !== this.#start) this.#before = null
+    else if (this.#hold !== null || this.#next !== null) {
+      const t = this.#at()
+      this.#start = rate ? now - t / rate : now
+      this.#hold = rate ? null : t
+    }
+    this.#apply()
+    this.#settle()
+    this.#update()
+  }
+  // It is ready.
+  #settle() {
+    this.#task = this.#ticket = null
+    $.resolve(this.#ready, this)
+  }
+  // Sees whether it is over, tells of that, and lets the engine know where it stands. `seeks`: a script said where, which can be
+  // beyond the end. `now`: nobody has to wait to hear of it.
+  #update(seeks = false, now = false) {
+    if (this.#start !== null && !this.#task) {
+      const hold = this.#hold, rate = this.#rate
+      if (!seeks) this.#hold = null
+      const t = this.#at(), end = this.#end()
+      this.#hold = hold
+      if (t !== null && rate) {
+        if (this.#isOver(t)) this.#hold = seeks ? Math.abs(t - end) < 1e-6 ? end : t : rate > 0 ? Math.max(this.#before ?? end, end) : Math.min(this.#before ?? 0, 0)
+        else {
+          if (seeks && hold !== null) this.#start = this.#now() - hold / rate
+          this.#hold = null
+        }
+      }
+    }
+    this.#before = this.#seen()
+    if (this.#phase() === 'finished') {
+      if (now) this.#tell()
+      // What a style moves in content that is skipped has its end when that shows again.
+      else if (!this.#told && !this.#asked && !(this.#born && $.isSkipped(this.#effect?.target))) {
+        this.#asked = true
+        $.soon(() => { if (this.#asked && this.#phase() === 'finished') this.#tell(); this.#asked = false })
+      }
+    } else if (this.#told) {
+      this.#told = false
+      this.#finished = $.promise()
+      $.handled(this.#finished)
+    }
+    this.#send()
+  }
+  #tell() {
+    this.#asked = false
+    if (this.#told) return
+    this.#told = true
+    $.resolve(this.#finished, this)
+    const init = this.#times(), news = this.#news = {}
+    tellNext(() => { if (this.#news === news) fire(this, 'finish', init) })
+  }
+  // What events say of it.
+  #times() { return { currentTime: this.#shown(this.#at()), timelineTime: this.#timeline?.currentTime ?? null } }
+
+  #how() {
+    const { duration, delay, iterations, direction, fill, endDelay, iterationStart } = timingOf(this.#effect), line = this.#timeline ? lines.get(this.#timeline) : { text: 'none', node: null }
+    const how = [duration === 'auto' ? line ? -1 : 0 : duration, delay, iterations, direction, fill === 'auto' ? 'none' : fill, this instanceof CSSTransition ? easingOf(this.#effect) : this.#usual ?? easingOf(this.#effect)]
+    return [...how, ...line ? [line.text, line.node, ...this.#range] : ['auto', null, 'normal', 'normal'], endDelay, iterationStart, blendOf(this.#effect)]
+  }
+  // Starts it in the engine, on its target or on `el`, and answers its number there.
+  #move(frames, el = this.#effect.target) {
+    const all = [], isLine = this.#isLine()
+    for (const x of frames) {
+      let text = ''
+      for (const name of namesOf(x)) text += `${cssName(name)}:${x[name]};`
+      const { rangeName, offset } = x.offset ?? {}
+      // By the clock there are no stretches to have them on.
+      if (rangeName && !isLine) continue
+      all.push(rangeName ? offset.value / 100 : x.computedOffset, rangeName ?? '', x.easing, x.composite, text)
+    }
+    return $.move(el, this.#effect.target && this.#effect.pseudoElement || '', this.#how(), all, this.#order)
+  }
+  // Lets the engine know where this stands, and waits for the end.
+  #send() {
+    const effect = this.#effect, target = effect?.target, fill = effect && timingOf(effect).fill, isLine = this.#isLine()
+    // What goes by scrolling can always come back, and what a style has in motion comes to its end by itself.
+    const over = this.#phase() === 'finished' && !isLine && !this.#born, at = lasting.indexOf(this)
+    if (this.#start === null && this.#hold === null || over && fill !== (this.#rate < 0 ? 'backwards' : 'forwards') && fill !== 'both' || this.#state === 'removed') {
+      if (at >= 0) lasting.splice(at, 1)
+      if (this.#id) {
+        $.halt(this.#id)
+        // The engine has to hear of it again, even if it plays with the same times.
+        this.#sent = []
+      }
+      // That of a style can start again.
+      if (!this.#born) this.#id = 0
+    } else {
+      if (at < 0 && !this.#born) lasting.push(this)
+      if (over && target && this.#timeline) {
+        const all = ended.get(target) ?? new List
+        if (!all.includes(this)) all.push(this)
+        ended.set(target, all)
+        if (all.length > 1) crowd(target)
+      }
+      // One that goes by scrolling has to hear how far things are, even without anything to move. The root stands in for that.
+      const el = target ?? (isLine && effect ? document.documentElement : null)
+      if (el) {
+        if (!this.#id) {
+          this.#id = this.#move(target ? effect.getKeyframes() : [], el)
+          this.#sent = []
+        }
+        // Where it stands still at its end, whatever the clock says, is only for those of scripts. Some pseudo-elements have no style
+        // that could move.
+        const goes = this.#start !== null && (isLine || this.#born && this.#rate), was = this.#sent
+        const start = this.#start === null ? 0 : this.#start + originOf(this.#timeline), rate = this.#rate, hold = goes ? null : this.#hold
+        this.#sent = [start, rate, hold, this.#ruled]
+        if (this.#id && !this.#sent.every((x, i) => Object.is(x, was[i]))) {
+          if (!$.steer(this.#id, this.#how(), start, rate, hold, this.#ruled)) {
+            // The style is done with it, so from here on it is like any other.
+            styled.delete(this.#id)
+            this.#born = this.#usual = null
+            this.#id = 0
+            return this.#send()
+          }
+          // It is up to scripts when it begins.
+          if (!isLine) this.#unseen = false
+        }
+      }
+    }
+    this.#wait()
+  }
+  #wait() {
+    if (this.#timer) $.clearTimer(this.#timer)
+    this.#timer = 0
+    const t = this.#at(), rate = this.#rate
+    if (this.#task || this.#start === null || this.#hold !== null || t === null || this.#isLine()) return
+    const left = rate > 0 ? (this.#end() - t) / rate : rate < 0 ? t / -rate : Infinity
+    if (left < Infinity) this.#timer = $.timer(() => tick(this), Math.max(left, 0))
+  }
+  // Something about the effect is another now, or its time may be up.
+  #renew(isOver = false) {
+    if (isOver) return this.#update()
+    // Only a style knows the frames of what it set off, and when that begins.
+    if (this.#born && this.#id && this.#born === this.#effect) {
+      $.retime(this.#id, this.#how())
+      this.#wait()
+      return
+    }
+    if (this.#id) $.halt(this.#id)
+    this.#id = 0
+    this.#update()
+  }
+
+  play() { this.#go(true) }
+  #go(rules) {
+    this.#sync()
+    const was = this.#ruled
+    this.#ruled ||= rules || this.#phase() === 'paused'
+    if (this.#born) styled.set(this.#id, this)
+    try { this.#play(true) } catch (e) {
+      this.#ruled = was
+      throw e
+    }
+    this.#send()
+    // Pages that don't move have it at its end at once, unless it is stopped before. One that shows nothing is a clock, and
+    // carousels go by such, and so is one that lasts: `CLOCK` in css/moving.blood.
+    if ($.isStill() && !this.#isLine() && this.#effect?.target && this.#effect.getKeyframes().length && this.#end() < 2000)
+      $.later(() => { if (this.playState === 'running' && this.#rate && !this.#isLine()) this.finish() })
+  }
+  #play(rewinds) {
+    const wasPausing = this.#task === 'pause', rate = this.#next ?? this.#rate, t = this.#seen(), end = this.#end()
+    let to = null
+    if (this.#isLine()) {
+      if (rewinds) {
+        this.#align(t)
+        return this.#update()
+      }
+      // A new rate alone keeps the current time, wherever the range begins.
+      this.#start = this.#from()
+    } else if (rewinds && rate > 0 && (t === null || t < 0 || t >= end) || !rate && t === null) to = 0
+    else if (rewinds && rate < 0 && (t === null || t <= 0 || t > end)) {
+      if (end === Infinity) $.fail('InvalidStateError', 'Failed to execute \'play\' on \'Animation\': Cannot play reversed Animation with infinite target effect end.')
+      to = end
+    }
+    if (to !== null) this.#hold = to
+    if (this.#hold !== null) this.#start = null
+    else if (!wasPausing && this.#next === null && !this.#isLine()) return
+    this.#await('play')
+    this.#update()
+  }
+  pause() {
+    this.#sync()
+    const stands = this.#phase() === 'paused'
+    if (!stands && this.#at() === null) {
+      const end = this.#end()
+      if (this.#rate < 0 && end === Infinity) $.fail('InvalidStateError', 'Failed to execute \'pause\' on \'Animation\': Cannot pause a reversed Animation with infinite target effect end.')
+      this.#hold = this.#isLine() ? NaN : this.#rate < 0 ? end : 0
+      this.#start = null
+    }
+    this.#ruled = true
+    if (stands) return void this.#send()
+    this.#await('pause')
+    this.#update()
+  }
+  finish() {
+    this.#sync()
+    const rate = this.#next ?? this.#rate, end = this.#end(), to = rate > 0 ? end : 0, now = this.#now()
+    if (!rate || rate > 0 && end === Infinity) $.fail('InvalidStateError', 'Failed to execute \'finish\' on \'Animation\': Cannot finish Animation with an infinite target effect end.')
+    this.#apply()
+    this.#seek(to)
+    if (this.#start === null && now !== null) this.#start = now - to / rate
+    if (this.#task && this.#start !== null) {
+      if (this.#task === 'pause') this.#hold = null
+      // First it is ready, and then finished.
+      this.#settle()
+    }
+    this.#update(true, true)
+  }
+  reverse() {
+    this.#sync()
+    if (this.#now() === null) $.fail('InvalidStateError', 'Failed to execute \'reverse\' on \'Animation\': Cannot reverse an animation with no active timeline')
+    const was = this.#next
+    this.#next = -(was ?? this.#rate) || 0
+    try { this.#go(false) } catch (e) {
+      this.#next = was
+      throw e
+    }
+  }
+  updatePlaybackRate(value) {
+    this.#sync()
+    const rate = Number(value), state = this.#phase()
+    if (!Number.isFinite(rate)) throw new TypeError('The playback rate must be a finite number.')
+    this.#next = rate
+    if (this.#task) return
+    if (state === 'idle' || state === 'paused' || this.#at() === null) this.#apply()
+    else if (state === 'finished') {
+      const now = this.#now(), t = (now - this.#from()) * this.#rate
+      this.#start = rate ? now - t / rate : now
+      this.#apply()
+      this.#update()
+    } else this.#play(false)
+  }
+  persist() {
+    const was = this.#state
+    this.#state = 'persisted'
+    if (was === 'removed') this.#renew()
+  }
+  #remove() {
+    this.#state = 'removed'
+    const init = this.#times()
+    this.#send()
+    $.soon(() => tellNext(() => fire(this, new AnimationPlaybackEvent('remove', init))))
+  }
+  commitStyles() {
+    const target = this.#effect?.target, style = target?.style
+    if (!style || this.#effect.pseudoElement) $.fail('NoModificationAllowedError', 'Failed to execute \'commitStyles\' on \'Animation\': the target has no style attribute.')
+    for (let e = target; e; e = e.assignedSlot ?? e.parentElement ?? e.getRootNode().host) {
+      if (!e.isConnected || getComputedStyle(e).display === 'none') $.fail('InvalidStateError', 'Failed to execute \'commitStyles\' on \'Animation\': the target is not rendered.')
+    }
+    const now = getComputedStyle(target), frames = this.#effect.getKeyframes(), t = this.#at(), id = this.#id, next = draft()
+    // What lies above it doesn't count, and it does even if it is over or gone.
+    const own = id || this.#move(t === null ? [] : frames)
+    if (!id && t !== null) $.steer(own, this.#how(), 0, this.#rate, t)
+    $.upTo(own)
+    next.cssText = style.cssText
+    // Percentages of the box go on being that.
+    for (const name of $.longhands(target, frames.flatMap(namesOf).map(cssName))) next.setProperty(name, name === 'transform' ? $.computedText(target, name) : now.getPropertyValue(name))
+    $.upTo(0)
+    if (!id) $.halt(own)
+    if (style.cssText !== next.cssText) style.cssText = next.cssText
+    next.cssText = ''
+  }
+  cancel() {
+    this.#sync()
+    if (this.#phase() === 'idle') return
+    const id = this.#id
+    this.#effect?.getKeyframes()
+    this.#start = this.#hold = null
+    this.#send()
+    this.#stop()
+    if (this.#born) this.#id = id
+  }
+  #stop() {
+    const stopped = $.domError('AbortError', 'The user aborted a request.')
+    if (this.#task) {
+      this.#apply()
+      $.reject(this.#ready, stopped)
+      this.#ready = $.promise()
+      this.#settle()
+    }
+    if (!this.#told) $.reject(this.#finished, stopped)
+    this.#start = this.#hold = this.#before = this.#news = null
+    this.#id = 0
+    this.#wait()
+    this.#told = this.#asked = false
+    this.#finished = $.promise()
+    $.handled(this.#finished)
+    const event = new AnimationPlaybackEvent('cancel', { currentTime: null, timelineTime: this.#timeline?.currentTime ?? null })
+    $.later(() => fire(this, event))
+  }
+}
+handlers(Animation, 'finish cancel remove')
+
+class CSSTransition extends Animation {
+  #name
+  constructor(key, effect, name) {
+    illegal(key)
+    super(effect)
+    this.#name = name
+  }
+  get transitionProperty() { return this.#name }
+}
+class CSSAnimation extends Animation {
+  #name
+  constructor(key, effect, name) {
+    illegal(key)
+    super(effect)
+    this.#name = name
+  }
+  get animationName() { return this.#name }
+}
+
+// What styles have in motion and a script has seen, by number.
+const styled = new Map
+$.setHook($.hook('stopped'), framed((id, isOver) => {
+  const a = styled.get(id)
+  if (!a) return
+  if (isOver) return renew(a, true)
+  // A script may have had it play again since.
+  const { target = null, pseudoElement } = a.effect ?? {}
+  for (const [now] of $.moves(pseudoElement ? null : target)) if (now === id) return
+  lose(a)
+}))
+$.setHook($.hook('ended'), framed(() => tick(null)))
+let mostStyled = 64
+const styledMoves = (el = null) => {
+  // Asked about one element after the other, those that are over go once there are many.
+  if (styled.size > mostStyled) el = null
+  const now = new List
+  for (const row of $.moves(el)) {
+    const [id, target, pseudoElement, isTransition, name] = row
+    let a = styled.get(id)
+    if (!a) {
+      a = new (isTransition ? CSSTransition : CSSAnimation)(KEY, new KeyframeEffect(target, null, { pseudoElement: pseudoElement || null }), name)
+      styled.set(id, a)
+      adopt(a, row)
+      // Later nobody knows them any more.
+      a.effect.getKeyframes()
+    } else adopt(a, row)
+    now.push(a)
+  }
+  for (const [id, a] of [...styled]) {
+    if (now.includes(a) || el && homeOf(a) !== el) continue
+    styled.delete(id)
+    if (lasts(a)) lose(a)
+  }
+  if (!el) mostStyled = Math.max(64, styled.size * 2)
+  return now
+}
+
+// Those that go by scrolling are over once that is far enough, which no timer tells.
+let watches = false
+const watchLines = () => {
+  if (watches) return
+  watches = true
+  $.setHook($.hook('lined'), framed(() => { for (const a of [...lasting, ...styled.values()]) look(a) }))
+}
+
+const within = (el, effect, deep, pseudo) => effect.target === el && effect.pseudoElement === pseudo || deep && !pseudo && !!effect.target && el.contains(effect.target)
+
+$.part({
+  Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, ScrollTimeline, ViewTimeline, CSSTransition, CSSAnimation,
+  'get timeline'() { return timeline },
+  // What an event is about. Of what was over before a script asked for the first time only the name is left.
+  moving(id, e) {
+    const a = styled.get(id)
+    styledMoves(e.pseudoElement ? null : e.target)
+    return a ?? styled.get(id) ?? new (e.propertyName === undefined ? CSSAnimation : CSSTransition)(KEY, new KeyframeEffect(e.target, null, { pseudoElement: e.pseudoElement || null }), e.propertyName ?? e.animationName)
+  },
+  animate(frames, init = undefined) {
+    if (!arguments.length) throw new TypeError('Failed to execute \'animate\' on \'Element\': 1 argument required, but only 0 present.')
+    // An element of another window moves there.
+    if (!$.isElement(this)) return this.animate(frames, init)
+    const { id, rangeEnd, rangeStart, timeline: line } = isObject(init) ? init : {}
+    const animation = new Animation(new KeyframeEffect(this, frames, init), line)
+    if (id !== undefined) animation.id = `${id}`
+    if (rangeStart !== undefined) animation.rangeStart = rangeStart
+    if (rangeEnd !== undefined) animation.rangeEnd = rangeEnd
+    animation.play()
+    return animation
+  },
+  getAnimations(init = undefined) {
+    const { pseudoElement, subtree } = options(init), pseudo = pseudoOf(pseudoElement), out = [], deep = subtree || this.nodeType !== 1
+    // A script may have given it that of another element.
+    const all = deep || [...styled.values()].some(a => a.effect?.target === this && !a.effect.pseudoElement && homeOf(a) !== this)
+    for (const a of [...styledMoves(all ? null : this), ...lasting.filter(a => a.effect && shows(a))]) if (a.effect && within(this, a.effect, deep, pseudo)) $.put(out, out.length, a)
+    return out
+  },
+})
+"##

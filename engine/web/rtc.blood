@@ -1,0 +1,335 @@
+/// What `script/rtc.blood` needs: connections to other browsers. `page.Calls` keeps them, mostly in another thread, and here is what goes to and fro.
+namespace web
+
+@derive(Copy, js.Builtins)
+pub enum RtcHelper {
+    /// `(until)`: a new certificate, as `[private key, certificate]`.
+    RtcCert
+    /// `(heard, key, certificate)`: a new connection, as its number, which all others take first. `heard(what, ...)` gets what is new.
+    RtcOpen
+    /// Whether a channel is open or a track of a call is live, for `timers.blood`.
+    RtcLive
+    /// `(id, name, password)`: what this side goes by. Nothing for the name takes the last one back.
+    RtcNames
+    /// `(id, servers, hides)`: looks for places where this side can be reached. The list has for each server whether it hands on packets, how to get there
+    /// (`udp`, `tcp` or `tls`), its host, its port, the address that the page gave for it, a name and a password. If it `hides`, only those that hand on packets
+    /// learn where this side is.
+    RtcGather
+    /// `(id, leads, name, password, isLite)`: what the other side goes by.
+    RtcMeet
+    /// `(id, host, port, kind, priority, number)`: a place where the other side may be, and the how manyth it is. Without a host, there are no more.
+    RtcPlace
+    /// `(id, isClient, digests)`: how the connection is encrypted. The list has names of digests and digests in turn.
+    RtcSecure
+    /// `(id, port)`: the other side wants channels, too.
+    RtcChannels
+    /// `(id, stream, label, protocol, isLoose, more, life, isAgreed)`
+    RtcAddChannel
+    /// `(id, stream, data)`: a text or bytes.
+    RtcSend
+    RtcEndChannel
+    RtcClose
+    /// `(id, ask)`: `heard('numbers', ask, list)` gets how the connection does, as `rtc.Peer.numbers` has it.
+    RtcNumbers
+    /// `(id, sections, name)`: what both sides agreed on for sound and pictures, and what all sources of this side go by. For each section `[mid, isSound,
+    /// codings, marks, sources, gives, sizes, goesWith]`, of which five are lists as `rtc.Plan` has them. The last one of those is empty if nothing goes out.
+    RtcPlans
+    /// `(id, section, device, isOff)`: the microphone or camera that goes into a section, or neither with 0. And `(id, section, left, right, rate)`: sound of a script.
+    RtcDevice
+    RtcSay
+    /// `(id, section)`: nothing of this side goes there any more, and the other one hears so at once.
+    RtcQuit
+    /// `(id, section, key, lasts)`: a key of a telephone is pressed, for so many milliseconds.
+    RtcPress
+    /// `(id, section, element, volume)`: an element plays the sound of a section, or no more with less than 0.
+    RtcPlay
+    /// `(id, section, on)`: `heard('sound', section, left, right)` gets it as well.
+    RtcFollow
+    /// `(id, section, feed)`: the pictures of a section go into this feed, as `feeds.blood` has them.
+    RtcFeed
+    /// `(id, section, feed, isDark)`: the last picture of a feed goes out, or a black one of that size.
+    RtcShow
+    /// `(id, section, isOut, on)`: `heard('coded', section, isOut, n, size, kind, source, time, isKey, width, height, number, loud, others, bytes)` gets what goes out of a
+    /// section, or comes in there, as `rtc.Coded` has it, and `(id, section, n, bytes)` gives it back. What isn't given back is left out.
+    RtcCode
+    RtcCoded
+    /// `(id, section, isOut, size)`: the next picture is one that needs none before it. Without a size that counts for all.
+    RtcWhole
+    /// `(id, section)`: `heard('voices', section, list)` tells from now on who is heard or seen in a section, as `rtc.Voice` has it.
+    RtcWatch
+    /// `(id, section, size, bits, pace, smaller, keepsSize, layers)`: how many bits and pictures a second there may be in one of its sizes, how many times smaller they are,
+    /// whether there are better few than smaller ones when there is little room, and how many layers in time.
+    RtcLimit
+}
+
+/// Nobody needs so many, and each has sockets.
+priv const MOST_CALLS: u64 = 500
+/// By their numbers in a list of `rtcPlans`.
+priv const PACKINGS: [rtc.Packing; 7] = [.Opus, .MuLaw, .ALaw, .Vp8, .Vp9, .H264, .Again]
+
+priv fn rtc_help(mut p: page.Page, f: RtcHelper, a: js.Args) -> js.Value fails { js.Throw } {
+    if f is .RtcCert {
+        let until = js.to_number(mut p, p.vm.arg(a, 0))?
+        let dice = rtc.Dice.new(random_bytes(mut p, 32))
+        let c = rtc.Cert.new(mut dice, p.vm.today(), until)
+        let both: Vec<js.Value> = [new_bytes(mut p, c.key), new_bytes(mut p, c.der)]
+        return p.vm.new_array(both).value()
+    }
+    if f is .RtcOpen {
+        if p.web.api.calls.len() >= MOST_CALLS { fail dom_error(mut p, "UnknownError", "Failed to construct 'RTCPeerConnection': Cannot create so many PeerConnections") }
+        let cert = rtc.Cert { key: need_bytes(mut p, p.vm.arg(a, 1))?, der: need_bytes(mut p, p.vm.arg(a, 2))? }
+        let (id, number) = (p.take_id(), p.near.number_of(p.realm))
+        p.web.api.sockets.insert(id, p.vm.arg(a, 0))
+        p.web.api.calls.push(id)
+        let seed = random_bytes(mut p, 32)
+        want(mut p, id, .Open { cert, seed, page: number })
+        return js.Value.int(id.to_u64())
+    }
+    if f is .RtcLive {
+        p.web.api.has_live_call = p.vm.to_bool(p.vm.arg(a, 0))
+        return js.UNDEFINED
+    }
+    let (id, x) = (js.to_uint32(mut p, p.vm.arg(a, 0))?, p.vm.arg(a, 1))
+    if !p.web.api.calls.contains(id) { return js.UNDEFINED }
+    let deed: page.Deed = match f {
+        .RtcCert | .RtcOpen | .RtcLive => return js.UNDEFINED
+        .RtcNames => .Names(text_arg(mut p, a, 1)?, text_arg(mut p, a, 2)?)
+        .RtcGather => {
+            let (list, servers) = (x.obj_or_none(), Vec<page.HelpingServer>.new())
+            for i in 0..p.vm.objs[list.id].items.len() / 7 {
+                let texts: Vec<str> = []
+                for j in 1..7u64 { texts.push(js.to_text(mut p, p.vm.element(list, i * 7 + j))?) }
+                servers.push(page.HelpingServer {
+                    ask: p.take_id(), is_turn: p.vm.to_bool(p.vm.element(list, i * 7)), how: texts[0].clone(), host: texts[1].clone(), port: std.num.min(std.num.parse_u64(texts[2]) ?? 0, 65535).to_u16(),
+                    url: texts[3].clone(), user: texts[4].clone(), word: texts[5].clone(),
+                })
+            }
+            .Gather { servers, hides: p.vm.to_bool(p.vm.arg(a, 2)) }
+        }
+        .RtcMeet => .Meet { leads: p.vm.to_bool(x), name: text_arg(mut p, a, 2)?, word: text_arg(mut p, a, 3)?, is_lite: p.vm.to_bool(p.vm.arg(a, 4)) }
+        .RtcPlace => {
+            let (host, port) = (text_arg(mut p, a, 1)?, js.to_uint32(mut p, p.vm.arg(a, 2))?)
+            let (kind, priority, number) = (text_arg(mut p, a, 3)?, js.to_uint32(mut p, p.vm.arg(a, 4))?, js.to_uint32(mut p, p.vm.arg(a, 5))?)
+            if host == "" { .NoPlace } else if port == 0 || port > 65535 { return js.UNDEFINED } else { .Place { ask: p.take_id(), host, port: port.to_u16(), kind, priority, number } }
+        }
+        .RtcSecure => {
+            let (list, digests) = (p.vm.arg(a, 2).obj_or_none(), Vec<(str, Vec<u8>)>.new())
+            for i in 0..p.vm.objs[list.id].items.len() / 2 {
+                let name = js.to_text(mut p, p.vm.element(list, i * 2))?
+                digests.push((name, need_bytes(mut p, p.vm.element(list, i * 2 + 1))?))
+            }
+            .Secure(p.vm.to_bool(x), move digests)
+        }
+        .RtcChannels => .Channels(std.num.min(js.to_uint32(mut p, x)?, 65535).to_u16())
+        .RtcAddChannel => {
+            let (stream, label, protocol) = (js.to_uint32(mut p, x)?.to_u16(), text_arg(mut p, a, 2)?, text_arg(mut p, a, 3)?)
+            let (more, life) = (js.to_uint32(mut p, p.vm.arg(a, 5))?, js.to_uint32(mut p, p.vm.arg(a, 6))?)
+            .AddChannel { stream, label, protocol, is_loose: p.vm.to_bool(p.vm.arg(a, 4)), more, life, is_agreed: p.vm.to_bool(p.vm.arg(a, 7)) }
+        }
+        .RtcSend => {
+            let (stream, data) = (js.to_uint32(mut p, x)?.to_u16(), p.vm.arg(a, 2))
+            let bytes: Vec<u8> = []
+            if data.is_str() { bytes.push_str(p.vm.text(data.as_str())) } else { bytes = need_bytes(mut p, data)? }
+            .Send { stream, is_text: data.is_str(), data: move bytes }
+        }
+        .RtcEndChannel => .EndChannel(js.to_uint32(mut p, x)?.to_u16())
+        .RtcClose => {
+            let _ = p.web.api.sockets.remove(id)
+            p.web.api.calls.retain({ c => c != id })
+            .Close
+        }
+        .RtcNumbers => .Numbers(js.to_uint32(mut p, x)?)
+        .RtcPlans => {
+            let (list, plans) = (x.obj_or_none(), Vec<rtc.Plan>.new())
+            for i in 0..p.vm.objs[list.id].items.len() { plans.push(plan_of(mut p, p.vm.element(list, i).obj_or_none())?) }
+            .Plans(move plans, text_arg(mut p, a, 2)?)
+        }
+        .RtcDevice => .Device(js.to_uint32(mut p, x)?.to_u64(), js.to_uint32(mut p, p.vm.arg(a, 2))?, p.vm.to_bool(p.vm.arg(a, 3)))
+        .RtcQuit => .Quit(js.to_uint32(mut p, x)?.to_u64())
+        .RtcPress => .Press { section: js.to_uint32(mut p, x)?.to_u64(), key: js.to_uint32(mut p, p.vm.arg(a, 2))?.to_u8(), lasts: js.to_number(mut p, p.vm.arg(a, 3))? }
+        .RtcSay => {
+            let (section, left, right) = (js.to_uint32(mut p, x)?.to_u64(), need_floats(mut p, p.vm.arg(a, 2))?, need_floats(mut p, p.vm.arg(a, 3))?)
+            let samples: Vec<f32> = Vec.with_capacity(left.len() * 2)
+            for i in 0..std.num.min(left.len(), right.len()) {
+                samples.push(left[i])
+                samples.push(right[i])
+            }
+            .Say { section, channels: 2, rate: js.to_uint32(mut p, p.vm.arg(a, 4))?, samples }
+        }
+        .RtcPlay => .Play { section: js.to_uint32(mut p, x)?.to_u64(), by: node_of(p, p.vm.arg(a, 2)).i, volume: js.to_number(mut p, p.vm.arg(a, 3))?.to_f32() }
+        .RtcFollow => .Follow(js.to_uint32(mut p, x)?.to_u64(), p.vm.to_bool(p.vm.arg(a, 2)))
+        .RtcCode => .Code { section: js.to_uint32(mut p, x)?.to_u64(), is_out: p.vm.to_bool(p.vm.arg(a, 2)), on: p.vm.to_bool(p.vm.arg(a, 3)) }
+        .RtcCoded => .Coded { section: js.to_uint32(mut p, x)?.to_u64(), id: js.to_number(mut p, p.vm.arg(a, 2))?.to_u64(), data: need_bytes(mut p, p.vm.arg(a, 3))? }
+        .RtcWhole => .Whole { section: js.to_uint32(mut p, x)?.to_u64(), is_out: p.vm.to_bool(p.vm.arg(a, 2)), size: if p.vm.arg(a, 3).is_undefined() { .None } else { .Some(js.to_uint32(mut p, p.vm.arg(a, 3))?.to_u64()) } }
+        .RtcWatch => .Watch(js.to_uint32(mut p, x)?.to_u64())
+        .RtcFeed => .Feed(js.to_uint32(mut p, x)?.to_u64(), js.to_uint32(mut p, p.vm.arg(a, 2))?)
+        .RtcShow => {
+            let (section, feed) = (js.to_uint32(mut p, x)?.to_u64(), js.to_uint32(mut p, p.vm.arg(a, 2))?)
+            let is_dark = p.vm.to_bool(p.vm.arg(a, 3))
+            let some: Vec<media.Picture> = []
+            if feed_picture(p, feed) is .Some(last) { some.push(if is_dark { last.darkened() } else { last.to_owned() }) }
+            .Show(section, some.try_pop() ?? return js.UNDEFINED)
+        }
+        .RtcLimit => {
+            let (section, size, bits) = (js.to_uint32(mut p, x)?.to_u64(), js.to_uint32(mut p, p.vm.arg(a, 2))?.to_u64(), js.to_number(mut p, p.vm.arg(a, 3))?)
+            .Limit { section, size, bits, pace: js.to_number(mut p, p.vm.arg(a, 4))?, smaller: js.to_number(mut p, p.vm.arg(a, 5))?, keeps_size: p.vm.to_bool(p.vm.arg(a, 6)), layers: js.to_uint32(mut p, p.vm.arg(a, 7))? }
+        }
+    }
+    want(mut p, id, move deed)
+    js.UNDEFINED
+}
+
+/// The numbers in a list.
+priv fn whole_numbers(mut p: page.Page, list: js.Object) -> Vec<u32> fails { js.Throw } {
+    let out: Vec<u32> = []
+    for i in 0..p.vm.objs[list.id].items.len() { out.push(js.to_uint32(mut p, p.vm.element(list, i))?) }
+    out
+}
+
+priv fn plan_of(mut p: page.Page, s: js.Object) -> rtc.Plan fails { js.Throw } {
+    let mid = js.to_text(mut p, p.vm.element(s, 0))?
+    let is_sound = p.vm.to_bool(p.vm.element(s, 1))
+    let all: Vec<Vec<u32>> = []
+    for i in 2..6u64 { all.push(whole_numbers(mut p, p.vm.element(s, i).obj_or_none())?) }
+    let (codings, marks, sources, gives, list, sizes) = (all[0].clone(), all[1].clone(), all[2].clone(), all[3].clone(), p.vm.element(s, 6).obj_or_none(), Vec<rtc.Size>.new())
+    for i in 0..p.vm.objs[list.id].items.len() / 3 {
+        let name = js.to_text(mut p, p.vm.element(list, i * 3))?
+        sizes.push(rtc.Size { name, source: js.to_uint32(mut p, p.vm.element(list, i * 3 + 1))?, again_source: js.to_uint32(mut p, p.vm.element(list, i * 3 + 2))? })
+    }
+    rtc.Plan {
+        mid, is_sound, goes_with: js.to_uint32(mut p, p.vm.element(s, 7))?, takes: [coding_of(codings, i * 3) for i in 0..codings.len() / 3], marks: marks_of(marks, 0), sources: [(sources[i * 2], sources[i * 2 + 1]) for i in 0..sources.len() / 2],
+        gives: if gives.len() < 15 || sizes.is_empty() { .None } else { .Some(rtc.Gives { coding: coding_of(gives, 0), again: gives[3].to_u8(), keys: gives[4].to_u8(), marks: marks_of(gives, 5), sizes, reads: rtc.Reads.of(gives[12], gives[13], gives[14]) }) },
+    }
+}
+
+priv fn coding_of(b: [u32], at: u64) -> rtc.Coding { rtc.Coding { number: b[at].to_u8(), packing: PACKINGS[std.num.min(b[at + 1], 6).to_u64()], of: b[at + 2].to_u8() } }
+
+priv fn marks_of(b: [u32], at: u64) -> rtc.Marks {
+    if at + 7 > b.len { return rtc.Marks { mid: 0, loud: 0, order: 0, sent: 0, turn: 0, size: 0, again_size: 0 } }
+    rtc.Marks { mid: b[at].to_u8(), loud: b[at + 1].to_u8(), order: b[at + 2].to_u8(), sent: b[at + 3].to_u8(), turn: b[at + 4].to_u8(), size: b[at + 5].to_u8(), again_size: b[at + 6].to_u8() }
+}
+
+/// What a script has as Float32Array.
+priv fn need_floats(mut p: page.Page, v: js.Value) -> Vec<f32> fails { js.Throw } {
+    let b = need_bytes(mut p, v)?
+    [f32.from_bits(std.bytes.load_u32_le(b, i * 4)) for i in 0..b.len() / 4]
+}
+
+/// Tells whoever keeps the connections what a page wants.
+priv fn want(mut p: page.Page, id: u32, move deed: page.Deed) {
+    if p.near.has_hands { return p.near.deeds.push((id, move deed)) }
+    p.near.calls.obey(id, move deed, p.now)
+    take_calls(mut p)
+}
+
+/// Without another thread for that, the connections are kept here.
+priv fn take_calls(mut p: page.Page) {
+    while !p.near.calls.work.is_empty() {
+        let (id, w) = p.near.calls.work.try_remove(0) ?? break
+        w.run()
+        p.near.calls.take(.Done(id, move w), p.now)
+    }
+    for s in move std.mem.take(mut p.near.calls.sights) { show_feed(mut p, s.feed, s.picture.clone()) }
+    for (_, m) in move std.mem.take(mut p.near.calls.out) { p.out.push(move m) }
+    let taken: u64 = 0
+    for (id, n) in move std.mem.take(mut p.near.calls.news) {
+        taken += page.weight(n)
+        hear_call(mut p, id, move n)
+    }
+    if taken > 0 {
+        p.near.calls.take(.Took(taken), p.now)
+        take_calls(mut p)
+    }
+}
+
+/// `In.Call`, if nobody else took it.
+pub fn call_news(mut p: page.Page, id: u32, move news: page.CallNews) {
+    p.near.calls.hear(id, move news, p.now)
+    take_calls(mut p)
+}
+
+/// `In.Heard` and `In.Seen`, for the same case.
+pub fn calls_hear(mut p: page.Page, ear: u32, samples: [u8]) {
+    if p.near.calls.is_empty() { return }
+    let number = p.near.number_of(p.realm)
+    p.near.calls.listen(number, ear, samples, p.now)
+    take_calls(mut p)
+}
+
+pub fn calls_look(mut p: page.Page, g: Glimpse) {
+    if move g.unpacked(p.now) is .Some(s) { p.near.calls.take(.Seen(move s), p.now) }
+    take_calls(mut p)
+}
+
+/// Tells the script what is new.
+pub fn hear_call(mut p: page.Page, id: u32, move news: rtc.News) {
+    let args: Vec<js.Value> = match move news {
+        .Found(f) => {
+            let (kind, address, server) = (text_value(mut p, f.kind.clone()), text_value(mut p, f.address.clone()), text_value(mut p, f.server.clone()))
+            [text_value(mut p, "place"), kind, address, js.Value.int(f.port.to_u64()), js.Value.int(f.priority.to_u64()), server, js.Value.bool(f.is_six)]
+        }
+        .Gathered => [text_value(mut p, "gathered")]
+        .Ice(s) => {
+            let word = match s { .New => "new", .Checking => "checking", .Connected => "connected", .Completed => "completed", .Disconnected => "disconnected", .Failed => "failed", .Closed => "closed" }
+            [text_value(mut p, "ice"), text_value(mut p, word)]
+        }
+        .Way { is_relayed, is_six, number, port, priority } => {
+            [text_value(mut p, "way"), js.Value.bool(is_relayed), js.Value.bool(is_six), js.Value.int(number.to_u64()), js.Value.int(port.to_u64()), js.Value.int(priority.to_u64())]
+        }
+        .Dtls(s, theirs) => {
+            let word = match s { .New => "new", .Connecting => "connecting", .Connected => "connected", .Closed => "closed", .Failed => "failed" }
+            [text_value(mut p, "secret"), text_value(mut p, word), new_bytes(mut p, move theirs)]
+        }
+        .Channel { stream, label, protocol, is_loose, more, life } => {
+            let (label, protocol) = (text_value(mut p, label), text_value(mut p, protocol))
+            [text_value(mut p, "channel"), js.Value.int(stream.to_u64()), label, protocol, js.Value.bool(is_loose), js.Value.int(more.to_u64()), js.Value.int(life.to_u64())]
+        }
+        .Joined => [text_value(mut p, "joined")]
+        .Opened(stream) => [text_value(mut p, "opened"), js.Value.int(stream.to_u64())]
+        .Message { stream, is_text, data } => {
+            p.agent.spoke = 0.0
+            let it = if is_text { text_value(mut p, std.text.from_utf8_lossy(data)) } else { new_bytes(mut p, move data) }
+            [text_value(mut p, "message"), js.Value.int(stream.to_u64()), it]
+        }
+        .Went { stream, size } => [text_value(mut p, "went"), js.Value.int(stream.to_u64()), js.Value.int(size)]
+        .Ending(stream) => [text_value(mut p, "ending"), js.Value.int(stream.to_u64())]
+        .Ended(stream) => [text_value(mut p, "ended"), js.Value.int(stream.to_u64())]
+        .Over(why) => [text_value(mut p, "over"), text_value(mut p, why)]
+        .Numbers(ask, all) => [text_value(mut p, "numbers"), js.Value.int(ask.to_u64()), p.vm.new_array([js.Value.num(x) for x in all]).value()]
+        .Stream(.Picture(_, _)) => return
+        .Stream(.Voices(section, all)) => {
+            let list: Vec<js.Value> = []
+            for v in all { list.push(p.vm.new_array([js.Value.int(v.source.to_u64()), js.Value.bool(v.is_mixed), if v.loud is .Some(n) { js.Value.num(10.0f64.pow(-n.to_f64() / 20.0)) } else { js.UNDEFINED }, js.Value.int(v.time.to_u64()), js.Value.num(v.at)]).value()) }
+            [text_value(mut p, "voices"), js.Value.int(section), p.vm.new_array(list).value()]
+        }
+        .Stream(.Comes(section)) => [text_value(mut p, "comes"), js.Value.int(section)]
+        .Stream(.Leaves(section)) => [text_value(mut p, "leaves"), js.Value.int(section)]
+        .Stream(.Coded(x)) => {
+            let others = p.vm.new_array([js.Value.int(n.to_u64()) for n in x.others]).value()
+            [
+                text_value(mut p, "coded"), js.Value.int(x.section), js.Value.bool(x.is_out), js.Value.int(x.id), js.Value.int(x.size), js.Value.int(x.kind.to_u64()), js.Value.int(x.source.to_u64()), js.Value.int(x.time.to_u64()),
+                js.Value.bool(x.is_key), js.Value.int(x.width.to_u64()), js.Value.int(x.height.to_u64()), js.Value.int(x.number.to_u64()), if x.loud is .Some(n) { js.Value.num(n.to_f64()) } else { js.UNDEFINED }, others, new_bytes(mut p, x.data.clone()),
+                js.Value.int(x.layer.id.to_u64()), js.Value.int(x.layer.of.to_u64()),
+            ]
+        }
+        .Stream(.Sound(section, samples)) => {
+            let (left, right) = ([samples[i * 2] for i in 0..samples.len() / 2], [samples[i * 2 + 1] for i in 0..samples.len() / 2])
+            let both = (new_floats(mut p, left), new_floats(mut p, right))
+            [text_value(mut p, "sound"), js.Value.int(section), both.0, both.1]
+        }
+    }
+    tell_socket(mut p, id, move args)
+}
+
+/// Whether the page has a connection to another browser, or wants one.
+pub fn is_calling(p: page.Page) -> bool { !p.web.api.calls.is_empty() }
+
+/// When a connection that is kept here has something to do without anybody saying so.
+pub fn calls_due(p: page.Page) -> f64 { p.near.calls.next() }
+
+/// Does it. Answers whether there was anything.
+pub fn tick_calls(mut p: page.Page) -> bool {
+    if !p.near.calls.tick(p.now) { return false }
+    take_calls(mut p)
+    true
+}

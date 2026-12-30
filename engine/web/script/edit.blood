@@ -1,0 +1,430 @@
+namespace web
+
+/// Typing into fields and into what `contenteditable` opens, and the clipboard. `$.use('edit')` has:
+/// - `key(el, name, text, mods)`: what a key does in a text. Answers whether it did something.
+/// - `shortcut(name, mods)`: the same where there is nothing to edit, and `turn(el, name, text, isBack)` in a date or a time.
+/// - `put(el, text, isPaste, html, isPlain)`: brings what is on the clipboard, or only the text of it.
+/// - `pasting()`: what the current paste event gave the page, if there is one.
+/// - `respell(el, text)`: puts this word in the place of a selected one that is misspelled.
+/// - `compose(el, text, at, isDone)`: brings text of an input method, and `settle(el)` leaves its draft as it is.
+/// - `change(el, inputType, data)`: one step of editing, with its events. Answers whether the text
+///   changed.
+/// - `document.execCommand`.
+pub const SOURCE_EDIT: str = r##"
+const { need } = $.use('base')
+const { fire } = $.use('events')
+
+const SHIFT = 1, CONTROL = 2, ALT = 4, META = 8
+// What `edit` answers when only the next letters look different.
+const STYLE = 2
+
+// `isWords`: spaces belong around it. `html`: what comes in, unless that is only text.
+const change = (el, inputType, data = null, dataTransfer = null, isWords = false, html = dataTransfer ? dataTransfer.getData('text/html') : '') => {
+  const about = { inputType, data, dataTransfer }, isBack = /^history/.test(inputType)
+  // Nothing happens while the caret is in something that can't be edited there.
+  if (!isBack && $.fieldKind(el) === 'editable' && !$.editTarget()) return false
+  // Nor does anything say that it deletes in a field that is only read.
+  if (/^delete/.test(inputType) && !$.canType(el)) return false
+  if (!fire(el, 'beforeinput', { ...about, targetRanges: $.targetRanges(el, inputType) })) return false
+  // Its older name, for what comes in.
+  const text = inputType === 'insertText' || inputType === 'insertFromPaste' ? data ?? $.use('drag').textOf(dataTransfer)
+    : (inputType === 'insertLineBreak' || inputType === 'insertParagraph') && $.fieldKind(el) !== 'text' ? '\n' : ''
+  if (text && !fire(el, 'textInput', { data: text })) return false
+  if ($.isPlainOnly(el)) html = isWords = ''
+  // The listener may have changed the page itself and left nothing to do here.
+  if (!isBack && $.focused() !== el) return false
+  const isDone = $.edit(el, html ? inputType === 'insertFromDrop' ? 'dropHTML' : 'pasteHTML' : inputType, html || (dataTransfer ? $.use('drag').textOf(dataTransfer) : data), isWords)
+  if (!isDone) return false
+  if (isDone !== STYLE) fire(el, 'input', about)
+  if (isBack) $.use('focus').moveFocus(el)
+  if ($.focused() === el) {
+    $.revealCaret(el)
+    $.openMenu(el)
+  }
+  return true
+}
+
+// One change back or forth, wherever on the page that was. The focus goes there, too, as in Chrome.
+const goBack = again => {
+  const el = $.undoTarget(again)
+  if (el) change(el, again ? 'historyRedo' : 'historyUndo')
+}
+
+// How far each key goes, and with Control held.
+const moves = {
+  __proto__: null,
+  ArrowLeft: { by: 'character', far: 'word', back: true },
+  ArrowRight: { by: 'character', far: 'word', back: false },
+  ArrowUp: { by: 'line', far: 'paragraph', back: true },
+  ArrowDown: { by: 'line', far: 'paragraph', back: false },
+  Home: { by: 'lineboundary', far: 'documentboundary', back: true },
+  End: { by: 'lineboundary', far: 'documentboundary', back: false },
+  PageUp: { by: 'page', far: 'page', back: true },
+  PageDown: { by: 'page', far: 'page', back: false },
+  '^a': { by: 'paragraphboundary', back: true },
+  '^e': { by: 'paragraphboundary', back: false },
+  '^up': { first: 'character', by: 'paragraphboundary', back: true },
+  '^down': { first: 'character', by: 'paragraphboundary', back: false },
+}
+
+// On a Mac people press other keys for the same. Answers which those would be here, or nothing if that does nothing in a text.
+const lines = { __proto__: null, ArrowLeft: 'Home', ArrowRight: 'End' }
+const ends = { __proto__: null, ArrowUp: 'Home', ArrowDown: 'End' }
+const paragraphs = { __proto__: null, ArrowUp: '^up', ArrowDown: '^down' }
+const letters = { __proto__: null, a: '^a', e: '^e', k: '^k', f: 'ArrowRight', b: 'ArrowLeft', n: 'ArrowDown', p: 'ArrowUp', d: 'Delete', h: 'Backspace', backspace: 'Backspace', v: 'PageDown', y: '^y', t: '^t', o: '^o' }
+const leaps = { __proto__: null, b: 'ArrowLeft', f: 'ArrowRight', backspace: 'Backspace' }
+// What Control+K took last, for Control+Y.
+let killed = ''
+const onMac = (name, mods) => {
+  const shift = mods & SHIFT, isErasing = name === 'Backspace' || name === 'Delete'
+  switch (mods & ~SHIFT) {
+    case 0:
+      // These scroll, and the caret stays, unless they select.
+      if (name === 'PageUp' || name === 'PageDown') return shift && [name, shift]
+      if (name === 'Home' || name === 'End') return shift && [name, CONTROL | shift]
+      return [name, isErasing ? 0 : shift]
+    case ALT: return [paragraphs[name] ?? name, isErasing ? CONTROL : $.isArrow(name) ? CONTROL | shift : shift]
+    case META:
+      if (isErasing) return name === 'Backspace' && [name, CONTROL | SHIFT]
+      if ($.lower(name) === 'y') return
+      return lines[name] ? [lines[name], shift] : [ends[name] ?? name, CONTROL | shift]
+    case CONTROL: {
+      const to = lines[name] ?? letters[$.lower(name)]
+      return to && [to, shift]
+    }
+    case CONTROL | ALT: {
+      const to = leaps[$.lower(name)]
+      return to && [to, isErasing ? CONTROL : CONTROL | shift]
+    }
+  }
+}
+
+const key = (el, name, text, mods) => {
+  const kind = $.fieldKind(el)
+  if (kind === 'editable') {
+    // What an element inside of an editor gets is nothing for the text while the caret is elsewhere.
+    if (!$.holdsCaret(el)) return false
+    el = $.focused()
+  }
+  if ($.isMac()) {
+    // That may send what was written, and adds nothing to it.
+    if (name === 'Enter' && mods & META) return kind === 'editable' || kind === 'lines'
+    const to = onMac(name, mods)
+    if (!to) return false
+    ;[name, mods] = to
+  }
+  const shift = !!(mods & SHIFT), control = !!(mods & (CONTROL | META))
+  const move = moves[name]
+  if (move) {
+    // One line has no pages, so the window goes on by one.
+    if (mods & ALT || move.by === 'page' && kind !== 'lines' && kind !== 'editable') return false
+    if (!shift || begins(el, false)) {
+      // From the end of a paragraph into the next one.
+      if (move.first) $.moveCaret(el, move.first, move.back, shift)
+      $.moveCaret(el, control && move.far || move.by, move.back, shift)
+    }
+    return true
+  }
+  switch (name) {
+    // What is selected goes as it is, however far the key would reach.
+    case 'Backspace':
+      change(el, control && isCaret(el) ? shift ? 'deleteSoftLineBackward' : 'deleteWordBackward' : 'deleteContentBackward')
+      return true
+    case 'Delete':
+      if (shift) clip(el, 'cut')
+      else change(el, control && isCaret(el) ? 'deleteWordForward' : 'deleteContentForward')
+      return true
+    case '^k': {
+      const reaches = isCaret(el)
+      if (reaches) $.moveCaret(el, 'paragraphboundary', false, true)
+      killed = $.isSecret() ? '' : $.selectedText() || '\n'
+      change(el, reaches ? 'deleteHardLineForward' : 'deleteContentForward')
+      return true
+    }
+    case '^y':
+      if (killed) change(el, 'insertText', killed)
+      return true
+    // The letters at both sides of the caret change places, or at the end of a line the two before it.
+    case '^t': {
+      if (!isCaret(el)) return true
+      const go = (back, selects) => { $.moveCaret(el, 'character', back, selects); return $.selectedText() }
+      const next = go(false, true), isInside = !!next && !next.includes('\n')
+      if (next) go(!isInside, false)
+      const second = go(true, true), first = go(true, true).slice(0, -second.length)
+      if (first && !(first + second).includes('\n')) change(el, 'insertTranspose', second + first)
+      else {
+        if (second) go(false, false)
+        if (isInside) go(true, false)
+      }
+      return true
+    }
+    // A new line, and the caret stays before it.
+    case '^o':
+      if (kind === 'editable' ? change(el, $.isPlainOnly(el) ? 'insertLineBreak' : 'insertParagraph') : change(el, 'insertLineBreak')) $.moveCaret(el, 'character', true, false)
+      return true
+    case 'Enter':
+      if (kind === 'editable') change(el, shift || $.isPlainOnly(el) ? 'insertLineBreak' : 'insertParagraph')
+      else if ($.canType(el)) change(el, 'insertLineBreak')
+      // Where there is only one line, Enter has more to do.
+      return kind === 'editable' || kind === 'lines'
+  }
+  if (control && !(mods & ALT)) return command(el, name, shift)
+  if (!text) return false
+  change(el, 'insertText', text)
+  return true
+}
+
+// What a key does in a date or a time, which goes part by part. Answers whether it did something.
+const turn = (el, name, text = '', isBack = false) => {
+  const did = $.turnMoment(el, name, text, isBack)
+  if (did === 3) $.use('forms').choose(el)
+  if (did === 2) {
+    fire(el, 'input')
+    fire(el, 'change')
+  }
+  return !!did
+}
+
+const isCaret = el => $.selectStart(el, false) !== null
+
+// Whether the page lets the keyboard select in `el`, everything or from the caret on.
+const begins = (el, all) => {
+  const from = $.selectStart(el, all)
+  return !from || fire(from, 'selectstart')
+}
+const selectAll = el => { if (begins(el, true)) $.selectAll(el, false) }
+
+const command = (el, name, shift) => {
+  switch (name) {
+    case 'b': case 'B': return format(el, 'formatBold')
+    case 'i': case 'I': return format(el, 'formatItalic')
+    case 'u': case 'U': return format(el, 'formatUnderline')
+  }
+  return common(name, shift)
+}
+
+const format = (el, inputType) => {
+  if ($.fieldKind(el) !== 'editable' || $.isPlainOnly(el)) return false
+  change(el, inputType)
+  return true
+}
+
+const shortcut = (name, mods) => stretch(name, mods) || !!(mods & ($.isMac() ? META : CONTROL | META)) && !(mods & ALT) && common(name, !!(mods & SHIFT))
+
+// What is selected on the page grows and shrinks with Shift and the keys that go through a text. A mere click selects nothing.
+const stretch = (name, mods) => {
+  const browse = $.browses(), extend = !!(mods & SHIFT)
+  if (!browse && (!extend || !$.isStretchable())) return false
+  if ($.isMac() && !(browse && !mods && /^(Home|End|PageUp|PageDown)$/.test(name))) {
+    const to = onMac(name, mods)
+    if (!to) return false
+    ;[name, mods] = to
+  }
+  const move = moves[name], body = $.body()
+  if (!move || !body || mods & ALT || !browse && move.by === 'page') return false
+  const to = $.moveCaret(body, mods & (CONTROL | META) ? move.far : move.by, move.back, extend)
+  if (browse && !extend) $.use('focus').followCaret(to, move.back)
+  return true
+}
+
+const common = (name, shift) => {
+  switch (name) {
+    case 'z': case 'Z': goBack(shift); return true
+    case 'y': case 'Y': goBack(true); return true
+    case 'a': case 'A': selectAll($.focused()); return true
+    case 'c': case 'C': case 'Insert': clip($.focused(), 'copy'); return true
+    // Pages that draw what can be cut listen to this.
+    case 'x': case 'X': clip($.focused(), 'cut'); return true
+    // The text itself comes from the browser, right after the key.
+    case 'v': case 'V': return true
+  }
+  return false
+}
+
+// --- The clipboard
+
+const clip = (el, type) => {
+  if ($.isSecret()) return true
+  const { makeTransfer, keep } = $.use('drag')
+  let clipboardData = makeTransfer()
+  // The page may choose what to copy.
+  const from = $.selectionTarget(), isOwn = !fire(from, type, { clipboardData })
+  if (!isOwn) {
+    clipboardData = makeTransfer()
+    const text = $.selectedText(), html = $.selectedHtml()
+    if (text) clipboardData.setData('text/plain', text)
+    if (html) clipboardData.setData('text/html', html)
+  }
+  const html = clipboardData.getData('text/html'), text = keep(clipboardData), isCut = !isOwn && type === 'cut', canCut = el && el === from && $.canType(el)
+  if (text !== null && (!isCut || canCut)) $.copy(text, html)
+  if (isCut && text !== null && canCut) change(el, 'deleteByCut')
+  // As in Chrome also when there was nothing to copy.
+  return true
+}
+
+let pasting
+const put = (el, text, isPaste, html = '', isPlain = false, image = undefined, hasFiles = false, rtf = '') => {
+  if (el && $.fieldKind(el) === 'moment') return turn(el, isPaste || text.length > 1 ? 'all' : '', text)
+  if (!isPaste) return el && $.canType(el) && change(el, 'insertText', text)
+  const { makeTransfer, textOf } = $.use('drag'), clipboardData = makeTransfer(text, html, isPlain, image, hasFiles, rtf)
+  const before = pasting
+  pasting = { text: textOf(clipboardData), html: textOf(clipboardData, 'text/html'), picture: image }
+  try {
+    if (!fire($.selectionTarget(), 'paste', { clipboardData })) return false
+  } finally { pasting = before }
+  // Some editors move the focus into a hidden box now, and look later what came there.
+  const to = $.focused()
+  // Without anything for it what is selected stays.
+  if (!to || !$.canType(to) || !text && !html && !image) return false
+  if (image) return $.fieldKind(to) === 'editable' && change(to, 'insertFromPaste', null, clipboardData, false, `<img src="data:image/png;base64,${$.toBase64(image)}" alt="">`)
+  // A field says what the text is; something larger hands over the whole clipboard.
+  return $.fieldKind(to) === 'editable' ? change(to, 'insertFromPaste', null, clipboardData) : change(to, 'insertFromPaste', text)
+}
+
+const respell = (el, text) => {
+  if (!el || !$.canType(el)) return
+  if ($.fieldKind(el) === 'editable') change(el, 'insertReplacementText', null, $.use('drag').makeTransfer(text))
+  else change(el, 'insertReplacementText', text)
+}
+
+// --- Input methods
+
+// The last draft.
+let draft = ''
+const compose = (el, text, at, isDone) => {
+  if (!el || !$.canType(el)) return
+  if (!$.isDrafting()) {
+    if (isDone && text) change(el, 'insertText', text)
+    if (isDone || !text) return
+    fire(el, 'compositionstart', { data: $.selectedText() })
+  }
+  // Without a text there is nothing to go on with.
+  isDone ||= !text
+  const about = { inputType: 'insertCompositionText', data: text, isComposing: true }
+  // In the order that Chrome has.
+  fire(el, 'compositionupdate', { data: text })
+  fire(el, 'beforeinput', { ...about, cancelable: false, targetRanges: $.targetRanges(el, 'insertCompositionText') })
+  if (isDone && text) fire(el, 'textInput', { data: text })
+  // Listeners may have moved the focus.
+  if ($.focused() !== el) return
+  $.draft(el, text, at, isDone)
+  draft = text
+  fire(el, 'input', about)
+  if (isDone) fire(el, 'compositionend', { data: text })
+  if ($.focused() === el) $.revealCaret(el)
+}
+const settle = el => {
+  $.settleDraft(el)
+  fire(el, 'compositionend', { data: draft })
+}
+
+// --- Commands of scripts
+
+const commands = {
+  __proto__: null,
+  copy: el => clip(el, 'copy'),
+  cut: el => clip(el, 'cut'),
+  selectall: el => (selectAll(el), true),
+  insertimage: (el, value) => value && step(el, 'insertImage', value),
+  createlink: (el, value) => value && step(el, 'insertLink', value),
+  unlink: el => step(el, 'insertLink', ''),
+}
+// The others are a step of editing each.
+const steps = {
+  __proto__: null,
+  inserttext: 'insertText', inserthtml: 'insertHTML', insertlinebreak: 'insertLineBreak', insertparagraph: 'insertParagraph',
+  inserthorizontalrule: 'insertHorizontalRule', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward',
+  undo: 'historyUndo', redo: 'historyRedo', bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline',
+  strikethrough: 'formatStrikeThrough', subscript: 'formatSubscript', superscript: 'formatSuperscript', forecolor: 'formatFontColor',
+  backcolor: 'formatBackColor', hilitecolor: 'formatBackColor', fontname: 'formatFontName', fontsize: 'formatFontSize',
+  removeformat: 'formatRemove', formatblock: 'formatBlock', insertorderedlist: 'insertOrderedList',
+  insertunorderedlist: 'insertUnorderedList', indent: 'formatIndent', outdent: 'formatOutdent', justifyleft: 'formatJustifyLeft',
+  justifycenter: 'formatJustifyCenter', justifyright: 'formatJustifyRight', justifyfull: 'formatJustifyFull',
+}
+// What a text without formatting can't have.
+const FORMATS = /^format|list|rule|link|image/i
+const isRefused = (el, name) => FORMATS.test(name) && ($.fieldKind(el) !== 'editable' || $.isPlainOnly(el))
+const step = (el, inputType, data) => {
+  if (!el || !$.canType(el) || isRefused(el, inputType)) return false
+  const isDone = $.edit(el, inputType, data)
+  if (isDone && /^history/.test(inputType)) $.use('focus').moveFocus(el)
+  const after = isDone && inputType === 'insertText' && $.focused() !== el && $.fieldKind(el) !== 'editable' ? [] : null
+  if (after) $.use('focus').moveFocus(el, undefined, undefined, after)
+  // As in Chrome, listeners hear of colors, fonts and blocks that don't exist, too.
+  if (isDone !== STYLE && (isDone || data && inputType === 'formatBlock' || /Color|FontName/.test(inputType))) fire(el, 'input', { inputType, data: inputType === 'insertText' ? data : null })
+  if (after) for (const event of after) fire(...event)
+  // Where there is nothing to do, that is done.
+  return !!isDone || !/^history|^format(Block|FontSize)|^insert(Paragraph|LineBreak)/.test(inputType) && !(isCaret(el) && /Remove|Link/.test(inputType))
+}
+const targetOf = name => name === 'undo' || name === 'redo' ? $.undoTarget(name === 'redo') : $.editTarget(name === 'inserttext')
+const settings = { __proto__: null, stylewithcss: true, defaultparagraphseparator: true, usecss: true }
+
+// What commands would change: whether it is so already, or what it is.
+const BLOCKS = 'address,article,aside,blockquote,dd,div,dl,dt,footer,h1,h2,h3,h4,h5,h6,header,hgroup,main,nav,p,pre,section'
+const words = {
+  __proto__: null, bold: 'bold', italic: 'italic', underline: 'underline', strikethrough: 'line-through', subscript: 'sub', superscript: 'super',
+  justifyleft: 'left', justifycenter: 'center', justifyright: 'right', justifyfull: 'justify',
+}
+// The caret can be in a list in another one. More than that has to begin and end in lists of that kind, and not all of it in one
+// that has the other kind in it.
+const listed = (kind, other) => {
+  const ends = $.selectedEnds()
+  if ($.selectStart(null, false)) return !!ends[0]?.closest(kind)
+  const [from, to] = ends.map(el => el.closest('ol,ul'))
+  return !!from?.matches(kind) && !!to?.matches(kind) && (from !== to || !from.querySelector(other))
+}
+const state = name => name === 'insertorderedlist' ? listed('ol', 'ul') : name === 'insertunorderedlist' ? listed('ul', 'ol') : !!words[name] && $.traitNow(steps[name]) === words[name]
+
+// The command that one of the methods below is about.
+const asked = (args, method) => {
+  need(args, 1, `execute '${method}' on 'Document'`)
+  return $.lower(`${args[0]}`)
+}
+
+$.part({
+  key, shortcut, turn, put, change, compose, settle, respell,
+  pasting: () => pasting,
+  queryCommandState(name) {
+    name = asked(arguments, 'queryCommandState')
+    return name === 'stylewithcss' ? $.editWith(name) === 'true' : state(name)
+  },
+  queryCommandIndeterm(name) {
+    name = asked(arguments, 'queryCommandIndeterm')
+    return !!words[name] && $.traitNow(steps[name]) === null
+  },
+  queryCommandValue(name) {
+    name = asked(arguments, 'queryCommandValue')
+    if (name === 'defaultparagraphseparator') return $.editWith(name)
+    if (name === 'formatblock') {
+      const [from, to] = $.selectedEnds(), host = $.editTarget()
+      const kind = el => {
+        const block = el.closest(BLOCKS)
+        return block && !(host && $.common(block, host) === block) ? $.lower(block.localName) : ''
+      }
+      return !from ? '' : kind(from) === kind(to) ? kind(from) : kind($.common(from, to))
+    }
+    if (name.endsWith('list') || words[name] && !name.startsWith('justify')) return `${state(name)}`
+    return name in steps ? $.traitNow(steps[name], true) ?? '' : ''
+  },
+  execCommand(name, showUi = false, value = '') {
+    name = asked(arguments, 'execCommand')
+    value = name === 'inserthtml' ? $.sinkText(value ?? '', 0, 'Document execCommand') : `${value ?? ''}`
+    // The older name of that means the opposite.
+    if (name === 'usecss') return !!$.editWith('stylewithcss', `${$.lower(value) === 'false'}`)
+    if (settings[name]) return $.editWith(name, value) !== null
+    const el = targetOf(name)
+    return !!(commands[name]?.(el ?? $.focused(), value) ?? (name in steps && step(el, steps[name], value)))
+  },
+  queryCommandSupported(name) {
+    name = asked(arguments, 'queryCommandSupported')
+    return name in commands || name in steps || name in settings
+  },
+  queryCommandEnabled(name) {
+    name = asked(arguments, 'queryCommandEnabled')
+    if (name === 'selectall' || name in settings) return true
+    const el = targetOf(name)
+    if (name === 'copy' || name === 'cut') return !!$.selectedText() && (name === 'copy' || !!el)
+    return !!el && (name in steps || name in commands) && !isRefused(el, steps[name] ?? name)
+  },
+})
+"##

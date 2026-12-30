@@ -1,0 +1,670 @@
+/// Drawing bitmaps at any size and angle.
+///
+/// A pixel on the canvas gets the average of the piece of image it stands for, or of a piece one
+/// image pixel wide when that is larger. So the same rule averages when an image shrinks and blends
+/// neighbours when it grows. One that shrinks to more than half its size, as most photos do, gets the
+/// average of a smaller piece: that is as crisp as in Chrome.
+namespace paint
+
+/// The pixels of an image file, or nothing if it isn't one we know.
+pub fn Bitmap.decode(bytes: [u8]) -> Option<Bitmap> {
+    let x = read_image(bytes)?
+    let (pixels, opaque) = pixels_of(x.pixels.view_of()[..x.w.to_u64() * x.h.to_u64() * 4])
+    .Some(Bitmap { width: x.w, height: x.h, pixels: move pixels, opaque, turned: way_up(bytes) })
+}
+
+/// How this looks below another one of its size that is so opaque. `None`: something shows through them, and it matters what that is.
+pub fn Bitmap.fading(b: Bitmap, over: Bitmap, opacity: f32) -> Option<Bitmap> {
+    if (b.width, b.height, b.pixels.len()) != (over.width, over.height, over.pixels.len()) || b.pixels.len() != b.width.to_u64() * b.height.to_u64() || b.bright || over.bright { return .None }
+    let out = new_bitmap(b.width, b.height)
+    mix_rows(mut out.pixels.slice_mut(0, b.pixels.len()), b.pixels.view_of(), over.pixels.view_of(), (opacity * 256.0 + 0.5).to_u32())
+    if out.pixels.any({ x => x >> 24 != 255 }) { return .None }
+    out.opaque = true
+    .Some(out)
+}
+
+/// Notes that an image is drawn, and answers whether that is in vain because its pixels aren't there.
+pub fn Canvas.lacks(mut c: Canvas, image: Bitmap) -> bool {
+    if image.file != 0 && !c.files.contains(image.file) { c.files.push(image.file) }
+    image.pixels.len() < image.width.to_u64() * image.height.to_u64()
+}
+
+/// Draws the part `from` of an image into `to`, smoothly unless `crisp`.
+pub fn Canvas.draw_bitmap(mut c: Canvas, image: Bitmap, from: Rect, to: Rect, opacity: f32, crisp: bool) {
+    let part = from.intersect(image.area().rect())
+    if from.is_empty() || to.is_empty() || part.is_empty() { return }
+    let most = opacity.max(0.0).min(1.0)
+    // From the image to the canvas.
+    let (sx, sy) = (to.w / from.w, to.h / from.h)
+    let shown = Rect { x: to.x + (part.x - from.x) * sx, y: to.y + (part.y - from.y) * sy, w: part.w * sx, h: part.h * sy }
+    let place = c.now.matrix.after(Matrix { a: sx, b: 0.0, c: 0.0, d: sy, e: to.x - from.x * sx, f: to.y - from.y * sy })
+    let .Some(back) = place.inverse() else { return }
+    let b = place.bounds(part)
+    let area = touched(b, c.now.clip)
+    if area.is_empty() || c.lacks(image) { return }
+    if c.take_sign(image, from, place.bounds(from)) is .Some(sign) {
+        let way = std.mem.replace(mut c.way, .Keep)
+        c.draw_bitmap(sign.made, part_of_sign(sign, from), to, opacity, crisp)
+        c.way = way
+        return if sign.stamp != 0 { c.signs.push(move sign) }
+    }
+    if c.on_paper() {
+        if image.bright { return c.write_picture(Bitmap { width: image.width, height: image.height, pixels: [held(p) for p in image.pixels], opaque: image.opaque }, part, shown, most, crisp) }
+        return c.write_picture(image, part, shown, most, crisp)
+    }
+    c.drawn = c.drawn.join(area)
+    let spans: Vec<Span> = []
+    let width = area.width()
+    make_room(mut c.room.colors, width)
+    if place.is_upright() {
+        if (part.w > b.w * 1.2 || part.h > b.h * 1.2) && !crisp && image.stamp != 0 && place.a > 0.0 && place.d > 0.0 && is_whole(b.x) && is_whole(b.y) && is_whole(b.w) && is_whole(b.h) {
+            if c.shrink(image, part, b.w.round().to_u64(), b.h.round().to_u64(), width * area.height()) is .Some(small) {
+                c.save()
+                c.now.matrix = IDENTITY
+                c.draw_bitmap(small.made, small.made.area().rect(), Rect { x: b.x.round(), y: b.y.round(), w: small.w.to_f32(), h: small.h.to_f32() }, opacity, false)
+                c.restore()
+                c.shrunk.push(move small)
+                return
+            }
+        }
+        // Counted from the area, a picture comes out the same wherever it is on a large canvas. Scripts that look whether there is an emoji draw it twice.
+        let columns = windows(0, width, (area.x0.to_f32() - place.e) * back.a, back.a, part.x, part.x + part.w, crisp)
+        let rows = windows(0, area.height(), (area.y0.to_f32() - place.f) * back.d, back.d, part.y, part.y + part.h, crisp)
+        let copy = place.a > 0.0 && place.d > 0.0 && (b.w - part.w).abs() < 0.002 && (b.h - part.h).abs() < 0.002
+            && is_whole(b.x) && is_whole(b.y) && is_whole(part.x) && is_whole(part.y)
+            // A rounding error past the edge of a pixel makes the area one wider than the image.
+            && columns.nearest[0].to_u64() + width <= image.width.to_u64()
+        let is_plain = copy && image.opaque && most == 1.0 && !c.now.masked
+        let sums: Vec<u32> = []
+        let grown = Grown.new(columns, rows, back.d, width)
+        for y in area.y0..area.y1 {
+            if y <= area.y0 + 1 || y == area.y1 - 1 { box_row(b, area, y, most, mut spans) }
+            let i = (y - area.y0).to_u64()
+            if copy {
+                let at = rows.nearest[i].to_u64() * image.width.to_u64() + columns.nearest[0].to_u64()
+                if is_plain {
+                    let here = y.to_u64() * c.bitmap.width.to_u64() + area.x0.to_u64()
+                    let _ = std.slice.copy_from(mut c.bitmap.pixels.slice_mut(here, here + width), image.pixels.view_of()[at..at + width])
+                    continue
+                }
+                put(mut c.bitmap, mut c.room.cover, current(c.masks, c.now), y, spans, .Row { colors: image.pixels.view_of()[at..at + width], x: area.x0, bright: image.bright })
+            } else {
+                grown.row(image, columns, rows, i, mut sums, mut c.room.colors.slice_mut(0, width))
+                put(mut c.bitmap, mut c.room.cover, current(c.masks, c.now), y, spans, .Row { colors: c.room.colors, x: area.x0, bright: image.bright })
+            }
+        }
+        return
+    }
+    // An image that shrinks is averaged first and turned after. A sine and a cosine make a hair less than 1 of its size, which is all of it, and nobody sees a fiftieth.
+    let size: fn(f32, f32) -> f32 = { long, k => if k > 0.98 { long.ceil() } else { (long * k).round().max(1.0) } }
+    let (w, h) = (size(part.w, hypot(place.a, place.b)), size(part.h, hypot(place.c, place.d)))
+    if !crisp && (w < part.w.ceil() || h < part.h.ceil()) {
+        let columns = windows(0, w.to_u64(), part.x, part.w / w, part.x, part.x + part.w, false)
+        let rows = windows(0, h.to_u64(), part.y, part.h / h, part.y, part.y + part.h, false)
+        let small = resample(image, columns, rows)
+        c.draw_bitmap(small, Rect { x: 0.0, y: 0.0, w, h }, shown, opacity, false)
+        return
+    }
+    let corners = Area {
+        x0: part.x.floor().to_i32(), y0: part.y.floor().to_i32(), x1: (part.x + part.w).ceil().to_i32() - 1,
+        y1: (part.y + part.h).ceil().to_i32() - 1,
+    }
+    begin(mut c.raster, area)
+    c.path.clear()
+    c.path.add_rect(shown)
+    c.raster.add(c.path, c.now.matrix)
+    while c.raster.next_row(.NonZero) {
+        spans.clear()
+        for s in c.raster.spans { push_span(mut spans, s.x, s.len.to_u64(), (s.cover.to_f32() * most + 0.5).to_u8()) }
+        if spans.is_empty() { continue }
+        // What is turned or leans has no gaps in a row.
+        let (y, last) = (c.raster.row, spans[spans.len() - 1])
+        let (from, to) = ((spans[0].x - area.x0).to_u64(), (last.x - area.x0).to_u64() + last.len.to_u64())
+        if crisp {
+            for i in from..to {
+                let (u, v) = back.apply((area.x0 + i.to_i32()).to_f32() + 0.5, y.to_f32() + 0.5)
+                c.room.colors[i] = nearest(image, corners, u, v)
+            }
+        } else { sample_row(image, corners, back, spans[0].x, y, mut c.room.colors.slice_mut(from, to)) }
+        put(mut c.bitmap, mut c.room.cover, current(c.masks, c.now), y, spans, .Row { colors: c.room.colors, x: area.x0, bright: image.bright })
+    }
+}
+
+/// A part of a picture in this many pixels, which are fewer than its own.
+priv struct Shrunk {
+    stamp: u32
+    part: Rect
+    w: u64
+    h: u64
+    /// How many of them were drawn so far, and all of them once that is more than there are.
+    drawn: u64
+    made: Bitmap
+}
+
+/// So many pixels of such pictures stay, and so many of them.
+priv const MOST_SHRUNK: u64 = 1 << 22
+priv const MANY_SHRUNK: u64 = 200
+
+/// Notes that so many pixels are drawn of a part of a picture that takes `w` times `h` of them. Answers all of it once that is less work: what scrolls or moves
+/// has the same pictures painted again and again. Whoever takes it puts it back.
+priv fn Canvas.shrink(mut c: Canvas, image: Bitmap, part: Rect, w: u64, h: u64, pixels: u64) -> Option<Shrunk> {
+    if w * h == 0 || w * h > MOST_SHRUNK / 2 { return .None }
+    let i = c.shrunk.find_index({ x => x.stamp == image.stamp && x.part == part && x.w == w && x.h == h }) ?? c.shrunk.len()
+    let x = c.shrunk.try_remove(i) ?? Shrunk { stamp: image.stamp, part, w, h, drawn: 0, made: new_bitmap(0, 0) }
+    x.drawn += pixels
+    if !x.made.pixels.is_empty() { return .Some(x) }
+    if x.drawn > w * h {
+        let held = w * h
+        for y in c.shrunk { held += y.made.pixels.len() }
+        while held > MOST_SHRUNK && !c.shrunk.is_empty() {
+            held -= c.shrunk[0].made.pixels.len()
+            let _ = c.shrunk.try_remove(0)
+        }
+        x.made = resample(image, windows(0, w, part.x, part.w / w.to_f32(), part.x, part.x + part.w, false), windows(0, h, part.y, part.h / h.to_f32(), part.y, part.y + part.h, false))
+        x.made.opaque = image.opaque
+        return .Some(x)
+    }
+    if c.shrunk.len() >= MANY_SHRUNK { let _ = c.shrunk.try_remove(0) }
+    c.shrunk.push(move x)
+    .None
+}
+
+/// Lays copies of an image side by side, pixel for pixel, the first one at `x`, `y`. The canvas is upright.
+pub fn Canvas.draw_tiled(mut c: Canvas, image: Bitmap, x: f32, y: f32, across: u64, down: u64) {
+    let (w, h) = (image.width.to_u64(), image.height.to_u64())
+    if w == 0 || h == 0 || image.pixels.len() < w * h { return }
+    let m = c.now.matrix
+    let (left, top) = (to_whole(x * m.a + m.e).to_i32(), to_whole(y * m.d + m.f).to_i32())
+    let (right, bottom) = (left.to_i64() + (w * across).to_i64(), top.to_i64() + (h * down).to_i64())
+    let last = std.i32.MAX.to_i64()
+    let area = Area { x0: left, y0: top, x1: std.num.min(right, last).to_i32(), y1: std.num.min(bottom, last).to_i32() }.meet(c.now.clip)
+    if area.is_empty() { return }
+    if c.take_sign(image, image.area().rect(), Rect { x: left.to_f32(), y: top.to_f32(), w: (w * across).to_f32(), h: (h * down).to_f32() }.intersect(c.now.clip.rect())) is .Some(sign) {
+        let way = std.mem.replace(mut c.way, .Keep)
+        c.draw_tiled(sign.made, x, y, across, down)
+        c.way = way
+        return if sign.stamp != 0 { c.signs.push(move sign) }
+    }
+    c.drawn = c.drawn.join(area)
+    // Rows with all copies in them, as many as differ.
+    let (width, high) = (area.width(), std.num.min(h, area.height()))
+    let rows = Vec.filled<u32>(width * high, 0)
+    for j in 0..high {
+        let row = ((area.y0 - top).to_u64() + j) % h * w
+        let (at, to) = ((area.x0 - left).to_u64() % w, j * width)
+        while to < (j + 1) * width {
+            let n = std.num.min(w - at, (j + 1) * width - to)
+            let _ = std.slice.copy_from(mut rows.slice_mut(to, to + n), image.pixels.view_of()[row + at..row + at + n])
+            to += n
+            at = 0
+        }
+    }
+    let spans = [Span { x: area.x0, len: width.to_u32(), cover: 255 }]
+    for y in area.y0..area.y1 {
+        let from = (y - area.y0).to_u64() % high * width
+        put(mut c.bitmap, mut c.room.cover, current(c.masks, c.now), y, spans, .Row { colors: rows.view_of()[from..from + width], x: area.x0, bright: image.bright })
+    }
+}
+
+/// Covers all that the clip shows with copies of a tile side by side, one of them at `to`. Answers whether it could: it only does that on a canvas that is upright. A row of the
+/// tile without anything in it takes no time, and those are most of them in a ground with dots.
+fn Canvas.pave(mut c: Canvas, tile: Bitmap, to: Rect, opacity: f32) -> bool {
+    let (w, h, area) = (tile.width.to_f32(), tile.height.to_f32(), c.now.clip)
+    let place = c.now.matrix.after(Matrix { a: to.w / w, d: to.h / h, e: to.x, f: to.y, ..IDENTITY })
+    let .Some(back) = place.inverse() else { return true }
+    if !place.is_upright() || !(place.a > 0.0 && place.d > 0.0) || c.on_paper() { return false }
+    if area.is_empty() { return true }
+    // The pixels of the tile, counted from one that lies before all of that.
+    let before = ((area.x0.to_f32() * back.a + back.e) / w).floor() - 1.0
+    let above = ((area.y0.to_f32() * back.d + back.f) / h).floor() - 1.0
+    let columns = windows(area.x0, area.width(), back.e - before * w, back.a, 0.0, FAR, false)
+    let rows = windows(area.y0, area.height(), back.f - above * h, back.d, 0.0, FAR, false)
+    // One row of them next to each other, which goes on with its first rows below the last.
+    let (n, across, wide) = (tile.height.to_u64(), tile.width.to_u64(), columns.high.to_u64())
+    if (n + rows.taps) * wide > MOST_PAVED { return false }
+    let strip = new_bitmap(wide.to_u32(), (n + rows.taps).to_u32())
+    let is_empty = [!tile.pixels.view_of()[y * across..(y + 1) * across].any({ p => p != 0 }) for y in 0..n]
+    for y in 0..n + rows.taps {
+        if is_empty[y % n] { continue }
+        let (x, from) = (0u64, tile.pixels.view_of()[y % n * across..(y % n + 1) * across])
+        while x < wide {
+            let some = std.num.min(across, wide - x)
+            let _ = std.slice.copy_from(mut strip.pixels.slice_mut(y * wide + x, y * wide + x + some), from[..some])
+            x += some
+        }
+    }
+    c.drawn = c.drawn.join(area)
+    make_room(mut c.room.colors, area.width())
+    let (sums, spans): (Vec<u32>, [Span; 1]) = ([], [Span { x: area.x0, len: area.width().to_u32(), cover: (opacity.max(0.0).min(1.0) * 255.0 + 0.5).to_u8() }])
+    for i in 0..area.height() {
+        let first = rows.first[i].to_u64() % n
+        rows.first[i] = first.to_u32()
+        let k: u64 = 0
+        while k < rows.taps && is_empty[(first + k) % n] { k += 1 }
+        if k == rows.taps { continue }
+        image_row(strip, columns, rows, i, mut sums, mut c.room.colors.slice_mut(0, area.width()))
+        put(mut c.bitmap, mut c.room.cover, current(c.masks, c.now), area.y0 + i.to_i32(), spans[..], .Row { colors: c.room.colors, x: area.x0, bright: false })
+    }
+    true
+}
+
+/// So many pixels may a row of tiles have.
+priv const MOST_PAVED: u64 = 1 << 24
+
+/// Which pixels of an image each pixel of the canvas averages along one axis, and how much of each.
+struct Windows {
+    /// The one in the middle, and the first of the `taps` that count.
+    pub nearest: Vec<u32>
+    pub first: Vec<u32>
+    pub taps: u64
+    /// `taps` for each pixel, adding up to 65536.
+    pub weights: Vec<u32>
+    /// The same adding up to 256, where there are more than two and not too many for that: first those for the first tap of all pixels.
+    brief: Vec<u32> = []
+    /// Everything that counts for any pixel, up to but not including `high`.
+    pub low: u32
+    pub high: u32
+    /// All but the first and the last are the same two halves of pixels that lie side by side: the image only moves.
+    steps: bool = false
+}
+
+/// The windows of `n` pixels from `from` on, when `x` lies at `x * step + zero` in the image. What
+/// they average stays between `low` and `high`.
+fn windows(from: i32, n: u64, zero: f32, step: f32, low: f32, high: f32, crisp: bool) -> Windows {
+    let all = step.abs().to_f64()
+    let half = if crisp { 0.0 } else if all < 2.0 { most(all * all / 2.0, 1.0) * 0.5 } else { all * 0.5 }
+    let (start, end) = (low.to_f64(), high.to_f64())
+    let last = end.ceil() - 1.0
+    // Scripts draw hundreds of small pictures for each frame, so this counts.
+    let w = Windows { nearest: Vec.with_capacity(n), first: Vec.with_capacity(n), taps: 1, weights: [], low: std.u32.MAX, high: 0 }
+    let parts: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = (from.to_f64() + i.to_f64() + 0.5) * step.to_f64() + zero.to_f64()
+        let middle = least(least(most(at, start), end).floor(), last)
+        let (a, b) = (most(at - half, start), least(at + half, end))
+        // Less than a thousandth of a pixel doesn't count.
+        let (near_a, near_b) = ((a + 0.5).floor(), (b + 0.5).floor())
+        if (a - near_a).abs() < 0.001 { a = near_a }
+        if (b - near_b).abs() < 0.001 { b = near_b }
+        if !(b > a) {
+            a = middle
+            b = middle + 1.0
+        }
+        w.nearest.push(middle.to_u32())
+        parts.push((a, b))
+        w.low = std.num.min(w.low, a.to_u32())
+        w.high = std.num.max(w.high, b.ceil().to_u32())
+        w.taps = std.num.max(w.taps, b.ceil().to_u64() - a.to_u64())
+    }
+    w.weights = Vec.filled<u32>(n * w.taps, 0)
+    for i in 0..n {
+        let (a, b) = parts[i]
+        let first = std.num.min(a.to_u32(), w.high - w.taps.to_u32())
+        // Differences of rounded sums, so that nothing gets lost.
+        let k = 65536.0 / (b - a)
+        let before: u32 = 0
+        for j in 0..w.taps {
+            let sum = ((least(most((first.to_u64() + j + 1).to_f64(), a), b) - a) * k + 0.5).to_u32()
+            w.weights[i * w.taps + j] = sum - before
+            before = sum
+        }
+        w.first.push(first)
+    }
+    w.steps = w.taps == 2 && step == 1.0 && n > 2
+    if w.steps { for i in [n / 2, n - 2] { w.steps = w.steps && w.first[i] == w.first[1] + (i - 1).to_u32() && w.weights[i * 2 + 1] / 256 == w.weights[3] / 256 } }
+    if w.taps > 2 && w.taps <= FEW_TAPS {
+        w.brief = Vec.filled<u32>(n * w.taps, 0)
+        for i in 0..n {
+            let (sum, before): (u32, u32) = (0, 0)
+            for j in 0..w.taps {
+                sum += w.weights[i * w.taps + j]
+                w.brief[j * n + i] = (sum + 128) / 256 - before
+                before = (sum + 128) / 256
+            }
+        }
+    }
+    w
+}
+
+@inline(always)
+priv fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+@inline(always)
+priv fn most(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// With more pixels in one, the weights of each would be too small for 8 bits.
+const FEW_TAPS: u64 = 16
+
+priv fn resample(image: Bitmap, columns: Windows, rows: Windows) -> Bitmap {
+    let (w, h) = (columns.first.len(), rows.first.len())
+    let out = Bitmap { bright: image.bright, ..new_bitmap(w.to_u32(), h.to_u32()) }
+    let sums: Vec<u32> = []
+    if out.width != 0 { for i in 0..h { image_row(image, columns, rows, i, mut sums, mut out.pixels.slice_mut(i * w, (i + 1) * w)) } }
+    out
+}
+
+/// Row `i` of an image under these windows. `sums` is room for one row of the image.
+@overflow(wrap)
+priv fn image_row(image: Bitmap, columns: Windows, rows: Windows, i: u64, mut sums: Vec<u32>, mut out: [u32]) {
+    let width = (columns.high - columns.low).to_u64()
+    let top = rows.first[i].to_u64() * image.width.to_u64() + columns.low.to_u64()
+    if rows.taps <= 2 && columns.taps <= 2 {
+        // Two pixels down and two across, at most. 8 bits of each weight will do.
+        let below = top + (rows.taps - 1) * image.width.to_u64()
+        let row = image.pixels.view_of()[top..top + width]
+        // Every column is one of the image, and they don't run backwards.
+        if columns.taps == 1 && width == out.len && columns.first[0] == columns.low { return mix_rows(mut out, row, image.pixels.view_of()[below..below + width], if rows.taps == 2 { rows.weights[i * 2 + 1] / 256 } else { 0 }) }
+        make_room(mut sums, width)
+        mix_rows(mut sums.slice_mut(0, width), row, image.pixels.view_of()[below..below + width], if rows.taps == 2 { rows.weights[i * 2 + 1] / 256 } else { 0 })
+        mix_pairs(mut out, sums.view_of()[..width], columns)
+        return
+    }
+    if (rows.taps <= 2 || !rows.brief.is_empty()) && (columns.taps <= 2 || !columns.brief.is_empty()) {
+        // First down, two numbers for each pixel of the image, then across.
+        let whole = (width + 7) / 8 * 16
+        make_room(mut sums, whole)
+        let anew = true
+        for k in 0..rows.taps {
+            let row = top + k * image.width.to_u64()
+            let weight = if !rows.brief.is_empty() { rows.brief[k * rows.first.len() + i] } else if rows.taps == 1 { 256 } else if k == 1 { rows.weights[i * 2 + 1] / 256 } else { 256 - rows.weights[i * 2 + 1] / 256 }
+            if weight == 0 { continue }
+            add_pairs(mut sums.slice_mut(0, whole), image.pixels.view_of()[row..row + width], weight, anew)
+            anew = false
+        }
+        join_pairs(mut sums.slice_mut(0, whole), width)
+        if columns.taps <= 2 { mix_pairs(mut out, sums.view_of()[..width], columns) } else { mix_windows(mut out, sums.view_of()[..width], columns) }
+        return
+    }
+    // The same with four numbers for each pixel.
+    sums.clear()
+    sums.append_copy(Vec.filled<u32>(width * 4, 0))
+    for k in 0..rows.taps {
+        let row = top + k * image.width.to_u64()
+        let weight = rows.weights[i * rows.taps + k]
+        if weight != 0 { add_row(mut sums.view_of_mut(), image.pixels.view_of()[row..row + width], weight) }
+    }
+    // Then across.
+    let bytes = std.simd.u32x4.from_array([0, 8, 16, 24])
+    let half = std.simd.u32x4.splat(1 << 23)
+    for x in 0..out.len {
+        let first = (columns.first[x] - columns.low).to_u64() * 4
+        let weights = columns.weights.view_of()[x * columns.taps..(x + 1) * columns.taps]
+        let near = sums.view_of()[first..first + columns.taps * 4]
+        let sum = half
+        for k in 0..weights.len {
+            sum = sum + (std.simd.u32x4.load_slice(near, k * 4) >> 8) * std.simd.u32x4.splat(weights[k])
+        }
+        out[x] = ((sum >> 24) << bytes).reduce_add()
+    }
+}
+
+/// Two rows of an image that grows, each as wide as it is drawn: most rows on the canvas come from the same two as the one above, and are only another mix of them.
+struct Grown {
+    /// Even rows of the image come first, then odd ones. Nothing for an image that doesn't grow.
+    priv rows: Vec<u32>
+    priv held: [u64; 2]
+}
+
+/// For rows of `width` pixels, each `step` of the image high.
+fn Grown.new(columns: Windows, rows: Windows, step: f32, width: u64) -> Grown {
+    Grown { rows: Vec.filled(if step.abs() < 1.0 && rows.taps == 2 && columns.taps <= 2 { width * 2 } else { 0 }, 0), held: [std.u64.MAX; 2] }
+}
+
+/// `image_row`
+fn Grown.row(mut g: Grown, image: Bitmap, columns: Windows, rows: Windows, i: u64, mut sums: Vec<u32>, mut out: [u32]) {
+    if g.rows.is_empty() { return image_row(image, columns, rows, i, mut sums, mut out) }
+    let (first, wide, n) = (rows.first[i].to_u64(), image.width.to_u64(), out.len)
+    for y in first..first + 2 {
+        if g.held[y % 2] == y { continue }
+        g.held[y % 2] = y
+        mix_pairs(mut g.rows.slice_mut(y % 2 * n, (y % 2 + 1) * n), image.pixels.view_of()[y * wide + columns.low.to_u64()..y * wide + columns.high.to_u64()], columns)
+    }
+    let (upper, lower) = (first % 2 * n, (first + 1) % 2 * n)
+    mix_rows(mut out, g.rows.view_of()[upper..upper + n], g.rows.view_of()[lower..lower + n], rows.weights[i * 2 + 1] / 256)
+}
+
+/// `k` of 256 parts `q`, the rest `p`.
+@overflow(wrap)
+priv fn mix_rows(mut out: [u32], p: [u32], q: [u32], k: u32) {
+    if p.len < out.len || q.len < out.len { return }
+    let i: u64 = 0
+    while out.len - i >= 8 {
+        mix8(std.simd.u32x8.load_slice(p, i), std.simd.u32x8.load_slice(q, i), std.simd.u32x8.splat(k)).store_slice(mut out, i)
+        i += 8
+    }
+    while i < out.len {
+        out[i] = mix(p[i], q[i], k)
+        i += 1
+    }
+}
+
+/// For each window of at most two pixels, a mix of those of `row`, which starts at `columns.low`.
+@overflow(wrap)
+priv fn mix_pairs(mut out: [u32], row: [u32], columns: Windows) {
+    let (next, i, n) = (columns.taps - 1, 0u64, out.len)
+    if next == 1 && columns.steps {
+        // Between two pixels, always at the same place, but for the ends.
+        let (at, k) = ((columns.first[1] - columns.low).to_u64(), std.simd.u32x8.splat(columns.weights[3] / 256))
+        out[0] = mix(row[(columns.first[0] - columns.low).to_u64()], row[(columns.first[0] - columns.low).to_u64() + 1], columns.weights[1] / 256)
+        i = 1
+        while n - 1 - i >= 8 {
+            mix8(std.simd.u32x8.load_slice(row, at + i - 1), std.simd.u32x8.load_slice(row, at + i), k).store_slice(mut out, i)
+            i += 8
+        }
+    }
+    while n - i >= 8 {
+        let f = columns.first.view_of()[i..i + 8]
+        let at = [0u64; 8]
+        for j in 0..8u64 { at[j] = (f[j] - columns.low).to_u64() }
+        let p = std.simd.u32x8.from_array([row[at[0]], row[at[1]], row[at[2]], row[at[3]], row[at[4]], row[at[5]], row[at[6]], row[at[7]]])
+        if next == 1 {
+            let w = columns.weights.view_of()[i * 2..i * 2 + 16]
+            let q = std.simd.u32x8.from_array([
+                row[at[0] + 1], row[at[1] + 1], row[at[2] + 1], row[at[3] + 1], row[at[4] + 1], row[at[5] + 1], row[at[6] + 1],
+                row[at[7] + 1],
+            ])
+            p = mix8(p, q, std.simd.u32x8.from_array([w[1], w[3], w[5], w[7], w[9], w[11], w[13], w[15]]) >> 8)
+        }
+        p.store_slice(mut out, i)
+        i += 8
+    }
+    while i < out.len {
+        let at = (columns.first[i] - columns.low).to_u64()
+        out[i] = mix(row[at], row[at + next], if next == 1 { columns.weights[i * 2 + 1] / 256 } else { 0 })
+        i += 1
+    }
+}
+
+test "the first row with weight starts the sums even when it is not the first row" {
+    let b = new_bitmap(9, 2)
+    for i in 0..9u64 { b.pixels[i] = 0xFFFF_0000; b.pixels[9 + i] = 0xFF00_00FF }
+    let columns = windows(0, 3, 0.0, 3.0, 0.0, 9.0, false)
+    let rows = windows(0, 4, 0.0, 0.5, 0.0, 2.0, false)
+    let (sums, out) = (Vec.filled<u32>(32, 1), [0u32; 3])
+    image_row(b, columns, rows, 0, mut sums, mut out)
+    assert out == [0xFFFF_0000u32; 3]
+    image_row(b, columns, rows, 3, mut sums, mut out)
+    assert out == [0xFF00_00FFu32; 3]
+}
+
+/// Adds a row of pixels times `weight`, of 256, to `sums`. That has a number for two bytes of each: eight with the lower ones of eight pixels, then
+/// eight with the others. `anew`: they were nothing before.
+@overflow(wrap)
+priv fn add_pairs(mut sums: [u32], row: [u32], weight: u32, anew: bool) {
+    let (low, by) = (std.simd.u32x8.splat(0x00FF_00FF), std.simd.u32x8.splat(weight))
+    let nothing = std.simd.u32x8.splat(0)
+    let i: u64 = 0
+    while row.len - i >= 8 {
+        let p = std.simd.u32x8.load_slice(row, i)
+        let pair = sums[i * 2..i * 2 + 16]
+        let (a, b) = if anew { (nothing, nothing) } else { (std.simd.u32x8.load_slice(pair, 0), std.simd.u32x8.load_slice(pair, 8)) }
+        (a + (p & low) * by).store_slice(mut sums, i * 2)
+        (b + ((p >> 8) & low) * by).store_slice(mut sums, i * 2 + 8)
+        i += 8
+    }
+    while i < row.len {
+        let at = i / 8 * 16 + i % 8
+        sums[at] = (if anew { 0 } else { sums[at] }) + (row[i] & 0x00FF_00FF) * weight
+        sums[at + 8] = (if anew { 0 } else { sums[at + 8] }) + ((row[i] >> 8) & 0x00FF_00FF) * weight
+        i += 1
+    }
+}
+
+/// Makes `n` pixels of those numbers, in place: none is written before it was read.
+@overflow(wrap)
+priv fn join_pairs(mut sums: [u32], n: u64) {
+    let (low, half) = (std.simd.u32x8.splat(0x00FF_00FF), std.simd.u32x8.splat(0x0080_0080))
+    let i: u64 = 0
+    while n - i >= 8 {
+        let (rb, ag) = (std.simd.u32x8.load_slice(sums, i * 2) + half, std.simd.u32x8.load_slice(sums, i * 2 + 8) + half)
+        (((rb >> 8) & low) | (ag & ~low)).store_slice(mut sums, i)
+        i += 8
+    }
+    while i < n {
+        let at = i / 8 * 16 + i % 8
+        sums[i] = (((sums[at] + 0x0080_0080) >> 8) & 0x00FF_00FF) | ((sums[at + 8] + 0x0080_0080) & 0xFF00_FF00)
+        i += 1
+    }
+}
+
+/// For each window of several pixels, a mix of those of `row`, which starts at `columns.low`.
+@overflow(wrap)
+priv fn mix_windows(mut out: [u32], row: [u32], columns: Windows) {
+    let (low, half, n) = (std.simd.u32x8.splat(0x00FF_00FF), std.simd.u32x8.splat(0x0080_0080), columns.first.len())
+    let i: u64 = 0
+    while out.len - i >= 8 {
+        let f = columns.first.view_of()[i..i + 8]
+        let at = [0u64; 8]
+        for j in 0..8u64 { at[j] = (f[j] - columns.low).to_u64() }
+        let (rb, ag) = (half, half)
+        for k in 0..columns.taps {
+            let p = std.simd.u32x8.from_array([
+                row[at[0] + k], row[at[1] + k], row[at[2] + k], row[at[3] + k], row[at[4] + k], row[at[5] + k], row[at[6] + k], row[at[7] + k],
+            ])
+            let by = std.simd.u32x8.load_slice(columns.brief.view_of(), k * n + i)
+            rb = rb + (p & low) * by
+            ag = ag + ((p >> 8) & low) * by
+        }
+        (((rb >> 8) & low) | (ag & ~low)).store_slice(mut out, i)
+        i += 8
+    }
+    while i < out.len {
+        let at = (columns.first[i] - columns.low).to_u64()
+        let (rb, ag) = (0x0080_0080u32, 0x0080_0080u32)
+        for k in 0..columns.taps {
+            let by = columns.brief[k * n + i]
+            rb += (row[at + k] & 0x00FF_00FF) * by
+            ag += ((row[at + k] >> 8) & 0x00FF_00FF) * by
+        }
+        out[i] = ((rb >> 8) & 0x00FF_00FF) | (ag & 0xFF00_FF00)
+        i += 1
+    }
+}
+
+/// Adds a row of pixels times `weight` to `sums`, which has a number for each of their bytes.
+@overflow(wrap)
+priv fn add_row(mut sums: [u32], row: [u32], weight: u32) {
+    if sums.len < row.len * 4 { return }
+    let i: u64 = 0
+    while row.len - i >= 2 {
+        let (p, q) = (row[i], row[i + 1])
+        let bytes = std.simd.u32x8.from_array([p, p, p, p, q, q, q, q]) >> std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24])
+        let v = (bytes & std.simd.u32x8.splat(255)) * std.simd.u32x8.splat(weight)
+        (std.simd.u32x8.load_slice(sums, i * 4) + v).store_slice(mut sums, i * 4)
+        i += 2
+    }
+    if i < row.len { for k in 0..4u32 { sums[i * 4 + k.to_u64()] += ((row[i] >> (k * 8)) & 255) * weight } }
+}
+
+/// The pixel at `(u, v)`. `within` includes its far corner here.
+@inline
+priv fn nearest(image: Bitmap, within: Area, u: f32, v: f32) -> u32 {
+    image.pixels[inside(v, within.y0, within.y1) * image.width.to_u64() + inside(u, within.x0, within.x1)]
+}
+
+/// The colours of row `y` from column `x` on, each a mix of the four pixels around its place in the image, eight at a time.
+priv fn sample_row(image: Bitmap, within: Area, back: Matrix, x: i32, y: i32, mut out: [u32]) {
+    let (down, wide) = (y.to_f32() + 0.5, image.width.to_u64())
+    let (right, bottom) = (within.x1.to_u32(), within.y1.to_u32())
+    let i: u64 = 0
+    while i < out.len {
+        let at = std.simd.f32x8.splat((x + i.to_i32()).to_f32()) + std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+        let u = at * std.simd.f32x8.splat(back.a) + std.simd.f32x8.splat(back.c * down + back.e)
+        let v = at * std.simd.f32x8.splat(back.b) + std.simd.f32x8.splat(back.d * down + back.f)
+        if back.leans() {
+            // As `Matrix.apply` does it.
+            let near = std.simd.f32x8.splat(1.0) / (at * std.simd.f32x8.splat(back.g) + std.simd.f32x8.splat(back.h * down + back.i)).max(std.simd.f32x8.splat(1.0e-4))
+            u = u * near
+            v = v * near
+        }
+        let (across, along) = (places8(u, within.x0, within.x1), places8(v, within.y0, within.y1))
+        let (a, b, c, d) = ([0u32; 8], [0u32; 8], [0u32; 8], [0u32; 8])
+        for k in 0..8u64 {
+            // Numbers that aren't any stay inside as well.
+            let (left, top) = (std.num.min(across[k] >> 8, right), std.num.min(along[k] >> 8, bottom))
+            let (next, above, below) = (std.num.min(left + 1, right).to_u64(), top.to_u64() * wide, std.num.min(top + 1, bottom).to_u64() * wide)
+            a[k] = image.pixels[above + left.to_u64()]
+            b[k] = image.pixels[above + next]
+            c[k] = image.pixels[below + left.to_u64()]
+            d[k] = image.pixels[below + next]
+        }
+        let low = std.simd.u32x8.splat(255)
+        let (p, q) = (std.simd.u32x8.from_array(across) & low, std.simd.u32x8.from_array(along) & low)
+        let upper = mix8(std.simd.u32x8.from_array(a), std.simd.u32x8.from_array(b), p)
+        let mixed = mix8(upper, mix8(std.simd.u32x8.from_array(c), std.simd.u32x8.from_array(d), p), q)
+        if i + 8 <= out.len { mixed.store_slice(mut out, i) } else {
+            let some = mixed.to_array()
+            for k in i..out.len { out[k] = some[k - i] }
+        }
+        i += 8
+    }
+}
+
+/// Where the first of two pixels around each place is, in parts of 256, which say how much there is of the second one. All lie in the image.
+// shortcut: in one with more than 32,767 pixels to a side what lies behind them is wrong, worth more once somebody turns such a picture
+@inline(always)
+priv fn places8(at: simd<f32, 8>, first: i32, last: i32) -> [u32; 8] {
+    let inside = (at - std.simd.f32x8.splat(0.5)).max(std.simd.f32x8.splat(first.to_f32())).min(std.simd.f32x8.splat(last.to_f32()))
+    rounded8((inside * std.simd.f32x8.splat(256.0) - std.simd.f32x8.splat(0.5)).max(std.simd.f32x8.splat(0.0)))
+}
+
+/// The column or row that holds `x`, or the nearest there is.
+@inline
+priv fn inside(x: f32, first: i32, last: i32) -> u64 {
+    let i = x.floor().to_i32()
+    (if i < first { first } else if i > last { last } else { i }).to_u64()
+}
+
+/// `k` of 256 parts `q`, the rest `p`.
+@overflow(wrap)
+priv fn mix(p: u32, q: u32, k: u32) -> u32 {
+    let rb = (p & 0x00FF_00FF) * (256 - k) + (q & 0x00FF_00FF) * k + 0x0080_0080
+    let ag = ((p >> 8) & 0x00FF_00FF) * (256 - k) + ((q >> 8) & 0x00FF_00FF) * k + 0x0080_0080
+    ((rb >> 8) & 0x00FF_00FF) | (ag & 0xFF00_FF00)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix8(p: simd<u32, 8>, q: simd<u32, 8>, k: simd<u32, 8>) -> simd<u32, 8> {
+    let low = std.simd.u32x8.splat(0x00FF_00FF)
+    let half = std.simd.u32x8.splat(0x0080_0080)
+    let rest = std.simd.u32x8.splat(256) - k
+    let rb = (p & low) * rest + (q & low) * k + half
+    let ag = ((p >> 8) & low) * rest + ((q >> 8) & low) * k + half
+    ((rb >> 8) & low) | (ag & ~low)
+}
+
+/// Part of an endless floor of tiles, from the pixel `x`, `y` of the one at the corner on.
+pub fn Bitmap.tiled(tile: Bitmap, x: i64, y: i64, w: u32, h: u32) -> Bitmap {
+    let pixels: Vec<u32> = Vec.with_capacity(w.to_u64() * h.to_u64())
+    let (tw, th) = (tile.width.to_i64(), tile.height.to_i64())
+    for row in 0..h.to_i64() {
+        let from = ((y + row) % th + th) % th * tw
+        let at = (x % tw + tw) % tw
+        for _ in 0..w {
+            pixels.push(tile.pixels[(from + at).to_u64()])
+            at = if at + 1 == tw { 0 } else { at + 1 }
+        }
+    }
+    Bitmap { width: w, height: h, pixels: move pixels, opaque: tile.opaque }
+}

@@ -1,0 +1,227 @@
+/// Frames of the same origin in a tab live in one process, where their scripts can reach each other, and so do the pages of
+/// tabs that they opened. For the rest of the browser they are pages like all others. Only two things differ: what they are sent and what they
+/// say goes through the process of their host, after `For` and `From` with the name that this process has for them.
+namespace hemo
+
+/// A process has room for 256 pages.
+priv const MAX_NEAR: u64 = 200
+/// The names of pages that a process made by itself start here.
+priv const OWN_NAMES: u32 = 0x8000_0000
+
+/// The page whose process a page is in. That can be itself.
+fn Browser.host_of(b: Browser, number: u32) -> u32 { if b.page(number) is .Some(i) && b.pages[i].host != 0 { b.pages[i].host } else { number } }
+
+/// All pages in the process of a page.
+fn Browser.living_in(b: Browser, host: u32) -> Vec<u32> { [p.number for p in b.pages if p.number == host || p.host == host] }
+
+/// Whether the process of a page takes no more for now.
+fn Browser.is_full(b: Browser, number: u32) -> bool { if b.page(b.host_of(number)) is .Some(i) { b.pages[i].is_full } else { false } }
+
+/// The page whose process a document of this origin joins: that of the next page around it with the same origin, or else that
+/// of another frame in its tab. A Worker joins its page only to share memory.
+fn Browser.host_for(b: Browser, number: u32, origin: str) -> Option<u32> {
+    let own = b.page(number)?
+    if origin == "null" { return .None }
+    if b.pages[own].kind is .Worker {
+        let .Child(by) = b.pages[own].role else { return .None }
+        let k = b.page(by)?
+        let host = b.host_of(by)
+        let shares = b.pages[k].is_isolated && b.pages[k].origin == origin && !b.shared.any({ w => w.page == number })
+        return if shares && b.living_in(host).len() < MAX_NEAR { .Some(host) } else { .None }
+    }
+    let n = number
+    while b.pages[b.page(n)?].role is .Child(around) {
+        n = around
+        if b.pages[b.page(n)?].origin == origin {
+            let host = b.host_of(n)
+            return if b.living_in(host).len() < MAX_NEAR { .Some(host) } else { .None }
+        }
+    }
+    let i = b.pages.find_index({ p => p.is_open && p.kind is .Frame && p.number != number && p.origin == origin && b.top_of(p.number) is .Some((top, _)) && top == n })?
+    let host = b.host_of(b.pages[i].number)
+    if b.living_in(host).len() < MAX_NEAR { .Some(host) } else { .None }
+}
+
+/// The same for the page of a tab: that of the page which opened it, if that is of the same origin.
+fn Browser.host_by_opener(b: Browser, id: u32, origin: str) -> Option<u32> {
+    let (by, _) = b.tabs[b.tab(id)?].opener?
+    if origin == "null" || b.pages[b.page(by)?].origin != origin { return .None }
+    let host = b.host_of(by)
+    if b.living_in(host).len() < MAX_NEAR { .Some(host) } else { .None }
+}
+
+/// Whether a process may take a page: one in which scripts share memory takes nothing from another website, nor does it take them in.
+fn Browser.shares_with(b: Browser, host: u32, i: u64) -> bool {
+    let apart = b.pages[i].is_isolated
+    let all = b.living_in(host)
+    for n in all { if b.page(n) is .Some(k) && b.pages[k].is_isolated { apart = true } }
+    if !apart { return true }
+    if b.pages[i].embedder == .Anything { return false }
+    for n in all { if b.page(n) is .Some(k) && b.pages[k].embedder == .Anything { return false } }
+    true
+}
+
+/// Gives a page its place: in the process of `host`, or in one of its own. Answers whether that worked.
+fn Browser.settle_page(mut b: Browser, number: u32, host: Option<u32>) -> bool needs { Machine } {
+    let i = b.page(number) ?? return false
+    let chosen: Option<u32> = match host { .Some(h) => if b.shares_with(h, i) { .Some(h) } else { .None }, .None => .None }
+    let .Some(joined) = chosen else { return b.pages[i].process.is_some() || b.give_process(number, b.pictures(number)) }
+    // It may have got one, for the case that the server leads elsewhere.
+    if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
+    b.rest_chip(number)
+    b.pages[i].stop()
+    b.pages[i].host = joined
+    b.pages[i].alias = number
+    let around = b.around(i)
+    b.pages[i].sees = b.pictures(number)
+    if b.pages[i].kind is .Worker { b.pages[i].send(.Beside) }
+    b.pages[i].send(.Start { view: b.pages[i].view, seed: seed(), picture: b.pages[i].sees, around })
+    true
+}
+
+/// The page around a child, or the one that opened a tab, if that is in the same process, and what it calls this one.
+fn Browser.around(b: Browser, i: u64) -> Option<(u32, u32)> {
+    let (by, name) = match b.pages[i].role {
+        // Nobody reaches a Worker as a window.
+        .Child(parent) => if b.pages[i].kind is .Worker { return .None } else { (parent, b.pages[i].child) }
+        .Tab(id) => b.tabs[b.tab(id)?].opener?
+        _ => return .None
+    }
+    let p = b.page(by)?
+    if b.host_of(by) == b.pages[i].host { .Some((b.pages[p].alias, name)) } else { .None }
+}
+
+/// Whether the first page of its process is that of its tab, although the page around this one is elsewhere.
+fn Browser.top_is_near(b: Browser, i: u64) -> bool { b.pages[i].host != 0 && b.around(i).is_none() && b.top_of(b.pages[i].number) is .Some((top, _)) && top == b.pages[i].host }
+
+/// A frame without an address, which the process of the page around it has made by itself.
+fn Browser.meet_child(mut b: Browser, parent: u32, c: page.Child) needs { Machine } {
+    let host = b.host_of(parent)
+    if c.near < OWN_NAMES || b.pages.any({ p => p.host == host && p.alias == c.near }) { return b.lose_page(parent, "it used the name of a page twice") }
+    let k = b.page(parent) ?? return
+    let new = b.add_page(.Child(parent), c.view)
+    let i = b.page(new) ?? return
+    b.pages[i].host = host
+    b.pages[i].alias = c.near
+    b.pages[i].child = c.id
+    b.pages[i].kind = .Frame
+    b.pages[i].sandbox = b.sandbox_in(parent, c.sandbox)
+    b.pages[i].allow = b.allow_in(parent, c)
+    b.pages[i].name = cut(c.name, 1000)
+    b.pages[i].is_first = true
+    b.take_after(i, k)
+    b.pages[i].mark = Mark { origin: b.pages[i].origin.clone(), ..Mark.new(.None) }
+    b.pages[i].send(.Met { window: far_number(new) })
+    b.meet_look(i)
+    b.show_frames(new)
+}
+
+/// An empty page is as the one at `k` that made it.
+priv fn Browser.take_after(mut b: Browser, i: u64, k: u64) needs { std.sys.Clock } {
+    b.pages[i].url = "about:blank"
+    b.pages[i].origin = b.pages[k].origin.clone()
+    b.pages[i].storage = b.pages[k].storage.clone()
+    b.pages[i].controller = b.pages[k].controller
+    b.pages[i].policies = b.pages[k].policies.clone()
+    b.pages[i].coop = b.pages[k].coop
+    b.pages[i].made_at = b.address_of(b.pages[k].number)
+    b.pages[i].embedder = b.pages[k].embedder
+    b.pages[i].is_isolated = b.pages[k].is_isolated
+    b.pages[i].is_open = b.net.adopt(b.pages[i].number, b.pages[k].number, "about:blank", b.who_at(b.pages[i].number).reload_all)
+    b.pages[i].reached = .Some(.Loaded)
+}
+
+/// The empty page of a tab, which the process of the page that opened it has made by itself.
+fn Browser.meet_tab(mut b: Browser, id: u32, by: u32, near: u32) needs { Machine } {
+    let host = b.host_of(by)
+    if near < OWN_NAMES || b.pages.any({ p => p.host == host && p.alias == near }) { return b.lose_page(by, "it used the name of a page twice") }
+    let k = b.page(by) ?? return
+    let t = b.tab(id) ?? return
+    let view = b.view_of(id)
+    let new = b.add_page(.Tab(id), view)
+    let i = b.page(new) ?? return
+    b.pages[i].host = host
+    b.pages[i].alias = near
+    b.pages[i].sandbox = b.tabs[t].sandbox.clone()
+    b.pages[i].name = b.tabs[t].window_name.clone()
+    b.take_after(i, k)
+    b.tabs[t].arrive(.Push, "about:blank", .None, new, Mark { origin: b.pages[i].origin.clone(), ..Mark.new(.None) })
+    b.tabs[t].live = new
+    b.tabs[t].page = new
+    b.pages[i].send(.Resize(view))
+    b.pages[i].send(.Shown(b.is_shown(id)))
+    b.meet_look(i)
+    b.runs_arrived(id)
+    b.news.push(.Tabs)
+}
+
+/// It thinks that somebody sees it if somebody saw the one that made it, which may be over by now.
+priv fn Browser.meet_look(mut b: Browser, i: u64) {
+    b.pages[i].sees = b.pictures(b.pages[i].number)
+    b.pages[i].send(.Sees(b.pages[i].sees))
+}
+
+/// The process of a page that goes lives on, if tabs that its scripts opened or frames elsewhere are in it. Nobody sees the
+/// page that it belongs to then.
+fn Browser.leave_process_to_others(mut b: Browser, i: u64) needs { Machine } {
+    let number = b.pages[i].number
+    let own = b.children_of(number)
+    if b.pages[i].process.is_none() || !b.pages.any({ p => p.host == number && !own.contains(p.number) }) { return }
+    b.pages[i].send(.Drop)
+    let heir = b.add_page(.Nobody, b.pages[i].view)
+    let k = b.page(heir) ?? return
+    if move std.mem.replace(mut b.pages[i].process, .None) is .Some(c) {
+        std.sys.Poll.modify(mut b.poll, c.fd, std.sys.Token { raw: PAGES + heir.to_u64() }, std.sys.Interest.of(.Readable)) ?? ()
+        b.pages[k].process = .Some(c)
+    }
+    // What unpacks films for them on a Mac needs the memory for that. The page that goes may still show its last picture from there, so it keeps it as well.
+    if std.os.target() is .MacOs {
+        let dup_cloexec = 67i32
+        b.pages[k].trays.fd = std.os.Libc.fcntl(b.pages[i].trays.fd, dup_cloexec, TRAYS + 1) catch { std.os.Errno { .. } => -1 }
+        if b.pages[k].trays.map(b.pages[i].trays.room) { b.pages[k].sweep_trays(true) }
+    }
+    b.pages[k].is_behind = true
+    b.pages[k].speaker = b.pages[i].speaker
+    b.pages[k].stored = b.pages[i].stored
+    b.pages[k].ended = b.pages[i].ended.clone()
+    b.pages[k].embedder = b.pages[i].embedder
+    b.pages[k].is_isolated = b.pages[i].is_isolated
+    for p in mut b.pages { if p.host == number { p.host = heir } }
+}
+
+/// Ends the processes in which nobody lives any more.
+fn Browser.end_empty(mut b: Browser) needs { Machine } {
+    for n in [p.number for p in b.pages if p.role is .Nobody && !b.pages.any({ q => q.host == p.number })] { b.drop_page(n) }
+}
+
+/// Puts what a page was sent into the outbox of the process that it shares.
+fn Browser.hand_over(mut b: Browser, i: u64) {
+    if b.pages[i].queue.is_empty() { return }
+    let queue = std.mem.take(mut b.pages[i].queue)
+    let alias = b.pages[i].alias
+    let h = b.page(b.pages[i].host) ?? return
+    b.pages[h].send(.For(alias))
+    for m in queue { b.pages[h].send(m) }
+    b.pages[h].send(.For(0))
+}
+
+/// Takes a page out of the process that it shares.
+fn Browser.leave_process(mut b: Browser, i: u64) {
+    if b.pages[i].host == 0 { return }
+    b.pages[i].send(.Drop)
+    b.hand_over(i)
+    b.pages[i].host = 0
+}
+
+/// Deals with a message from a process: it is from its own page, or from the one it named last.
+fn Browser.obey_speaker(mut b: Browser, host: u32, move x: Letter) needs { Machine } {
+    let i = b.page(host) ?? return
+    if x.message is .From(alias) {
+        b.pages[i].speaker = alias
+        return
+    }
+    let speaker = b.pages[i].speaker
+    if speaker == 0 { return b.obey(host, move x) }
+    // One that left meanwhile has nothing to say any more.
+    if b.pages.find_index({ p => p.host == host && p.alias == speaker }) is .Some(k) { b.obey(b.pages[k].number, move x) }
+}

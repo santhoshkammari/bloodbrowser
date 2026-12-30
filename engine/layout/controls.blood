@@ -1,0 +1,1066 @@
+/// Elements that draw themselves: pictures and form controls. How large they are by nature, what
+/// text they show, and (for controls) what they look like.
+namespace layout
+
+/// The size of an element's content before CSS has a say. 0 for a part that isn't known; with only a
+/// `ratio` it takes the width there is. `ratio`
+/// is width divided by height, or 0.
+@derive(Copy)
+pub struct Natural {
+    pub width: f32
+    pub height: f32
+    pub ratio: f32
+}
+
+/// The text a control shows.
+pub struct Shown {
+    pub text: str
+    /// It is the `placeholder`, in the style of `::placeholder`.
+    pub placeholder: bool
+    /// It wraps, as in a `<textarea>`; otherwise it is one line, centred vertically.
+    pub wraps: bool
+}
+
+/// Elements by what they draw themselves as.
+@derive(Copy, Eq)
+priv enum Kind {
+    /// An ordinary box.
+    None
+    Image, Canvas, Svg, Video, Audio, Frame,
+    /// Text on one line, or on several.
+    Field, Area,
+    /// A date or a time.
+    Moment,
+    Menu, List, Check, Radio, Range, Color, File, Progress, Meter,
+}
+
+priv fn kind_of(d: dom.Dom, n: dom.NodeId) -> Kind {
+    if n.is_none() || !d.is_element(n) { return .None }
+    match d.nodes[n.i].tag {
+        .Img => .Image
+        .Canvas => .Canvas
+        .Svg => .Svg
+        .Video => .Video
+        .Audio => .Audio
+        .Iframe | .Frame => .Frame
+        .Embed | .Object => match d.embedded(n) { .Picture => .Image, .Document => .Frame, .Nothing => if d.is_tag(n, .Embed) || d.is_hollow(n) { .Frame } else { .None } }
+        .Textarea => .Area
+        .Select => if d.is_base(n) { .None } else if d.is_list(n) { .List } else { .Menu }
+        .Progress => .Progress
+        .Meter => .Meter
+        .Input => match d.input_type(n) {
+            .Submit | .Reset | .Button | .Hidden => .None
+            .Checkbox => .Check
+            .Radio => .Radio
+            .Range => .Range
+            .Color => .Color
+            .File => .File
+            .Image => .Image
+            .Date | .Time | .DatetimeLocal | .Month | .Week => .Moment
+            .Text | .Search | .Tel | .Url | .Email | .Password | .Number => .Field
+        }
+        _ => .None
+    }
+}
+
+/// Whether an element's box is `.Replaced`: it draws itself, and its children get no boxes.
+pub fn is_replaced(d: dom.Dom, n: dom.NodeId) -> bool { kind_of(d, n) != .None }
+
+fn is_check(d: dom.Dom, n: dom.NodeId) -> bool { d.is_tag(n, .Input) && d.input_type(n) is .Checkbox | .Radio }
+
+/// The same with its style: a check box without `appearance` is an ordinary box.
+fn draws_as(d: dom.Dom, n: dom.NodeId, plain: bool) -> bool { is_replaced(d, n) && !(plain && is_check(d, n)) }
+
+// --- Sizes --------------------------------------------------------------------------------------
+
+/// As good as nothing, for sizes where 0 would mean that nobody knows.
+const SPECK: f32 = 1.0e-6
+
+/// Whether fields count in zeros and not in average letters where this comes first in `font-family`. As in Chrome only the name matters, whatever font
+/// that is in the end.
+priv fn counts_zeros(name: str) -> bool {
+    name is "Helvetica" | "Times" | "Courier" | "Geneva" | "Monaco" | "Lucida Grande" | "Gill Sans" | "Hoefler Text" | "American Typewriter" | "Symbol" | "Osaka"
+        | "Marker Felt" | "Cochin" | "Chalkboard" | "AppleGothic" | "Apple Symbols" | "Arial Hebrew"
+}
+
+/// The natural size of the content box of a replaced element. Controls are as large as in Chrome. `beside`: how much room the parts
+/// beside the text of a field take, and how high they are.
+pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, n: dom.NodeId, beside: (f32, f32)) -> Natural {
+    let kind = kind_of(d, n)
+    if kind == .Frame && images.frames.get_cloned(n.i) is .Some(size) {
+        let s: view css.Style = c.style(n)
+        if !d.is_tag(n, .Iframe) { return size.times(s.zoom) }
+        let ((across, down), ratio) = (s.goes_by_page(), s.aspect_ratio ?? 0.0)
+        let (width, height) = (size.width.max(SPECK), size.height.max(SPECK))
+        if across { return Natural { width, height: if ratio > 0.0 { width / ratio } else { 150.0 }, ratio }.times(s.zoom) }
+        if down { return Natural { width: if ratio > 0.0 { height * ratio } else { 300.0 }, height, ratio }.times(s.zoom) }
+    }
+    let picture = Picture { plain: c.style(n).unturned, ..images.of(n) }
+    // A film is as large as its poster until it shows a picture of its own.
+    let has_begun = picture.is_missing() || images.nodes.get_view(n.i).is_some()
+    if kind == .Video && has_begun && images.films.get_cloned(n.i) is .Some(size) { return with_ratio(size.0.to_f32(), size.1.to_f32()).times(c.style(n).zoom) }
+    if (kind is .Image | .Video || picture.shot.is_some()) && !picture.is_missing() {
+        let x = picture.size()
+        // What a view transition shows of an element can be without any height.
+        if picture.shot.is_some() { x = Natural { width: x.width.max(SPECK), height: x.height.max(SPECK), ..x } }
+        // A drawing that says nothing is as large as an `<svg>` that says nothing.
+        if x.width == 0.0 && x.height == 0.0 && x.ratio == 0.0 { x = Natural { width: 300.0, height: 150.0, ratio: 0.0 } }
+        return x.times(c.style(n).zoom)
+    }
+    let s = c.style(n).to_owned()
+    // How high a line is in there goes by the height as the lines see it.
+    if kind == .Field && s.writing_mode.is_vertical() { s.height = s.width }
+    let z = s.zoom
+    let q = s.font()
+    let size = s.font_size
+    let metrics = fonts.metrics(q, size)
+    let line = line_in(metrics, s, kind).height
+    // Fields count in average letters, of whole pixels where half of the last one is there. Some fonts with Chinese signs have those in the average,
+    // which would make a field twice as wide as its text.
+    let k = metrics.grid
+    let in_zeros = metrics.average > metrics.zero_width * 1.7 || (fonts.families[q.families].get_view(0) is .Some(name) && counts_zeros(name))
+    let letter = if in_zeros { metrics.zero_width } else { metrics.average.max(pixel_near(metrics.average, k)) }
+    let (width, height) = match kind {
+        .Field | .Area if s.fits_text => {
+            let shown = control_text(d, c, n)
+            let (wide, high) = text_room(mut fonts, s, kind, if shown.placeholder { "" } else { shown.text })
+            let room = (wide + beside.0, high.max(beside.1))
+            // A placeholder has a style of its own, and lies over all of that.
+            if shown.placeholder && shown.text != "" && c.pseudo(n, .Placeholder) is .Some(i) {
+                let own = text_room(mut fonts, c.styles[i], kind, shown.text)
+                room = (room.0.max(own.0), room.1.max(own.1))
+            }
+            room
+        }
+        .Canvas => {
+            let one = with_ratio(whole_attr(d, n, "width", 0, 300.0), whole_attr(d, n, "height", 0, 150.0))
+            return Natural { width: one.width.max(SPECK), height: one.height.max(SPECK), ..one }.times(z)
+        }
+        .Svg => { return svg_size(d, n, size / z, s.aspect_ratio.is_some()).times(z) }
+        .Image => {
+            let alt = alt_text(d, n)
+            let is_awaited = images.awaited.contains(n.i)
+            // There is a frame around the sign if the style says how large it is, whatever that comes to.
+            if !is_awaited && has_size(d, s) && d.is_tag(n, .Img) && (d.has_attr(n, "src") || d.has_attr(n, "srcset")) {
+                (20.0f32 * z, 20.0f32 * z)
+            } else if is_awaited || alt == "" && (d.has_attr(n, "alt") || d.attr_or_empty(n, "src").trim() == "") {
+                // One on its way takes no room, nor does one that nobody misses.
+                (0.0f32, 0.0f32)
+            } else if d.is_tag(n, .Img) { (16.0f32 * z, 16.0f32 * z) } else { (text_width(mut fonts, s, alt) + 16.0 * z, line.max(16.0 * z)) }
+        }
+        // With a shape, but nothing in there that has a size, it takes the room there is.
+        .Video | .Frame if s.aspect_ratio.is_some() => return Natural { width: 0.0, height: 0.0, ratio: s.aspect_ratio ?? 0.0 }
+        .Video | .Frame => (300.0f32 * z, 150.0f32 * z)
+        .Audio => (300.0f32 * z, 54.0f32 * z)
+        .Field => {
+            let letters = if d.input_type(n) == .Number { 20.0 } else { whole_attr(d, n, "size", 1, 20.0) }
+            // There is room for one letter as wide as they get, where the font says that.
+            let extra = if metrics.widest > 0.0 && !in_zeros { (pixel_near(metrics.widest, k) - letter).max(0.0) } else { 0.0 }
+            if d.input_type(n) == .Number && d.limits(n).letters() is .Some(k) {
+                letters = k.to_f32()
+                extra += beside.0
+            }
+            (pixel_above(letters * letter + extra, k), line)
+        }
+        .Area => {
+            let (cols, rows) = (whole_attr(d, n, "cols", 1, 20.0), whole_attr(d, n, "rows", 1, 2.0))
+            (pixel_above(cols * letter, k) + bar_room(c, s), rows * line + bar_room(c, s, true))
+        }
+        .Moment => {
+            // Every part has room for the widest text that it can hold, and for a pixel on both sides whatever a page gives it.
+            let wide = 0.0f32
+            for slot in moment_slots(d, n) {
+                let widest = 0.0f32
+                for text in slot.all { widest = widest.max(text_width(mut fonts, s, text)) }
+                wide += widest + if slot.typed { 2.0 * z } else { 0.0 }
+            }
+            let around = c.styles[c.pseudo(n, .Groove) ?? 0].padding
+            (pixel_above(wide, k) + beside.0, beside.1.max(line + plain_px(c, around.top) + plain_px(c, around.bottom)))
+        }
+        .Menu => {
+            let widest = 0.0f32
+            let all: Vec<dom.NodeId> = if s.fits_text { [d.selected_option(n)] } else { d.options(n) }
+            for option in all {
+                if option.is_none() { continue }
+                let text = d.option_label(option)
+                if is_grouped(d, option) && !s.fits_text { text = "$INDENT$text" }
+                widest = widest.max(text_width(mut fonts, s, text, true))
+            }
+            if !s.fits_text { widest = pixel_above(widest, k) }
+            if s.appearance == .None { (widest, line) } else { (widest + (MENU_LEFT + MENU_RIGHT) * z, line + 2.0 * pixel_below(z, k)) }
+        }
+        .List => {
+            let rows = list_rows(d, c, n)
+            let (widest, high) = (0.0f32, if rows.is_empty() { bare_row(metrics) } else { 0.0f32 })
+            for row in rows {
+                let own = row_style(c, row, n).to_owned()
+                let (around, tall) = list_row(c, mut fonts, own)
+                widest = widest.max(text_width(mut fonts, own, row_text(d, row)) + around.left + around.right + if is_grouped(d, row) { GROUP_LEFT * z } else { 0.0 })
+                high = high.max(tall)
+            }
+            (widest, if s.fits_text { rows.len().to_f32() } else { d.list_size(n).to_f32() } * high)
+        }
+        .Check | .Radio => (13.0f32 * z, 13.0f32 * z)
+        .Range => (129.0f32 * z, if s.appearance == .None || d.list_of(n).is_none() { parts_height(c, n) } else { parts_height(c, n).max(2.0 * (TICK_TOP + TICK_HIGH) * z) })
+        .Color => (6.0f32 * z, parts_height(c, n))
+        .File => (pixel_above(34.0 * (metrics.zero_width + s.letter_spacing), k), line)
+        .Progress => (10.0 * size, size)
+        .Meter => (5.0 * size, size)
+        .None => return Natural { width: 0.0, height: 0.0, ratio: 0.0 }
+    }
+    // Font sizes come from the page too, 0 among them: something without a size would be 300 x 150.
+    // The sign for a picture that is missing is a square, which only old pages care about.
+    Natural { width: width.min(BEYOND).max(SPECK), height: height.min(BEYOND).max(SPECK), ratio: if kind == .Image && width == height && width > SPECK && d.quirks { 1.0 } else { 0.0 } }
+}
+
+/// How large the text in a field is that goes by it. The caret has room in an empty one.
+priv fn text_room(mut fonts: font.Fonts, s: css.Style, kind: Kind, text: str) -> (f32, f32) {
+    let (widest, count) = (s.zoom, 0.0f32)
+    for row in text.split("\n") {
+        widest = widest.max(text_width(mut fonts, s, row))
+        count += 1.0
+    }
+    (widest, count * line_in(fonts.metrics(s.font(), s.font_size), s, kind).height)
+}
+
+/// How much room a text area leaves for a scrollbar, as in Chrome: none where its style wants no such thing. `along`: for the one
+/// along its lines, only if that always shows.
+priv fn bar_room(c: css.Css, s: css.Style, along: bool = false) -> f32 {
+    let how = if s.writing_mode.is_vertical() != along { s.overflow_x } else { s.overflow_y }
+    if how is .Hidden | .Clip || along && how != .Scroll { return 0.0 }
+    s.zoom * match c.scrollings[s.scrolling].bar { .Auto => 15.0f32, .Thin => 10.0, .None => 0.0 }
+}
+
+/// How far below the middle of a slider the marks for its `<datalist>` begin, and how high they are.
+const TICK_TOP: f32 = 7.0
+const TICK_HIGH: f32 = 4.0
+
+/// A length in pixels where a percentage counts for nothing.
+priv fn plain_px(c: css.Css, l: css.Length) -> f32 { in_64ths(bounded(c.px(l, 0.0))) }
+
+/// How high a slider is, or a field for a colour: as its groove, or the frame in it, with the margins, and that as the handle, or the colour, if its
+/// style doesn't say how high.
+priv fn parts_height(c: css.Css, n: dom.NodeId) -> f32 {
+    let high = 0.0f32
+    for part in [css.Pseudo.Handle, .Groove] {
+        let own_style: view css.Style = c.styles[c.pseudo(n, part) ?? 0]
+        let s = turned_style(own_style, own_style.writing_mode)
+        let edges = s.border.top + s.border.bottom + plain_px(c, s.padding.top).max(0.0) + plain_px(c, s.padding.bottom).max(0.0)
+        high = if s.display == .None { 0.0 } else { (own_height(c, s, s.height, edges) ?? high.max(0.0) + edges).max(own_height(c, s, s.min_height, edges) ?? 0.0) }
+        if s.display != .None { for m in [s.margin.top, s.margin.bottom] { if m is .Length(l) { high += plain_px(c, l) } } }
+    }
+    high.max(SPECK)
+}
+
+/// The line in a control. In fields it is as high as letters need where the style says no more whole pixels than the size of these, and as
+/// in Chrome also where their height is a percentage, or leaves more `room` than that line. Menus have no gap between lines, and in the look
+/// of the system no line height at all.
+fn line_in(m: font.Metrics, s: css.Style, kind: Kind, room: f32 = 0.0) -> Line {
+    let (letters, normal) = (m.ascent + m.descent, plain_line(m))
+    let height = said_line(s.line_height, s.font_size, m.grid) ?? normal
+    if kind == .Menu && (s.appearance != .None || s.line_height is .Normal) { height = letters }
+    if kind == .Field && (has_percent(s.height) || room > height || pixel_below(height, m.grid) <= s.font_size) { height = normal }
+    Line { x: 0.0, y: 0.0, width: 0.0, height, baseline: half_leading(height - letters, m.grid) + m.ascent, runs: NOTHING }
+}
+
+/// How high each row of a list without any is.
+fn bare_row(m: font.Metrics) -> f32 { m.ascent + m.descent + 1.0 / m.grid }
+
+/// How high a line is that has no height of its own.
+priv fn plain_line(m: font.Metrics) -> f32 { m.ascent + m.descent + m.line_gap }
+
+/// The style of a row of a list box, or that of the list if it has none.
+fn row_style(c: css.Css, row: dom.NodeId, select: dom.NodeId) -> view css.Style from { c } {
+    c.style(if row.i < c.of_node.len() && c.of_node[row.i] != 0 { row } else { select })
+}
+
+/// What a row of a list box keeps free around its text, and how high it is with that. Its line height counts for nothing.
+fn list_row(c: css.Css, mut fonts: font.Fonts, s: css.Style) -> (css.Edges<f32>, f32) {
+    let (p, b) = (s.padding, s.border)
+    let around = css.Edges { top: b.top + plain_px(c, p.top), right: b.right + plain_px(c, p.right), bottom: b.bottom + plain_px(c, p.bottom), left: b.left + plain_px(c, p.left) }
+    let down = around.top + around.bottom
+    let tall = own_height(c, s, s.height, down) ?? plain_line(fonts.metrics(s.font(), s.font_size)) + down
+    (around, bounded(tall.max(own_height(c, s, s.min_height, down) ?? 0.0)))
+}
+
+/// A height in a style as that of the border box, if it is a length. `down`: the padding and the border.
+priv fn own_height(c: css.Css, s: css.Style, size: css.Size, down: f32) -> Option<f32> {
+    let .Length(l) = size else { return .None }
+    if has_percent(size) { return .None }
+    let high = plain_px(c, l)
+    .Some(if s.box_sizing == .Border { high.max(down) } else { high + down })
+}
+
+/// Whether nothing but its ratio is known.
+fn Natural.is_shape(n: Natural) -> bool { n.width == 0.0 && n.height == 0.0 && n.ratio > 0.0 }
+
+/// The same in pixels that are that much larger.
+fn Natural.times(n: Natural, zoom: f32) -> Natural { Natural { width: n.width * zoom, height: n.height * zoom, ratio: n.ratio } }
+
+priv fn with_ratio(width: f32, height: f32) -> Natural {
+    Natural { width, height, ratio: if width > 0.0 && height > 0.0 { width / height } else { 0.0 } }
+}
+
+/// How wide a text is on one line, in the case and with the spacing that a style asks for. `apart`: its words are measured one by one,
+/// as Chrome does it in menus, where no letter comes closer to a space.
+priv fn text_width(mut fonts: font.Fonts, s: css.Style, text: str, apart: bool = false) -> f32 {
+    let p = Passage { one_line: true, ..Passage.new(0, []) }
+    p.add_text(text, dom.NONE, s, 0)
+    let glyphs: Vec<font.Glyph> = []
+    let out = 0.0f32
+    if apart {
+        let words = p.text.split(" ")
+        for i in 0..words.len() {
+            if i > 0 { fonts.shape_line(s.font(), s.font_size, " ", false, mut glyphs) }
+            fonts.shape_line(s.font(), s.font_size, words[i], false, mut glyphs)
+        }
+    } else { fonts.shape_line(s.font(), s.font_size, p.text, false, mut glyphs) }
+    for g in glyphs { out += g.advance + s.letter_spacing }
+    if s.word_spacing != 0.0 {
+        for x in p.text.chars() {
+            let c: u32 = x
+            if c is ' ' | '\t' | 0xA0 { out += s.word_spacing }
+        }
+    }
+    up_to_64ths(out)
+}
+
+/// What stands in the place of a picture that is missing. A button always has something, unless it says that it wants nothing.
+fn alt_text(d: dom.Dom, n: dom.NodeId) -> str {
+    if !d.is_tag(n, .Input) { return d.attr_or_empty(n, "alt") }
+    for name in ["alt", "title", "value"] { if d.has_attr(n, name) { return d.attr_or_empty(n, name) } }
+    "Submit"
+}
+
+/// An attribute that counts something, from `least` on. Far more than anyone needs is still held to be a mistake.
+priv fn whole_attr(d: dom.Dom, n: dom.NodeId, name: str, least: i32, otherwise: f32) -> f32 {
+    let x = dom.integer(d.attr_or_empty(n, name)) ?? return otherwise
+    if x < least { otherwise } else { x.to_f32().min(100000.0) }
+}
+
+/// How large a page is that is an SVG file.
+pub fn svg_page_size(d: dom.Dom) -> Option<Natural> {
+    let root = d.html()
+    if root.is_some() && d.nodes[root.i].tag == .Svg { .Some(svg_size(d, root, 16.0, false)) } else { .None }
+}
+
+/// `width`, `height` and `viewBox` of an `<svg>`. `shaped`: its style has a ratio, which is the shape of one that says nothing.
+priv fn svg_size(d: dom.Dom, n: dom.NodeId, em: f32, shaped: bool) -> Natural {
+    let (width, height) = (svg_length(d.shown_or_empty(n, "width"), em), svg_length(d.shown_or_empty(n, "height"), em))
+    if width > SPECK && height > SPECK { return with_ratio(width, height) }
+    let ratio = if paint.view_box(d, n) is .Some(v) && !v.is_empty() { v.w / v.h } else { 0.0f32 }
+    if ratio == 0.0 && !shaped { return Natural { width: if width > 0.0 { width } else { 300.0 }, height: if height > 0.0 { height } else { 150.0 }, ratio } }
+    if ratio == 0.0 { return Natural { width, height, ratio } }
+    // With only a shape, both sides stay unknown. A height of 0 beside a width gives way to the shape.
+    Natural { width: if width > 0.0 { width } else { height * ratio }, height: if height > SPECK || width == 0.0 { height } else { width / ratio }, ratio }
+}
+
+/// A length in an attribute, or 0 when it is a share of something or not there. One of 0 is `SPECK`.
+priv fn svg_length(text: str, em: f32) -> f32 {
+    let t = text.trim()
+    let end = t.len()
+    while end > 0 && !(t.byte(end - 1) >= '0' && t.byte(end - 1) <= '9' || t.byte(end - 1) == '.') { end -= 1 }
+    let number = (std.num.parse_f64(t[0..end]) ?? return 0.0).to_f32()
+    let unit = t[end..].lower()
+    // As in Chrome, nothing at all of a letter is no size.
+    if number == 0.0 && unit is "em" | "rem" { return 0.0 }
+    let k = match unit {
+        "" | "px" => 1.0f32
+        "em" => em
+        "rem" | "pc" => 16.0
+        "pt" => 96.0 / 72.0
+        "in" => 96.0
+        "cm" => 96.0 / 2.54
+        "mm" => 96.0 / 25.4
+        "q" => 96.0 / 101.6
+        _ => return 0.0
+    }
+    if number < 0.0 { 0.0 } else { (number * k).max(SPECK) }
+}
+
+// --- Text ---------------------------------------------------------------------------------------
+
+/// What controls keep free beside their text.
+const MENU_LEFT: f32 = 4.0
+const MENU_RIGHT: f32 = 16.0
+/// How far the options of a group stand in from its name.
+const GROUP_LEFT: f32 = 18.0
+
+const INDENT: str = "    "
+
+/// What the button in a file control says.
+pub fn choose_text(d: dom.Dom, n: dom.NodeId) -> str { if d.has_attr(n, "multiple") || d.has_attr(n, "webkitdirectory") { "Choose Files" } else { "Choose File" } }
+
+/// The text that a control shows, and that of `<input type=submit>` and its kin, which are ordinary
+/// boxes otherwise.
+pub fn control_text(d: dom.Dom, c: css.Css, n: dom.NodeId) -> Shown {
+    let out = Shown { text: "", placeholder: false, wraps: false }
+    match kind_of(d, n) {
+        .Field => {
+            out.text = d.typed_value(n).replace("\r", "").replace("\n", "")
+            if out.text == "" {
+                out.text = d.attr_or_empty(n, "placeholder").replace("\r", "").replace("\n", "")
+                out.placeholder = true
+            } else { hide(d, c, n, mut out.text) }
+        }
+        .Area => {
+            out.text = d.typed_value(n)
+            out.wraps = true
+            if out.text == "" {
+                out.text = d.attr_or_empty(n, "placeholder").replace("\r\n", "\n").replace("\r", "\n")
+                out.placeholder = true
+            } else { hide(d, c, n, mut out.text) }
+        }
+        .Moment => { for slot in moment_slots(d, n) { out.text.push(slot.text) } }
+        .Menu => {
+            let option = d.selected_option(n)
+            if option.is_some() { out.text = d.option_label(option) }
+        }
+        .List => {
+            out.wraps = true
+            for row in list_rows(d, c, n) {
+                if out.text != "" { out.text.push("\n") }
+                out.text.push(row_text(d, row))
+            }
+        }
+        .File => {
+            let files: view Vec<dom.File> = d.controls[d.nodes[n.i].control].files
+            out.text = if files.is_empty() { "No file chosen" } else if files.len() == 1 { files[0].last_name() } else { "${files.len()} files" }
+        }
+        .None => if d.is_tag(n, .Input) {
+            out.text = if d.attr(n, "value") is .Some(v) { v.to_owned() } else {
+                match d.input_type(n) {
+                    .Submit => "Submit"
+                    .Reset => "Reset"
+                    _ => ""
+                }
+            }
+            // Without a label it is as high as with one.
+            if out.text == "" { out.text = "\u{200B}" }
+        }
+        _ => {}
+    }
+    move out
+}
+
+/// A piece of a date or a time: a part of it, or what stands between two of them.
+priv struct Slot {
+    text: str
+    typed: bool
+    /// The texts that it has to have room for.
+    all: Vec<str>
+}
+
+priv fn fixed_slot(s: str) -> Slot { Slot { text: s.clone(), typed: false, all: [s.clone()] } }
+
+/// What a field for a date or a time shows: `05/06/2024, 03:30 PM` in the United States, `2024-05-06 15:30` in Sweden.
+// shortcut: months and weeks have English words in every language, until our own words come in others, too
+priv fn moment_slots(d: dom.Dom, n: dom.NodeId) -> Vec<Slot> {
+    let kind = d.input_type(n)
+    let out: Vec<Slot> = []
+    if kind == .Week { out.push(fixed_slot("Week ")) }
+    let is_first = true
+    for (part, digits) in d.moment(n).parts {
+        let empty: str = match part { .Month => if kind == .Month { "---------" } else { "mm" }, .Day => "dd", .Year => if kind is .Month | .Week { "----" } else { "yyyy" }, .Milli => "---", _ => "--" }
+        let before: str = match kind { .Month => " ", .Week => ", ", _ => if d.moments.find_index({ x => x.0 == part }) is .Some(i) { d.moments[i].1.clone() } else { "" } }
+        if !is_first && before != "" { out.push(fixed_slot(before)) }
+        is_first = false
+        let all: Vec<str> = [empty.clone(), match part { .Year => "000000", .Milli => "000", .Half => "AM", _ => "00" }]
+        if part == .Half { all.push("PM") }
+        let shown = digits.clone()
+        if part == .Month && kind == .Month {
+            for m in dom.MONTHS { all.push(m.clone()) }
+            let i = std.num.parse_u64(digits) ?? 0
+            if i > 0 && i <= 12 { shown = dom.MONTHS[i - 1].clone() }
+        }
+        out.push(Slot { text: if shown == "" { empty.clone() } else { shown }, typed: true, all })
+    }
+    out
+}
+
+/// The bytes of the text of a date that its part `i` takes. None for the sign behind the last one.
+pub fn moment_range(d: dom.Dom, n: dom.NodeId, i: u32) -> (u32, u32) {
+    let (at, left) = (0u32, i)
+    for slot in moment_slots(d, n) {
+        let end = at + slot.text.len().to_u32()
+        if slot.typed {
+            if left == 0 { return (at, end) }
+            left -= 1
+        }
+        at = end
+    }
+    (0, 0)
+}
+
+/// The part of a date at `x` on the page, or the nearest one.
+pub fn Tree.moment_part_at(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId, x: f32) -> u32 {
+    let count = d.moment(n).parts.len().to_u32()
+    for i in 0..count {
+        let (from, to) = moment_range(d, n, i)
+        if t.text_rects(d, c, n, from, to).any({ q => x < q.x + q.w }) { return i }
+    }
+    count - 1
+}
+
+/// Room in the text of a control that its letters don't take: before which byte, and how much.
+fn control_gaps(d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<(u32, f32)> {
+    match kind_of(d, n) {
+        .Moment => {
+            let room = c.styles[c.pseudo(n, .Handle) ?? 0].padding
+            let out: Vec<(u32, f32)> = []
+            let at: u32 = 0
+            for slot in moment_slots(d, n) {
+                let end = at + slot.text.len().to_u32()
+                if slot.typed {
+                    out.push((at, plain_px(c, room.left)))
+                    out.push((end, plain_px(c, room.right)))
+                }
+                at = end
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+/// What a list box shows line by line: its options and the names of their groups.
+fn list_rows(d: dom.Dom, c: css.Css, select: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let at = d.following(select, select)
+    while at.is_some() {
+        if at.i < c.of_node.len() && c.style(at).display == .None {
+            at = d.after(at, select)
+            continue
+        }
+        if d.is_tag(at, .Option) || d.is_tag(at, .Optgroup) { out.push(at) }
+        at = d.following(at, select)
+    }
+    out
+}
+
+/// Whether an option is in a group.
+fn is_grouped(d: dom.Dom, option: dom.NodeId) -> bool { d.is_tag(d.nodes[option.i].parent, .Optgroup) }
+
+/// The option of a list box, or the name of a group, at this height from the top of all its rows, or `NONE`.
+pub fn Tree.row_at(t: Tree, d: dom.Dom, c: css.Css, select: dom.NodeId, y: f32) -> dom.NodeId {
+    let lines = t.boxes[t.of_node[select.i].i].lines
+    let rows = list_rows(d, c, select)
+    for i in 0..lines.len {
+        let line = t.lines[lines.from + i]
+        if y >= line.y && y < line.y + line.height && i.to_u64() < rows.len() { return rows[i] }
+    }
+    dom.NONE
+}
+
+/// The text of a row. An empty one is a space, so that it has a line.
+fn row_text(d: dom.Dom, row: dom.NodeId) -> str {
+    let text = if d.is_tag(row, .Optgroup) { d.group_label(row) } else { d.option_label(row) }
+    if text == "" { " " } else { text }
+}
+
+/// The room on the left and the right of a control's text that isn't in its padding. `beside`: what the parts of a field take.
+fn control_insets(d: dom.Dom, n: dom.NodeId, s: css.Style, beside: f32) -> (f32, f32) {
+    let rtl = s.direction == .Rtl
+    let kind = kind_of(d, n)
+    if kind is .Field | .Moment { return if rtl { (beside, 0.0) } else { (0.0, beside) } }
+    if s.appearance == .None || kind != .Menu { return (0.0, 0.0) }
+    if rtl { (MENU_RIGHT * s.zoom, MENU_LEFT * s.zoom) } else { (MENU_LEFT * s.zoom, MENU_RIGHT * s.zoom) }
+}
+
+/// What stands for each letter in a field that hides them, or nothing. It has three bytes.
+priv fn veil_of(d: dom.Dom, c: css.Css, n: dom.NodeId) -> str { if d.is_tag(n, .Input) && d.input_type(n) == .Password { "•" } else { c.veil(c.style(n)) } }
+
+priv fn hide(d: dom.Dom, c: css.Css, n: dom.NodeId, mut text: str) {
+    let veil = veil_of(d, c, n)
+    if veil != "" { text = veil.repeat(text.char_count()) }
+}
+
+/// What someone typed in a field, as it shows.
+// shortcut: a hidden letter outside of the BMP is one unit here and two in the value, map them once somebody has emoji in a password
+pub fn shown_value(d: dom.Dom, c: css.Css, n: dom.NodeId) -> str {
+    let out = d.typed_value(n)
+    hide(d, c, n, mut out)
+    out
+}
+
+/// The selected part of a text field, or its caret, as bytes of the text it shows.
+pub fn control_selection(d: dom.Dom, s: css.Css, n: dom.NodeId) -> (u32, u32) {
+    if n.is_none() { return (0, 0) }
+    let c: view dom.Control = d.controls[d.nodes[n.i].control]
+    if kind_of(d, n) == .Moment { return moment_range(d, n, c.from) }
+    if !d.is_text_field(n) { return (0, 0) }
+    let value = d.typed_value(n)
+    let hidden = veil_of(d, s, n) != ""
+    (unit_to_byte(value, c.from, hidden), unit_to_byte(value, c.to, hidden))
+}
+
+/// Where a position in UTF-16 units is in the text, or in the dots that hide it.
+priv fn unit_to_byte(text: str, units: u32, hidden: bool) -> u32 {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let left = units
+    let dots: u32 = 0
+    while i < bytes.len && left > 0 {
+        // What takes four bytes here is a pair of units there.
+        left -= if bytes[i] >= 0xF0 && left > 1 { 2 } else { 1 }
+        i = next_char(bytes, i)
+        dots += 3
+    }
+    if hidden { dots } else { i.to_u32() }
+}
+
+/// Whether the caret shows in a control that has the focus.
+priv fn takes_caret(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.is_text_field(n) && !d.is_disabled(n) && !d.has_attr(n, "readonly")
+}
+
+// --- Looks --------------------------------------------------------------------------------------
+
+/// The colours of a control.
+@derive(Copy)
+priv struct Palette {
+    /// What is chosen, and the sign on it.
+    accent: css.Color
+    mark: css.Color
+    /// The inside of a field, and the line around it.
+    field: css.Color
+    line: css.Color
+    /// The same for a button.
+    face: css.Color
+    edge: css.Color
+    /// The empty part of a slider or a bar, and the line around all of it.
+    groove: css.Color
+    rim: css.Color
+}
+
+/// `0xRRGGBBAA`, in the order of `Palette`: as they are, under the mouse, pressed, and disabled. First on a light page, then on a dark one.
+priv const PALETTES: [[u32; 8]; 8] = [
+    [0x0075_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0x7676_76FF, 0xEFEF_EFFF, 0x7676_76FF, 0xEFEF_EFFF, 0x7676_7680],
+    [0x005C_C8FF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0x4F4F_4FFF, 0xE5E5_E5FF, 0x4F4F_4FFF, 0xE5E5_E5FF, 0x4F4F_4F80],
+    [0x3793_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0x8D8D_8DFF, 0xF5F5_F5FF, 0x8D8D_8DFF, 0xF5F5_F5FF, 0x8D8D_8D80],
+    [0x7676_764D, 0xFFFF_FF99, 0xF5F5_F5AD, 0x7676_764D, 0xD9D9_D970, 0x7676_764D, 0xEFEF_EF4D, 0x7676_764D],
+    [0x99C8_FFFF, 0x3B3B_3BFF, 0x3B3B_3BFF, 0x8585_85FF, 0x6B6B_6BFF, 0x6B6B_6BFF, 0x3B3B_3BFF, 0x8585_85FF],
+    [0xD1E6_FFFF, 0x3B3B_3BFF, 0x3B3B_3BFF, 0xACAC_ACFF, 0x7B7B_7BFF, 0x7B7B_7BFF, 0x3B3B_3BFF, 0xACAC_ACFF],
+    [0x61A9_FFFF, 0x3B3B_3BFF, 0x3B3B_3BFF, 0x6E6E_6EFF, 0x6161_61FF, 0x6161_61FF, 0x3B3B_3BFF, 0x6E6E_6EFF],
+    [0x7575_75FF, 0x3B3B_3BFF, 0x3B3B_3BFF, 0x6262_62FF, 0x3636_36FF, 0x3636_36FF, 0x3636_36FF, 0x6262_62FF],
+]
+
+/// `part`: the button for scrolling that it is for, if it is for one.
+priv fn palette(d: dom.Dom, styles: css.Css, n: dom.NodeId, s: css.Style, kind: Kind, part: css.Pseudo = .None) -> Palette {
+    let own = if part.is_button() { d.part_states.get_cloned((n.i, part.index().to_u32())) ?? 0 } else { 0 }
+    let off = if part.is_button() { own & css.PartState.Disabled.bit() != 0 } else { d.is_disabled(n) }
+    if styles.theme(s) is .Some(f) {
+        let line = css.opaque(if off { f.gray } else { f.text })
+        return Palette {
+            accent: css.opaque(if off { f.gray } else { f.selected }), mark: css.opaque(f.selected_text), field: css.opaque(f.canvas), line,
+            face: css.opaque(f.button), edge: css.opaque(if off { f.gray } else { f.button_text }), groove: css.opaque(f.canvas), rim: line,
+        }
+    }
+    // Of a file control only the button minds the mouse.
+    let state: u64 = if off { 3 } else if part.is_button() { if own & css.PartState.Active.bit() != 0 { 2 } else if own & css.PartState.Hover.bit() != 0 { 1 } else { 0 } } else if !is_pointed_at(d, n) || kind == .None && kind_of(d, n) == .File && d.hover_part != part_number(.Button, false) { 0 } else if d.active.is_some() && d.is_inside(d.active, n) && !(kind is .Field | .Area | .Moment | .Menu) { 2 } else { 1 }
+    let dark = s.scheme.dark
+    // A box that isn't ticked shows nothing of the page's colour, so that decides nothing there.
+    let is_empty = kind is .Check | .Radio && !d.is_checked(n) && !(kind == .Check && d.controls[d.nodes[n.i].control].indeterminate)
+    let own: Option<css.Color> = if off || is_empty { .None } else { s.accent_color }
+    if own is .Some(color) {
+        // The page's colour on a dark ground if it can't be seen on a light one, and the other way round.
+        let ground: u64 = if kind is .Range | .Progress { 6 } else { 2 }
+        if contrast(color, css.Color { rgba: PALETTES[if dark { 4u64 } else { 0 }][ground] }) < 3.0 { dark = !dark }
+    }
+    let c = PALETTES[if dark { state + 4 } else { state }]
+    if styles.high_contrast() {
+        let (ink, ground) = if dark { (css.WHITE, css.BLACK) } else { (css.BLACK, css.WHITE) }
+        let line = if off { css.opaque(if dark { 0xaaaaaa } else { 0x606060 }) } else { ink }
+        return Palette { accent: own ?? line, mark: ground, field: ground, line, face: css.Color { rgba: c[4] }, edge: line, groove: ground, rim: line }
+    }
+    Palette {
+        accent: own ?? css.Color { rgba: c[0] }, mark: css.Color { rgba: c[1] }, field: css.Color { rgba: c[2] }, line: css.Color { rgba: c[3] },
+        face: css.Color { rgba: c[4] }, edge: css.Color { rgba: c[5] }, groove: css.Color { rgba: c[6] }, rim: css.Color { rgba: c[7] },
+    }
+}
+
+/// The same for a slider. The colour of a disabled one covers what is under it.
+fn slider_palette(d: dom.Dom, c: css.Css, n: dom.NodeId, s: css.Style) -> Palette {
+    let look = palette(d, c, n, s, .Range)
+    if d.is_disabled(n) && !s.scheme.dark && !c.high_contrast() && c.theme(s).is_none() { look.accent = css.Color { rgba: 0xCBCB_CBFF } }
+    look
+}
+
+/// How much of a progress bar is done, from 0 to 1, or `None` if nobody knows.
+fn progress_share(d: dom.Dom, n: dom.NodeId) -> Option<f32> {
+    if !d.has_attr(n, "value") { return .None }
+    let most = d.number_attr(n, "max", 1.0)
+    .Some(if most > 0.0 { (d.number_attr(n, "value", 0.0) / most).max(0.0).min(1.0) } else { 0.0 })
+}
+
+/// How far from the left the handle of a slider is, from 0 to 1. `s` is the style of the slider.
+fn slider_share(d: dom.Dom, n: dom.NodeId, s: css.Style) -> f32 {
+    let share = share_at(d, n, d.typed_value(n)) ?? 0.5
+    if s.direction == .Rtl { 1.0 - share.max(0.0).min(1.0) } else { share.max(0.0).min(1.0) }
+}
+
+/// Where a value is between the least and the most of a slider, below 0 and above 1 if it doesn't fit.
+fn share_at(d: dom.Dom, n: dom.NodeId, value: str) -> Option<f32> {
+    let (least, most) = (d.number_attr(n, "min", 0.0), d.number_attr(n, "max", 100.0))
+    let x = (std.num.parse_f64(value.trim()) ?? return .None).to_f32()
+    if most > least { .Some((x - least) / (most - least)) } else { .Some(0.0) }
+}
+
+/// The places on a slider that its `<datalist>` marks, as shares of the way from its least value: all that the user could choose.
+pub fn slider_ticks(d: dom.Dom, n: dom.NodeId) -> Vec<f32> {
+    let (list, l) = (d.list_of(n), d.limits(n))
+    if list.is_none() { return [] }
+    let out: Vec<f32> = []
+    for o in d.options(list) {
+        let value = d.value(o)
+        let steps = ((std.num.parse_f64(value.trim()) ?? continue) - l.base) / (l.step ?? 1.0)
+        if d.is_disabled(o) || l.step.is_some() && (steps - steps.round()).abs() > 1.0e-6 { continue }
+        if share_at(d, n, value) is .Some(x) && x >= 0.0 && x <= 1.0 { out.push(x) }
+    }
+    out
+}
+
+/// How much two colours differ in brightness, from 1 to 21, as the Web Content Accessibility Guidelines count it.
+pub fn contrast(a: css.Color, b: css.Color) -> f32 {
+    let (x, y) = (brightness(a), brightness(b))
+    x.max(y) / x.min(y)
+}
+
+priv fn brightness(c: css.Color) -> f32 {
+    let sum = 0.05f32
+    for (shift, share) in [(24u32, 0.2126f32), (16, 0.7152), (8, 0.0722)] {
+        let x = (c.rgba >> shift & 255).to_f32() / 255.0
+        sum += share * if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+    }
+    sum
+}
+
+/// Whether the mouse is over `n`.
+priv fn is_pointed_at(d: dom.Dom, n: dom.NodeId) -> bool { d.hover.is_some() && d.is_inside(d.hover, n) }
+
+/// The round corners of buttons and fields.
+priv const CORNER: f32 = 2.5
+
+/// The style of a control that the page gave no border and no background: a thin line with round corners instead of the
+/// old-fashioned bevel. The box stays as large as it is.
+priv fn flat_style(d: dom.Dom, c: css.Css, x: Box, s: css.Style) -> Option<css.Style> {
+    // Nearly all boxes stop here.
+    if x.kind != .Replaced && s.border_style.top != .Outset || s.appearance == .None || x.pseudo != .None && x.pseudo != .Button && !x.pseudo.is_button() || x.node.is_none() { return .None }
+    let n = x.node
+    // The button of a file control is one like any other, and so are those for scrolling.
+    let kind = if x.pseudo != .None { Kind.None } else { kind_of(d, n) }
+    if !d.is_element(n) || !x.pseudo.is_button() && !(d.nodes[n.i].tag is .Input | .Button | .Select | .Textarea) || kind is .File | .Image | .List || kind == .None && d.is_tag(n, .Select) { return .None }
+    let out = s
+    if kind is .Check | .Radio | .Range {
+        out.border = css.all_edges(0.0)
+        out.border_style = css.all_edges(.None)
+        out.background_color = css.TRANSPARENT
+        out.background = 0
+        // For the ring around it.
+        if kind == .Radio { out.radius = css.Corners { x: [css.percent(50.0); 4], y: [css.percent(50.0); 4] } }
+        return .Some(out)
+    }
+    if s.dressed || kind == .Menu && s.appearance == .MenulistButton || s.box_shadow != 0 && kind is .Field | .Area | .Moment | .Menu { return .None }
+    let look = palette(d, c, n, s, kind, x.pseudo)
+    let is_button = kind is .None | .Color
+    out.radius = css.Corners { x: [css.px(CORNER * s.zoom); 4], y: [css.px(CORNER * s.zoom); 4] }
+    out.border = css.all_edges(s.zoom)
+    out.border_style = css.all_edges(.Solid)
+    out.border_color = css.all_edges(if is_button { look.edge } else { look.line })
+    out.background_color = if is_button { look.face } else { look.field }
+    .Some(out)
+}
+
+/// What a control draws in its content box `area`, under its text. All of it as large, and in the same places, as in Chrome.
+pub fn Painter.control(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, kind: Kind, area: Area) {
+    let x = w.s.t.boxes[b.i]
+    let (d, n) = (w.s.d, x.node)
+    let s: view css.Style = w.style(b)
+    p.draws(w, .Ground)
+    if kind == .List { p.row_grounds(w, b) }
+    p.draws(w, .Ink)
+    if kind is .Field | .Area && x.lines.len == 0 || kind == .Area { p.caret_between(w, mut fonts, b, s, area) }
+    // These show nothing at all without a drawing of their own.
+    if s.appearance == .None && !(kind is .Progress | .Meter | .File) { return }
+    let turn = turn_of(s.writing_mode)
+    if turn == .None || kind is .Check | .Radio { return p.drawn_control(w, mut fonts, b, kind, area, x.padding) }
+    // Others lie with their lines.
+    let line = Line { x: area.left, y: area.top, width: area.right - area.left, height: area.bottom - area.top, baseline: 0.0, runs: NOTHING, turn }
+    let (long, high) = line.size()
+    let before = p.lie(line, 0.0, 0.0)
+    p.drawn_control(w, mut fonts, b, kind, Area { left: 0.0, top: 0.0, right: long, bottom: high }, turn_edges(x.padding, UPRIGHT, axes_of(line_way(s.writing_mode))))
+    p.get_up(before)
+}
+
+/// The same once lines go from left to right in the content box.
+priv fn Painter.drawn_control(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, kind: Kind, area: Area, padding: css.Edges<f32>) {
+    let x = w.s.t.boxes[b.i]
+    let (d, n) = (w.s.d, x.node)
+    let own = w.look_of(w.style(b))
+    let s: view css.Style = if own.is_empty() { w.style(b) } else { own[0] }
+    p.draws(w, .Keep)
+    let look = palette(d, w.s.c, n, s, kind)
+    let (wide, high, z) = (area.right - area.left, area.bottom - area.top, s.zoom)
+    let level = (area.top + area.bottom) * 0.5
+    match kind {
+        .Check | .Radio => {
+            // A square in the middle of whatever room there is.
+            let half = wide.min(high) * 0.5
+            let middle = (area.left + area.right) * 0.5
+            let a = Area { left: middle - half, top: level - half, right: middle + half, bottom: level + half }
+            let on = d.is_checked(n)
+            if kind == .Radio {
+                p.disc(a, half, look.field)
+                p.circle(a, half, z, if on { look.accent } else { look.line })
+                if on { p.disc(p.part(a, 0.2, 0.2, 0.8, 0.8), half * 0.6, look.accent) }
+                return
+            }
+            let between = d.controls[d.nodes[n.i].control].indeterminate
+            if !on && !between {
+                p.disc(a, CORNER * z, look.field)
+                p.circle(a, CORNER * z, z, look.line)
+                return
+            }
+            if d.is_disabled(n) { p.disc(a, 2.0 * z, look.field) }
+            p.disc(a, 2.0 * z, look.accent)
+            if between { p.disc(p.part(a, 2.5 / 13.0, 5.5 / 13.0, 10.5 / 13.0, 7.5 / 13.0), half * 2.0 / 13.0, look.mark) } else {
+                p.lines([(0.2, 0.5), (0.4, 0.7), (0.8, 0.2)], a, half * 0.32, look.mark)
+            }
+        }
+        .Range => {
+            let at = area.left + 8.0 * z + (wide - 16.0 * z).max(0.0) * slider_share(d, n, s)
+            // It is a trace smaller than its room.
+            let pixel = 1.0 / p.m.scale().max(1.0e-6)
+            let half = (4.0 * z).min(high * 0.5)
+            let track = Area { left: area.left + pixel, top: level - half, right: area.right - pixel, bottom: level + half }
+            p.bar(track, if s.direction == .Rtl { (at, track.right) } else { (track.left, at) }, slider_palette(d, w.s.c, n, s), z)
+            p.draws(w, .Ink)
+            for share in slider_ticks(d, n) {
+                let x = area.left + 8.0 * z + (wide - 16.0 * z).max(0.0) * if s.direction == .Rtl { 1.0 - share } else { share }
+                p.canvas.fill_rect(snapped(Area { left: x - 0.5 * z, top: level + TICK_TOP * z, right: x + 0.5 * z, bottom: level + (TICK_TOP + TICK_HIGH) * z }, p.m).rect(), .Color(s.color))
+            }
+        }
+        .Progress => {
+            // The page draws it.
+            if x.first.is_some() { return }
+            let part: Option<(f32, f32)> = if progress_share(d, n) is .Some(x) { .Some(if s.direction == .Rtl { (area.right - wide * x, area.right) } else { (area.left, area.left + wide * x) }) } else { .None }
+            let track = Area { top: level - high * 0.25, bottom: level + high * 0.25, ..area }
+            p.bar(track, part ?? (area.left, area.left), look, z)
+            // shortcut: one that doesn't know how far it is stands still, until controls can move by themselves
+            if part is .None { p.disc(p.part(track, 0.4, 0.0, 0.6, 1.0), high * 0.25, look.accent) }
+        }
+        .Meter => {
+            if x.first.is_some() { return }
+            let track = Area { top: level - high * 0.25, bottom: level + high * 0.25, ..area }
+            let inner = inset(track, css.all_edges(z))
+            // Its line isn't over what fills it.
+            let strong = w.s.c.high_contrast() || w.s.c.theme(s).is_some()
+            let rim = if strong || s.scheme.dark { look.rim } else { css.Color { rgba: 0x7676_764D } }
+            let (share, off) = d.meter(n)
+            let full = (inner.right - inner.left) * share
+            let colors: [u32; 3] = if s.scheme.dark { [0x74B3_74FF, 0xF2C8_12FF, 0xE98F_6DFF] } else { [0x107C_10FF, 0xFFB9_00FF, 0xD83B_01FF] }
+            p.disc(track, high * 0.25, look.groove)
+            p.circle(track, high * 0.25, z, rim)
+            p.filled(inner, if s.direction == .Rtl { (inner.right - full, inner.right) } else { (inner.left, inner.left + full) }, if strong { look.accent } else { css.Color { rgba: colors[off] } })
+        }
+        .Menu => {
+            // Padding doesn't move the arrow.
+            let at = if s.direction == .Rtl { area.left - padding.left + 8.0 * z } else { area.right + padding.right - 8.0 * z }
+            let arrow = Area { left: at - 4.0 * z, top: level - 2.0 * z, right: at + 4.0 * z, bottom: level + 2.0 * z }
+            // It points to where the next line would be, is as thick on every screen, and doesn't show outside of the menu.
+            let tip = if s.writing_mode == .VerticalLr { 0.0f32 } else { 1.0 }
+            p.draws(w, .Ink)
+            p.canvas.save()
+            p.canvas.clip_rect(Area { left: area.left - padding.left, top: area.top - padding.top, right: area.right + padding.right, bottom: area.bottom + padding.bottom }.rect())
+            p.lines([(0.0, 1.0 - tip), (0.5, tip), (1.0, 1.0 - tip)], arrow, 2.0 / p.device.scale().max(1.0e-6), s.color)
+            p.canvas.restore()
+        }
+        _ => {}
+    }
+}
+
+/// How `Dom.hover_part` calls a part of a control or something that scrolls, and the lower half of one, which only matters for arrows.
+pub fn part_number(part: css.Pseudo, lower: bool) -> u8 {
+    if part is .Button | .Sign || part.is_lead() { part.index().to_u8() | if lower { 0x80 } else { 0 } } else { 0 }
+}
+
+/// What a part of a field draws on its ground, unless the page does that: arrows, a cross, a calendar, a clock or a triangle. `f` is
+/// its box.
+pub fn Painter.field_part(mut p: Painter, w: Scene, x: Box, s: css.Style, f: Shape) {
+    let look = w.look_of(s)
+    let s: view css.Style = if look.is_empty() { s } else { look[0] }
+    let (d, n, z) = (w.s.d, x.node, s.zoom)
+    let kind = d.input_type(n)
+    let area = f.content
+    let (left, level) = ((area.left + area.right) * 0.5, (area.top + area.bottom) * 0.5)
+    if x.pseudo == .Button {
+        if s.appearance == .None || kind == .File { return }
+        if kind == .Search {
+            for points in [[(0.12f32, 0.12f32), (0.88, 0.88)], [(0.12, 0.88), (0.88, 0.12)]] { p.lines(points, area, (area.right - area.left) * 0.2, css.Color { rgba: 0x3560_9EFF }) }
+            return
+        }
+        // Each half is a button of its own, darker under the mouse.
+        let (ground, mark, pointed) = if s.scheme.dark { (0x2C2C_2CFFu32, 0x9F9F_9FFFu32, 0xC7C7_C7FFu32) } else { (0xFCFC_FCFFu32, 0x8B8B_8BFFu32, 0x6363_63FFu32) }
+        let box = snapped(area, p.m)
+        p.canvas.fill_rect(box.rect(), .Color(css.Color { rgba: ground }))
+        // The arrows are made of whole pixels, each row one wider on both sides.
+        let pixel = 1.0 / p.m.scale().max(1.0e-6)
+        let (wide, high) = (((box.right - box.left) / pixel).round(), ((box.bottom - box.top) / pixel).round())
+        let upper = (high * 0.5).floor()
+        for lower in [false, true] {
+            let room = if lower { high - upper } else { upper }
+            let rows = (wide * 0.283).ceil().min((upper * 0.517).round()).min(64.0)
+            let from = if lower { upper } else { 0.0 } + ((room - rows) * 0.5).floor().max(0.0)
+            let color = css.Color { rgba: if is_pointed_at(d, n) && d.hover_part == part_number(.Button, lower) { pointed } else { mark } }
+            for i in 0..rows.to_u32() {
+                let k = i.to_f32()
+                let y = box.top + (from + if lower { rows - 1.0 - k } else { k }) * pixel
+                let x = box.left + ((wide * 0.5).floor() - k) * pixel
+                p.canvas.fill_rect(paint.Rect { x, y, w: (2.0 * k + 1.0) * pixel, h: pixel }, .Color(color))
+            }
+        }
+        return
+    }
+    // The page has a picture of its own, or wants none.
+    let ground = w.s.c.backgrounds[s.background]
+    if ground.len() != 1 || !(ground[0].image is .Gradient(_)) { return }
+    if !kind.is_moment() {
+        p.draws(w, .Ink)
+        return p.triangle(Area { top: level - (area.right - area.left) * 0.5, ..area }, true, false, s.ink())
+    }
+    let color = if w.s.c.theme(s) is .Some(theme) { css.opaque(theme.text) } else if s.scheme.dark { css.WHITE } else { css.BLACK }
+    if d.focus == n {
+        let m = d.moment(n)
+        if m.at == m.parts.len() { p.circle(f.outer, 2.0 * z, z, color) }
+    }
+    // Both are drawn on a square of 24 by 24.
+    let side = (area.right - area.left).min(area.bottom - area.top)
+    let unit = if kind == .Time { side } else { side * 0.9 } / 24.0
+    let (x, y) = (left - 12.0 * unit, level - 12.0 * unit)
+    if kind == .Time {
+        let ring = Area { left: x + 2.0 * unit, top: y + 2.0 * unit, right: x + 22.0 * unit, bottom: y + 22.0 * unit }
+        p.circle(ring, 10.0 * unit, 2.0 * unit, color)
+        return p.lines([(0.4875, 0.25), (0.4875, 0.53), (0.73, 0.675)], ring, 1.5 * unit, color)
+    }
+    let sheet = Area { left: x + 2.0 * unit, top: y + 3.0 * unit, right: x + 22.0 * unit, bottom: y + 23.0 * unit }
+    p.circle(sheet, 2.0 * unit, 2.0 * unit, color)
+    for (from, top, to, bottom) in [(2.5f32, 4.0f32, 21.5f32, 8.0f32), (5.0, 1.0, 7.0, 4.0), (17.0, 1.0, 19.0, 4.0)] {
+        p.canvas.fill_rect(Area { left: x + from * unit, top: y + top * unit, right: x + to * unit, bottom: y + bottom * unit }.rect(), .Color(color))
+    }
+}
+
+/// A part of a box, with its sides given as shares of the whole.
+priv fn Painter.part(p: Painter, a: Area, left: f32, top: f32, right: f32, bottom: f32) -> Area {
+    let (w, h) = (a.right - a.left, a.bottom - a.top)
+    Area { left: a.left + w * left, top: a.top + h * top, right: a.left + w * right, bottom: a.top + h * bottom }
+}
+
+/// A groove that is filled from one place to another, with a line around both.
+priv fn Painter.bar(mut p: Painter, area: Area, part: (f32, f32), look: Palette, line: f32) {
+    p.disc(area, (area.bottom - area.top) * 0.5, look.groove)
+    p.filled(area, part, look.accent)
+    p.circle(area, (area.bottom - area.top) * 0.5, line, look.rim)
+}
+
+/// A part of a groove, with the round ends of all of it.
+priv fn Painter.filled(mut p: Painter, area: Area, part: (f32, f32), color: css.Color) {
+    if part.0 >= part.1 { return }
+    p.canvas.save()
+    p.canvas.clip_rect(Area { left: part.0, right: part.1, ..area }.rect())
+    p.disc(area, (area.bottom - area.top) * 0.5, color)
+    p.canvas.restore()
+}
+
+/// A box with round corners.
+pub fn Painter.disc(mut p: Painter, a: Area, radius: f32, color: css.Color) {
+    p.canvas.fill_rounded(a.rect(), paint.Radii { x: [radius; 4], y: [radius; 4] }, .Color(color))
+}
+
+/// Its outline, `width` thick, on the inside.
+pub fn Painter.circle(mut p: Painter, a: Area, radius: f32, width: f32, color: css.Color) {
+    let line = line_width(width, p.m.scale())
+    let line = if line > width { line } else { width }
+    let r = paint.Radii { x: [radius; 4], y: [radius; 4] }
+    p.canvas.fill_ring(a.rect(), r, inset(a, css.all_edges(line)).rect(), inner_radii(r, css.all_edges(line)), .Color(color))
+}
+
+/// Lines from point to point, given as shares of a box.
+priv fn Painter.lines(mut p: Painter, points: [(f32, f32)], a: Area, width: f32, color: css.Color) {
+    let path = paint.Path.new()
+    for i in 0..points.len {
+        let (x, y) = (a.left + (a.right - a.left) * points[i].0, a.top + (a.bottom - a.top) * points[i].1)
+        if i == 0 { path.move_to(x, y) } else { path.line_to(x, y) }
+    }
+    p.canvas.stroke_path(path, paint.Stroke {
+        width, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [], dash_offset: 0.0,
+    }, .Color(color))
+}
+
+/// The grounds of the options in a list box, which show those that are chosen.
+priv fn Painter.row_grounds(mut p: Painter, w: Scene, b: BoxId) {
+    let (t, d) = (w.s.t, w.s.d)
+    let x = t.boxes[b.i]
+    let rows = list_rows(d, w.s.c, x.node)
+    let shown = control_text(d, w.s.c, x.node)
+    let bytes: [u8] = shown.text
+    let seat = w.s.seats[b.i]
+    p.enter(w, seat.inner)
+    let window = inset(w.s.panes[seat.inner].clip, css.Edges { top: 0.0, bottom: 0.0, ..x.padding })
+    // Each row ends with a line feed, but can take several lines.
+    let (row, at) = (0u64, 0u64)
+    for i in x.lines.from..x.lines.from + x.lines.len {
+        let line = t.lines[i]
+        if line.runs.len == 0 { continue }
+        let from = std.num.min(t.runs[line.runs.from].from.to_u64(), bytes.len)
+        while at < from {
+            if bytes[at] == '\n' { row += 1 }
+            at += 1
+        }
+        let area = if line.turn == .None { Area { top: seat.top + line.y, bottom: seat.top + line.y + line.height, ..window } } else { Area { left: seat.left + line.x, right: seat.left + line.x + line.width, ..window } }
+        if row >= rows.len() || !area.touches(p.seen) { continue }
+        // shortcut: of their looks only the colour of the ground counts, draw pictures and lines too when a page has them
+        let ground = w.s.c.style(rows[row]).background_color
+        if !is_clear(ground) { p.canvas.fill_rect(snapped(area, p.m).rect(), .Color(ground)) }
+    }
+    p.enter(w, seat.pane)
+}
+
+/// The caret in a text field, where it isn't in any run: in an empty field or on an empty line.
+priv fn Painter.caret_between(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, s: css.Style, area: Area) {
+    let (t, d) = (w.s.t, w.s.d)
+    let x = t.boxes[b.i]
+    if x.node != d.focus || !w.state.caret || !takes_caret(d, x.node) { return }
+    let (from, to) = w.field
+    if from != to { return }
+    let metrics = fonts.metrics(s.font(), s.font_size)
+    let high = metrics.ascent + metrics.descent
+    let seat = w.s.seats[b.i]
+    // From the end of the last text before it, every line feed is a line.
+    let (row, at) = (x.lines.from, 0u32)
+    for i in x.lines.from..x.lines.from + x.lines.len {
+        let runs = t.lines[i].runs
+        for r in runs.from..runs.from + runs.len {
+            if from >= t.runs[r].from && from <= t.runs[r].to { return }
+            if t.runs[r].to < from {
+                row = i
+                at = t.runs[r].to
+            }
+        }
+    }
+    // Without any lines, as if all of the field were one.
+    let place = Line { x: area.left - seat.left, y: area.top - seat.top, width: area.right - area.left, height: area.bottom - area.top, baseline: 0.0, runs: NOTHING, turn: turn_of(s.writing_mode) }
+    if x.lines.len > 0 {
+        let text = d.typed_value(x.node)
+        let bytes: [u8] = text
+        for k in at.to_u64()..std.num.min(from.to_u64(), bytes.len) { if bytes[k] == '\n' && row + 1 < x.lines.from + x.lines.len { row += 1 } }
+        place = w.s.t.lines[row]
+    }
+    let (long, all) = place.size()
+    let top = if x.lines.len > 0 || !d.is_tag(x.node, .Textarea) { (all - high) * 0.5 } else if s.writing_mode == .VerticalLr { all - high } else { 0.0 }
+    p.enter(w, seat.inner)
+    let before = p.lie(place, seat.left, seat.top)
+    let back = s.direction == .Rtl
+    p.caret(s, if back { long } else { 0.0 }, metrics.zero_width * if back { -1.0 } else { 1.0 }, top, top + high)
+    p.get_up(before)
+    p.enter(w, seat.pane)
+}

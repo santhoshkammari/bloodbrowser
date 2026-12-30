@@ -1,0 +1,443 @@
+/// The command line for agents and people: `hemo open localhost:3000 then click "text=Sign in"`.
+namespace hemo
+
+/// How the browser is meant to run the steps.
+struct Way {
+    /// Nothing unless somebody named one.
+    session: str
+    /// What the client of `hemo mcp` calls itself.
+    title: str = ""
+    /// In this process, leaving nothing running.
+    once: bool = false
+    json: bool = false
+    /// A window that keeps nothing, and that is a guest of another browser: `Options.is_guest`.
+    private: bool = false
+    is_guest: bool = false
+    /// In the window that the user has open, where they have to agree: `joins.blood`. Or in tabs behind it, for the agent that goes by the name
+    /// of the session: `behind.blood`.
+    window: bool = false
+    behind: bool = false
+    /// Addresses go into a window of their own.
+    new_window: bool = false
+    /// With all tabs of last time: `Display.returns`. `calm`: none loads before somebody clicks it.
+    again: bool = false
+    calm: bool = false
+    profile: str = ""
+    plugins: Vec<str> = []
+    view: page.View
+}
+
+const DEFAULT_VIEW: page.View = page.View { width: 1280.0, height: 800.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
+
+/// Where the plugins of the user are, as people write it.
+const PLUGINS: str = if std.os.windows() { "%LOCALAPPDATA%\\Hemoglobin\\plugins" } else { "~/.config/hemo/plugins" }
+
+/// What one step gave.
+@derive(bind.Pack)
+struct Told {
+    text: str
+    data: Vec<u8>
+    failed: bool
+}
+
+fn help() -> str {
+    let out = """
+        hemo, a web browser
+
+          hemo [ADDRESS]...                  opens a window, or tabs in the one that is there
+          hemo --new-window [ADDRESS]...     opens another one in any case
+          hemo --private [ADDRESS]...        opens one that keeps nothing
+          hemo COMMAND [then COMMAND]...     uses a page without a window, for agents and scripts
+          hemo mcp                           the same as MCP tools on stdin and stdout
+          hemo driver [PORT]                 WebDriver for test suites, on this computer's port 4444
+
+        The first command starts a browser in the background. It ends after 30 minutes without a command,
+        or with "hemo quit".
+
+          --session NAME   another browser of its own (or $$HEMO_SESSION). With a window, commands work in it
+          --window         commands go to the tab in front of you in your window, once you allow it there
+          --behind         they go to tabs of their own behind your window, one set for each --session. "open URL
+                           --as-user" asks you for one with your sign-in at that website
+          --once           do everything in this process and leave nothing running
+          --profile NAME   keep cookies and storage under this name, for one browser at a time
+          --size 390x844   size of the pages, or 390x844@3 with three pixels of the screen in each; --dark
+          --touch          a phone: pages are as wide as they ask for, clicks are taps, and drags scroll
+          --plugin DIR     a plugin besides those in $PLUGINS; "commands" lists what they add
+          --json           answers as JSON
+
+        Each command waits until the page is at rest and tells what is new since the last answer:
+        + came, - went, ~ is different now, = is a word of the browser, such as sent: POST /cart, and
+        ! went wrong or needs a look, which need not be the command itself. Lines without a sign are on
+        the page.
+        An empty page gets up to 5 s more if something is still on its way.
+        Of long lists only the start is told. Commands see websites with all their ads: only the settings of
+        your window have "Block ads and trackers".
+
+        Commands. A TARGET is a reference from an answer (e12), a name or text as it stands there ("Sign in"),
+        a CSS selector, or a point of a screenshot (120,300).
+
+        """
+    for i in 0..COMMANDS.len() { out.push(help_line(usage(i), COMMANDS[i].help)) }
+    out.push(help_line("quit", "Ends the browser in the background, with all its tabs"))
+    out
+}
+
+/// `hemo help`, or `hemo help click fill`, and whether there are such commands.
+fn help_about(names: [str]) -> (str, bool) {
+    if names.is_empty() { return (help(), true) }
+    let lines = [(if spec_of(x) is .Some(k) { "${usage(k)}\n  ${COMMANDS[k].help}\n" } else { "${unknown(x)}\n" }) for x in names]
+    (std.text.join(lines, ""), names.all({ x => spec_of(x).is_some() }))
+}
+
+/// The answer is the exit status.
+fn show_help(names: [str]) -> u8 needs { std.sys.Stdio } {
+    let (text, ok) = help_about(names)
+    std.sys.Stdio.write_out(text) ?? ()
+    if ok { 0 } else { 1 }
+}
+
+priv fn help_line(left: str, right: str) -> str { "  $left${" ".repeat(46u64.saturating_sub(left.len()))} $right\n" }
+
+/// Runs `args`. The answer is the exit status.
+fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
+    let way = Way { session: std.sys.Env.var("HEMO_SESSION") ?? "", view: DEFAULT_VIEW }
+    // Puppeteer and Playwright start browsers like this.
+    if args.find_index({ a => a.starts_with("--remote-debugging-port") }) is .Some(k) {
+        let text = if args[k].contains("=") { args[k].split("=")[1].clone() } else if k + 1 < args.len() { args[k + 1].clone() } else { "" }
+        let port = std.num.parse_u64(text) ?? 65536
+        return if port > 65535 { complain("\"$text\" is no port") } else { driver.serve(own_program(), port.to_u16(), .Some(!args.any({ a => a.starts_with("--headless") }))) }
+    }
+    // On Windows other programs write a link into a line of words, and one with quotation marks could be more than that. So all of it is one address.
+    if args.len() > 1 && args[0] == "--link" { return show_window(mut way, [std.text.join(args[1..].to_vec(), " ")]) }
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--help" || a == "-h" && words.is_empty() {
+            std.sys.Stdio.write_out(if words.is_empty() || words[0] is "driver" | "mcp" | "help" { help() } else { "${usage_of(words)}\n" }) ?? ()
+            return 0
+        }
+        if words.is_empty() || words == ["mcp"] || is_for_browser(words, a) {
+            if a == "--private-link" && way.private && std.os.linux() {
+                let link = try std.sys.Fs.read_regular_bounded("/proc/self/fd/$SHEET", net.MAX_ADDRESS)
+                std.sys.close_raw(SHEET)
+                let .Ok(bytes) = link else { return complain("Could not read the private link") }
+                return show_window(mut way, [std.text.from_utf8_lossy(bytes)])
+            }
+            match a {
+                "--once" => { way.once = true; continue }
+                "--json" => { way.json = true; continue }
+                "--private" => { way.private = true; continue }
+                "--guest" => { way.is_guest = true; continue }
+                "--window" => { way.window = true; continue }
+                "--behind" => { way.behind = true; continue }
+                "--new-window" => { way.new_window = true; continue }
+                "--again" => { way.again = true; continue }
+                "--calm" => { way.calm = true; continue }
+                "--dark" => { way.view.dark = true; continue }
+                "--touch" => { way.view.touch = true; continue }
+                "--session" | "--profile" | "--size" | "--plugin" => {
+                    if i >= args.len() { return complain("$a needs a value") }
+                    let value = args[i].clone()
+                    i += 1
+                    match a {
+                        "--session" => way.session = value
+                        "--profile" => way.profile = value
+                        "--plugin" => way.plugins.push(std.sys.Fs.resolve(value) ?? value.clone())
+                        _ => if !way.set_size(value) { return complain("A size is WIDTHxHEIGHT, such as 390x844, or 390x844@3 for a screen with three pixels in each, not \"$value\"") }
+                    }
+                    continue
+                }
+                _ => if a.starts_with("--") { return complain("There is no option $a. \"hemo help\" lists them.") }
+            }
+        }
+        words.push(a)
+    }
+    if way.behind {
+        if way.window { return complain("--window is the tab in front of the user, and --behind stands for tabs of your own behind it. Take one of them") }
+        way.window = true
+        if way.session == "" { way.session = USUAL }
+    }
+    if words == ["mcp"] { return serve_mcp(mut way) }
+    if !words.is_empty() && words[0] == "driver" {
+        // Other drivers want `--port=4444`.
+        let said = std.text.join(words[1..].to_vec(), " ").replace("--port", "").replace("=", "").trim()
+        let port = if said == "" { driver.PORT.to_u64() } else { std.num.parse_u64(said) ?? 0 }
+        return if port == 0 || port > 65535 { complain("A port is a number, such as in \"hemo driver 4444\"") } else { driver.serve(own_program(), port.to_u16(), .None) }
+    }
+    if words.is_empty() || spec_of(words[0]).is_none() && read_address(words[0]).is_some() { return show_window(mut way, words) }
+    if way.new_window { return complain("--new-window is for addresses. \"new\" opens a tab in a session") }
+    if way.private { return complain("--private is for windows. Without one, only what has a --profile is kept") }
+    if words == ["quit"] { return quit(way, false) }
+    // No browser has to start for that.
+    if words[0] == "help" && !way.json && !words.contains("then") { return show_help(words[1..]) }
+    let quits = words.len() > 2 && words[words.len() - 2..] == ["then", "quit"]
+    if quits { words.truncate(words.len() - 2) }
+    let steps = parse_steps(words) catch { Wrong { why } => return complain(why) }
+    let here = std.sys.cwd() ?? "/"
+    for s in mut steps { s.find_files(here) }
+    let ok = true
+    let many = steps.len() > 1
+    // A session that runs already has a size of its own.
+    let resizes = !way.once && way.view != DEFAULT_VIEW
+    if resizes { steps.insert(0, way.resize()) ?? () }
+    let said: Vec<(str, str)> = []
+    let r = try {
+        if way.once && !way.window { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many, mut said) && ok })? }
+        else {
+            let _ = run_in_session(way, steps, false, { i, t =>
+                // Whoever gave the size knows it, but not what happened since the last answer.
+                let news = if resizes && i == 0 && !t.failed { t.text[t.text.find("\n") ?? t.text.len()..].trim().clone() } else { t.text.clone() }
+                if news != "" || !resizes || i > 0 { ok = show_told(steps[i], Told { text: news, data: t.data.clone(), failed: t.failed }, way.json, steps.len() - i - 1, many, mut said) && ok }
+            })?
+        }
+    }
+    if r is .Err(e) { return complain(e.why) }
+    if ok && quits && !way.once { return quit(way, true) }
+    if ok { 0 } else { 1 }
+}
+
+/// Ends the browser of a session. `many`: other commands were in front of this one.
+priv fn quit(way: Way, many: bool) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
+    if way.window && !way.behind { return complain("Only the user closes their window") }
+    let was_there = run_in_session(way, [], true, { _, _ => () }) catch { Wrong { why } => return complain(why) }
+    let _ = show_told(Step { name: "quit", params: "" }, Told { text: if way.behind { "The tabs behind the window are closed." } else if was_there { "The browser has ended." } else { "No browser was running." }, data: [], failed: false }, way.json, 0, many, mut [])
+    0
+}
+
+/// The last command in a line.
+priv fn last_command(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() { if i == 0 || words[i - 1] == "then" { out = words[i].clone() } }
+    out
+}
+
+/// Whether an option behind a command is about the browser: that command has none of this name.
+priv fn is_for_browser(words: [str], option: str) -> bool {
+    let i = spec_of(last_command(words)) ?? return false
+    option is "--session" | "--window" | "--behind" | "--profile" | "--size" | "--plugin" | "--once" | "--json" | "--dark" | "--touch" && !has_param(i, option[2..])
+}
+
+/// How the last command in a line goes.
+priv fn usage_of(words: [str]) -> str {
+    let name = last_command(words)
+    if spec_of(name) is .Some(i) { "${usage(i)}  ${COMMANDS[i].help}" } else { unknown(name) }
+}
+
+/// Opens a window, or the addresses in the window that is there. A private one has nothing to do with others, unless it has a name.
+priv fn show_window(mut way: Way, words: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
+    let last = std.sys.Env.var(AGAIN)
+    if std.os.target() is .Windows { if last is .Some(number) { wait_for_last_one(number) } }
+    // Another browser of its own, by its name, has a profile of its own.
+    if way.profile == "" { way.profile = if way.session == "" { "default" } else { way.session.clone() } }
+    // Windows starts the file again that ran, but an update may have put that aside since.
+    if std.os.target() is .Windows && way.again && own_program().ends_with(".old") && own_place().is_some() {
+        go_on_with_newer(way.profile)
+        return 0
+    }
+    // On a Mac a private window belongs to the app of the user, which starts for that if it isn't there.
+    let starts_private = std.os.macos() && way.private && way.session == "" && !way.is_guest
+    if starts_private { way.private = false }
+    let is_alone = way.private && way.session == ""
+    let path = if is_alone { "" } else { socket_path(Way { window: way.session == "", ..way.clone() }.session_name()) ?? return complain("The folder of sessions is not private to this user") }
+    let search = search_in(profile_folder(way.profile))
+    let addresses = [address_of(w, search) for w in words]
+    let handed = if way.private { Handed.ToNobody } else { open_there(path, addresses, way.new_window, starts_private) }
+    if handed == .ToNobody { settle() }
+    let held: Option<i64> = .None
+    // The one that has the profile may be about to begin or to end, or too busy to hear us.
+    let until = std.sys.Clock.now() + PATIENCE
+    while !way.private && held.is_none() {
+        if handed == .Over { return 0 }
+        if handed == .InVain || std.sys.Clock.now() > until { return is_busy(way.profile) }
+        held = hold_profile(way.profile, 0)
+        if held.is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        handed = open_there(path, addresses, way.new_window, starts_private)
+    }
+    if std.os.target() is .Windows {
+        leave_own_console()
+        // All that pages make and that the user does goes through this thread, so it is as early as they are: `go_first`.
+        let (this_process, this_thread, two_steps) = (std.u64.MAX, std.u64.MAX - 1, 2i32)
+        let _ = Win32.SetThreadPriority(this_thread, two_steps)
+        let _ = keep_fast(this_process, true)
+    }
+    // Without a name nobody expects that others can use this window.
+    let options = Options { window: true, listener: if is_alone { -1 } else { claim(path) ?? -1 }, door: path, only_opens: way.session == "", again: way.again || last.is_some(), calm: way.calm, is_guest: way.is_guest, held, ..way.options() }
+    if starts_private { options.starts_private = .Some(addresses.clone()) }
+    if way.private { options.private_of = std.mem.replace(mut options.profile, "") }
+    let wishes = window.Wishes.open()
+    // It has passwords, cookies and what people type.
+    if !wishes.waits() { leave_no_dump() catch { std.os.Errno { .. } => {} } }
+    if last is .Some(note) && !way.again && !way.private && !starts_private && !way.is_guest && way.session == "" && words.is_empty() { options.restart = take_restart(note) }
+    let again: Option<Restart> = .None
+    let r = try {
+        again = ui.open(move options, addresses, move wishes)?
+        0u8
+    } catch {
+        window.NoDisplay { why } => complain(why)
+        std.sys.IoError { kind, .. } => complain("The browser could not start: ${kind.message()}")
+    }
+    if move again is .Some(restart) { go_on_with_newer(way.profile, restart) }
+    r
+}
+
+/// For so long a start looks for the browser that has its profile.
+priv const PATIENCE: u64 = 10_000_000_000
+
+const BUSY: str = "Hemoglobin is busy, try again in a moment"
+const SAYS_BUSY: str = "--busy"
+
+/// Nobody hears us, and we can't be the browser of this profile either. On Windows there is often no terminal to say that in, and a window says so.
+priv fn is_busy(profile: str) -> u8 needs { std.sys.ProcSys, std.sys.Env, Sockets, std.os.Libc, std.sys.Stdio, Win32 } {
+    if std.os.target() is .Windows && !has_terminal() { let _ = start_alone(own_program(), ["hemo", SAYS_BUSY]) }
+    complain("$BUSY (another one has the profile \"$profile\")")
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemo: $why")
+    2
+}
+
+/// `390x844`, or `390x844@3` for three pixels of the screen in each.
+fn Way.set_size(mut w: Way, text: str) -> bool {
+    let at = text.find("@") ?? text.len()
+    let parts = std.text.lower(text[..at]).split("x")
+    if parts.len() != 2 { return false }
+    let width = std.num.parse_u64(parts[0]) ?? return false
+    let height = std.num.parse_u64(parts[1]) ?? return false
+    if at < text.len() { w.view.scale = (std.num.parse_f64(text[at + 1..]) ?? return false).to_f32() }
+    w.view.width = width.to_f32()
+    w.view.height = height.to_f32()
+    width >= 50 && width <= 10_000 && height >= 50 && height <= 10_000 && w.view.scale >= 0.25 && w.view.scale <= 8.0
+}
+
+priv fn Way.resize(w: Way) -> Step {
+    let v = w.view
+    let more = "${if v.dark { ",\"dark\":true" } else { "" }}${if v.touch { ",\"touch\":true" } else { "" }}"
+    Step { name: "resize", params: "{\"width\":${v.width.to_u32()},\"height\":${v.height.to_u32()},\"scale\":${v.scale}$more}" }
+}
+
+/// File names are relative to where the command was given, not to where the browser runs.
+priv fn Step.find_files(mut s: Step, here: str) {
+    let paths = std.path.host_flavor()
+    if s.name == "screenshot" { s.file = std.path.join_in(paths, here, if s.file == "" { "screenshot.png" } else { s.file }) }
+    if s.name == "pdf" { s.file = std.path.join_in(paths, here, if s.file == "" { "page.pdf" } else { s.file }) }
+    if s.name != "upload" { return }
+    let p = Params { all: std.json.Value.parse(s.params) ?? return }
+    let files = [quoted(std.path.join_in(paths, here, f)) for f in p.list("files")]
+    s.params = "{\"target\":${quoted(p.text("target") ?? "")},\"files\":[${std.text.join(files, ",")}]}"
+}
+
+/// Prints what a step gave. Answers whether it went well. `said`: for `Step.answer`.
+priv fn show_told(s: Step, t: Told, json: bool, left: u64, many: bool, mut said: Vec<(str, str)>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    // What programs read is there in full.
+    if json { said = [] }
+    let text = s.answer(t.text, t.failed, left, mut said)
+    if !t.data.is_empty() {
+        let saved = try std.sys.Fs.write(s.file, t.data)
+        let note = if saved is .Err(e) { "! Could not write ${s.file}: ${e.kind.message()}" } else { "= Saved ${s.file}" }
+        text = if text == "" { note } else { "$note\n$text" }
+    }
+    if json {
+        std.sys.Stdio.write_out("{\"command\":${quoted(s.name)},\"ok\":${!t.failed},\"text\":${quoted(text)}}\n") ?? ()
+        return !t.failed
+    }
+    if many { std.sys.Stdio.write_out("> ${s.title()}\n") ?? () }
+    std.sys.Stdio.write_out("$text\n${if many { "\n" } else { "" }}") ?? ()
+    !t.failed
+}
+
+/// Runs the steps in a browser of this process.
+priv fn run_once(way: Way, steps: Vec<Step>, tell: (u64, Told) -> ()) needs { Machine, std.tasks.Tasks } fails { Wrong } {
+    let options = way.options()
+    let _ = with_browser(move options, { mut b =>
+        let s = Script { steps: steps.clone() }
+        let more = s.begin(mut b)
+        while more {
+            for n in b.wait([], .None) {
+                let .Answer(a) = n else { continue }
+                if a.id != s.run { continue }
+                tell(s.at, Told { text: a.text.clone(), data: a.data.clone(), failed: a.failed })
+                s.at += 1
+                more = !a.failed && s.begin(mut b)
+            }
+        }
+    }) catch { std.sys.IoError { kind, .. } => fail Wrong { why: if kind == .Exists { has_another(way.profile) } else { "The browser could not start: ${kind.message()}" } } }
+}
+
+/// The window that somebody opens without a name goes by its profile.
+fn Way.session_name(w: Way) -> str { if w.window { "window-${if w.profile == "" { "default" } else { w.profile }}" } else if w.session == "" { "default" } else { w.session.clone() } }
+
+fn Way.options(w: Way) -> Options needs { std.os.Libc, std.sys.Env } { Options { program: own_program(), view: w.view, profile: w.profile.clone(), plugins: w.plugins.clone() } }
+
+/// This program, to be started for pages. On Linux that is the one that runs, even when an update has put another file in its place. macOS only knows
+/// the file that has the name by now, so a browser that stays has a copy there: `settle` puts that in the place of our name.
+fn own_program() -> str needs { std.os.Libc, std.sys.Env } {
+    if std.os.linux() { return "/proc/self/exe" }
+    let name = std.text.from_utf8_lossy((std.os.argv0_bytes() ?? std.bytes.Bytes.new()).view_of())
+    if name.ends_with("/running/${std.os.current_pid()}/hemo") { name } else { std.os.self_path() ?? "hemo" }
+}
+
+/// This program, to be started beside us, in its own right. On macOS that is the newer one after an update.
+fn first_program() -> str needs { std.os.Libc, std.sys.Env } { if std.os.macos() { std.os.self_path() ?? "hemo" } else { own_program() } }
+
+/// A browser that stays starts once more on macOS, in the same process: with less memory that it only keeps, and with a copy for its pages.
+fn settle() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys } {
+    if !(std.os.target() is .MacOs) || std.sys.Env.var("MallocLargeCache").is_some() { return }
+    let envp = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
+    envp.push(KEEPS_LITTLE.clone())
+    let argv: Vec<str> = [kept_program(first_program(), "${cache_folder()}/running")]
+    for a in std.os.args() { argv.push(a.clone()) }
+    let _ = std.sys.ProcSys.execve(first_program(), argv, envp) catch { std.os.Errno { .. } => 0 }
+}
+
+/// Makes a copy of `file` for this process, in `folder`. It is still there after an update, and pages have to be of the version of their browser. A
+/// second name for the same file won't do: macOS takes the app for whichever of the two was used last, and the other one has no permissions. The
+/// copies of processes that are gone go.
+fn kept_program(file: str, folder: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    let own = std.os.current_pid().to_u64()
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let process = std.num.parse_u64(e.name) ?? 0
+        if process == own || process == 0 || process > std.i32.MAX.to_u64() || std.sys.ProcSys.kill(process.to_i32(), 0) != 0 { std.sys.Fs.remove_tree("$folder/${e.name}") ?? () }
+    }
+    make_private("$folder/$own")
+    let kept = "$folder/$own/hemo"
+    let made = try std.sys.Fs.copy_file(file, kept)
+    if made.is_ok() { kept } else { file.clone() }
+}
+
+/// What to start the next page from, if this is our copy. macOS looks through a copy before that runs for the first time, which takes a tenth of a
+/// second. So our own file will do as long as no update has put another one there.
+fn page_program(copy: str) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if !std.os.macos() { return copy.clone() }
+    let own = first_program()
+    let is_there = try {
+        let (a, b) = (std.sys.Fs.stat(own)?, std.sys.Fs.stat(copy)?)
+        a.len == b.len && a.modified == b.modified
+    }
+    if is_there is .Ok(true) { own } else { copy.clone() }
+}
+
+test "a browser that stays keeps its file when an update puts another one there" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.FsSys } {
+        let root = "/tmp/hemo-kept-test-${hex(std.sys.Random.bytes(6) ?? [])}"
+        std.sys.Fs.make_dir_all("$root/running/999999999")?
+        std.sys.Fs.write_atomic("$root/hemo", std.bytes.of_str("old"))?
+        let kept = kept_program("$root/hemo", "$root/running")
+        std.sys.Fs.write_atomic("$root/hemo", std.bytes.of_str("new"))?
+        assert std.sys.Fs.read_text(kept)? == "old" && (std.sys.Fs.list("$root/running")?).len() == 1 && page_program(kept) == kept
+        // A later process with the same number.
+        assert std.sys.Fs.read_text(kept_program("$root/hemo", "$root/running"))? == "new"
+        if std.os.macos() { assert page_program(kept_program(first_program(), "$root/running")) == first_program() }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "help is one text, for all commands or for some" {
+    assert help_about([]) == (help(), true) && help_about(["wait"]).0.starts_with("wait [FOR] [TIMEOUT]\n  Tells what is new")
+    let (text, ok) = help_about(["back", "clik"])
+    assert !ok && text == "back\n  Goes back in the history\nThere is no command \"clik\". Did you mean \"click\"? \"help\" lists them.\n"
+}

@@ -1,0 +1,327 @@
+namespace hemo.window
+
+/// A message of the bus: an answer to the call `answers`, or a signal with this name.
+priv fn bus_message(kind: u8, answers: u32, name: str, body: [u8]) -> std.bytes.Bytes {
+    let fields = std.bytes.Bytes.new()
+    if answers != 0 {
+        fields.push_bytes(b"\x05\x01u\0")
+        fields.push_u32_le(answers)
+    }
+    if name != "" {
+        align(mut fields, 8)
+        fields.push_bytes(b"\x03\x01s\0")
+        fields.push_u32_le(name.len().to_u32())
+        fields.push_str(name)
+        fields.push_byte(0)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(['l', kind, 0, 1])
+    for word in [body.len().to_u32(), 9, fields.len().to_u32()] { out.push_u32_le(word) }
+    align(mut fields, 8)
+    out.push_bytes(fields)
+    out.push_bytes(body)
+    out
+}
+
+/// An IBusText with an attachment and a list of attributes, and what comes after it.
+priv fn ibus_text(text: str, after: [u32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(10)
+    out.push_str("(sa{sv}sv)\0")
+    align(mut out, 8)
+    out.push_u32_le(8)
+    out.push_str("IBusText\0")
+    align(mut out, 4)
+    out.push_u32_le(12)
+    align(mut out, 8)
+    out.push_u32_le(1)
+    out.push_str("a\0\x01b\0")
+    align(mut out, 4)
+    while out.len() % 8 != 4 { out.push_byte(0) }
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+    out.push_str("\0\x01u\0")
+    align(mut out, 4)
+    out.push_u32_le(7)
+    for word in after { out.push_u32_le(word) }
+    out
+}
+
+/// What it makes of what is in the inbox, or nothing any more when that makes no sense.
+priv fn news_of(mut m: Method) -> Option<Vec<MethodNews>> {
+    let letters = m.bus.digest()?
+    .Some(m.hear(letters))
+}
+
+/// What it makes of these messages.
+priv fn heard(mut m: Method, messages: [std.bytes.Bytes]) -> Vec<MethodNews> {
+    for x in messages { m.bus.inbox.push_bytes(x) }
+    news_of(mut m) ?? []
+}
+
+/// A connection with an input context that has the focus.
+priv fn met() -> Method {
+    let m = Method.new(7)
+    m.bus.inbox.push_str("OK 63b7\r\n")
+    assert news_of(mut m) is .Some(news) && news.is_empty() && m.asked.len() == 1
+    let path = std.bytes.Bytes.new()
+    path.push_u32_le(5)
+    path.push_str("/ic/1\0")
+    // Hello was the first call, and nobody waits for its answer.
+    let news = heard(mut m, [bus_message(2, 1, "", []), bus_message(2, 2, "", path)])
+    assert news.len() == 1 && news[0] is .Ready && !m.is_ready()
+    m.focus(true)
+    assert m.is_ready() && m.context == "/ic/1"
+    m.bus.outbox.clear()
+    m
+}
+
+test "input methods: a key, a draft and the final text" {
+    let m = met()
+    m.offer(RawKey { symbol: 'n', code: 57, state: 1, down: false })
+    let sent = m.bus.outbox.view_of()
+    let call = m.bus.serial
+    // The body: the symbol, the code without the 8 that X adds, and the state.
+    let body = sent.len() - 12
+    assert word_at(sent, 4) == 12 && word_at(sent, 8) == call && word_at(sent, body) == 'n' && word_at(sent, body + 4) == 49 && word_at(sent, body + 8) == RELEASED | 1
+    let yes = std.bytes.Bytes.new()
+    yes.push_u32_le(1)
+    let news = heard(mut m, [bus_message(4, 0, "UpdatePreeditText", ibus_text("ni", [2, 1])), bus_message(2, call, "", yes), bus_message(4, 0, "Unheard", [])])
+    assert news.len() == 2 && news[0] is .Draft { text, at } && text == "ni" && at == 2 && news[1] is .Took(true)
+    let news = heard(mut m, [
+        bus_message(4, 0, "CommitText", ibus_text("你好", [])), bus_message(4, 0, "UpdatePreeditTextWithMode", ibus_text("nih", [3, 0, 1])), bus_message(3, call, "", yes),
+        bus_message(4, 0, "ForwardKeyEvent", [0, 0, 0, 0, 28, 0, 0, 0, 4, 0, 0, 0x40]),
+    ])
+    // A draft that doesn't show is none, and an answer comes only once.
+    assert news.len() == 3 && news[0] is .Text(text) && text == "你好" && news[1] is .Draft { text: hidden, .. } && hidden == ""
+    assert news[2] is .Key { code, state, down } && code == 36 && state == 4 && !down
+    m.offer(RawKey { symbol: 'x', code: 53, state: 0, down: true })
+    let news = heard(mut m, [bus_message(3, m.bus.serial, "", [])])
+    assert news.len() == 1 && news[0] is .Took(false)
+}
+
+test "input methods: a message comes in pieces" {
+    let m = met()
+    let all = bus_message(4, 0, "CommitText", ibus_text("é", []))
+    for i in 0..all.len() {
+        m.bus.inbox.push_byte(all.view_of()[i])
+        let news = news_of(mut m) ?? []
+        assert news.len() == if i + 1 == all.len() { 1 } else { 0 }
+    }
+    m.bus.inbox.push_str("REJECTED EXTERNAL\r\n")
+    assert news_of(mut m).is_none() && path_of("unix:path=/run/bus,guid=6b") == "/run/bus" && path_of("tcp:host=x") == ""
+}
+
+test "whatever an input method says, nothing traps" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let names = ["CommitText", "UpdatePreeditText", "UpdatePreeditTextWithMode", "ForwardKeyEvent", "HidePreeditText"]
+    for _ in 0..300 {
+        let m = met()
+        let body = ibus_text("ni", [2, 1, 0])
+        body.truncate(r.below(body.len() + 1))
+        let all = bus_message(if r.below(4) == 0 { 2 } else { 4 }, r.below(5).to_u32(), names[r.below(names.len())], body)
+        for _ in 0..r.below(6) { all.set(r.below(all.len()), r.below(256).to_u8()) }
+        m.offer(RawKey { symbol: 'x', code: 53, state: 0, down: true })
+        m.bus.inbox.push_bytes(all)
+        let _ = news_of(mut m)
+    }
+}
+
+/// A value of this type, in two variants as `Read` has it.
+priv fn wrapped(kind: u8, value: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([1, 'v', 0, 1, kind, 0, 0, 0])
+    out.push_u32_le(value)
+    out
+}
+
+/// Three parts of a colour, of 255 each.
+priv fn push_colour(mut out: std.bytes.Bytes, parts: [f64; 3]) {
+    out.push_bytes(b"\x05(ddd)\0")
+    align(mut out, 8)
+    for x in parts { out.push_u64_le((x / 255.0).to_bits()) }
+}
+
+/// `SettingChanged`.
+priv fn changed(group: str, name: str, value: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, group)
+    put_text(mut out, name)
+    out.push_bytes([1, 'u', 0])
+    align(mut out, 4)
+    out.push_u32_le(value)
+    bus_message(SIGNAL, 0, "SettingChanged", out)
+}
+
+/// The signal that ends a question to the portal: how, and the files.
+priv fn chosen(path: str, how: u32, addresses: [str]) -> std.bytes.Bytes {
+    let v = Values.new()
+    v.word(how)
+    let all = v.begin(8)
+    v.group()
+    v.text("choices")
+    v.of("a(ss)")
+    v.end(v.begin(8), 8)
+    v.group()
+    v.text("uris")
+    v.of("as")
+    let list = v.begin(4)
+    for x in addresses { v.text(x) }
+    v.end(list, 4)
+    v.end(all, 8)
+    let b = Bus { is_open: true, ..Bus.new(7) }
+    b.signal(path, REQUEST, "Response", "ua{sv}", v.bytes)
+    b.outbox.clone()
+}
+
+/// What a message from the bus means, after the portal has named the list for the call 7.
+priv fn portal_said(m: std.bytes.Bytes, mut request: str) -> str {
+    let b = Bus { is_open: true, ..Bus.new(7) }
+    b.inbox.push_bytes(m)
+    match portal_says((b.digest() ?? [])[0], 7, mut request) { .None => "", .Some(.NoList) => "no list", .Some(.Files(all)) => "[${std.text.join(all, ", ")}]" }
+}
+
+/// Where a text is in a body, with its length.
+priv fn place_in(body: std.bytes.Bytes, text: str) -> u64 {
+    let (all, at) = (std.bytes.of_str(text), 4u64)
+    while at + all.len() < body.len() && body.view_range(at, at + all.len()) != all[..] { at += 1 }
+    at - 4
+}
+
+test "the desktop's own list of files: what it is asked, and what the user chose" {
+    let asked = std.text.from_utf8_lossy(question("wayland:abc", true, ".jpg, image/png", false))
+    for x in ["wayland:abc", "Choose files", "*.JPG", "image/png", "All files"] { assert asked.contains(x) }
+    assert !std.text.from_utf8_lossy(question("", false, "", false)).contains("filters") && std.text.from_utf8_lossy(question("", false, "", true)).contains("Choose a folder")
+    // The folder has a zero at its end, and what comes next stands where it should.
+    let said = question("", false, "image/*", false, "/home/a/Bilder")
+    assert said.view_of()[place_in(said, "/home/a/Bilder\0")] == 15 && place_in(said, "filters\0") % 8 == 0
+    let save = std.text.from_utf8_lossy(question("x11:45", false, "", false, "/home/a/Downloads", "A map.pdf"))
+    for x in ["Save as", "current_folder", "/home/a/Downloads", "current_name", "A map.pdf"] { assert save.contains(x) }
+    assert !save.contains("directory") && !save.contains("multiple") && !save.contains("filters")
+    let (path, request) = (std.bytes.Bytes.new(), "")
+    put_text(mut path, "/org/portal/1")
+    assert portal_said(bus_message(ANSWERED, 6, "", path), mut request) == "" && request == ""
+    assert portal_said(bus_message(ANSWERED, 7, "", path), mut request) == "" && request == "/org/portal/1"
+    // That of somebody else, and ours.
+    assert portal_said(chosen("/org/portal/9", 0, ["file:///x"]), mut request) == ""
+    assert portal_said(chosen("/org/portal/1", 0, ["file:///a%20b.jpg", "https://a.example/", "file:///c.png"]), mut request) == "[/a b.jpg, /c.png]"
+    // The user changed their mind, and a desktop that has none.
+    assert portal_said(chosen("/org/portal/1", 1, []), mut request) == "[]" && portal_said(bus_message(FAILED, 7, "", []), mut request) == "no list"
+    // GTK answers 2 when Escape closes Save as.
+    assert portal_said(chosen("/org/portal/1", 2, []), mut request) == "[]"
+}
+
+test "the desktop keeps the screen on, and lets it go off once nobody wants that any more" {
+    let w = Wishes { bus: Bus { is_open: true, ..Bus.new(7) }, asked: 1 }
+    let told = Vec<u32>.new()
+    for (on, answer) in [(true, false), (false, true), (true, true), (true, false), (false, false)] {
+        w.stay_awake(on)
+        // The second time it is too late: the answer comes when nobody wants it any more.
+        if answer { w.bus.inbox.push_bytes(bus_message(ANSWERED, w.awake_by, "", b"\x09\0\0\0")); w.hear(w.bus.digest() ?? []) }
+        told.push(w.bus.serial)
+        assert w.awake == if on && answer || told.len() == 4 { 9 } else { 0 }
+    }
+    // Asked, taken back once there was an answer, asked again, nothing new, and taken back.
+    assert told == [1, 2, 3, 3, 4]
+}
+
+test "a download keeps the computer awake, not the screen, even if the portal answers late" {
+    let w = Wishes { bus: Bus { is_open: true, ..Bus.new(7) }, asked: 1 }
+    let path = "$PORTAL_PATH/request/1_2/download"
+    let body = std.bytes.Bytes.new()
+    put_text(mut body, path)
+    for late in [false, true] {
+        let before = w.bus.serial
+        w.downloading(true)
+        w.downloading(true)
+        let ask = read_letter(w.bus.outbox.view_of())
+        assert ask.interface == "org.freedesktop.portal.Inhibit" && ask.name == "Inhibit" && word_at(ask.body, 8) == 4
+        w.bus.outbox.clear()
+        if late { w.downloading(false) }
+        assert w.bus.serial == before + 1
+        w.bus.inbox.push_bytes(bus_message(ANSWERED, w.download_by, "", body))
+        w.hear(w.bus.digest() ?? [])
+        assert w.bus.outbox.is_empty() != late
+        w.downloading(false)
+        let end = read_letter(w.bus.outbox.view_of())
+        assert end.interface == REQUEST && end.name == "Close" && end.path == path && w.bus.serial == before + 2
+        w.bus.outbox.clear()
+    }
+    w.downloading(true)
+    w.bus.inbox.push_bytes(bus_message(FAILED, w.download_by, "", []))
+    w.hear(w.bus.digest() ?? [])
+    w.downloading(true)
+    w.downloading(false)
+    assert w.bus.serial == 5
+}
+
+test "Fontconfig says whether letters use the stripes of a pixel" {
+    // As KDE writes it, and as Ubuntu has it.
+    assert stripes_in("<match target=\"font\">\n <edit mode=\"assign\" name=\"rgba\">\n  <const>bgr</const>\n </edit></match>") == .Some(.Bgr)
+    assert stripes_in("<edit name=\"hintstyle\" mode=\"append\"><const>hintslight</const></edit><edit name=\"rgba\" mode=\"append\"><const>rgb</const></edit>") == .Some(.Rgb)
+    assert stripes_in("<edit name=\"rgba\" mode=\"append\"><const>none</const></edit>") == .Some(.None)
+    for odd in ["", "<edit name=\"antialias\"><bool>true</bool></edit>", "name=\"rgba\"", "name=\"rgba\"><const>rgb"] { assert stripes_in(odd).is_none() }
+}
+
+test "the desktop says how programs shall look, and again when that changes" (seed: u64) {
+    let w = Wishes { bus: Bus.new(7) }
+    let tell = [bus_message(ANSWERED, 4, "", wrapped('u', 1)), bus_message(FAILED, 5, "", []), bus_message(ANSWERED, 6, "", wrapped('b', 0)), bus_message(ANSWERED, 7, "", wrapped('b', 0))]
+    w.bus.inbox.push_str("OK 63b7\r\n")
+    w.hear(w.bus.digest() ?? [])
+    // Hello, who we are before the first question, whose news we want, the fourteen of them, and which screens programs may show.
+    assert place_in(w.bus.outbox, "Register") < place_in(w.bus.outbox, "Read")
+    assert w.asked == 4 && w.bus.serial == 18 && w.pastes_selected() && w.dark().is_none() && !w.still() && !w.contrast() && w.picked().is_none()
+    for x in tell { w.bus.inbox.push_bytes(x) }
+    w.hear(w.bus.digest() ?? [])
+    assert w.dark() == .Some(true) && w.still() && w.pastes_selected()
+    // Larger text, and letters as they are drawn, but on the stripes of the pixels, which are the other way round.
+    let share = std.bytes.Bytes.new()
+    share.push_bytes([1, 'v', 0, 1, 'd', 0, 0, 0])
+    share.push_u64_le(1.25f64.to_bits())
+    w.bus.inbox.push_bytes(bus_message(ANSWERED, 8, "", share))
+    for (number, word) in [(9u32, "none"), (10, "rgba"), (11, "bgr"), (13, "Cantarell 11"), (15, "minimize"), (16, "toggle-shade")] {
+        let body = wrapped('s', word.len().to_u32())
+        body.push_str(word)
+        body.push_byte(0)
+        w.bus.inbox.push_bytes(bus_message(ANSWERED, number, "", body))
+    }
+    w.hear(w.bus.digest() ?? [])
+    assert w.larger() == 1.0 && w.is_sharp() && w.stripes() == .None && w.answered == 11 && !w.shows_screens() && w.on_bar(true) == "maximize" && w.on_bar(false) == "lower" && w.font() == "Cantarell 11" && w.waits()
+    // KDE has its own word for the font, and is the only one that answers to that.
+    let body = wrapped('s', 23)
+    body.push_str("Noto Sans,10,-1,5,400,0\0")
+    w.bus.inbox.push_bytes(bus_message(ANSWERED, 14, "", body))
+    w.bus.inbox.push_bytes(bus_message(ANSWERED, 12, "", wrapped('u', 1)))
+    w.bus.inbox.push_bytes(bus_message(ANSWERED, 18, "", wrapped('u', 7)))
+    // The orange of GNOME: selected text looks on white as in Chrome there.
+    let orange = std.bytes.Bytes.new()
+    orange.push_bytes([1, 'v', 0])
+    push_colour(mut orange, [237.0, 91.0, 0.0])
+    w.bus.inbox.push_bytes(bus_message(ANSWERED, 17, "", orange))
+    w.hear(w.bus.digest() ?? [])
+    assert w.picked() == .Some(page.Picked { light: 0xF59D_6780, dark: 0xED5B_0080, idle_light: 0x8383_8380, idle_dark: 0xFFFF_FF40 })
+    assert w.shows_screens() && !w.waits() && w.contrast() && w.font() == "Noto Sans,10,-1,5,400,0"
+    w.bus.inbox.push_bytes(changed("org.freedesktop.appearance", "contrast", 0))
+    // Nobody wants a colour any more: parts that are none.
+    let none = std.bytes.Bytes.new()
+    for x in ["org.freedesktop.appearance", "accent-color"] { put_text(mut none, x) }
+    push_colour(mut none, [-255.0, 0.0, 0.0])
+    w.bus.inbox.push_bytes(bus_message(SIGNAL, 0, "SettingChanged", none))
+    w.hear(w.bus.digest() ?? [])
+    assert !w.contrast() && w.picked().is_none()
+    w.is_gnome = true
+    assert !w.pastes_selected() && w.larger() == 1.25 && !w.is_sharp() && w.stripes() == .Bgr && w.on_bar(true) == "minimize" && w.on_bar(false) == ""
+    for (group, value, want) in [("org.freedesktop.appearance", 2u32, Option.Some(false)), ("org.kde.colours", 1, .Some(false)), ("org.freedesktop.appearance", 0, .None)] {
+        w.bus.inbox.push_bytes(changed(group, "color-scheme", value))
+        w.hear(w.bus.digest() ?? [])
+        assert w.dark() == want
+    }
+    let r = std.rand.seeded(seed)
+    for _ in 0..300 {
+        let w = Wishes { bus: Bus { is_open: true, ..Bus.new(7) } }
+        let m = if r.below(2) == 0 { changed("org.freedesktop.appearance", "color-scheme", 1) } else { bus_message(ANSWERED, 3, "", wrapped('u', 1)) }
+        for _ in 0..r.below(4) { m.set(r.below(m.len()), r.below(256).to_u8()) }
+        w.bus.inbox.push_bytes(m)
+        w.hear(w.bus.digest() ?? [])
+    }
+}

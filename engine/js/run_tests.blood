@@ -1,0 +1,982 @@
+namespace js
+
+/// Runs a script and then its jobs, and gives the value of the last statement as text, or
+/// `Uncaught TypeError: message` when it throws.
+priv fn eval_text(mut p: page.Page, source: str) -> str {
+    let f = try compile_script(mut p, source, "test.js", 1)
+    let outcome: Outcome = match f {
+        .Ok(f) => run(mut p, f, UNDEFINED, [])
+        .Err(e) => .Threw(e.value)
+    }
+    while run_job(mut p).is_some() {}
+    match outcome {
+        .Done(v) => value_text(mut p, v)
+        .Threw(e) => "Uncaught ${value_text(mut p, e)}"
+        .Paused => "paused"
+    }
+}
+
+test "a script with `await` gives its last value" {
+    let p = page.Page.new()
+    for (source, want) in [
+        ("const a = await 20; let b = 1; a * 2 + b", "41"), ("await 1; return 'r'", "r"), ("const a = 1", "undefined"),
+        ("// only\nawait 'x' // a comment", "x"), ("await 1; { 2 }", "undefined"),
+    ] {
+        let f = compile_typed(mut p, source, true, NO_OBJECT)?
+        let .Done(v) = run(mut p, f, UNDEFINED, []) else { assert false; return }
+        while run_job(mut p).is_some() {}
+        let .Promise(id) = p.vm.objs[v.index()].kind else { assert false; return }
+        assert value_text(mut p, p.vm.promises.cells[id].result) == want
+    }
+    // An error is where the text says it is.
+    let .Err(e) = try compile_typed(mut p, "await 1;\n  ]", true, NO_OBJECT) else { assert false; return }
+    assert value_text(mut p, get_name(mut p, e.value.as_obj(), .Stack)?).contains("eval:2:3")
+}
+
+test "a switch asks its cases in order, however many there are" {
+    let p = page.Page.new()
+    // With a computed case among constants, once with few of them and once with enough for a table on each side.
+    let source = r##"
+        const asked = [], two = n => (asked.push(n), 2)
+        const few = x => { switch (x) { case 1: return 'a'; case two(1): return 'b'; case 2: return 'c'; default: return '-' } }
+        const many = x => { switch (x) {
+            case 1: return 'a'; case 3: return 'b'; case 'x': return 'c'; case 0: return 'd'; default: return '-'
+            case two(2): return 'e'
+            case 2: return 'f'; case 4: return 'g'; case 5: return 'h'; case 1: return 'i'; case 6: return 'j'
+        } }
+        const none = x => { switch (x) { case 1: case 3: case 4: case 5 ^ 2: case 6: return 'a' } return '-' }
+        const all = f => [1, 2, 3, 'x', -0, 6, NaN, undefined, '1'].map(f).join('')
+        ;[all(few), all(many), all(none), asked.join('')].join()"##
+    assert eval_text(mut p, source) == "ab-------,aebcdj---,a-a--a---,1111111122222"
+}
+
+test "a case that isn't a constant keeps its place among many that are" {
+    let p = page.Page.new()
+    let cases = "case 1: return 'one'; case 2: case 3: return 'three'; case 4: return 'four'; case 5: return 'five'"
+    for (all, want) in [
+        ("case r: return 'r'; $cases", "none,r,r,four"), ("$cases; case r: return 'r'", "none,r,three,four"),
+        ("case 1: return 'one'; case r: return 'r'; $cases", "none,r,r,four"), ("$cases; default: return 'other'", "other,other,three,four"),
+    ] {
+        assert eval_text(mut p, "function f(x, r) { while (x) switch (x) { $all; case 0: x = 0; break; } return 'none' } var g = (x, r) => { switch (x) { $all } return 'none' }; [g(9, 8), g(9, 9), g(3, 3), g(4, 1)].join()") == want
+    }
+}
+
+test "arithmetic, strings and variables" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "1 + 2 * 3") == "7"
+    assert eval_text(mut p, "let a = 5; var b = a - 1; a * b") == "20"
+    assert eval_text(mut p, "'a' + 1 + true + null") == "a1truenull"
+    // A name of one letter is the same one in front of a line separator.
+    assert eval_text(mut p, "var y = 2; eval('y\\u2028+ y')") == "4"
+}
+
+test "numbers near 2^31, 2^53 and further out wrap as bits, and are no places in an array" {
+    let p = page.Page.new()
+    let numbers = "0, -0, 1.5, -1.5, 2 ** 31, -(2 ** 31) - 1, 2 ** 32 + 5, -(2 ** 32) - 5.5, 2 ** 51 - 1, 2 ** 51, -(2 ** 51), 2 ** 51 + 3, 2 ** 52 + 1, 2 ** 53 - 1, 2 ** 53 + 2, 2 ** 63, -(2 ** 63), 2 ** 64 + 2 ** 12, 1e300, NaN, Infinity, 2147483647.5, 0.1"
+    let want = "0,0,-1,0,0,p,97 0,0,-1,0,0,p,97 1,1,-2,1,2,,98 -1,4294967295,0,255,-2,, -2147483648,2147483648,2147483647,0,0,, 2147483647,2147483647,-2147483648,255,-2,, 5,5,-6,5,10,, -5,4294967291,4,251,-10,, -1,4294967295,0,255,-2,, 0,0,-1,0,0,, 0,0,-1,0,0,, 3,3,-4,3,6,, 1,1,-2,1,2,, -1,4294967295,0,255,-2,, 2,2,-3,2,4,, 0,0,-1,0,0,, 0,0,-1,0,0,, 4096,4096,-4097,0,8192,, 0,0,-1,0,0,, 0,0,-1,0,0,,97 0,0,-1,0,0,, 2147483647,2147483647,-2147483648,255,-2,, 0,0,-1,0,0,,97"
+    assert eval_text(mut p, "const a = ['p', 'q', 'r']; [$numbers].map(x => [x | 0, x >>> 0, ~x, x & 255, x << 1, a[x], 'abc'.charCodeAt(x) || ''].join()).join(' ') === '$want'") == "true"
+    // But up to 2^32 - 2 they are, also as texts.
+    assert eval_text(mut p, "['2147483648', '4294967294', '4294967295', 3e9].map(k => { const a = [], o = {}; a[k] = o[k] = 1; return a.length + Object.keys(o)[0].length }).join()") == "2147483659,4294967305,10,3000000011"
+}
+
+test "each part of a template is text before what comes behind it may change it" {
+    let p = page.Page.new()
+    let made = eval_text(mut p, r##"
+        const a = [1, 2, 3], o = { n: 1, toString() { return 'o' + this.n } }, said = []
+        const say = x => ({ toString() { said.push(x); return x } })
+        const f = function* () { return `${o}${o.n = 7}${yield 1}${o}` }, g = f(); g.next()
+        ;[`${a} ${a.pop()} ${a}`, `${o}-${o.n++}-${o}`, `${say('x')}${(said.push('y'), 'y')}${say('z')}`, said.join(''), g.next('!').value, `${1.5}${a[0]}${a.length = 0}|${a}`].join('; ')
+    "##)
+    assert made == "1,2,3 3 1,2; o7-7-o8; xyz; xyz; o17!o8; 1.510|"
+}
+
+test "builtins that the interpreter does in place answer as they do elsewhere" {
+    let p = page.Page.new()
+    assert eval_text(mut p, r#"const want = 'true false true true true false true true false false false true true false true false true true false false true false true true false 0 12 5 0  s 5 Symbol() true object object -Infinity 1 2 3 -0 NaN 4 -0 0 NaN 0 -2147483648 2 -1 -0 NaN false,true 1,NaN,0 false,true 5 true';
+        const y = Symbol(), o = {}, list = [Object.is(NaN, NaN), Object.is(0, -0), Object.is('a' + o, 'a[object Object]'), Object.is(2n ** 70n, 2n ** 70n), Object.is(y, y), Object.is(y, Symbol()), Object.is(), Object.is(undefined), Object.is(null), Object.is(o, {}), Object.is(true, 1),
+          isNaN(), isNaN('x'), isNaN('1'), isNaN(NaN), Number.isNaN('x'), Number.isNaN(NaN), isFinite('5'), Number.isFinite('5'), isFinite(-Infinity), isFinite(7), Array.isArray(), Array.isArray([]), Array.isArray(new Proxy([], {})), Array.isArray({ length: 0 }),
+          Number(), Number('12'), Number(5), Number(null), String(), String('s'), String(5), String(y), Object(o) === o, typeof Object('s'), typeof Object(), Math.max(), Math.max(1), Math.max(1, 2), Math.max(1, 2, 3), Math.min(0, -0), Math.max(NaN, 1), Math.max(4, 4), Math.max(-0, -0), Math.max(-0, 0), Math.min(NaN, NaN), Math.imul(5), Math.imul(2 ** 31, 3), Math.floor('2.5'), Math.floor(-0.5), Math.round(-0.5), Math.abs()]
+        const at = (f, ...a) => a.map(x => f(x)).join();
+        [list.map(x => Object.is(x, -0) ? '-0' : String(x)).join(' '), at(Object.is, 1, undefined), [1, 'b', 0].map(Number).join(), [1, NaN].map(isNaN).join(), Math.max.call(null, 4, 5), Object.is.call(null, 4, 4)].join(' ') === want"#) == "true"
+    // In `most = Math.max(most, x)` both are often the same.
+    assert quick_value(p.vm.objs, .Max, 2, Value.int(4), Value.int(4)) == Value.int(4)
+}
+
+test "what the loop knows of methods under symbols, texts, instances and shifts" {
+    let p = page.Page.new()
+    // Each of them three times: the first finds out, the others know.
+    let same = "const run = (...all) => { const said = [1, 2, 3].map(() => all.map(f => { try { const v = f(); return v === true ? 't' : v === false ? 'f' : String(v) } catch (e) { return e.name[0] } }).join()); return said[0] === said[1] && said[1] === said[2] ? said[0] : said.join(' / ') };"
+    for (code, want) in [
+        (r#"const m = Symbol(), g = Symbol(); class A { constructor(v) { this.v = v } [m]() { return 'm' + this.v } get [g]() { return 'g' + this.v } get v2() { return this.v * 2 } } class B extends A { [m]() { return 'B' + super[m]() } }
+          const all = [new A(1), new B(2), { [m]: () => 'o', v2: 3 }, new A(4)];
+          run(() => all.map(x => [x[m](), x[g], x.v2]).join(' '), () => all[0][Symbol()], () => all[0][Symbol()](), () => all[1][m].call({ v: 7 }), () => [() => 5][0](), () => [][0](), () => ({ f() { return this.k }, k: 6 })['f']())"#,
+         "m1,g1,2 Bm2,g2,4 o,,3 m4,g4,8,undefined,T,Bm7,5,T,6"),
+        (r#"const t = 'häst', names = ['length', 'charAt', 'at', 'nope', '1']; const first = run(() => names.map(k => typeof t[k]).join(' '), () => t['length'], () => t['charAt'](1), () => t['at'](-1), () => t['nope'](), () => t['toString']() + 'a'.valueOf(), () => String.prototype.toString.call(5), () => Object('x').toString(), () => t[Symbol.iterator]().next().value);
+          String.prototype.nope = function () { return typeof this + this.length }; const second = run(() => t['nope'](), () => typeof t['nope']); delete String.prototype.nope; Object.defineProperty(String.prototype, 'nope', { get() { return 8 }, configurable: true }); [first, second, run(() => t['nope'])].join(';')"#,
+         "number function function undefined string,4,ä,t,T,hästa,T,x,h;object4,function;8"),
+        (r#"class A {} class B extends A {} class C { static [Symbol.hasInstance](x) { return x === 1 } } function F() {} const f = new F, b = new B, bare = Object.create(null); const first = run(() => b instanceof A, () => b instanceof B, () => ({}) instanceof A, () => 5 instanceof A, () => null instanceof A, () => bare instanceof Object, () => [] instanceof Array, () => [] instanceof Object, () => 1 instanceof C, () => new C instanceof C, () => f instanceof F, () => new Proxy(b, {}) instanceof A, () => b instanceof A.bind(), () => b instanceof (() => 1), () => b instanceof 5, () => b instanceof {});
+          F.prototype = {}; const second = run(() => f instanceof F, () => new F instanceof F); F.prototype = 5; [first, second, run(() => f instanceof F, () => 5 instanceof F)].join(';')"#,
+         "t,t,f,f,f,f,t,t,t,f,t,t,t,T,T,T;f,t;T,f"),
+        (r#"const xs = [0, 1, -1, 5.9, -5.9, 2 ** 31, 2 ** 32 + 5, NaN, -Infinity, '7', null, true], ys = [0, 1, 31, 32, 33, -1, 2.9, '3']; const known = (x, y) => Function(`const x = ${JSON.stringify(x) === 'null' ? String(x) : JSON.stringify(x)}; return [x << ${y | 0}, x >> ${y | 0}, x >>> ${y | 0}, -1 - (x | 0)].join()`)();
+          run(() => xs.every(x => ys.every(y => [x << y, x >> y, x >>> y, ~x].join() === known(x, y))), () => 1n << 3n, () => ~5n, () => 1n >>> 1n, () => 1 << 1n)"#,
+         "t,8,-6,T,T"),
+        (r#"const list = [1, 2, 3], sum = l => { let n = 0; for (const x of l) n += x; return n }, own = [4, 5]; own[Symbol.iterator] = function* () { yield 9 }; const first = run(() => sum(list), () => sum(own), () => sum(new Set(list)), () => sum(5), () => { const [a, , b] = list; return a + b }, () => ({ ...{ a: 1 }, b: 2, ['c' + 1]: 3 }).b);
+          const was = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { yield 7 }; const second = run(() => sum(list)); Array.prototype[Symbol.iterator] = was; [first, second, run(() => sum(list))].join(';')"#,
+         "6,9,6,T,4,2;7;6"),
+    ] { assert eval_text(mut p, "{ $same $code }") == want }
+}
+
+test "what is always true or false needs no list for that" {
+    let p = page.Page.new()
+    for (code, want) in [
+        ("[!![], ![], !!!0, !!void 0, !void 0, !!NaN, ![1], !!'', !-1].join()", "true,false,true,false,true,false,false,false,false"),
+        ("(() => { let n = 0; while (!![]) if (n++ > 2) break; do n++; while (![]); return [] ? n : 0 })()", "5"),
+        ("(x => [x === !![], x !== ![], x ? !![] : ![]].join())(true)", "true,true,true"),
+    ] { assert eval_text(mut p, code) == want }
+    let from = p.vm.exec.code.len()
+    let _ = try compile_script(mut p, "f = x => { if (x === !![] || ![]) return !![]; while ([]) return !![] }", "test.js", 1)
+    assert !p.vm.exec.code[from..].any({ w => w.kind() == .MakeArray })
+}
+
+test "closures, recursion and objects" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "function f(n) { return n < 2 ? n : f(n - 1) + f(n - 2) } f(15)") == "610"
+    assert eval_text(mut p, "const c = () => { let n = 0; return () => ++n }; const x = c(); x(); x(); x()") == "3"
+    assert eval_text(mut p, "const o = { a: 1, m(k) { return this.a + k } }; o.a = 4; o.m(3)") == "7"
+}
+
+test "classes set up their fields, private names and `super`" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "class A { a = 1; b = this.a + 1; #p = 7; p() { return this.#p } }")
+    assert eval_text(mut p, "class B extends A { a = 10; constructor() { super(); this.z = this.a } } const b = new B(); [b.z, b.b, b.p()].join()") == "10,2,7"
+    assert eval_text(mut p, "class C extends A { static s = C.name; constructor() { (() => super())() } p() { return super.p() + 1 } } C.s + new C().p()") == "C8"
+    let _ = eval_text(mut p, "class D { get v() { return this._v * 2 } set v(x) { this._v = x } static #n = 0; static up() { return ++D.#n } }")
+    assert eval_text(mut p, "const d = new D(); d.v = 4; D.up(); d.v + D.up()") == "10"
+    // A proxy that a parent returns gets the private members of the child.
+    assert eval_text(mut p, "class E { constructor() { return new Proxy(this, {}) } } class F extends E { #x = 5; static x(o) { return o.#x } } F.x(new F())") == "5"
+    // Without a constructor of its own, a class hands on all that it gets.
+    assert eval_text(mut p, "class H { constructor(a, b, c, d, e, f) { this.all = [a, b, c, d, e, f] } } new (class extends H {})(1, 2, 3, 4, 5, 6).all.join()") == "1,2,3,4,5,6"
+    let message = "Uncaught TypeError: Derived constructors may only return object or undefined"
+    assert eval_text(mut p, "class G extends Object { constructor() { super(); try { return 1 } catch { return {} } } } new G()") == message
+    // What is private stays writable.
+    let frozen = "class Cold { #a = 1; #b() { return this.#a } set() { this.#a = 5; this.#a++; return this.#b() } }"
+    assert eval_text(mut p, "$frozen; ((a, b) => [a.set(), b.set(), new Cold().set(), Object.isFrozen(a), Object.isSealed(b)].join())(Object.freeze(new Cold), Object.seal(new Cold))") == "6,6,6,true,true"
+    assert eval_text(mut p, "class I { constructor() { Object.freeze(this) } } class J extends I { #x = 5; #m() { return ++this.#x } m() { return this.#m() } } const j = new J(); [j.m(), Object.isFrozen(j)].join()") == "6,true"
+}
+
+test "a pattern may write over the variable that it takes apart" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "(function (t) { var { a: r, b: t, c: o } = t; return [r, t, o] })({ a: 1, b: 2, c: 3 }).join()") == "1,2,3"
+    assert eval_text(mut p, "let t = { a: 1, b: undefined, c: 3 }, u = t, v = { b: t = 7, ...w } = t; var w; [v === u, t, w.a, w.c].join()") == "true,7,1,3"
+    assert eval_text(mut p, "let x = [1, 2], y = x, z = [x] = x; [z === y, x].join()") == "true,1"
+}
+
+test "a `finally` goes on where the way out led, whatever is in it" {
+    let p = page.Page.new()
+    // What compilers make of `for (const x of all) return x` is among them.
+    let _ = eval_text(mut p, r##"
+const log = []
+const say = x => (log.push(x), x)
+const cases = [
+  () => { let l = false; try { return 'x' } finally { try { l } finally { if (l) throw 1 } } },
+  () => { let l = false, c; const d = [1][Symbol.iterator](); try { for (; ;) return 'x' } catch (e) { l = true, c = e } finally { try { l || d.return == null || d.return() } finally { if (l) throw c } } },
+  () => { try { try { return say('a') } finally { try { return say('b') } finally { say('c') } } } finally { try { say('d') } finally { say('e') } } },
+  () => { for (const i of [1, 2, 3]) { try { if (i < 3) continue; return i } finally { try { say(i) } finally { say(-i) } } } },
+  () => { out: for (; ;) { try { break out } finally { try { say('in') } catch { say('no') } finally { say('fin') } } } return 'after' },
+  () => { try { throw 'one' } catch (e) { try { return e } finally { try { say('f') } finally { say('g') } } } finally { try { say('h') } finally { say('i') } } },
+  () => { try { return 'lost' } finally { try { throw 'inner' } finally { say('j') } } },
+  () => { try { return 'lost' } finally { try { throw 'inner' } catch { say('k') } } },
+  () => { let n = 0; do { try { n++; if (n < 3) continue; break } finally { try { try { say(n) } finally { say('t') } } finally { say('u') } } } while (true); return n },
+  () => { a: { try { break a } finally { for (const x of [1, 2]) { try { if (x === 1) continue; break } finally { say('v' + x) } } } } return 'w' },
+  () => { const g = (function* () { try { yield 1; yield 2 } finally { try { say('g1') } finally { say('g2') } } })(); for (const x of g) return x },
+]
+const out = cases.map(f => { log.length = 0; let r; try { r = f() } catch (e) { r = 'threw ' + (e?.message ?? e) } return r + ':' + log.join(',') }).join(' | ')
+"##)
+    assert eval_text(mut p, "out === 'x: | x: | b:a,b,c,d,e | 3:1,-1,2,-2,3,-3 | after:in,fin | one:f,g,h,i | threw inner:j | lost:k | 3:1,t,u,2,t,u,3,t,u | w:v1,v2 | 1:g1,g2' || out") == "true"
+}
+
+test "`for in` lists each name once, and no more than there are" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "var o, names = x => { const all = []; for (const k in x) { all.push(k); if (k === 'a') { delete x.b; x.d = 5 } } return all.join() }")
+    assert eval_text(mut p, "names({ a: 1, b: 2, c: 3, [Symbol.iterator]: 4 })") == "a,c"
+    assert eval_text(mut p, "names(Object.create({ z: 1, y: 2 }, { y: { value: 1 }, b: { value: 3, enumerable: true } }))") == "b,z"
+    assert eval_text(mut p, "names('ab') + '|' + names([7, , 8]) + '|' + names(null)") == "0,1|0,2|"
+    assert eval_text(mut p, "Object.prototype.extra = 1; const all = names({ q: 1 }); delete Object.prototype.extra; all") == "q,extra"
+}
+
+test "what is long takes no more stack to compile" {
+    let p = page.Page.new()
+    for more in ["+a", ",a", ".a", "?.a", "[a]", "?a:a", "&&a", "?a:(b=>b)(a),a"] {
+        let long = "a${more.repeat(50000)}"
+        assert eval_text(mut p, "typeof function (a) { $long; return $long }") == "function"
+    }
+    assert eval_text(mut p, "typeof function (a) { if (a); ${"else if (a); ".repeat(50000)} ${"a;".repeat(50000)} }") == "function"
+}
+
+test "a function can have any number of variables that others use" {
+    let p = page.Page.new()
+    for kind in ["var", "let"] {
+        assert eval_text(mut p, "(() => { let s = ''; for (let i = 0; i < 70000; i++) s += '$kind v' + i + '=' + i + ';'; return new Function(s + 'return () => v1 + v69999')()() })()") == "70000"
+    }
+}
+
+test "the top of a script" {
+    let p = page.Page.new()
+    // Any number of scripts can hand their `this` to arrow functions.
+    for _ in 0..2u64 { assert eval_text(mut p, "(() => this === globalThis)()") == "true" }
+    assert eval_text(mut p, "'use strict'; this === globalThis && (() => this)() === this") == "true"
+    assert eval_text(mut p, "typeof globalThis.later + typeof later; var later") == "undefinedundefined"
+    assert eval_text(mut p, "let hidden = 1; typeof globalThis.hidden + hidden") == "undefined1"
+    assert eval_text(mut p, "new Function('a', 'return a').name") == "anonymous"
+}
+
+test "no part of a new function can close what stands around it" {
+    let p = page.Page.new()
+    for (parts, want) in [
+        ("'a, b = { c: 1 }', 'return a + b.c // the end'", "fine"), ("'a // the first', 'return a'", "fine"), ("'', ''", "fine"), ("'}'", "SyntaxError"), ("'}, function () {'", "SyntaxError"),
+        ("'}), (() => {'", "SyntaxError"), ("'a) { }, function (b', ''", "SyntaxError"), ("'/*', '*/) {'", "SyntaxError"), ("'a = `', '`) {'", "SyntaxError"), ("'/*'", "SyntaxError"),
+    ] {
+        for kind in ["Function", "(async () => {}).constructor", "(function* () {}).constructor"] {
+            assert eval_text(mut p, "try { new ($kind)($parts); 'fine' } catch (e) { e.name }") == want
+        }
+    }
+}
+
+test "builtins leave work to scripts" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "'a-b-c'.replace(/-(.)/g, (m, x) => x.toUpperCase())") == "aBC"
+    assert eval_text(mut p, "'a-b'.replaceAll('-', () => '+')") == "a+b"
+    assert eval_text(mut p, "Array.from({ length: 3 }, (_, i) => i * 2).join()") == "0,2,4"
+    assert eval_text(mut p, "Math.max.apply(null, [1, 5, 3]) + ((...a) => a.length).call(null, 1, 2)") == "7"
+}
+
+test "generators stop, go on and clean up" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "var log = [], it; function* g() { try { const x = yield 1; yield x * 2 } finally { log.push('end') } }")
+    assert eval_text(mut p, "it = g(); [it.next().value, it.next(4).value, it.return(9).value, it.next().done, log].join()") == "1,8,9,true,end"
+    assert eval_text(mut p, "function* two() { const r = yield* g(); yield r } [...two()].length + log.length") == "5"
+    let _ = eval_text(mut p, "var from = { [Symbol.iterator]: () => ({ next: () => ({ value: 1, done: false }), return() { log.push('closed'); return {} } }) }")
+    assert eval_text(mut p, "const [first] = from; for (const x of from) break; log.join()") == "end,end,closed,closed"
+    // Ending a generator in the middle of a pattern counts too.
+    assert eval_text(mut p, "function* h() { [{}[yield]] = from } it = h(); it.next(); it.return(); log.length") == "5"
+}
+
+test "async functions and generators take turns" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "var log = []; async function f() { log.push(1); await null; log.push(3) } f(); log.push(2)")
+    assert eval_text(mut p, "log.join()") == "1,2,3"
+    let _ = eval_text(mut p, "async function* g() { yield 4; yield 5 } g().next().then(r => log.push(r.value))")
+    let _ = eval_text(mut p, "(async () => { for await (const x of g()) log.push(x); throw 6 })().catch(e => log.push(e))")
+    assert eval_text(mut p, "log.join()") == "1,2,3,4,4,5,6"
+}
+
+test "`eval` and `with` see what is around them" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "function f(a) { let b = 2; eval('var c = a + b'); return c } f(1)") == "3"
+    assert eval_text(mut p, "var x = 'out'; (function () { var x = 'in'; return eval('x') + (0, eval)('x') })()") == "inout"
+    // Whatever it is called on, `this` is the global object in there, and it throws and ends like a call.
+    assert eval_text(mut p, "const own = { eval }; let why; try { (0, eval)('throw 3') } catch (e) { why = e } [own.eval('this') === globalThis, eval.call(5, `'use strict'; this`) === globalThis, typeof (0, eval)(''), why, [1, 2].map(x => (0, eval)('var n = ' + x + '; n * 2')).join('')].join()") == "true,true,undefined,3,24"
+    assert eval_text(mut p, "(function () { 'use strict'; eval('var s = 1'); return typeof s })()") == "undefined"
+    assert eval_text(mut p, "with ({ x: 'with' }) x") == "with"
+    // A strict function doesn't make a name again that went away meanwhile.
+    assert eval_text(mut p, "with ({ get gone() { delete this.gone; return 2 } }) (function () { 'use strict'; gone += 1 })()") == "Uncaught ReferenceError: gone is not defined"
+    assert eval_text(mut p, "(function (f) { eval('{ function f() {} }'); return typeof f })(1)") == "function"
+}
+
+test "habits of sloppy code" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "(function (a, a) { return a })(1, 2)") == "2"
+    assert eval_text(mut p, "(function f() { return f.caller })()") == "null"
+    // Old libraries find the function that called them, but not one that is strict, nor a builtin.
+    let _ = eval_text(mut p, "function f() { return f.caller } function g() { return f() } function h() { 'use strict'; return f() } const arrow = () => f(), o = { m() { return f() } }; class C { m() { return f() } } function r(n) { return n ? r(n - 1) : r.caller }")
+    assert eval_text(mut p, "[g() === g, arrow() === arrow, o.m() === o.m, r(3) === r, h(), new C().m(), [1].map(f)[0], g.caller].join()") == "true,true,true,true,,,,"
+    assert eval_text(mut p, "const sub = { hi() { return parent() + '+' } }; sub.hi.before = () => 'base'; function parent() { return parent.caller.before() } sub.hi()") == "base+"
+    // And they go through what a function was called with by its name.
+    let _ = eval_text(mut p, "const to = {}; to.extend = function () { var all = to.extend.arguments, out = all[0]; for (var i = 1; i < all.length; i++) for (var k in all[i]) out[k] = all[i][k]; return out }; function down(n) { return n ? down(n - 1) : [down.arguments[0], down.arguments.length] } function late() { return (() => eval('late.arguments').length)() }")
+    assert eval_text(mut p, "[JSON.stringify(to.extend({ a: 1 }, { b: 2 }, { a: 3 })), down(2), late(1, 2), down.arguments].join()") == "{\"a\":3,\"b\":2},0,1,2,"
+    let message = "Uncaught SyntaxError: Identifier 'v' has already been declared"
+    assert eval_text(mut p, "(function () { let v; eval('var v') })()") == message
+    assert eval_text(mut p, "(function (a = eval('var v'), v) { })()") == message
+}
+
+test "errors use the words of the script" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "let o = {}; const t = () => 1")
+    for (code, message) in [
+        ("o1.a", "ReferenceError: o1 is not defined"), ("o.a.b", "TypeError: Cannot read properties of undefined (reading 'b')"),
+        ("o.f()", "TypeError: o.f is not a function"), ("(0, o.f)()", "TypeError: (0, o.f) is not a function"),
+        ("new o.K()", "TypeError: o.K is not a constructor"), ("w; let w", "ReferenceError: Cannot access 'w' before initialization"),
+        ("const { q } = o.p", "TypeError: Cannot destructure property 'q' of 'o.p' as it is undefined."),
+        ("const [r] = o", "TypeError: o is not iterable"), ("for (const x of o.list);", "TypeError: o.list is not iterable"),
+        ("const [u] = t()", "TypeError: t is not a function or its return value is not iterable"),
+        ("const c = 1; c = 2", "TypeError: Assignment to constant variable."),
+    ] { assert eval_text(mut p, code) == "Uncaught $message" }
+    let _ = eval_text(mut p, "function f() { null.x }\nclass T { m() { f() } }\nvar s; try { new T().m() } catch (e) { s = e.stack.split('\\n') }")
+    assert eval_text(mut p, "s.slice(1, 4).join('')") == "    at f (test.js:1:21)    at T.m (test.js:2:17)    at test.js:3:22"
+    // Columns count characters, on long lines too.
+    for (len, column) in [(1000u64, 1005u64), (1015, 1020), (1016, 1021), (5000, 5005)] { assert eval_text(mut p, "'${"é".repeat(len)}'; new Error().stack.split(':').pop()") == "$column" }
+}
+
+test "a trace says what functions were called on" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r##"
+        const line = e => e.stack.split('\n')[1].replace(/^ *at /, '').replace(/ ?\(?test\.js:\d+:\d+\)?/, '')
+        const who = f => { try { f() } catch (e) { return line(e) } }
+        class Foo {
+          bar() { throw new Error } static baz() { throw new Error } get g() { throw new Error } arrow = () => { throw new Error }
+          #p() { throw new Error } p() { this.#p() } ['com' + 'puted']() { throw new Error } [Symbol.iterator]() { throw new Error }
+        }
+        function named() { throw new Error }
+        function strict() { 'use strict'; throw new Error }
+        function Old() { this.own = function () { throw new Error } }
+        Old.prototype.m = function () { throw new Error }
+        const o = { a: () => { throw new Error }, n: named }, bare = { __proto__: null, m() { throw new Error } }, x = {}
+        x.y = function () { throw new Error }
+        x['z' + 1] = function () { throw new Error }"##)
+    for (code, name) in [
+        ("new Foo().bar()", "Foo.bar"), ("Foo.baz()", "Foo.baz"), ("new Foo().g", "get g"), ("new Foo().arrow()", "Foo.arrow"), ("new Foo().p()", "#p"), ("new Foo().computed()", "Foo.computed"),
+        ("[...new Foo()]", "[Symbol.iterator]"), ("o.a()", "Object.a"), ("o.n()", "Object.named [as n]"), ("named()", "named"), ("named.call([])", "Array.named"), ("strict.call('x')", "String.strict"),
+        ("strict.call(5)", "Number.strict"), ("strict()", "strict"), ("(() => { throw new Error }).call({})", "Object.<anonymous>"), ("(() => { throw new Error })()", ""), ("new Old().m()", "Old.m"),
+        ("new Old().own()", "Old.own"), ("bare.m()", "Object.m"), ("x.y()", "x.y"), ("x.z1()", "Object.z1"), ("new Proxy(new Foo(), {}).bar()", "Proxy.bar"),
+        ("new (class extends Foo {})().bar()", "Foo.bar"), ("({ \u{e9}() { throw new Error } }).\u{e9}()", "Object.\u{e9}"), ("({ '\u{3042} b'() { throw new Error } })['\u{3042} b']()", "\u{3042} b"), ("({ ''() { throw new Error } })['']()", "Object.<anonymous>"), ("Object.defineProperty(() => { throw new Error }, 'name', { value: 'given' })()", "given"),
+        ("({ [Symbol.toStringTag]: 'Tag', n: named }).n()", "Tag.named [as n]"), ("({ get [Symbol.toStringTag]() { return 'Tag' }, n: named }).n()", "Object.named [as n]"), ("Object.setPrototypeOf({ named }, { [Symbol.toStringTag]: 'Up' }).named()", "Up.named"), ("Object.assign(new Foo(), { [Symbol.toStringTag]: 'Tag' }).bar()", "Foo.bar"),
+        ("Object.assign(Object, { named }).named()", "Object.named"), ("JSON.parse('<')", "JSON.parse (<anonymous>)"),
+    ] { assert eval_text(mut p, "who(() => $code)") == name }
+    // What nobody called has nothing below it.
+    assert eval_text(mut p, "const e = {}; (function f() { Error.captureStackTrace(e, f) })(); e.stack.split('\\n').length > 1 && (Error.captureStackTrace(e, Old), e.stack)") == "Error"
+}
+
+test "running away ends in a RangeError" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "function f() { f() } f()") == "Uncaught RangeError: Maximum call stack size exceeded"
+    // With builtins in between, Blood's own stack is the limit. A debug build has room for little of it.
+    p.vm.exec.nesting = MAX_WAITING - 20
+    assert eval_text(mut p, "const o = { toString() { return '' + this } }; '' + o") == "Uncaught RangeError: Maximum call stack size exceeded"
+}
+
+test "a script pauses when its fuel is gone, whatever its loop asks for" {
+    // Each way to compare has an instruction of its own.
+    for cond in [
+        "n < 1000", "n <= 999", "1000 > n", "1000 >= n + 1", "n != 1000", "n !== 1000", "!(n == 1000)", "m < k", "m <= k - 1", "k > m", "k >= m + 1", "m != k", "m == k ? 0 : 1", "(m == k ? null : 1) != null",
+        "(m == k ? undefined : 1) !== undefined", "!((m == k ? null : 1) == null)", "typeof (m == k ? '' : 1) == 'number'", "m - k", "m < k && n < 1000", "m < k || n < 1000", "(m == k ? null : 1) ?? 0",
+    ] {
+        for source in ["let n = 0, k = 1000, m = 0; while ($cond) m = ++n; n", "let n = 0, k = 1000, m = 0; do m = ++n; while ($cond); n", "let n = 0, k = 1000, m = 0; for (; $cond; m = n) n++; n"] {
+            let p = page.Page.new()
+            let f = compile_script(mut p, source, "test.js", 1)?
+            p.vm.exec.fuel = 100
+            let outcome = run(mut p, f, UNDEFINED, [])
+            let often = false
+            for turn in 0..100u32 {
+                if !(outcome is .Paused) { break }
+                p.vm.exec.fuel = 100
+                outcome = resume(mut p)
+                often = turn > 6
+            }
+            assert (if outcome is .Done(v) && v.as_num() == 1000.0 && often { "" } else { source }) == ""
+        }
+    }
+}
+
+test "the clock goes on for a script that can't pause, but not faster than it does" {
+    let p = page.Page.new()
+    let start = p.vm.now
+    p.vm.exec.fuel = 1000
+    assert eval_text(mut p, "+{ valueOf() { for (let i = 0; i < 300000; i++); return 1 } }") == "1"
+    assert p.vm.now > start && p.vm.now <= start + 4.0
+    p.vm.exec.fuel = 1000
+    assert eval_text(mut p, "+{ valueOf() { const end = Date.now() + 3; while (Date.now() < end); return 2 } }") == "2"
+}
+
+test "arguments, methods and chains of properties that take one instruction" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r##"
+        var o = { n: { v: 1 }, get g() { return { v: 'got' } }, f(...all) { return [this === o, ...all].join() } }
+        var f = (...all) => all.join(), sloppy = function (x) { return [this === globalThis, x].join() }, tell = g => { try { return g() } catch (e) { return `${e.name}: ${e.message}` } }"##)
+    for (code, want) in [
+        // The first four arguments stay where they are, unless a later one changes them.
+        ("(x, y) => [f(x, y, 3, x, y, x), f(x, x = 5), f(x, (x++, x)), f(y, y = 7, y)].join(';')", "1,2,3,1,2,1;1,5;5,6;2,7,7"),
+        ("(x, y) => [o.f(x, y), o.f(), o?.f(y), o.f?.(x, x), o.none?.(x, y), sloppy(x), sloppy.call(5, y)].join(';')", "true,1,2;true;true,2;true,1,1;;true,1;false,2"),
+        ("(x, y) => { const g = () => f(x, y, o.n.v); x = 3; return g() + ';' + [4, 5].map(z => f(z, x, y)) }", "3,2,1;4,3,2,5,3,2"),
+        ("(x, y) => { for (let i = 0; i < 3; i++) x = Math.max(x, y, i) + x; return x }", "12"),
+        // `f(...all)` hands the array itself over, unless going through it gives something else.
+        ("(...all) => [f(...all), f(...[...all]), f(0, ...all), Math.max(...all), new Set(all).size, f(...'ab'), f(...new Set(all))].join(';')", "1,2;1,2;0,1,2;2;2;a,b;1,2"),
+        ("() => { const a = [1, , 3], b = [7]; b[Symbol.iterator] = function* () { yield 8; yield 9 }; const g = (...all) => (a.length = 0, f(...all)); return [f(...a), f(...b), g(...a)].join(';') }", "1,,3;8,9;1,,3"),
+        ("() => { let n; const s = tell(() => f(...n)).slice(0, 9); const m = new Map, k = {}; return [s, m.set(k, 1).set('b', 2).size, m.get(k), new Set().add(-0).add(0).size, new WeakMap().set(k, 5).get(k), tell(() => new WeakMap().set(1, 1))].join(';') }", "TypeError;2;1;1;5;TypeError: Invalid value used as weak map key"),
+        ("() => { const h = Object.prototype.hasOwnProperty; return [h.call(o, 'n'), h.call(o, 'x'), h.call(o), h.call([1], 0), Math.floor.call(0, 1.5), [].push.call([1], 2, 3)].join() }", "true,false,false,true,1,3"),
+        // Each step of a chain can be a getter, or in a prototype, or missing.
+        ("() => { const own = Object.create(o), g = () => own.g.v + own.n.v + 'a'.at.name + own.n.v.toFixed.name; return g() + g() }", "got1attoFixedgot1attoFixed"),
+        ("(x, y) => { let s = ''; for (const c of [1, 0, 1]) s += (c ? o.n : o.g).v; return s }", "1got1"),
+        ("() => { let r = o; const g = () => r.n.v; const s = [g(), tell(() => r.n.none.v.w)]; r = { n: 0 }; return s.concat(String(g())).join(';') }", "1;TypeError: Cannot read properties of undefined (reading 'v');undefined"),
+        ("() => { const g = () => later.v; const s = tell(g); let later = { v: 8 }; return s + g() }", "ReferenceError: Cannot access 'later' before initialization8"),
+        ("() => tell(() => o.n.f(1)) + tell(() => { let u; u.f() })", "TypeError: o.n.f is not a functionTypeError: Cannot read properties of undefined (reading 'f')"),
+        // Comparisons without a jump, and what isn't a number.
+        ("(x, y) => [x < y, x <= 1, x > y, y >= 3, x == 1, x != 1, x === y, x !== y, NaN == NaN, NaN !== NaN, 'a' < 'b', null == undefined, 1n < 2, '1' == x].map(Number).join('')", "11001001011111"),
+        ("() => { let s = ''; for (const v of [1, 'a', undefined, null, {}, f, 1n, Symbol(), true]) s += typeof v == 'object' ? 'o' : typeof v === 'function' ? 'f' : typeof v != 'number' ? '-' : 'n'; return s }", "n--oof---"),
+        ("() => ['a' + 'b' === 'ab', 'ab' === 'a' + 1, 2n ** 70n === 2n ** 70n, 'x' === 5].map(v => v ? 1 : 0).join('')", "1010"),
+    ] {
+        let got = eval_text(mut p, "($code)(1, 2)")
+        assert (if got == want { "" } else { "$got, not $want: $code" }) == ""
+    }
+}
+
+test "a string that grows bit by bit counts as large as it is" {
+    let p = page.Page.new()
+    let before = p.vm.debt
+    let _ = eval_text(mut p, "var s = 'x'.repeat(1000); for (let i = 0; i < 1000; i++) s += 'yy'")
+    assert p.vm.debt - before < 100_000
+    // Who reads it pays for the copy.
+    assert eval_text(mut p, "s.charCodeAt(2999)") == "121" && p.vm.debt - before < 200_000
+}
+
+test "the same script over and over makes fresh functions, not more instructions" {
+    let p = page.Page.new()
+    let script = "globalThis.last = globalThis.read; globalThis.read = (() => { const a = []; return () => a })(); read !== last && read() === read()"
+    assert eval_text(mut p, script) == "true"
+    collect(mut p)
+    let (before, scripts) = (p.vm.exec.code_len, p.vm.exec.sources.len())
+    for _ in 0..20 {
+        assert eval_text(mut p, script) == "true"
+        collect(mut p)
+    }
+    assert p.vm.exec.code_len == before
+    assert p.vm.exec.sources.len() == scripts
+    assert eval_text(mut p, "last() !== read()") == "true"
+}
+
+test "a text for `eval` is found again among many others, and after some of them went" {
+    let p = page.Page.new()
+    let all = "globalThis.all = i => [new Function('return ' + i)(), new Function('return 5')(), (0, eval)('6'), (0, eval)('6 + ' + i)].join()"
+    assert eval_text(mut p, "$all; all(1)") == "1,5,6,7"
+    for turn in 0..3u32 {
+        let (before, texts) = (p.vm.exec.sources.len(), p.vm.exec.texts.len())
+        // Of each call only two are new, and the test's own, and of each round the two that went with the one before.
+        for i in 0..50u32 { assert eval_text(mut p, "all(${turn * 100 + i + 10})") == "${turn * 100 + i + 10},5,6,${turn * 100 + i + 16}" }
+        let more = p.vm.exec.sources.len() - before
+        assert more >= 150 && more <= 152 && p.vm.exec.texts.len() == texts + more
+        collect(mut p)
+        collect(mut p)
+        assert p.vm.exec.sources.len() < before + 10 && p.vm.exec.texts.len() < texts + 10
+    }
+}
+
+test "the same script over and over can make code of its own, also when packed" {
+    let p = page.Page.new()
+    let script = "var f = () => 1, g = (0, eval)('() => 2'), h = new Function('return 3'); f() + g() + h() // ${"x".repeat(40000)}"
+    assert eval_text(mut p, script) == "6"
+    let before = p.vm.exec.code_len
+    assert p.vm.exec.pack()
+    assert eval_text(mut p, script) == "6" && p.vm.exec.code_len == before
+}
+
+test "the address, line and rules of a script belong to its instructions" {
+    let p = page.Page.new()
+    let before = p.vm.exec.sources.len()
+    let source = "function f() {}"
+    let _ = compile_script(mut p, source, "a.js", 1)?
+    let _ = compile_script(mut p, source, "b.js", 1)?
+    let _ = compile_script(mut p, source, "a.js", 2)?
+    let _ = compile_script(mut p, source, "a.js", 1, 1)?
+    assert p.vm.exec.sources.len() == before + 4
+}
+
+test "the same script over and over finds the globals of its own realm" {
+    let p = two_realms()
+    for realm in [0u8, 1] {
+        turn(mut p, realm)
+        p.vm.put(p.vm.global, "which", Value.int(realm.to_u64()))
+        assert eval_text(mut p, "[which, (0, eval)('which'), new Function('return which')()].join()") == "$realm,$realm,$realm"
+    }
+}
+
+test "two copies of a script each own their tagged templates" {
+    let p = page.Page.new()
+    let script = "globalThis.other = globalThis.pick; globalThis.pick = () => (x => x)`tag`"
+    for _ in 0..2 { let _ = eval_text(mut p, script) }
+    assert eval_text(mut p, "pick() === pick() && pick() !== other()") == "true"
+}
+
+test "code goes when nobody can run it any more, and what is in use stays" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "const kept = []")
+    collect(mut p)
+    let (scripts, code) = (p.vm.exec.sources.len(), p.vm.exec.code.len())
+    for i in 0..20u32 { assert eval_text(mut p, "function f$i(x) { return x + `$i` } f$i(1); new Function('return ' + $i)(); (0, eval)('var n = $i; n')") == "$i" }
+    // As global functions they are still there.
+    collect(mut p)
+    assert p.vm.exec.sources.len() > scripts + 19 && eval_text(mut p, "f7(1) + f19(2)") == "17219"
+    let _ = eval_text(mut p, "for (let i = 0; i < 20; i++) globalThis['f' + i] = 0")
+    collect(mut p)
+    collect(mut p)
+    assert p.vm.exec.sources.len() <= scripts + 1 && p.vm.exec.code.len() < code + 200 && p.vm.exec.texts.len() <= p.vm.exec.sources.len()
+    // A closure, a generator that waits, names that only a later `eval` asks for, and a class with fields.
+    let _ = eval_text(mut p, "{ let inner = 'in'; kept.push(eval('(x => x + inner)')) } kept.push(new Function('return function* () { yield 1; yield 2 }')()()); kept[1].next()")
+    let _ = eval_text(mut p, "kept.push((0, eval)('(function (secret) { let more = 1; return s => eval(s) })')(5)); kept.push((0, eval)('(class { a = 6; #b = 7; get b() { return this.#b } })'))")
+    let _ = eval_text(mut p, "(0, eval)('var gone = 1; gone')")
+    p.vm.debt_limit = 0
+    for _ in 0..3u32 { assert eval_text(mut p, "[kept[0]('x'), kept[2]('secret + more'), new kept[3]().b + new kept[3]().a, (0, eval)('`t$${1}`'), new Error('e').stack.includes('test.js')].join()") == "xin,6,13,t1,true" }
+    assert eval_text(mut p, "kept[1].next().value + kept[0].toString()") == "2x => x + inner"
+    // One that doesn't compile leaves nothing.
+    collect(mut p)
+    let before = p.vm.exec.extent()
+    assert eval_text(mut p, "const a = [1, 'x', `y`]; let a").starts_with("Uncaught SyntaxError") && p.vm.exec.extent() == before
+}
+
+test "collecting at every step loses nothing" {
+    let p = page.Page.new()
+    p.vm.debt_limit = 0
+    let _ = eval_text(mut p, "class P { #v; constructor(v) { this.#v = v } get v() { return [this.#v] } } function* g(n) { for (let i = 0; i < n; i++) yield new P('v' + i) }")
+    let _ = eval_text(mut p, "const m = new Map(), all = []; for (const x of g(4)) { const { v: [t] } = x; m.set(t, () => `$${t}!`); all.push((async () => { await x; return m.get(t)() })()) }")
+    let _ = eval_text(mut p, "var out; Promise.all(all).then(list => { out = list.map(s => s.replace(/v/, () => 'w')).join() })")
+    assert eval_text(mut p, "out") == "w0!,w1!,w2!,w3!"
+}
+
+test "what scripts leave behind goes while a builtin waits for them" {
+    let p = page.Page.new()
+    p.vm.debt_limit = 0
+    p.vm.live_limit = 0
+    let _ = eval_text(mut p, "const waste = () => { for (let i = 0; i < 300; i++) ({ i, ['p' + i]: 's' + i }) }")
+    for code in ["new Promise(waste)", "[2, 1].sort(waste)", "'a'.replace('a', waste)", "new Proxy({}, { get: waste }).x", "[1].map(() => [1].map(waste))"] {
+        let before = [p.vm.objs.len(), p.vm.strs.len(), p.vm.atoms.len(), p.vm.shapes.len()]
+        let _ = eval_text(mut p, code)
+        let after = [p.vm.objs.len(), p.vm.strs.len(), p.vm.atoms.len(), p.vm.shapes.len()]
+        for i in 0..4u64 { assert after[i] < before[i] + 100 }
+    }
+}
+
+test "what a waiting builtin has in its hands stays" {
+    let p = page.Page.new()
+    let usual = p.vm.debt_limit
+    let _ = eval_text(mut p, "const work = x => { for (let i = 0; i < 3; i++) ({ i, ['q' + i]: [i] }); return x }, twice = x => work([x, x + '!'])")
+    for code in [
+        "[1, 2, 3].map(a => [4, 5].map(b => twice(a * b))).join('|')", "JSON.stringify(JSON.parse('[1, [2, 3]]', (k, v) => work({ [k + '_']: v })), (k, v) => work(v))",
+        "['c', 'a', 'b'].map(x => ({ toString: () => work(x + x) })).sort().join()", "'a-b-c'.replace(/[a-z]/g, m => work(m + m))",
+        "Object.entries(Object.groupBy(['x1', 'y2', 'x3'], x => work(x[0] + 'k'))).join('|')", "Array.from({ length: 3 }, (_, i) => twice(i)).flatMap(x => twice(x)).join()",
+        "[...new Map([3, 4].map(twice)).entries()].join() + Reflect.ownKeys(new Proxy({}, { ownKeys: () => work(['u' + 1, 'v' + 2]) }))",
+    ] {
+        p.vm.debt_limit = usual
+        let out = eval_text(mut p, code)
+        assert !out.starts_with("Uncaught")
+        p.vm.debt_limit = 0
+        assert eval_text(mut p, code) == out
+    }
+}
+
+/// Runs the last of some modules, and then the jobs. They know each other as `./0`, `./1` and so on.
+priv fn eval_modules(mut p: page.Page, sources: [str]) fails { Throw } {
+    let ids: Vec<u32> = []
+    for i in 0..sources.len() { ids.push(compile_module(mut p, sources[i], "$i", 1)?) }
+    for id in ids {
+        for i in 0..p.vm.modules[id].requests.len() {
+            let to = std.num.parse_u64(p.vm.modules[id].requests[i].specifier[2..]) ?? 0
+            link_module(mut p.vm, id, i, ids[to])
+        }
+    }
+    let _ = evaluate_module(mut p, ids[ids.len() - 1])
+    while run_job(mut p).is_some() {}
+}
+
+test "modules share variables, not values" {
+    let p = page.Page.new()
+    eval_modules(mut p, [
+        "export let n = 1; export const up = () => { n++ }; export default class { }; export * as self from './0'",
+        "export default function () { }",
+        "import name, { n, up, self } from './0'; import * as all from './0'; import f from './1'; const read = () => n; up(); globalThis.out = [read(), all.n, self === all, name.name, f.name, Object.keys(all)].join()",
+    ])?
+    assert eval_text(mut p, "out") == "2,2,true,default,default,default,n,self,up"
+}
+
+test "modules go in circles and wait for each other" {
+    let p = page.Page.new()
+    eval_modules(mut p, [
+        "import { b } from './1'; export let a = 'a'; export const early = () => b + a",
+        "import * as ns from './0'; import { early } from './0'; let seen; try { ns.a } catch (e) { seen = e.message } await null; export let b = 'b'; globalThis.seen = seen",
+        "import { early } from './0'; globalThis.out = seen + '|' + early()",
+    ])?
+    assert eval_text(mut p, "out") == "Cannot access 'a' before initialization|ba"
+}
+
+test "arguments of sloppy functions are the parameters" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "(function (a, b) { arguments[0] = 5; b = 6; return a + ',' + arguments[1] })(1, 2)") == "5,6"
+    assert eval_text(mut p, "(function (a) { a = 2; return arguments.length + ',' + arguments[0] })()") == "0,undefined"
+    assert eval_text(mut p, "(function (a, a) { a = 3; return [].slice.call(arguments).join() })(1, 2)") == "1,3"
+    assert eval_text(mut p, "(function (a) { [].shift.call(arguments); return a })(1, 2)") == "2"
+    assert eval_text(mut p, "(function (a) { var f = () => { a++ }; f(); return arguments[0] })(1)") == "2"
+    assert eval_text(mut p, "(function (a) { eval('a = 7'); return arguments[0] })(1)") == "7"
+    assert eval_text(mut p, "(function (a) { 'use strict'; a = 2; return arguments[0] })(1)") == "1"
+    assert eval_text(mut p, "(function (a, b = 0) { a = 2; return arguments[0] })(1)") == "1"
+    assert eval_text(mut p, "(function (a, ...rest) { a = 2; return arguments[0] })(1)") == "1"
+    assert eval_text(mut p, "(function (a = arguments) { let arguments = 1; return typeof a + arguments })()") == "object1"
+    assert eval_text(mut p, "(function (a) { delete arguments[0]; arguments[0] = 9; return a })(1)") == "1"
+    assert eval_text(mut p, "(function (a) { Object.freeze(arguments); a = 2; return arguments[0] })(1)") == "1"
+    assert eval_text(mut p, """
+        (function (a) {
+            Object.defineProperty(arguments, 0, { enumerable: false });
+            a = 2;
+            return arguments[0] + JSON.stringify(Object.getOwnPropertyDescriptor(arguments, 0));
+        })(1)
+        """) == """
+        2{"value":2,"writable":true,"enumerable":false,"configurable":true}
+        """.trim()
+}
+
+test "arguments get what else they have when somebody asks" {
+    assert wrong_scripts([
+        (r#"(function () { return Reflect.ownKeys(arguments).map(String).join() })(1, 2)"#, "0,1,length,callee,Symbol(Symbol.iterator)"),
+        (r#"(function () { arguments.x = 1; return Reflect.ownKeys(arguments).map(String).join() })(1)"#, "0,length,callee,x,Symbol(Symbol.iterator)"),
+        (r#"(function () { Object.defineProperty(arguments, 'x', { value: 1 }); Object.defineProperty(arguments, 0, { get: () => 5 }); return [arguments.length, typeof arguments.callee, arguments[0], Reflect.ownKeys(arguments).map(String).join()].join() })(1)"#, "1,function,5,0,length,callee,x,Symbol(Symbol.iterator)"),
+        (r#"(function f() { return [arguments.callee === f, arguments.hasOwnProperty('callee'), 'length' in arguments, Object.keys(arguments).length, arguments.propertyIsEnumerable('length')].join() })(1)"#, "true,true,true,1,false"),
+        (r#"(function () { 'use strict'; try { arguments.callee } catch (e) { return e.constructor.name + Object.getOwnPropertyNames(arguments) } })()"#, "TypeErrorlength,callee"),
+        (r#"(function () { arguments.length = 1; return [].slice.call(arguments).join() + [...arguments].join() + Math.max(...arguments) + Math.max.apply(null, arguments) })(1, 2, 3)"#, "1111"),
+        (r#"(function () { delete arguments[0]; const s = [].slice.call(arguments); return [s.length, 0 in s, [...arguments].length, 0 in [...arguments], arguments.length].join() })(1, 2)"#, "2,false,2,true,2"),
+        (r#"(function () { delete arguments.length; return String(arguments.length) + typeof arguments[Symbol.iterator] })(1)"#, "undefinedfunction"),
+        (r#"(function () { Object.defineProperty(Object.prototype, 0, { set() { throw 1 }, get() { return 'up' }, configurable: true }); try { arguments[0] = 3; const was = arguments[0]; delete arguments[0]; return was + arguments[0] + [...arguments] + [].slice.call(arguments) } finally { delete Object.prototype[0] } })(1)"#, "3upupup"),
+        (r#"(function () { const look = x => [typeof x.callee, typeof x.length, typeof x[Symbol.iterator]].map(t => t[0]).join(''); return [look({}), look(arguments), look({}), look(arguments)].join(' ') })()"#, "uuu fnf uuu fnf"),
+        (r#"(function () { const was = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { yield 9 }; try { return Math.max(...arguments) } finally { Array.prototype[Symbol.iterator] = was } })(1, 2)"#, "2"),
+        (r#"(function () { arguments[Symbol.iterator] = function* () { yield 9 }; return Math.max(...arguments) + String([...arguments]) })(1, 2)"#, "99"),
+        (r#"(function () { let out = ''; for (const x of arguments) { out += x; arguments.length = 2 } return out })(1, 2, 3)"#, "12"),
+        (r#"(function () { return JSON.stringify([arguments, Object.assign({}, arguments), { ...arguments }]) + Object.prototype.toString.call(arguments) })('a')"#, r#"[{"0":"a"},{"0":"a"},{"0":"a"}][object Arguments]"#),
+        (r#"(function (a) { a = 5; return [arguments[0], [...arguments], [].slice.call(arguments), Math.max(...arguments), arguments.length].join() })(1)"#, "5,5,5,5,1"),
+        (r#"(function () { Object.preventExtensions(arguments); arguments.y = 1; return [arguments.length, arguments.y, Object.isExtensible(arguments), typeof arguments.callee].join() })(1)"#, "1,,false,function"),
+        (r#"(function () { Object.setPrototypeOf(arguments, { more: 4 }); return [arguments.length, arguments.more, arguments[0], typeof arguments.callee].join() })(1)"#, "1,4,1,function"),
+        (r#"(() => { function f() {} Object.defineProperty(f, 'x', { value: 1 }); return Object.getOwnPropertyNames(f).join() })()"#, "length,name,prototype,x"),
+        (r#"(function () { arguments.length = 'x'; arguments.callee = 1; return [arguments.length, arguments.callee, [...arguments].length].join() })(1)"#, "x,1,0"),
+        (r#"(function () { return Array.from(arguments).concat(Array.prototype.slice.call(arguments, 1), [].concat.apply([], arguments)).join() })(1, [2], 3)"#, "1,2,3,2,3,1,2,3"),
+    ]) == ""
+}
+
+test "a JSON file is a module with a default export" {
+    let p = page.Page.new()
+    let data = json_module(mut p, "{\"a\": [1, 2]}", "data.json")?
+    let id = compile_module(mut p, "import data, { default as same } from './data.json' with { type: 'json' }; import * as all from './data.json' with { 'type': 'json' }; globalThis.out = data.a.length + ',' + (data === same) + ',' + Object.keys(all)", "main.js", 1)?
+    assert p.vm.modules[id].requests.len() == 1 && p.vm.modules[id].requests[0].kind == "json"
+    link_module(mut p.vm, id, 0, data)
+    let _ = evaluate_module(mut p, id)
+    while run_job(mut p).is_some() {}
+    assert eval_text(mut p, "out") == "2,true,default"
+    assert (try json_module(mut p, "{", "bad.json")).is_err()
+}
+
+test "what `using` holds goes at the end of its scope, however control leaves that" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        var log = [];
+        const thing = (name, error) => ({ name, [Symbol.dispose]() { log.push(name); if (error) throw error } });
+        const later = (name, error) => ({ async [Symbol.asyncDispose]() { log.push(name); await 0; log.push(name + '.'); if (error) throw error } });
+        const told = (e) => e instanceof SuppressedError ? `${told(e.error)}<${told(e.suppressed)}` : e;
+        const during = (f) => { log = []; try { log.push(f()) } catch (e) { log.push(told(e)) } return log.join() };
+    ")
+    for (source, want) in [
+        ("() => { using a = thing('a'), b = thing('b'); log.push(a.name); using c = null; return 1 }", "a,b,a,1"),
+        ("() => { one: for (const i of [1, 2, 3]) { using a = thing(i); for (using b = thing('b');;) { if (i === 2) break one; continue one } } }", "b,1,b,2,"),
+        ("() => { for (using x of [thing(1), null, thing(2)]) log.push('x') }", "x,1,x,x,2,"),
+        ("() => { using a = thing('a', 'A'); using b = thing('b', 'B'); throw 'first' }", "b,a,A<B<first"),
+        ("() => { using a = thing('a'); using b = {} }", "a,TypeError: Symbol(Symbol.dispose) is not a function"),
+        ("() => [...(function* () { using a = thing('a'); yield 1; yield 2 })().take(1)]", "a,1"),
+        ("() => { const s = new DisposableStack(); s.use(thing('a')); s.defer(() => log.push('b')); s.adopt('c', (x) => log.push(x)); const t = s.move(); s.dispose(); t.dispose(); return t.disposed }", "c,b,a,true"),
+    ] {
+        let got = eval_text(mut p, "during($source)")
+        assert "$source: $got" == "$source: $want"
+    }
+    let _ = eval_text(mut p, "log = []; (async () => { try { await using a = later('a', 'A'), b = null, c = thing('c', 'C'); log.push('in') } catch (e) { log.push(told(e)) } })(); Promise.resolve().then(() => log.push('other'))")
+    assert eval_text(mut p, "log.join()") == "in,c,a,other,a.,A<C"
+}
+
+test "a comparison can lead further than one word says" {
+    let p = page.Page.new()
+    let long = "s++;".repeat(33_000)
+    assert eval_text(mut p, "(n => { let s = 0; for (let i = 0; i < n; i++) { if (i === 1) { s += 0.5 } else { $long } } return s })(3)") == "66000.5"
+    assert eval_text(mut p, "(n => { let s = 0; do { $long } while (s < n); return s + (s > 'x' ? 1 : 0) })(50000)") == "66000"
+}
+
+test "an instruction remembers what it saw, and never too long" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        const get = o => o.x, set = (o, x) => { o.x = x; return o }, call = o => o.f(1), size = o => o.length;
+        const up = { x: 3, f(y) { return this.x + y } }, a = { x: 1 }, b = { y: 0, x: 2 }, c = Object.create(up), d = { get x() { return this.y }, y: 7 }, e = Object.create(d);
+    ")
+    for (script, want) in [
+        ("[a, a, b, a, b, c, c, a, d, d, e, e, b, 'text', a].map(get).join()", "1,1,2,1,2,3,3,1,7,7,7,7,2,,1"),
+        ("up.x = 4; [c, b, c].map(get).join()", "4,2,4"),
+        ("c.x = 5; delete up.x; [c, Object.create(up), a].map(get).join()", "5,,1"),
+        ("up.x = 6; delete c.x; delete a.x; [a, c].map(get).join()", ",6"),
+        ("Object.defineProperty(b, 'x', { get: () => 'got' }); get(b) + get(b)", "gotgot"),
+        ("[{}, {}, { y: 1 }, {}, { y: 1 }].map(o => JSON.stringify(set(o, 1))).join()", r#"{"x":1},{"x":1},{"y":1,"x":1},{"x":1},{"y":1,"x":1}"#),
+        ("Object.setPrototypeOf(up, { set x(v) { this.z = v } }); delete up.x; [set({}, 1), set(Object.create(up), 2), set({}, 3)].map(o => o.x + '' + o.z).join()", "1undefined,undefined2,3undefined"),
+        ("[c, c].map(call).join() + (up.f = y => y * 2, call(c))", "NaN,NaN2"),
+        ("[[1, 2], 'abc', { length: 9 }, { length: 9 }, (a, b) => 0, new Uint8Array(4)].map(size).join()", "2,3,9,9,2,4"),
+        ("const frozen = Object.freeze({ x: 1 }); set(frozen, 2).x", "1"),
+    ] {
+        assert eval_text(mut p, script) == want
+        // The numbers of shapes that are gone now belong to others.
+        collect(mut p)
+        let _ = eval_text(mut p, "for (let i = 0; i < 50; i++) get({ ['z' + i]: i, x: 1 })")
+    }
+}
+
+test "returns and conditions take the short way, and give the same" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        const log = [], note = (x) => (log.push(x), x);
+        function ways(a, b) { return note(1), a ? b ? 'both' : (note(2), 'a') : b && 'b' }
+        function cleans(a) { for (const x of [1, 2]) { try { return a ? 'yes' : x === 2 ? 'two' : 'no' } finally { if (!a && x === 1) continue; note(x) } } }
+        function kept(a, b = a + 1, c = (b, [a, b]), d = b === 2 ? 'two' : a) { return [a, b, c, d, arguments.length].join() }
+        function names(x) { switch (x) { case 'a': return 1; case 'long' + '': return 2; case 7: return 3; case '7': return 4; default: return 'l' + 'ong' === x ? 5 : 0 } }
+        function* steps(n) { for (;;) { if (n > 3) return n === 4 ? 'four' : (yield 'more', n); n = yield n } }
+        const range = (x) => [0 < x, 3 <= x, 5 > x, 7 >= x, 1 === x, '1' === x, 'a' !== x].map((y) => y ? 1 : 0).join('');
+        const early = (x) => { if (0 < x) if (3 <= x) return 'three'; else if ('1' === x) return 'text'; else return 'more'; else while (x < 0) { x++; if (-1 === x) break } return x };
+    ")
+    for (script, want) in [
+        ("[ways(1, 1), ways(1), ways(0, 1), ways(0, 0), log.splice(0)].join()", "both,a,b,0,1,1,2,1,1"),
+        ("[cleans(1), cleans(0), log.splice(0)].join()", "yes,two,1,2"),
+        ("[kept(1), kept(1, 5), kept(1, undefined, 3, null)].join('|')", "1,2,1,2,two,1|1,5,1,5,1,2|1,2,3,,4"),
+        ("['a', 'lon' + 'g', 7, '7', 'long'.slice(0, 2) + 'ng', 'b', null].map(names).join()", "1,2,3,4,2,0,0"),
+        ("const s = steps(1); [s.next().value, s.next(2).value, s.next(4).value, [...steps(5)], steps(6).next().value].join()", "1,2,four,more,more"),
+        ("[0, 1, 3, 5, 7, 8, 'a', '1', NaN, '4'].map(range).join()", "0011001,1011101,1111001,1101001,1101001,1100001,0000000,1011011,0000001,1111001"),
+        ("[1, '1', 3, 0, -5, 'x'].map(early).join()", "more,text,three,0,-1,x"),
+    ] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "a value is read where an assignment put it, unless something else goes there first" {
+    let p = page.Page.new()
+    for (script, want) in [
+        ("(() => { let a = 1, b; return [(a = 2) + (a = 3), (a = 4) + a++, a, (b = a) === (a = 6), b, a].join() })()", "5,8,5,false,5,6"),
+        ("(() => { let o = { n: 1 }, p = o; (o = { n: 2 }).n = (o = { n: 3 }).n + 1; return [o.n, p.n].join() })()", "3,1"),
+        ("(() => { let x = 1; const f = (...l) => l.join(); return f(x = 2, x, x = 3, ++x, x--, x += 2) })()", "2,2,3,4,4,5"),
+        ("(() => { let x = { b: 1 }; const { a = (x = { b: 2 }, 3), b } = x; return a + '' + b + x.b })()", "312"),
+        ("(() => { let e = { up: { up: null, f() { return this.up } } }, n = 0; while (null !== (e = e.up)) n++; return n + '' + e })()", "1null"),
+        ("[64 & 100, 3 * -2, 1 | '6', 2 * '4', 5 & null, 2 * 3 - 1 & 7, 7 & 'x'].join()", "64,-6,7,8,0,5,0"),
+        ("(() => { let x = 6, o = { valueOf: () => x = 3 }; try { return 2 * o + x + 2 * 1n } catch (e) { return e.name + x } })()", "TypeError3"),
+    ] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "a condition leads right to where `break` and `continue` go" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        const log = [], endless = { [Symbol.iterator]() { let n = 0; return { next: () => ({ value: n++, done: false }), return() { log.push('closed'); return {} } } } };
+        function plain() { let r = ''; for (let i = 0; i < 9; i++) { if (i === 2) continue; if (i > 4 && i < 8) { continue } else r += i; if (i === 8) break; else r += '-' } return r }
+        function nested() { out: for (const a of endless) for (const b of [1, 2]) { if (b === a) continue out; if (a > 2) break out; log.push(a + '' + b) } return log.splice(0).join() }
+        function guarded() { let n = 0; do { try { if (n < 3) continue; if (n > 3) break } finally { log.push(n++) } } while (n < 9); return log.splice(0).join() }
+        function chosen(x) { a: { switch (x) { case 1: if (x) break; case 2: x = 'two'; if (x) break a; default: return 'none' } return 'one' } return x }
+    ")
+    for (script, want) in [("plain()", "0-1-3-4-8"), ("nested()", "01,02,21,closed"), ("guarded()", "0,1,2,3,4"), ("[1, 2, 3].map(chosen).join()", "one,two,none")] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "tests inside of values, and names of types, take the short way and give the same" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        const log = [], note = x => (log.push(x), x);
+        const both = (a, b) => a === 1 && b > 2 && note(b), any = (a, b) => a === 1 || !b || note(b);
+        const mixed = (a, b) => a === 1 && b || a !== 2 && 'x' || (a > b ?? 'never');
+        const kind = x => [typeof x === 'object', 'function' == typeof x, typeof x != 'undefined', typeof x !== 'nothing', typeof x && typeof x === 'string' && x].join();
+        function again(a, b) { a = a === b && a; b = b !== a || b; return [a, b].join() }
+        function mine() { return this === globalThis }
+        function own() { return typeof this }
+    ")
+    for (script, want) in [
+        ("[both(1, 3), both(1, 1), both(2, 5), any(1, 0), any(2, 0), any(2, 7), log.splice(0).join('')].join()", "3,false,false,true,true,7,37"),
+        ("[mixed(1, 5), mixed(1, 0), mixed(2, 0), mixed(2, 3)].join()", "5,x,true,false"),
+        ("[{}, 's', undefined].map(kind).join('|')", "true,false,true,true,false|false,false,true,true,s|false,false,false,true,false"), ("[null, () => 1].map(kind).join('|')", "true,false,true,true,false|false,true,true,true,false"),
+        ("[again(3, 3), again(1, 2)].join()", "3,3,false,true"),
+        ("[typeof nothere === 'undefined', typeof nothere, typeof 1n, typeof Symbol(), typeof NaN, typeof !0].join()", "true,undefined,bigint,symbol,number,boolean"),
+        ("[mine(), mine.call(null), mine.call(1), own(), own.call('x'), own.call(7), (() => mine())()].join()", "true,true,false,object,object,object,true"),
+    ] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "names in brackets, `hasOwnProperty` and places that see many shapes find what is there" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        const read = (o, k) => o[k], has = (o, k) => o.hasOwnProperty(k), own = (o, k) => Object.prototype.hasOwnProperty.call(o, k), name = o => o.name, within = (o, k) => k in o;
+        const up = { a: 'up' }, low = Object.create(up), all = [];
+        for (let i = 0; i < 60; i++) { const o = {}; o['p' + i % 20] = i; if (i % 3) o.name = i; all.push(o) }
+        const right = (other) => all.map(name).join() === all.map((o, i) => i % 3 ? i : other).join();
+        class Box { get v() { return this.w + 1 } set v(x) { this.w = x } }
+    ")
+    for (script, want) in [
+        ("[read(low, 'a'), read(low, 'a'), (low.a = 'low', read(low, 'a')), (delete low.a, read(low, 'a')), (delete up.a, read(low, 'a')), read(low, 'a')].join()", "up,up,low,up,,"),
+        ("Object.defineProperty(up, 'a', { get() { return 'got' + (this === low) }, configurable: true }); [read(low, 'a'), read(low, 'a'), read(up, 'a')].join()", "gottrue,gottrue,gotfalse"),
+        ("const five = { 5: 'five' }; [read(five, 5), read(five, '5'), read(five, 5), read(five, 6), read([7, 8], '1'), read('text', 1), read(five, 4294967295), read(five, -5)].join()", "five,five,five,,8,e,,"),
+        ("const h = { x: undefined }; [has(h, 'x'), own(h, 'x'), has(h, 'y'), (h.y = 1, has(h, 'y')), (delete h.x, own(h, 'x')), has(h, 'toString'), has([1], 'length'), own([1], 0), own('ab', 'length'), own('ab', 1)].join()", "true,true,false,true,false,false,true,true,true,true"),
+        ("[right(), right(), right(), (Object.prototype.name = 'all', right('all')), right('all'), (delete Object.prototype.name, right()), right()].join()", "true,true,true,true,true,true,true"),
+        ("const y = Symbol(), base = { a: 1, [y]: 1 }, kid = Object.create(base); [within(kid, 'a'), within(kid, 'a'), within(kid, y), within(kid, y), within(kid, 'b'), within(kid, 'b'), (base.b = 1, within(kid, 'b')), (delete base.a, within(kid, 'a')), (Object.setPrototypeOf(kid, null), within(kid, 'b')), within(kid, 'toString'), within(base, 'toString')].join()", "true,true,true,true,false,false,true,false,false,false,true"),
+        ("[within([7], 0), within([7], '1'), within(new Proxy({}, { has: () => true }), 'x'), within(new Uint8Array(1), '-0'), within(() => 1, 'name'), (() => { try { within('text', 'x') } catch (e) { return e.name } })()].join()", "true,false,true,false,true,TypeError"),
+        ("const put = (o, k, v) => { o[k] = v; return o }, made = f => Object.entries(put(put(put(put(put(f(), 'p', 1), 'q', 2), 'r', 3), 's', 4), 't', 5)).join('').replaceAll(',', ''), gave = [made(() => ({})), made(() => ({})), made(() => ({ q: 0 })), made(() => Object.freeze({}))]; Object.defineProperty(Object.prototype, 'r', { set(x) { this.u = x }, configurable: true }); gave.push(made(() => ({})), made(() => Object.create(null))); delete Object.prototype.r; gave.push(made(() => ({})), made(() => [])); gave.join()", "p1q2r3s4t5,p1q2r3s4t5,q2p1r3s4t5,,p1q2u3s4t5,p1q2r3s4t5,p1q2r3s4t5,p1q2r3s4t5"),
+        ("const b = new Box; b.v = 3; [b.v, [1, 2].map(() => b.v), b.v++, b.v, read(b, 'v')].join()", "4,4,4,4,6,6"),
+        ("const s = Symbol(), list = [1, 2], twice = k => [read(list, k), read(list, k)].map(String), said = twice(s); list[s] = 'own'; said.push(...twice(s)); delete list[s]; Array.prototype[s] = 'above'; said.push(...twice(s)); Object.defineProperty(Array.prototype, s, { get() { return this.length } }); said.push(...twice(s), read(Array.prototype, s)); said.join()", "undefined,undefined,own,own,above,above,2,2,0"),
+        ("const said2 = [...twice('length'), ...twice('1'), ...twice('5')]; list.push(3); list[4294967294] = 'far'; list[-1] = 'before'; said2.push(...twice('length'), ...twice('2'), ...twice('4294967294'), ...twice('-1')); [said2.join(), read([], Symbol.iterator) === [].values, read([], Symbol.iterator) === [].values, read(function () { return arguments }(), Symbol.iterator) === [].values].join()", "2,2,2,2,undefined,undefined,4294967295,4294967295,3,3,far,far,before,before,true,true,true"),
+    ] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "what `typeof` says of a global is what it is by now" {
+    let p = page.Page.new()
+    assert eval_text(mut p, "const said = [], ask = () => typeof later, twice = () => { said.push(ask(), ask()) }; twice(); later = 1; twice(); later = ''; twice(); delete globalThis.later; twice(); Object.defineProperty(globalThis, 'later', { get: () => 2n, configurable: true }); twice(); delete globalThis.later; globalThis.later = null; twice(); said.join()")
+        == "undefined,undefined,number,number,string,string,undefined,undefined,bigint,bigint,object,object"
+    // Another script declares one of that name.
+    assert eval_text(mut p, "const early = (() => { try { twice() } catch (e) { return e.name } })(); let later = () => 1; twice(); early + said.slice(-2)") == "ReferenceErrorfunction,function"
+}
+
+test "holes of an array are filled at once, unless somebody has a say in that" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "const fill = (a, i, v) => { a[i] = v; return a }; var caught = ''; const hears = { set(x) { caught += x }, configurable: true }")
+    for (script, want) in [
+        ("const a = Array(4); for (let i = 3; i >= 0; i--) fill(a, i, i * 2); a.join() + '|' + Object.keys(fill(fill(Array(5), 3, 1), 1, 1))", "0,2,4,6|1,3"),
+        ("[fill(Object.preventExtensions(Array(2)), 1, 5)[1], fill(Object.freeze(Array(2)), 1, 5)[1], fill(Object.setPrototypeOf(Array(2), Object.create(Array.prototype, { 1: hears })), 1, 5).length, caught].join()", ",,2,5"),
+        ("fill(Array(2), 1, 6); Object.defineProperty(Array.prototype, 1, hears); [Object.hasOwn(fill(Array(2), 1, 7), 1), fill([1, 2], 1, 8)[1], fill(Array(2), 0, 9)[0], caught].join()", "false,8,9,57"),
+        ("delete Array.prototype[1]; [fill(Array(2), 1, 6)[1], fill(Array.prototype, 0, 'up').length, Array(1)[0], (Array.prototype.length = 0, Array(1)[0]), caught].join()", "6,2,up,,57"),
+    ] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "variables without a value come all at once, and `switch` looks at a variable where it is" {
+    let p = page.Page.new()
+    for (script, want) in [
+        ("var said = []; function sayAll(n) { for (let i = 0; i < n; i++) { let a, b, c; said.push(a, b, c); a = b = c = i; if (i) { let d } let e, f; said.push(e, f); e = f = i } let w, x; try { let y, z; said.push(w, x, y, z) } catch { } } sayAll(3); said.length + ':' + said.join('')", "19:"),
+        ("const word = x => { switch (x) { case 1: x = 2; case 2: return 'b' + x; case 3: return 'c'; case 4: { let x = 5; return x } case 'five': return 5 } return x }; [1, 2, 3, 4, 'five', 6].map(word).join()", "b2,b2,c,5,5,6"),
+        ("const asks = x => { switch (x) { case (x = 7, 1): return 'one'; case x: return 'x'; case 2: return 'two' } return x }; [1, 7, 2].map(asks).join()", "one,x,two"),
+        ("var x = 3; { let x = 1; switch (x) { case 1: let x = 4; said = [x] } said.push(x) } said.push(x); said.join()", "4,1,3"),
+    ] { assert eval_text(mut p, script) == want }
+    let key = p.vm.key("sayAll")
+    let i = p.vm.exec.codes.find_index({ c => c.name == key }) ?? 0
+    let counts = ""
+    for at in p.vm.exec.codes[i].start..p.vm.exec.codes[i + 1].start { if p.vm.exec.code[at].kind() == .Clear { counts.push("${p.vm.exec.code[at].b} ") } }
+    assert counts == "3 2 2 2 "
+}
+
+test "only a function that mentions `this` prepares it" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "function plain(x) { return x } function own() { return this } this.here = plain(own())")
+    for (name, want) in [("plain", false), ("own", true)] {
+        let key = p.vm.key(name)
+        let i = p.vm.exec.codes.find_index({ c => c.name == key }) ?? 0
+        assert (p.vm.exec.code[p.vm.exec.codes[i].start].kind() == .CoerceThis) == want
+    }
+    let whose = "[typeof this, (function () { return typeof this })(), (function () { return (() => typeof this)() })(), (function () { return eval('typeof this') })(), (function () { 'use strict'; return typeof this })()].join()"
+    assert eval_text(mut p, "(function () { return $whose }).call(5)") == "object,object,object,object,undefined"
+}
+
+test "a function that only looks into a list says what is there, whatever it is asked" {
+    let p = page.Page.new()
+    for (script, want) in [
+        // That something around it uses `this` makes no difference.
+        ("this.here = 1; var list = ['a', 'pos', undefined, , 'input'], look = (l => function (x) { x = x - 7; let v = l[x]; return v })(list); const all = () => [look(7), look(8), look(9), look(10), look(11), look(12), look(6), look('8'), look(), look(8.5), look({ valueOf: () => 8 }), look.call(null, 7), new look(7) instanceof look].join(); all() + ' ' + all()", "a,pos,,,input,,,pos,,,pos,a,true a,pos,,,input,,,pos,,,pos,a,true"),
+        ("[(list[1] = 'new', look(8)), (Array.prototype[3] = 'up', look(10)), (delete Array.prototype[3], look(10)), (list.length = 1, look(8)), (Object.defineProperty(list, 0, { get: () => 'got' }), look(7))].join()", "new,up,,,got"),
+        ("let l = [1, 2]; const f = function (x, y) { x = x - 0; const v = l[x]; return v }; const said = [f(0), f(1)]; for (const x of ['text', { 1: 'one' }, new Uint8Array([3, 4]), [5, 6], null]) { l = x; try { said.push(f(1)) } catch (e) { said.push(e.name) } } said.join()", "1,2,e,one,4,6,TypeError"),
+    ] {
+        assert eval_text(mut p, script) == want
+        assert p.vm.exec.codes.any({ c => c.flags & CODE_TABLE != 0 })
+    }
+}
+
+test "instructions that do the next one as well, or have a constant in them, give what two would" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        const copy = (to, from) => { to.a = from.a; to.b = from.b; to.c = from.c; return to };
+        const flags = x => [0 === (x.f & 4), 0 != (x.f & 1), (x.f & 2) ? 'two' : 'none', !(8 & x.f), (x.f & 4) !== 0 && 'four'].join();
+        const near = x => [0 == x, x == 1, '1' == x, x != 5].map(Number).join('') + (0 == x ? 'a' : 'b') + (5 != x ? 'c' : 'd');
+        const fill = o => { o.x = null; o.y = o.z = 7; o.w = o.v = void 0; return o.u = !1 };
+        const nothing = x => { if (x.n) return null; if (x.m !== null) return x.m === 5 ? !0 : undefined; return };
+        const all = l => { let s = 0; for (let i = 0; i < l.length; i++) s += l[i].v ?? 100; return s };
+        const keys = o => { var k, out = []; for (k in o) { out.push(k); k = k + '!' } return out.join() + k };
+        class Count { n = 0; up() { return this.n++, ++this.n, this.n += 2, this.n } }
+        function chain(e) { for (var t = e, n = 0; null !== t.up;) { t.flags |= n; t = t.up; n++ } return n }
+        const twice = f => { const first = f(); if (first !== f() || first !== f()) throw 'differs'; return first };
+    ")
+    for (script, want) in [
+        ("twice(() => JSON.stringify(copy({}, { a: 1 })) + JSON.stringify(copy({}, { get a() { return 'g' }, b: 2, c: 3 })))", r#"{"a":1}{"a":"g","b":2,"c":3}"#),
+        ("twice(() => copy({ set a(x) { this.d = x * 2 } }, { a: 1 }).d + '' + copy(Object.freeze({ a: 0 }), { a: 1 }).a)", "20"),
+        ("[5, 'x', 2 ** 32 + 2].map(f => twice(() => flags({ f }))).join('|')", "false,true,none,true,four|true,false,none,true,false|true,false,two,true,false"),
+        ("(() => { try { return flags({ f: 1n }) } catch (e) { return e.name } })()", "TypeError"),
+        ("[0, '1', null, true, [5], 1n, -0].map(near).join()", "1001ac,0111bc,0001bc,0111bc,0000bd,0111bc,1001ac"),
+        ("const q = {}; [fill(q), JSON.stringify(q), 'w' in q, Object.keys(q).join('')].join()", r#"false,{"x":null,"z":7,"y":7,"u":false},true,xzyvwu"#),
+        ("[{ n: 1 }, { n: 0, m: 5 }, { m: 4 }, { m: null }].map(nothing).map(String).join()", "null,true,undefined,undefined"),
+        ("[all([{ v: 1 }, { v: 2 }, {}]), all('ab'), all({ length: 2, 0: { v: 1 }, 1: { v: 5 } }), all({ length: '1', 0: { v: 4 } }), (function () { return all(arguments) })({ v: 3 })].join()", "103,200,6,4,3"),
+        ("[keys({ a: 1, b: 2 }), keys({}), keys(null)].join()", "a,bb!,undefined,undefined"),
+        ("const c = new Count; [c.up(), c.up(), chain({ flags: 0, up: { flags: 1, up: { flags: 2, up: null } } })].join()", "4,8,2"),
+    ] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "getters of scripts are called from the loop, whatever has them and whatever comes of them" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, r"
+        const v = o => o.v, both = o => o.v.v, test = o => o.v ? 'yes' : 'no', pass = o => String(o.v), copy = (to, o) => { to.w = o.v; return to.w };
+        const six = f => [f(), f(), f(), f(), f(), f()].join();
+        class Up { #n = 0; get v() { return ++this.#n } }
+        class Down extends Up {}
+        const own = n => Object.defineProperty({ n }, 'v', { get() { return this.n }, set(x) { this.n = x }, enumerable: true, configurable: true });
+    ")
+    for (script, want) in [
+        ("const u = new Up, d = new Down; six(() => v(u)) + '|' + six(() => v(d))", "1,2,3,4,5,6|1,2,3,4,5,6"),
+        ("[1, 2, 3, 4].map(own).map(v).join()", "1,2,3,4"),
+        ("[own(1), { v: 2 }, new Up, Object.create({ v: 4 }), own(5), {}, { v: 6 }, own(7), Object.create(own(8))].map(v).join()", "1,2,1,4,5,,6,7,8"),
+        ("six(() => both(own(own(3))))", "3,3,3,3,3,3"),
+        ("[own(0), own(1), { v: 0 }, own('')].map(test).join()", "no,yes,no,no"),
+        ("[pass(own(7)), pass(own(8)), copy({}, own(9)), copy({}, own(10))].join()", "7,8,9,10"),
+        ("const bad = { get v() { throw new Error('no') } }; six(() => { try { v(bad) } catch (e) { return e.message } })", "no,no,no,no,no,no"),
+        ("const t = { get v() { return 'g' } }; [v(t), v(t), v(t), (Object.defineProperty(t, 'v', { value: 'p' }), v(t)), v(t), (delete t.v, v(t))].join()", "g,g,g,p,p,"),
+        ("const a = { get v() { return arguments.length + typeof this } }; [v(a), v(a), v(a)].join()", "0object,0object,0object"),
+        ("const bound = Object.defineProperty({}, 'v', { get: (function () { return this.k }).bind({ k: 'k' }) }), built = Object.defineProperty({}, 'v', { get: Number }); [v(bound), v(bound), v(bound), v(built), v(built)].join()", "k,k,k,0,0"),
+        ("const deaf = { set v(x) {} }; [v(deaf), v(deaf), v(deaf)].join()", ",,"),
+        ("const deep = { get v() { return this.v } }; try { v(deep) } catch (e) { e.name }", "RangeError"),
+    ] {
+        assert eval_text(mut p, script) == want
+    }
+}
+
+test "what the loop makes, joins and adds by itself is right, also when everything is collected after each" {
+    let make = r"
+        const add = (a, b) => a + b, at = (o, k) => o[k], put = (o, k, v) => { o[k] = v; return o }, same = (a, b) => a === b, is = a => a === 'k1' ? 1 : a == 'k2' ? 2 : 0;
+        const pick = x => { switch (x) { case 'k1': return 1; case 2: return 2; case 'k3': return 3; default: return 0 } };
+        const nest = n => { const all = []; for (let i = 0; i < n; i++) { let o = { i, l: [i, `t${i}`], f: () => i }; all.push(o) } return all.map(o => o.f() + o.l[1] + o.i).join() };
+        const rest = (a, ...more) => [a, more.length, ...more], count = function () { return arguments.length + [...arguments].join('') };
+        const thrown = f => { try { return f() } catch (e) { return e.name } };
+    "
+    for (script, want) in [
+        ("[add('a', 'b'), add('a', 1), add(1, 'a'), add('a', NaN), add(-0, 'x'), add('a', null), add(1, null), add('', ''), add(1.5, '|')].join()", "ab,a1,1a,aNaN,0x,anull,1,,1.5|"),
+        ("let s = ''; for (let i = 0; i < 40; i++) s = add(s, 'ab'); s.length + s.slice(76)", "80abab"),
+        ("nest(5)", "0t00,1t11,2t22,3t33,4t44"),
+        ("[rest(1, 2, 3).join('-'), rest(1).join('-'), count(), count('x', 'y')].join()", "1-2-2-3,1-0,0,2xy"),
+        ("[1, 2, 3, 4].map(i => is(add('k', i))).join() + [1, 2, 3].map(i => same(add('é', i), add('é', 2))).join()", "1,2,0,0false,true,false"),
+        ("[add('k', 1), 2, add('k', 3), add('k', 2), 'k3', 3, NaN].map(pick).join('')", "1230300"),
+        ("const o = { k1: 'a', 7: 'b' }; [at(o, add('k', 1)), at(o, add('', 7)), at(o, add('k', 9)), at(o, add('k', 1))].join()", "a,b,,a"),
+        ("Object.keys(put(put(put(put({}, 'x', 1), add('k', 5), 2), add('', 3), 3), 'x', 4)).join()", "3,x,k5"),
+        ("const up = { set s(v) { this.t = v } }; Object.defineProperty(up, 'r', { value: 1 }); const o = put(put(Object.create(up), 's', 5), 'r', 6); [o.t, o.r, Object.keys(o)].join()", "5,1,t"),
+        ("[put(Object.freeze([1]), 0, 2), thrown(() => Object.freeze([1]).push(2)), thrown(() => put(null, 'a', 1)), thrown(() => at(undefined, 'a'))].join()", "1,TypeError,TypeError,TypeError"),
+        ("const l = [1, , 3]; const a = [at(l, 1), at(l, 5), at(l, 2)]; Array.prototype[1] = 'p'; Array.prototype[5] = 'q'; a.push(at(l, 1), at(l, 5)); delete Array.prototype[1]; delete Array.prototype[5]; a.push(at(l, 1), at(l, 5)); a.join('|')", "||3|p|q||"),
+        ("const m = new Map, l = []; for (const k of ['a', 'b', 'a']) { m.set(k, (m.get(k) ?? 0) + 1); l.push(k); if (m.has('b')) l.pop() } [...m].join() + l.join()", "a,2,b,1a"),
+        ("const seen = []; for (const k in { a: 1, b: 2 }) for (const j in { [k]: 1, c: 2 }) seen.push(k + j); seen.join()", "aa,ac,bb,bc"),
+        ("[3, 1, 2].filter(x => x > 1).map(x => [x]).reduce((a, x) => a.concat(x), []).join('') + [1, 2].some(x => x > 1) + [1, 2].every(x => x > 1)", "32truefalse"),
+    ] {
+        for limit in [u64.MAX, 0] {
+            let p = page.Page.new()
+            let _ = eval_text(mut p, make)
+            if limit == 0 { p.vm.debt_limit = 0 }
+            // Twice, since the first time teaches it.
+            assert eval_text(mut p, "{ $script }") == want
+            assert eval_text(mut p, "{ $script }") == want
+        }
+    }
+}
+
+test "a class finds the variables around it, wherever it stands" {
+    let p = page.Page.new()
+    let made = "class { static q = x; m() { return y } }.q"
+    for script in [
+        "for (const f of [$made]) { return f }", "for (const f in { [$made]: 1 }) { return f }", "for (let f of [$made]) { return (() => f)() }", "for (const [f] of [[$made]]) { return f }",
+        "for (const f of [1]) { (() => f)(); for (const g of [$made]) return g }", "for (let f = $made; ; ) { return f }", "return [...(function* () { for (const f of [$made]) yield f })()][0]",
+        "class B extends class { static q = x; m() { return y } } {} return B.q", "return Object.getOwnPropertyNames((class B { [$made]() { return B } }).prototype)[1]",
+        "try { throw {} } catch ({ a = $made }) { return a }", "switch (1) { case $made: return 'no'; default: const z = $made; return (() => z)() }", "function f(a = $made, b = () => a) { return b() } return f()",
+    ] { assert "$script: ${eval_text(mut p, "(() => { const x = 'right'; { let y = 'wrong'; $script } })()")}" == "$script: right" }
+}

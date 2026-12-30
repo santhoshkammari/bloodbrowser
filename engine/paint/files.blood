@@ -1,0 +1,346 @@
+/// Image files, and which way up they are.
+namespace paint
+
+/// The pixels of an image file as red, green, blue and alpha, turned as it says. Nothing if it isn't one we know. Of those that
+/// move it is the first picture.
+pub fn read_image(bytes: [u8]) -> Option<image.Image> {
+    if Flipbook.open(bytes) is .Some((_, x)) { return .Some(x.to_image()) }
+    if bytes.len > 4 && (bytes[..4] == b"\0\0\x01\0" || bytes[..4] == b"\0\0\x02\0") { return icon_in(bytes) }
+    if bytes.len > 8 && bytes[4..8] == b"ftyp" { return avif_in(bytes) }
+    if !is_for_pages(bytes) { return .None }
+    let r = try image.decode(bytes, FILE_CAPS)
+    // Other browsers pass over much that the decoder doesn't.
+    if r is .Err(_) {
+        if bytes.len > 12 && bytes[8..12] == b"WEBP" { r = try image.decode(plain_webp(bytes[12..]), FILE_CAPS) }
+        if bytes.len > 33 && bytes[..8] == b"\x89PNG\r\n\x1a\n" { r = try png_in(bytes) }
+    }
+    if r is .Err(_) && bytes.len > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 { if broken_jpeg(bytes) is .Some(x) { r = .Ok(x) } }
+    let .Ok(x) = move r else { return .None }
+    let profile = profile_of(bytes)
+    if !profile.is_empty() { recolour(mut x, profile) } else if gamma_of(bytes) is .Some(g) {
+        let curve = [(i.to_f32() / 255.0).pow(g) for i in 0..256u32]
+        recolour_with(mut x, [curve[(i % 256).to_u64()] for i in 0..768u32], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    }
+    let way = way_up(bytes)
+    .Some(if way > 1 { righted(x, way) } else { x })
+}
+
+/// A picture that is as large as `read_image` will find it, but without its pixels. Nothing if only reading all of it tells.
+pub fn Bitmap.measure(bytes: [u8]) -> Option<Bitmap> {
+    let (width, height) = if bytes.len > 8 && bytes[4..8] == b"ftyp" {
+        let .Ok((w, h)) = try media.avif_size(bytes) else { return .None }
+        (w.to_u32(), h.to_u32())
+    } else {
+        if !is_for_pages(bytes) { return .None }
+        let x = image.probe(bytes, FILE_CAPS)?
+        if way_up(bytes) > 4 { (x.h, x.w) } else { (x.w, x.h) }
+    }
+    .Some(Bitmap { width, height, pixels: [], opaque: false, turned: way_up(bytes) })
+}
+
+/// Whether a file begins like one that pages may show. The package reads others, too, TIFF and TGA since Blood 0.0.26: whoever sends a broken file shall not get to
+/// choose among more decoders than pages need.
+priv fn is_for_pages(b: [u8]) -> bool {
+    b.starts_with(b"\x89PNG") || b.starts_with(b"\xFF\xD8") || b.starts_with(b"GIF") || b.starts_with(b"RIFF") || b.starts_with(b"BM") || b.starts_with(b"qoif") || b.starts_with(b"P3") || b.starts_with(b"P6")
+}
+
+/// A picture packed as AV1.
+priv fn avif_in(f: [u8]) -> Option<image.Image> {
+    let .Ok(p) = try media.unpack_avif(f) else { return .None }
+    let x = image.Image { w: p.wide.to_u32(), h: p.high.to_u32(), pixels: move p.pixels }
+    if p.profile.is_empty() { recolour_by(mut x, p.primaries, p.transfer) } else { recolour(mut x, p.profile) }
+    .Some(if p.way > 1 { righted(x, p.way) } else { x })
+}
+
+/// The parts of an image file: their name, where they start and where what is in them ends. Those of a JPEG file have numbers.
+priv fn parts_of(b: [u8]) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    if b.len > 8 && b[..8] == b"\x89PNG\r\n\x1a\n" { return png_parts(b) }
+    if b.len > 4 && b[0] == 0xFF && b[1] == 0xD8 {
+        let i: u64 = 2
+        // Up to the picture itself.
+        while i + 4 <= b.len && b[i] == 0xFF && b[i + 1] != 0xDA {
+            let end = i + 2 + std.bytes.load_u16_be(b, i + 2).to_u64()
+            if end < i + 4 || end > b.len { break }
+            out.push(("${b[i + 1]}", i + 4, end))
+            i = end
+        }
+    }
+    if b.len > 12 && b[..4] == b"RIFF" && b[8..12] == b"WEBP" {
+        let i: u64 = 12
+        while i + 8 <= b.len {
+            let end = std.num.min(i + 8 + std.bytes.load_u32_le(b, i + 4).to_u64(), b.len)
+            out.push((std.text.from_utf8_lossy(b[i..i + 4]), i + 8, end))
+            i = end + (end - i & 1)
+        }
+    }
+    out
+}
+
+/// How the camera was held, from 1 to 8 as Exif has it. 1 is upright.
+priv fn way_up(b: [u8]) -> u8 {
+    for (name, from, to) in parts_of(b) {
+        // Behind the pixels of a PNG file it is too late.
+        if name == "IDAT" { break }
+        let says = to >= from + 6 && b[from..from + 6] == b"Exif\0\0"
+        if name == "225" && says || name is "eXIf" | "EXIF" { return way_in(b[(if says { from + 6 } else { from })..to]) }
+    }
+    1
+}
+
+/// The colour profile of an image file, or nothing.
+priv fn profile_of(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (name, from, to) in parts_of(b) {
+        // A long one is in several parts, which count themselves.
+        if name == "226" && to >= from + 14 && b[from..from + 12] == b"ICC_PROFILE\0" { out.push_bytes(b[from + 14..to]) }
+        if name == "ICCP" { return b[from..to].to_vec() }
+        if name == "iCCP" {
+            // Behind its name, packed.
+            let end = std.bytes.find_byte(b, from, to, 0)
+            if end + 2 > to { return [] }
+            return std.compress.deflate.inflate_zlib(b[end + 2..to], std.compress.deflate.Options { max_out: 1 << 24 }) catch { _ => [] }
+        }
+    }
+    out
+}
+
+/// Whether a PNG file says how bright its numbers are, and nothing else about its colours: the number for that. Alone it means
+/// nothing, as other browsers have it.
+priv fn gamma_of(b: [u8]) -> Option<f32> {
+    let parts = parts_of(b)
+    let at = parts.find_index({ x => x.0 == "gAMA" })?
+    if parts.any({ x => x.0 is "sRGB" | "iCCP" | "cICP" }) || !parts.any({ x => x.0 == "cHRM" }) || parts[at].2 < parts[at].1 + 4 { return .None }
+    let n = std.bytes.load_u32_be(b, parts[at].1)
+    // shortcut: its red, green and blue are those of sRGB, work them out from `cHRM` once files turn up that mean others
+    if n == 0 { .None } else { .Some(100000.0 / n.to_f32()) }
+}
+
+/// The orientation in the first list of a TIFF file, which is what Exif is.
+priv fn way_in(t: [u8]) -> u8 {
+    if t.len < 14 { return 1 }
+    let is_little = t[0] == 'I'
+    let at = (if is_little { std.bytes.load_u32_le(t, 4) } else { std.bytes.load_u32_be(t, 4) }).to_u64()
+    if at + 2 > t.len { return 1 }
+    for k in 0..tiff_short(t, at, is_little).to_u64() {
+        let e = at + 2 + k * 12
+        if e + 12 > t.len { break }
+        if tiff_short(t, e, is_little) != 0x0112 { continue }
+        let way = tiff_short(t, e + 8, is_little)
+        return if way >= 1 && way <= 8 { way.to_u8() } else { 1 }
+    }
+    1
+}
+
+priv fn tiff_short(t: [u8], at: u64, is_little: bool) -> u16 { if is_little { std.bytes.load_u16_le(t, at) } else { std.bytes.load_u16_be(t, at) } }
+
+/// From the picture as it is turned to what the file has, both 1 wide and high.
+pub fn turned_back(way: u8) -> Matrix {
+    match way {
+        2 => Matrix { a: -1.0, e: 1.0, ..IDENTITY }
+        3 => Matrix { a: -1.0, d: -1.0, e: 1.0, f: 1.0, ..IDENTITY }
+        4 => Matrix { d: -1.0, f: 1.0, ..IDENTITY }
+        5 => Matrix { a: 0.0, b: 1.0, c: 1.0, d: 0.0, ..IDENTITY }
+        6 => Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, f: 1.0, ..IDENTITY }
+        7 => Matrix { a: 0.0, b: -1.0, c: -1.0, d: 0.0, e: 1.0, f: 1.0, ..IDENTITY }
+        8 => Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 1.0, ..IDENTITY }
+        _ => IDENTITY
+    }
+}
+
+/// A picture the right way up. From 5 on it lies on its side.
+priv fn righted(x: image.Image, way: u8) -> image.Image {
+    let (w, h) = (x.w.to_u64(), x.h.to_u64())
+    let (across, down) = if way > 4 { (h, w) } else { (w, h) }
+    let out = Vec.zeroed_u8(w * h * 4)
+    for y in 0..down {
+        for k in 0..across {
+            let (sx, sy) = match way {
+                2 => (w - 1 - k, y)
+                3 => (w - 1 - k, h - 1 - y)
+                4 => (k, h - 1 - y)
+                5 => (y, k)
+                6 => (y, h - 1 - k)
+                7 => (w - 1 - y, h - 1 - k)
+                _ => (w - 1 - y, k)
+            }
+            std.bytes.store_u32_le_slice(mut out, (y * across + k) * 4, std.bytes.load_u32_le(x.pixels, (sy * w + sx) * 4))
+        }
+    }
+    image.Image { w: across.to_u32(), h: down.to_u32(), pixels: move out }
+}
+
+/// The first picture in the parts of a WebP file, without anything around it. Encoders set bits that mean nothing, and promise what isn't
+/// there. Other browsers pass over that, the decoder doesn't. `more` goes behind it.
+priv fn plain_webp(b: [u8], more: [u8] = []) -> Vec<u8> {
+    let (alpha, out): (Vec<u8>, Vec<u8>) = ([], [])
+    let at: u64 = 0
+    while at + 8 <= b.len {
+        let name = b[at..at + 4]
+        let from = at + 8
+        let to = std.num.min(from + std.bytes.load_u32_le(b, at + 4).to_u64(), b.len)
+        let is_plain = std.bytes.eq(name, b"VP8 ")
+        if is_plain || std.bytes.eq(name, b"VP8L") {
+            if is_plain && !alpha.is_empty() && to >= from + 10 {
+                // It says how large the picture is, less one, and that there is an alpha channel.
+                let (w, h) = (std.bytes.load_u16_le(b, from + 6).to_u32() & 0x3FFF, std.bytes.load_u16_le(b, from + 8).to_u32() & 0x3FFF)
+                let size: Vec<u8> = [0x10, 0, 0, 0]
+                for x in [w.wrapping_sub(1), h.wrapping_sub(1)] { for k in 0..3u32 { size.push((x >> 8 * k & 255).to_u8()) } }
+                add_chunk(mut out, b"VP8X", size)
+                add_chunk(mut out, b"ALPH", alpha)
+            }
+            let all = b[from..to].to_vec()
+            all.push_bytes(more)
+            add_chunk(mut out, name, all)
+            break
+        }
+        if std.bytes.eq(name, b"ALPH") { alpha = b[from..to].to_vec() }
+        // The frames of an animation have chunks of their own.
+        at = if std.bytes.eq(name, b"ANMF") { from + 16 } else { to + (to - from & 1) }
+    }
+    let file = b"RIFF".to_vec()
+    file.push_u32_le(out.len().to_u32() + 4)
+    file.push_bytes(b"WEBP")
+    file.append_move(move out)
+    file
+}
+
+priv fn add_chunk(mut out: Vec<u8>, name: [u8], data: [u8]) {
+    out.push_bytes(name)
+    out.push_u32_le(data.len.to_u32())
+    out.push_bytes(data)
+    if data.len & 1 == 1 { out.push(0) }
+}
+
+/// What there is of a PNG file that is cut off, or says something that isn't right.
+priv fn png_in(f: [u8]) -> image.Image fails { image.Error } {
+    let (file, rounds) = mended_png(f)
+    let x = image.decode(file, FILE_CAPS)?
+    if rounds.all({ r => r.there == r.rows }) { return x }
+    let (wide, high) = (x.w.to_u64(), x.h.to_u64())
+    let out = Vec.zeroed_u8(x.pixels.len())
+    for r in rounds { for j in 0..r.there {
+        let (y, i) = (r.y + j * r.down, r.x)
+        while i < wide {
+            let c = std.bytes.load_u32_le(x.pixels, (y * wide + i) * 4)
+            for v in y..std.num.min(y + r.high, high) { for u in i..std.num.min(i + r.wide, wide) { std.bytes.store_u32_le_slice(mut out, (v * wide + u) * 4, c) } }
+            i += r.across
+        }
+    } }
+    image.Image { w: x.w, h: x.h, pixels: move out }
+}
+
+/// The rows of a PNG file can come in seven rounds, each with some of the columns and rows: the first ones, and how far apart they are. Until the next round each pixel stands for all
+/// of a block. So does the standard show them.
+@derive(Copy)
+priv struct PngRound { x: u64, y: u64, across: u64, down: u64, wide: u64, high: u64, rows: u64 = 0, there: u64 = 0 }
+
+/// A PNG file as it should be: with the right sums, nothing behind its end, and as many pixels as it promises. And how much of that was there.
+priv fn mended_png(f: [u8]) -> (Vec<u8>, Vec<PngRound>) {
+    let out = f[..8].to_vec()
+    let packed: Vec<u8> = []
+    for (name, from, to) in png_parts(f) {
+        if name == "IDAT" { packed.push_bytes(f[from..to]) } else if name is "IHDR" | "PLTE" | "tRNS" { add_part(mut out, name, f[from..to]) }
+    }
+    if packed.len() < 2 || f[12..16] != b"IHDR" { return ([], []) }
+    let (width, height) = (std.bytes.load_u32_be(f, 16).to_u64(), std.bytes.load_u32_be(f, 20).to_u64())
+    let channels: u64 = match f[25] { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+    if width == 0 || height == 0 || width > FILE_CAPS.max_pixels || height > FILE_CAPS.max_pixels / width { return ([], []) }
+    let rounds: Vec<PngRound> = if f[28] == 0 { [PngRound { x: 0, y: 0, across: 1, down: 1, wide: 1, high: 1 }] } else { [
+        PngRound { x: 0, y: 0, across: 8, down: 8, wide: 8, high: 8 }, PngRound { x: 4, y: 0, across: 8, down: 8, wide: 4, high: 8 }, PngRound { x: 0, y: 4, across: 4, down: 8, wide: 4, high: 4 },
+        PngRound { x: 2, y: 0, across: 4, down: 4, wide: 2, high: 4 }, PngRound { x: 0, y: 2, across: 2, down: 4, wide: 2, high: 2 }, PngRound { x: 1, y: 0, across: 2, down: 2, wide: 1, high: 2 },
+        PngRound { x: 0, y: 1, across: 1, down: 2, wide: 1, high: 1 },
+    ] }
+    rounds.retain { r => width > r.x && height > r.y }
+    let bytes_in: fn(PngRound, u64, u64) -> u64 = { r, width, bits => 1 + ((width - r.x + r.across - 1) / r.across * bits + 7) / 8 }
+    let (bits, size) = (channels * f[24].to_u64(), 0u64)
+    for r in mut rounds {
+        r.rows = (height - r.y + r.down - 1) / r.down
+        size += r.rows * bytes_in(r, width, bits)
+    }
+    let rows: Vec<u8> = []
+    let how = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX }
+    let _ = std.compress.deflate.inflate_prefix_into(packed.view_of()[2..], how, std.compress.deflate.WINDOW, mut rows) catch { _ => return ([], []) }
+    let left = rows.len()
+    for r in mut rounds {
+        r.there = std.num.min(left / bytes_in(r, width, bits), r.rows)
+        left -= r.there * bytes_in(r, width, bits)
+        if r.there < r.rows { left = 0 }
+    }
+    rows.append_move(Vec.zeroed_u8(size - rows.len()))
+    add_part(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 0))
+    add_part(mut out, b"IEND", b"")
+    (out, rounds)
+}
+
+/// Which pixel points in a file for mouse pointers (CUR), or the first one in all others.
+pub fn pointing_in(f: [u8]) -> (u32, u32) {
+    let at = if f.len > 4 && f[..4] == b"\0\0\x02\0" { best_icon(f) } else { 0 }
+    if at == 0 { (0, 0) } else { (le16(f, at + 4), le16(f, at + 6)) }
+}
+
+/// Where a file with icons (ICO, or CUR) says something about the largest one, and of those the one with the most colours, or 0.
+priv fn best_icon(f: [u8]) -> u64 {
+    if f.len < 6 { return 0 }
+    let (best, most): (u64, u64) = (0, 0)
+    for i in 0..le16(f, 4).to_u64() {
+        let at = 6 + i * 16
+        if at + 16 > f.len { break }
+        // 0 stands for 256.
+        let (wide, high) = ((f[at].to_u64() + 255) % 256 + 1, (f[at + 1].to_u64() + 255) % 256 + 1)
+        let worth = wide * high * 64 + le16(f, at + 6).to_u64()
+        if worth > most {
+            most = worth
+            best = at
+        }
+    }
+    best
+}
+
+/// That picture.
+priv fn icon_in(f: [u8]) -> Option<image.Image> {
+    let best = best_icon(f)
+    if best == 0 { return .None }
+    let from = std.bytes.load_u32_le(f, best + 12).to_u64()
+    if from < 6 || from + 40 > f.len { return .None }
+    let d = f[from..std.num.min(from + std.bytes.load_u32_le(f, best + 8).to_u64(), f.len)]
+    if d.len > 8 && d[..4] == b"\x89PNG" { return read_image(d) }
+    old_icon(d)
+}
+
+/// The older kind of picture in an icon: a BMP file without its first lines, and then a bit for every pixel, which says whether
+/// one can see through it. So it says it is twice as high.
+priv fn old_icon(d: [u8]) -> Option<image.Image> {
+    if d.len < 40 { return .None }
+    let (width, height, bits) = (std.bytes.load_u32_le(d, 4).to_u64(), std.bytes.load_u32_le(d, 8).to_u64() / 2, le16(d, 14).to_u64())
+    if width == 0 || height == 0 || width > 1024 || height > 1024 || !(bits is 1 | 4 | 8 | 16 | 24 | 32) { return .None }
+    let table = std.num.min(std.bytes.load_u32_le(d, 0).to_u64(), d.len)
+    let said = std.bytes.load_u32_le(d, 32).to_u64()
+    let colours = if bits > 8 { 0u64 } else if said > 0 && said < 256 { said } else { 1u64 << bits }
+    let start = table + colours * 4
+    let line = (width * bits + 31) / 32 * 4
+    let (mask, mask_line) = (start + line * height, (width + 31) / 32 * 4)
+    // Those with room for more than a bit, and nothing in it, go by the bits.
+    let is_mixed = false
+    if bits == 32 { for i in 0..width * height { is_mixed = is_mixed || byte_at(d, start + i * 4 + 3) > 0 } }
+    let pixels: Vec<u8> = []
+    for y in 0..height {
+        // From the bottom to the top.
+        let row = height - 1 - y
+        for x in 0..width {
+            let from = start + row * line + x * bits / 8
+            if bits == 16 {
+                let c = byte_at(d, from) | byte_at(d, from + 1) << 8
+                for shift in [10u64, 5, 0] { pixels.push(((c >> shift & 31) * 255 / 31).to_u8()) }
+            } else {
+                let at = if bits > 8 { from } else { table + (byte_at(d, from) >> (8 - bits - x * bits % 8) & ((1u64 << bits) - 1)) * 4 }
+                for k in [2u64, 1, 0] { pixels.push(byte_at(d, at + k).to_u8()) }
+            }
+            let is_clear = byte_at(d, mask + row * mask_line + x / 8) >> (7 - x % 8) & 1 == 1
+            pixels.push(if is_mixed { byte_at(d, from + 3).to_u8() } else if is_clear { 0 } else { 255 })
+        }
+    }
+    .Some(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels })
+}
+
+priv fn byte_at(d: [u8], at: u64) -> u64 { if at < d.len { d[at].to_u64() } else { 0 } }

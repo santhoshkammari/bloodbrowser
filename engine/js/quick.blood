@@ -1,0 +1,236 @@
+/// Builtins that take less time than the call of one. The interpreter does them in place when the case is plain:
+/// numbers for numbers, a string for `this`. Everything else goes the usual way.
+namespace js
+
+/// What a call wants to know of a function before it looks closer.
+@derive(Copy, Eq)
+pub enum Quick {
+    None
+    /// A function of a script.
+    Script
+    /// `call`
+    Call
+    /// `apply`, those of `Reflect`, and what resumes generators: `begin_other` does these itself, and `call` as well.
+    Special
+    CharAt, CharCodeAt, FromCharCode
+    Abs, Ceil, Floor, Imul, Max, Min, Round, Sqrt, Trunc
+    /// `Object.is(x, y)`, `isNaN(x)`, `isFinite(x)`, `Array.isArray(x)`, `Number(x)`, `String(x)` and `Object(x)`
+    Is, IsNaN, IsFinite, IsArray, ToNumber, ToText, ToObject
+    Random, Pop, Push, HasOwn
+    /// `Reflect.get(o, k)` and `Reflect.has(o, k)`, which the handlers of proxies call for whatever somebody reads.
+    ReflectGet, ReflectHas
+    MapGet, MapHas, MapSet, SetHas, SetAdd, WeakMapGet, WeakMapHas, WeakMapSet
+    TextIndexOf, TextIncludes, StartsWith, EndsWith, TextSlice, Substring, TextReplace
+    IndexOf, Includes, Slice
+    /// `toString()` and `valueOf()` of a text
+    TextItself
+    /// `toString()` of a number, and what websites call most: `toLowerCase()`, `toUpperCase()` and `trim()`
+    NumberText, Lower, Upper, Trim
+}
+
+fn Quick.of(f: Native) -> Quick {
+    match f {
+        .Run(.Method(.Call)) => .Call
+        .Run(.Method(.Apply)) | .Run(.Resume(_)) | .Run(.ResumeAsync(_)) | .Run(.GoOn) | .Core(.Reflect(.Apply)) | .Core(.Reflect(.Construct)) => .Special
+        .Text(.Method(.CharAt)) => .CharAt
+        .Text(.Method(.CharCodeAt)) => .CharCodeAt
+        .Text(.Static(.FromCharCode)) => .FromCharCode
+        .Text(.Method(.ToString)) | .Text(.Method(.ValueOf)) => .TextItself
+        .Core(.NumberMethod(.ToString)) => .NumberText
+        .Text(.Method(.ToLowerCase)) => .Lower
+        .Text(.Method(.ToUpperCase)) => .Upper
+        .Text(.Method(.Trim)) => .Trim
+        .Text(.Method(.IndexOf)) => .TextIndexOf
+        .Text(.Method(.Includes)) => .TextIncludes
+        .Text(.Method(.StartsWith)) => .StartsWith
+        .Text(.Method(.EndsWith)) => .EndsWith
+        .Text(.Method(.Slice)) => .TextSlice
+        .Text(.Method(.Substring)) => .Substring
+        .Text(.Method(.Replace)) => .TextReplace
+        .Array(.Method(.IndexOf)) => .IndexOf
+        .Array(.Method(.Includes)) => .Includes
+        .Array(.Method(.Slice)) => .Slice
+        .Core(.Math(.Abs)) => .Abs
+        .Core(.Math(.Ceil)) => .Ceil
+        .Core(.Math(.Floor)) => .Floor
+        .Core(.Math(.Imul)) => .Imul
+        .Core(.Math(.Max)) => .Max
+        .Core(.Math(.Min)) => .Min
+        .Core(.Math(.Random)) => .Random
+        .Core(.Math(.Round)) => .Round
+        .Core(.Math(.Sqrt)) => .Sqrt
+        .Core(.Math(.Trunc)) => .Trunc
+        .Core(.IsArray) | .Array(.Static(.IsArray)) => .IsArray
+        .Core(.Object(.Is)) => .Is
+        .Core(.Global(.IsNaN)) | .Core(.Number(.IsNaN)) => .IsNaN
+        .Core(.Global(.IsFinite)) | .Core(.Number(.IsFinite)) => .IsFinite
+        .Core(.NewNumber) => .ToNumber
+        .Core(.NewObject) => .ToObject
+        .Text(.String) => .ToText
+        .Core(.ObjectMethod(.HasOwnProperty)) => .HasOwn
+        .Core(.Reflect(.Get)) => .ReflectGet
+        .Core(.Reflect(.Has)) => .ReflectHas
+        .Array(.Method(.Pop)) => .Pop
+        .Array(.Method(.Push)) => .Push
+        .Data(.Map(.Get)) => .MapGet
+        .Data(.Map(.Has)) => .MapHas
+        .Data(.Map(.Set)) => .MapSet
+        .Data(.Set(.Add)) => .SetAdd
+        .Data(.WeakMap(.Set)) => .WeakMapSet
+        .Data(.Set(.Has)) => .SetHas
+        .Data(.WeakMap(.Get)) => .WeakMapGet
+        .Data(.WeakMap(.Has)) => .WeakMapHas
+        _ => .None
+    }
+}
+
+/// Whether nothing but the arguments counts, as `quick_value` takes them.
+@inline(always)
+fn Quick.is_of_values(f: Quick) -> bool { f is .Abs | .Ceil | .Floor | .Imul | .Max | .Min | .Round | .Sqrt | .Trunc | .Is | .IsNaN | .IsFinite | .IsArray | .ToNumber | .ToText | .ToObject }
+
+/// What one of those answers when `x` and `y` are the first of `count` arguments. `EMPTY` when the case isn't plain.
+@inline(never)
+priv fn quick_value(objs: [ObjCell], f: Quick, count: u64, x: Value, y: Value) -> Value {
+    match f {
+        // Two strings can say the same, and so can two BigInts.
+        .Is => return if x != y && x.type() == y.type() && !x.is_num() && !x.is_obj() { EMPTY } else { Value.bool(x == y) }
+        .ToText => return if x.is_str() { x } else { EMPTY }
+        .ToObject => return if x.is_obj() { x } else { EMPTY }
+        .IsArray => {
+            if !x.is_obj() { return FALSE }
+            return if objs[x.index()].kind is .Proxy { .. } { EMPTY } else { Value.bool(objs[x.index()].kind.is_array()) }
+        }
+        _ => {}
+    }
+    if count == 0 || !x.is_num() { return EMPTY }
+    let a = x.as_num()
+    match f {
+        .ToNumber => x
+        .IsNaN => Value.bool(a != a)
+        .IsFinite => Value.bool(a.is_finite())
+        .Abs => Value.num(a.abs())
+        .Ceil => Value.num(a.ceil())
+        .Floor => Value.num(a.floor())
+        .Round => Value.num(math_round(a))
+        .Sqrt => Value.num(a.sqrt())
+        .Trunc => Value.num(a.trunc())
+        _ => {
+            if count != 2 || !y.is_num() { return EMPTY }
+            let b = y.as_num()
+            if f == .Imul { return Value.num(wrap_int32(a).wrapping_mul(wrap_int32(b)).to_f64()) }
+            // Zeros of both signs, and NaN beside a number, need a closer look.
+            if x == y { x } else if a < b { if f == .Min { x } else { y } } else if a > b { if f == .Min { y } else { x } } else { EMPTY }
+        }
+    }
+}
+
+/// `quick_call` for the loop, which wants the answer in `stack[to]`. Answers whether there was one.
+fn Vm.call_quick(mut vm: Vm, f: Quick, at: u64, count: u64, to: u64) -> bool {
+    if f is .None | .Special | .Call { return false }
+    let v = quick_call(mut vm, f, at, count)
+    if v != EMPTY { vm.exec.stack[to] = v }
+    v != EMPTY
+}
+
+/// Calls a quick builtin with `this` at `stack[at + 1]` and `count` arguments behind it. Answers `EMPTY` when the
+/// case isn't plain, and then nothing has happened yet.
+@inline(never)
+priv fn quick_call(mut vm: Vm, f: Quick, at: u64, count: u64) -> Value {
+    let this = vm.exec.stack[at + 1]
+    let x = if count > 0 { vm.exec.stack[at + 2] } else { UNDEFINED }
+    if f == .ToText && count > 0 && x.is_num() { return vm.number_str(x.as_num()).value() }
+    if f == .ToNumber && x.is_str() { return Value.num(vm.str_to_number(x.as_str())) }
+    if f.is_of_values() { return quick_value(vm.objs, f, count, x, if count > 1 { vm.exec.stack[at + 3] } else { UNDEFINED }) }
+    match f {
+        .CharAt | .CharCodeAt => {
+            if !this.is_str() || !x.is_num() { return EMPTY }
+            let (s, i) = (this.as_str(), x.as_num())
+            if !(i >= 0.0 && i < vm.str_len(s).to_f64()) { return EMPTY }
+            let u = vm.unit(s, i.to_u64())
+            if f == .CharAt { vm.unit_str(u).value() } else { Value.int(u.to_u64()) }
+        }
+        .FromCharCode => {
+            let u = if x.is_num() { x.as_num().to_u16() } else { return EMPTY }
+            if count == 1 && u.to_f64() == x.as_num() { vm.unit_str(u).value() } else { EMPTY }
+        }
+        .TextItself => if this.is_str() { this } else { EMPTY }
+        .NumberText => if this.is_num() && count == 0 { vm.number_str(this.as_num()).value() } else { EMPTY }
+        .Lower | .Upper | .Trim => {
+            if !this.is_str() { return EMPTY }
+            let s = this.as_str()
+            (if f == .Lower { vm.lower(s) } else if f == .Upper { vm.upper(s) } else { vm.trim(s) }).value()
+        }
+        .Random => Value.num(vm.random())
+        .Pop => if this.is_obj() { vm.take_last(this.as_obj()) ?? EMPTY } else { EMPTY }
+        .Push => if count == 1 && this.is_obj() && vm.append(this.as_obj(), x) { Value.int(vm.array_length(this.as_obj())) } else { EMPTY }
+        .HasOwn => {
+            if !this.is_obj() || !x.is_str() || vm.is_exotic(this.as_obj()) { return EMPTY }
+            let k = vm.key_of(x.as_str())
+            Value.bool(vm.find_slot(vm.objs[this.index()].shape, k) != NO_SLOT)
+        }
+        .ReflectGet | .ReflectHas => {
+            let k = if count > 1 { vm.exec.stack[at + 3] } else { UNDEFINED }
+            if !x.is_obj() || !k.is_str() && !k.is_symbol() { return EMPTY }
+            vm.look(x.as_obj(), if k.is_str() { vm.key_of(k.as_str()) } else { k.as_key() }, f == .ReflectHas)
+        }
+        .MapGet => if vm.objs[this.obj_or_none().id].kind is .Map(id) { vm.table_get(id, x) } else { EMPTY }
+        .MapHas => if vm.objs[this.obj_or_none().id].kind is .Map(id) { Value.bool(vm.table_find(id, x) != NO_ENTRY) } else { EMPTY }
+        .MapSet => if vm.objs[this.obj_or_none().id].kind is .Map(id) && count == 2 && vm.table_set(id, x, vm.exec.stack[at + 3]) { this } else { EMPTY }
+        .WeakMapSet => if vm.objs[this.obj_or_none().id].kind is .WeakMap(id) && count == 2 && vm.can_be_weak(x) && vm.table_set(id, x, vm.exec.stack[at + 3]) { this } else { EMPTY }
+        .SetAdd => if vm.objs[this.obj_or_none().id].kind is .Set(id) && vm.table_set(id, x, table_key(x)) { this } else { EMPTY }
+        .SetHas => if vm.objs[this.obj_or_none().id].kind is .Set(id) { Value.bool(vm.table_find(id, x) != NO_ENTRY) } else { EMPTY }
+        .WeakMapGet => if vm.objs[this.obj_or_none().id].kind is .WeakMap(id) { vm.table_get(id, x) } else { EMPTY }
+        .WeakMapHas => if vm.objs[this.obj_or_none().id].kind is .WeakMap(id) { Value.bool(vm.table_find(id, x) != NO_ENTRY) } else { EMPTY }
+        .TextIndexOf | .TextIncludes | .StartsWith | .EndsWith => {
+            if count != 1 || !this.is_str() || !x.is_str() { return EMPTY }
+            let (s, t) = (this.as_str(), x.as_str())
+            let (n, m) = (vm.str_len(s), vm.str_len(t))
+            match f {
+                .StartsWith => Value.bool(m <= n && vm.str_at(s, 0, t))
+                .EndsWith => Value.bool(m <= n && vm.str_at(s, n - m, t))
+                .TextIncludes => Value.bool(vm.str_find(s, t, 0).is_some())
+                _ => found_at(vm.str_find(s, t, 0))
+            }
+        }
+        .TextSlice | .Substring => {
+            if !this.is_str() { return EMPTY }
+            let s = this.as_str()
+            let n = vm.str_len(s)
+            let .Some(part) = quick_part(x, if count > 1 { vm.exec.stack[at + 3] } else { UNDEFINED }, n, f == .Substring) else { return EMPTY }
+            vm.slice(s, part.0, part.1).value()
+        }
+        .TextReplace => {
+            let y = if count == 2 { vm.exec.stack[at + 3] } else { UNDEFINED }
+            if this.is_str() && x.is_str() && y.is_str() { vm.replace_once(this.as_str(), x.as_str(), y.as_str()) } else { EMPTY }
+        }
+        .IndexOf | .Includes => {
+            if count != 1 || !this.is_obj() || !(vm.objs[this.index()].kind is .Array) || !vm.bare_protos(this.as_obj()) { return EMPTY }
+            let found = vm.search_items(this.as_obj(), 0, x, f == .Includes)
+            if f == .Includes { Value.bool(found.is_some()) } else { found_at(found) }
+        }
+        .Slice => {
+            if !this.is_obj() || !(vm.objs[this.index()].kind is .Array) || !vm.bare_protos(this.as_obj()) || !vm.is_plain(this.as_obj(), .Array) { return EMPTY }
+            let .Some(part) = quick_part(x, if count > 1 { vm.exec.stack[at + 3] } else { UNDEFINED }, vm.objs[this.index()].items.len(), false) else { return EMPTY }
+            let items = vm.take_room(part.1 - part.0)
+            for i in part.0..part.1 { items.push(vm.objs[this.index()].items[i]) }
+            vm.new_array(move items).value()
+        }
+        _ => EMPTY
+    }
+}
+
+priv fn found_at(i: Option<u64>) -> Value { match i { .Some(i) => Value.int(i), .None => Value.num(-1.0) } }
+
+/// What `slice(x, y)` takes of `n`, or `substring(x, y)`, for numbers and `undefined`: from where up to where.
+priv fn quick_part(x: Value, y: Value, n: u64, swaps: bool) -> Option<(u64, u64)> {
+    if !x.is_num() && !x.is_undefined() || !y.is_num() && !y.is_undefined() { return .None }
+    let (from, to) = (quick_place(x, 0, n, swaps), quick_place(y, n, n, swaps))
+    if from <= to { .Some((from, to)) } else if swaps { .Some((to, from)) } else { .Some((from, from)) }
+}
+
+priv fn quick_place(v: Value, fallback: u64, n: u64, clamps: bool) -> u64 {
+    if v.is_undefined() { return fallback }
+    if v == NAN { return 0 }
+    let i = v.as_num().trunc()
+    (if i >= 0.0 { i.min(n.to_f64()) } else if clamps { 0.0 } else { (i + n.to_f64()).max(0.0) }).to_u64()
+}

@@ -1,0 +1,569 @@
+/// What boxes show that aren't text: pictures, a quiet frame for those that are missing, controls and
+/// scrollbars.
+namespace layout
+
+/// For lines and fills that have to show on any background, but not much.
+const FAINT_LINE: css.Color = css.Color { rgba: 0x8080_8080 }
+const FAINT_FILL: css.Color = css.Color { rgba: 0x8080_8020 }
+
+/// What shows whether `<details>` are open: a triangle with sides as long as those of the box, which points down, or to where
+/// the text is.
+fn Painter.triangle(mut p: Painter, a: Area, open: bool, rtl: bool, color: css.Color) {
+    let (side, high) = (a.right - a.left, (a.right - a.left) * 0.866)
+    let path = paint.Path.new()
+    if open {
+        let top = a.top + (side - high) / 2.0
+        path.move_to(a.left, top)
+        path.line_to(a.right, top)
+        path.line_to(a.left + side / 2.0, top + high)
+    } else {
+        let from = if rtl { a.right } else { a.left }
+        path.move_to(from, a.top)
+        path.line_to(from, a.bottom)
+        path.line_to(if rtl { from - high } else { from + high }, a.top + side / 2.0)
+    }
+    path.close()
+    p.canvas.fill_path(path, .NonZero, .Color(color))
+}
+
+/// Lays the colours of highlights over a picture, and that of what is selected, which always lets it show through.
+fn Painter.wash(mut p: Painter, w: Scene, b: BoxId) {
+    let n = w.s.t.boxes[b.i].node
+    let picked = n.i < w.selected.len() && w.selected[n.i] && w.style(b).user_select != .None && w.s.d.is_picture(n) && !w.s.d.is_tag(n, .Canvas)
+    if !picked && !w.state.lit.parts.contains(n.i) { return }
+    p.enter(w, w.s.seats[b.i].pane)
+    p.draws(w, .Keep)
+    let area = snapped(p.shape(w, b).content, p.m).rect()
+    let s: view css.Style = w.style(b)
+    let layers: Vec<Layer> = []
+    for x in w.state.lit.parts.get_cloned(n.i) ?? [] { put_layer(mut layers, w, s, 0, 1, x.style, if x.aimed { .Some(AIMED) } else { .None }) }
+    for l in layers { p.canvas.fill_rect(area, .Color(l.ground)) }
+    if picked {
+        let ground = ground_of_lit(w, w.state.lit.chosen.get_cloned(n.i) ?? 0, s, picked_in(w, s).0)
+        if ground.rgba & 255 == 255 { ground.rgba -= 51 }
+        p.canvas.fill_rect(snapped(w.s.with_line(b), p.m).rect(), .Color(ground))
+    }
+}
+
+/// Where a box is, and what is above and below it as far as the line goes that it stands in.
+priv fn Stack.with_line(s: Stack, b: BoxId) -> Area {
+    let (x, seat) = (s.t.boxes[b.i], s.seats[b.i])
+    let own = Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }
+    if s.marks[b.i].role != .Atom { return own }
+    let holder = line_holder(s.t, x.parent)
+    let (lines, middle, center) = (s.t.boxes[holder.i].lines, (own.left + own.right) * 0.5, (own.top + own.bottom) * 0.5)
+    let (out, least) = (own, std.f32.MAX)
+    for i in lines.from..lines.from + lines.len {
+        let l = s.on_line(holder, i)
+        let off = (l.left - middle).max(middle - l.right).max(0.0) + (l.top - center).max(center - l.bottom).max(0.0)
+        if off >= least { continue }
+        least = off
+        out = if s.t.lines[i].turn == .None { Area { top: l.top.min(own.top), bottom: l.bottom.max(own.bottom), ..own } } else { Area { left: l.left.min(own.left), right: l.right.max(own.right), ..own } }
+    }
+    out
+}
+
+pub fn Painter.content(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId) {
+    let x = w.s.t.boxes[b.i]
+    // Pictures that a style asked for have a box without a style.
+    let s: view css.Style = w.s.c.styles[if x.style == 0 { pseudo_style(w.s.c, x.node, x.pseudo) ?? own_style(w.s.c, x.node) } else { x.style }]
+    if s.visibility != .Visible { return }
+    p.enter(w, w.s.seats[b.i].pane)
+    let (f, ink) = (p.shape(w, b), w.ink(s, s.ink()))
+    let area = f.content
+    if area.right <= area.left || area.bottom <= area.top { return }
+    let radii = inner_radii(f.inner_radii, x.padding)
+    if x.pseudo == .Handle {
+        let edge = 0.5 / p.m.scale().max(1.0e-6)
+        // It is a trace smaller than its room.
+        return p.disc(area.grow(-edge), 8.0 * s.zoom, slider_palette(w.s.d, w.s.c, x.node, s).accent)
+    }
+    p.draws(w, .Sign)
+    if x.pseudo != .None {
+        let picture = generated_picture(w, b, s)
+        if !picture.is_missing() { p.picture(w, mut fonts, picture, s, area, radii) } else if x.kind == .Marker {
+            // The page has something else in its place.
+            if x.lines.len > 0 { return }
+            let a = snapped(area, p.m)
+            let (radius, line) = ((a.right - a.left) * 0.5, 1.0 / fonts.grid)
+            match s.list_style {
+                .Disc => p.disc(a, radius, ink)
+                // The line is half outside.
+                .Circle => p.circle(a.grow(line * 0.5), radius + line * 0.5, line, ink)
+                .Square => p.canvas.fill_rect(a.rect(), .Color(ink))
+                .DisclosureOpen | .DisclosureClosed => p.triangle(area, s.list_style == .DisclosureOpen, s.direction == .Rtl, ink)
+                _ => {}
+            }
+        } else if w.s.c.contents[s.content ?? 0].find_index({ part => part is .Counter { style, .. } && is_triangle_name(style) }) is .Some(i) {
+            // `content: counter(x, disclosure-open)`
+            p.triangle(area, w.s.c.contents[s.content ?? 0][i] is .Counter { style: "disclosure-open", .. }, s.direction == .Rtl, ink)
+        } else if w.s.d.is_tag(x.node, .Img) {
+            p.torn_picture(area.left, area.top, (area.right - area.left) / 16.0)
+        }
+        return
+    }
+    let (d, n) = (w.s.d, x.node)
+    if instead_of(d, w.s.c, n, s) is .Some(source) {
+        if source is .Gradient(k) {
+            p.draws(w, .Ground)
+            p.canvas.fill_rounded(area.rect(), radii, gradient_brush(w.s.c, w.s.c.gradients[k], area))
+        }
+        if source is .Url(k) { p.picture(w, mut fonts, w.images.named(w.s.c, k, s), s, area, radii) }
+        return
+    }
+    let kind = kind_of(d, n)
+    let room = room_in(x, w.s.seats[b.i])
+    match kind {
+        .None => {}
+        .Svg => {
+            p.canvas.save()
+            let (window, corners) = shown_window(s, f, x.padding)
+            // One that is the whole document shows nothing around it.
+            if n == d.html() { window = area }
+            p.canvas.clip_rounded(window.rect(), corners)
+            let apart = w.s.contexts.contains(b) && paint.holds_blend(d, w.s.c, n)
+            if apart { p.canvas.push_layer(1.0, []) }
+            // Its corner goes to a whole pixel, and it stays as large as it is, or its lines would be blurred in other places than in Chrome.
+            let own = paint.Rect { x: area.left, y: area.top, w: room.right - room.left, h: room.bottom - room.top }
+            p.canvas.draw_svg(d, w.s.c, mut fonts, w.images.nodes, n, own, .Some(w.images), .Some(window.rect()), .Some(w), p.at + 1)
+            if apart { p.canvas.pop_layer() }
+            p.canvas.restore()
+        }
+        .Image | .Canvas | .Video | .Audio | .Frame => {
+            let instead = std.mem.replace(mut p.instead, .None)
+            let picture = Picture { plain: s.unturned, dark: s.scheme.dark, ..w.images.of(n) }
+            if instead is .Some(both) { picture.pixels = .Some(both) }
+            // What is fixed shows on every sheet of paper. A frame would cover them all if it is a dialog, so it shows once.
+            if kind == .Frame && w.s.t.sheets > 0 && d.controls[d.nodes[d.html().i].control].scroll_y > 0.0 && w.s.t.is_fixed(w.s.c, b) { return }
+            let (window, corners) = shown_window(s, f, x.padding)
+            if picture.shot is .Some(shot) {
+                // Where it lies between the pixels of the screen, it has in itself.
+                if picture.pixels is .Some(pixels) { p.shot(shot, pixels, fitted(w.s.c, s, picture.size(), room, .None).0, s, window, corners) }
+                return
+            }
+            if !picture.is_missing() {
+                // A frame may not have painted for the size it has now. Until then its picture is cut off, not stretched. Of a large one it is only a part.
+                if kind == .Frame {
+                    let (k, x, y) = if picture.pixels is .Some(b) { (1.0 / b.density, b.left.to_f32() / b.density, b.top.to_f32() / b.density) } else { (1.0f32, 0.0f32, 0.0f32) }
+                    let hole: Option<Area> = if n == w.state.through && w.state.part is .Some(r) {
+                        let at = snapped(area, p.m).moved(x, y)
+                        .Some(Area { left: at.left + r.x * k, top: at.top + r.y * k, right: at.left + (r.x + r.w) * k, bottom: at.top + (r.y + r.h) * k })
+                    } else { .None }
+                    return p.picture(w, mut fonts, picture, css.Style { object_fit: .None, object_x: css.px(x), object_y: css.px(y), view_box: 0, zoom: 1.0, ..s.to_owned() }, area, radii, .None, .None, hole)
+                }
+                return p.picture(w, mut fonts, picture, s, area, corners, .Some(room), .Some(window))
+            }
+            if kind == .Video && d.has_attr(n, "controls") {
+                p.canvas.fill_rounded(area.rect(), radii, .Color(FAINT_FILL))
+                p.faint_ring(area, radii, FAINT_LINE)
+            }
+            // The buttons of a sound bring their own look, and what is on its way comes soon.
+            if kind != .Image || w.images.awaited.contains(n.i) { return }
+            let z = s.zoom
+            let framed = has_size(d, s)
+            // In a frame there is only something if the sign fits in, and only the frame if there is no address.
+            p.draws(w, .Line)
+            if framed {
+                if area.right - area.left < 18.0 * z || area.bottom - area.top < 18.0 * z { return }
+                p.faint_ring(area, radii, css.Color { rgba: 0xC0C0_C0FF })
+                if !d.has_attr(n, "src") { return }
+            }
+            let edge = if framed { 2.0 * z } else { 0.0 }
+            p.draws(w, .Keep)
+            p.torn_picture(area.left + edge, area.top + edge, z)
+            p.draws(w, .Ink)
+            let alt = alt_text(d, n)
+            if alt != "" { p.words(mut fonts, alt, s, inset(area, css.all_edges(edge))) }
+        }
+        _ => p.control(w, mut fonts, b, kind, area)
+    }
+}
+
+/// The sign for a picture that isn't there: one that is torn in two. It is 16 of `unit` on each side.
+priv fn Painter.torn_picture(mut p: Painter, x: f32, y: f32, unit: f32) {
+    p.canvas.save()
+    p.canvas.transform(paint.Matrix { a: unit, d: unit, e: x, f: y, ..paint.IDENTITY })
+    let line = css.Color { rgba: 0x9090_90FF }
+    for part in [[(0.0f32, 0.0f32), (16.0, 0.0), (16.0, 8.0), (6.0, 16.0), (0.0, 16.0)], [(16.0, 11.0), (16.0, 16.0), (9.8, 16.0), (9.8, 16.0), (9.8, 16.0)]] {
+        p.canvas.save()
+        p.canvas.clip_path(shape_of_points(part), .NonZero)
+        // The sheet with sky, a cloud and a hill, its corner folded.
+        p.canvas.fill_path(shape_of_points([(0.0, 0.0), (11.0, 0.0), (16.0, 5.0), (16.0, 16.0), (0.0, 16.0)]), .NonZero, .Color(line))
+        p.canvas.fill_path(shape_of_points([(1.0, 1.0), (10.5, 1.0), (15.0, 5.5), (15.0, 15.0), (1.0, 15.0)]), .NonZero, .Color(css.Color { rgba: 0xCADB_F6FF }))
+        p.canvas.clip_rect(paint.Rect { x: 1.0, y: 1.0, w: 14.0, h: 14.0 })
+        p.disc(Area { left: 3.0, top: 4.0, right: 9.0, bottom: 6.0 }, 1.0, css.WHITE)
+        p.disc(Area { left: 4.2, top: 2.8, right: 7.4, bottom: 6.0 }, 1.6, css.WHITE)
+        p.disc(Area { left: -2.0, top: 10.0, right: 13.0, bottom: 25.0 }, 7.5, css.Color { rgba: 0x58AE_39FF })
+        p.disc(Area { left: 11.0, top: 12.5, right: 21.0, bottom: 22.5 }, 5.0, css.Color { rgba: 0x58AE_39FF })
+        p.canvas.fill_path(shape_of_points([(10.0, 0.0), (11.0, 0.0), (16.0, 5.0), (10.0, 5.0), (10.0, 0.0)]), .NonZero, .Color(line))
+        p.canvas.fill_path(shape_of_points([(11.0, 1.4), (11.0, 4.0), (13.6, 4.0), (11.0, 1.4), (11.0, 1.4)]), .NonZero, .Color(css.WHITE))
+        p.canvas.restore()
+    }
+    p.canvas.restore()
+}
+
+priv fn shape_of_points(points: [(f32, f32); 5]) -> paint.Path {
+    let out = paint.Path.new()
+    out.move_to(points[0].0, points[0].1)
+    for i in 1..5u32 { out.line_to(points[i].0, points[i].1) }
+    out.close()
+    out
+}
+
+/// The frame of something that isn't there.
+priv fn Painter.faint_ring(mut p: Painter, area: Area, radii: paint.Radii, color: css.Color) {
+    let line = css.all_edges(line_width(1.0, p.m.scale()))
+    p.canvas.fill_ring(area.rect(), radii, inset(area, line).rect(), inner_radii(radii, line), .Color(color))
+}
+
+/// Whether a box stays where it is in the view when the page scrolls.
+pub fn Tree.is_fixed(t: Tree, c: css.Css, b: BoxId) -> bool {
+    let at = b
+    while at.is_some() && t.boxes[at.i].parent != PAGE { at = t.boxes[at.i].parent }
+    at.is_some() && c.styles[t.boxes[at.i].style].position == .Fixed
+}
+
+/// The part of a picture that `object-view-box` fits into the box, if it says so and the picture has a shape of its own.
+fn part_in_view(c: css.Css, s: css.Style, n: Natural) -> Option<paint.Rect> {
+    if s.view_box == 0 || n.ratio <= 0.0 || n.width <= 0.0 || n.height <= 0.0 { return .None }
+    let r = paint.box_clip(c, c.clips[s.view_box], paint.Rect { x: 0.0, y: 0.0, w: n.width, h: n.height }, paint.SQUARE)?.0
+    if r.is_empty() { .None } else { .Some(r) }
+}
+
+/// Whether what sticks out of something replaced is cut off, from side to side and up and down.
+fn cuts_off(s: css.Style) -> (bool, bool) {
+    let kept = kept_in(s) & css.CONTAIN_PAINT != 0
+    (kept || s.overflow_x != .Visible, kept || s.overflow_y != .Visible)
+}
+
+/// The room for content in a box as it is, whatever pixels it goes to.
+priv fn room_in(x: Box, seat: Seat) -> Area { inset(inset(Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, x.border), x.padding) }
+
+/// Where a film shows in its pane, between the pixels that `m` maps to, and with which corners. Or only a part of it, as shares of its width and height.
+fn Tree.film_place(t: Tree, d: dom.Dom, c: css.Css, images: Images, b: BoxId, seat: Seat, m: paint.Matrix, part: Option<paint.Rect> = .None) -> (Area, paint.Radii) {
+    let x: view Box = t.boxes[b.i]
+    let s: view css.Style = c.styles[x.style]
+    let f = shape_of(Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, radii_of(c, s, x, x.width, x.height), x.border, m)
+    f.content = snapped(inset(f.inner, x.padding), m)
+    let (window, corners) = shown_window(s, f, x.padding)
+    // As the painter does it: a frame has painted for whole pixels.
+    let a = fitted(c, s, images.of(x.node).size(), if kind_of(d, x.node) == .Frame { f.content } else { room_in(x, seat) }, .Some(m)).0
+    if part is .Some(r) {
+        let (w, h) = (a.right - a.left, a.bottom - a.top)
+        a = Area { left: a.left + r.x * w, top: a.top + r.y * h, right: a.left + (r.x + r.w) * w, bottom: a.top + (r.y + r.h) * h }
+    }
+    (a.meet(window), corners)
+}
+
+/// The part of the view that the next picture of a film changes, which ends between the pixels that `lens` leads to. Or that a `part` of a canvas does, as
+/// shares of its width and height. `None`: that isn't as simple.
+pub fn Tree.film_part(mut t: Tree, d: dom.Dom, c: css.Css, images: Images, b: BoxId, lens: paint.Matrix, part: Option<paint.Rect> = .None) -> Option<Area> {
+    if t.boxes[b.i].kind != .Replaced || part.is_none() && !images.films.contains(t.boxes[b.i].node.i) { return .None }
+    let at = b
+    while at.is_some() {
+        if c.styles[t.boxes[at.i].style].filter != 0 { return .None }
+        at = t.boxes[at.i].parent
+    }
+    let g = t.take_stage(d, c)
+    let seat = g.seats[b.i]
+    let m = lens.after(g.panes[seat.pane].to_view)
+    let is_simple = m.is_upright() && (part.is_none() || is_flat(g.panes, seat.pane))
+    let out: Option<Area> = if is_simple { .Some(g.seen(t.film_place(d, c, images, b, seat, m, part).0, seat.pane)) } else { .None }
+    t.stage = .Some(move g)
+    out
+}
+
+/// Where a film, or the picture of a frame, would show if it lay below the page, in the view: all of it, and what one sees of that. `None`: something
+/// around it changes its pixels, or something mixes with what is below it.
+pub fn Tree.film_hole(mut t: Tree, d: dom.Dom, c: css.Css, images: Images, b: BoxId, lens: paint.Matrix) -> Option<(Area, Area)> {
+    let n = t.boxes[b.i].node
+    let is_film = images.films.contains(n.i)
+    if t.boxes[b.i].kind != .Replaced || t.boxes[b.i].pseudo != .None || !is_film && images.nodes.get_view(n.i).is_none() || c.style(n).visibility != .Visible { return .None }
+    let at = b
+    while at.is_some() {
+        if lies_apart(c, c.styles[t.boxes[at.i].style]) { return .None }
+        at = t.boxes[at.i].parent
+    }
+    if c.styles.any({ s => s.blend != .Normal }) && t.boxes.any({ x => c.styles[x.style].blend != .Normal }) { return .None }
+    let g = t.take_stage(d, c)
+    let seat = g.seats[b.i]
+    let m = lens.after(g.panes[seat.pane].to_view)
+    let out: Option<(Area, Area)> = .None
+    if is_flat(g.panes, seat.pane) && m.is_upright() && m.a > 0.0 && m.d > 0.0 {
+        // The window of the box only cuts it off.
+        let (part, _) = t.film_place(d, c, images, b, seat, m)
+        let x: view Box = t.boxes[b.i]
+        let f = shape_of(Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, paint.SQUARE, x.border, m)
+        let whole = if is_film { fitted(c, c.styles[x.style], images.of(n).size(), room_in(x, seat), .Some(m)).0 } else { snapped(inset(f.inner, x.padding), m) }
+        out = .Some((seen_from(g.panes, whole, seat.pane, 0, false), g.seen(part, seat.pane)))
+    }
+    t.stage = .Some(move g)
+    out
+}
+
+/// Where boxes with a `backdrop-filter` change what is below them in a part of the view.
+pub fn Tree.glass_over(mut t: Tree, d: dom.Dom, c: css.Css, part: Area) -> Vec<Area> {
+    let (g, out): (Stage, Vec<Area>) = (t.take_stage(d, c), [])
+    for b in g.glass {
+        let (x, seat, at) = (t.boxes[b.i], g.seats[b.i], b)
+        if c.styles[x.style].visibility != .Visible { continue }
+        // Buttons that fade away stay there.
+        while at.is_some() && c.styles[t.boxes[at.i].style].opacity > 0.0 { at = t.boxes[at.i].parent }
+        let a = g.seen(Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }, seat.pane).meet(part)
+        if at.is_none() && a.right > a.left && a.bottom > a.top { out.push(a) }
+    }
+    t.stage = .Some(move g)
+    out
+}
+
+/// Whether a box and all in it may be clipped or in a layer.
+fn lies_apart(c: css.Css, s: css.Style) -> bool { s.opacity < 1.0 || looks_apart(c, s) }
+
+/// The same, unless it is only paler.
+fn looks_apart(c: css.Css, s: css.Style) -> bool { s.clip_path != 0 || c.is_changed(s) || s.will & css.WILL_GLIDE != 0 }
+
+/// Whether what is in a pane is seen as it is, but for its size and round corners.
+priv fn is_flat(panes: Vec<Pane>, from: u32) -> bool {
+    let at = from
+    while at != 0 {
+        let q = panes[at]
+        if q.through != 0 || q.depth.is_some() || q.pieces.is_some() || q.bent.is_some() || q.hidden || q.moves is .Some(m) && !(m.is_upright() && m.a > 0.0 && m.d > 0.0) { return false }
+        at = q.up
+    }
+    true
+}
+
+/// The step of the last film that covers all of the part that is painted, or the first one, and those that open what it is in: nobody sees what lies
+/// below it, and with each picture of it all of that would be painted anew.
+fn Painter.lowest(p: Painter, w: Scene) -> (u64, Vec<u64>) {
+    let (out, around, open): (u64, Vec<u64>, Vec<u64>) = (0, [], [])
+    for i in 0..w.s.steps.len() {
+        let step = w.s.steps[i]
+        match step.does {
+            .Open => open.push(i)
+            .Close => { let _ = open.try_pop() }
+            .Piece => { return (0, []) }
+            .Content => if p.is_covered_by(w, step.b) && !open.any({ k => lies_apart(w.s.c, w.style(w.s.steps[k].b)) }) {
+                out = i
+                around = open.clone()
+            }
+            _ => {}
+        }
+    }
+    (out, around)
+}
+
+/// Whether nothing shows through a film in this pane, or a frame, whose corners nothing around it cuts off.
+priv fn is_solid(t: Tree, c: css.Css, images: Images, panes: Vec<Pane>, pane: u32, b: BoxId, is_frame: bool = false) -> bool {
+    if !is_frame && !images.films.contains(t.boxes[b.i].node.i) || !is_opaque_picture(t, c, images, b) || !is_flat(panes, pane) { return false }
+    let at = pane
+    while at != 0 {
+        if !panes[at].radii.is_square() { return false }
+        at = panes[at].up
+    }
+    true
+}
+
+priv fn is_opaque_picture(t: Tree, c: css.Css, images: Images, b: BoxId) -> bool {
+    let x: view Box = t.boxes[b.i]
+    x.kind == .Replaced && x.pseudo == .None && c.styles[x.style].visibility == .Visible && images.of(x.node).pixels is .Some(p) && p.opaque
+}
+
+/// Where boxes that look different show in the view, as `Tree.parts`. Of a large canvas what the largest solid thing above it hides is left out: the glow around a
+/// film reaches over most of the window, and lies behind the film.
+pub fn Tree.parts_seen(mut t: Tree, d: dom.Dom, c: css.Css, images: Images, boxes: Vec<BoxId>, beyond: f32) -> Vec<Area> {
+    let (all, out) = (t.parts(d, c, boxes, beyond), Vec<Area>.new())
+    for i in 0..all.len() { if all[i].is_large() && kind_of(d, t.boxes[boxes[i].i].node) == .Canvas { out.append_move(all[i].without(t.cover_over(d, c, images, boxes[i], all[i]))) } else { out.push(all[i]) } }
+    out
+}
+
+/// Whether the last `restyle` left everything in the same order of painting. If not, what is above a box now may have been below it, and has to be painted there.
+pub fn Tree.keeps_order(t: Tree) -> bool { t.stage is .Some(_) }
+
+/// Whether it is worth looking for what hides some of it: that takes about as long as to paint so many pixels.
+pub fn Area.is_large(a: Area) -> bool { size_of(a) >= 200_000.0 }
+
+/// The part of the view where the largest solid thing above a box hides it.
+priv fn Tree.cover_over(mut t: Tree, d: dom.Dom, c: css.Css, images: Images, b: BoxId, part: Area) -> Area {
+    let stage = t.take_stage(d, c)
+    let scroll = stage.scroll
+    let s = Stack.new(t, d, c, move stage, part)
+    let (i, inside, best, found) = (s.steps.len(), 0u64, NO_AREA, false)
+    while i > 0 && !found {
+        i -= 1
+        let step = s.steps[i]
+        if is_box_in(t, step.b, b) { found = true } else if step.does == .Close { inside += 1 } else if step.does == .Open { inside = inside.saturating_sub(1) } else if inside == 0 {
+            let a = s.cover_of(images, step).meet(part)
+            if size_of(a) > size_of(best) { best = a }
+        }
+    }
+    let after = s.leave_stage(scroll)
+    t.stage = .Some(move after)
+    // Nobody knows what lies above something that isn't there any more.
+    if found { best } else { NO_AREA }
+}
+
+/// Where the ground of a box or a film hides whatever is below it, in the view: all of it but the rows with round corners. Nothing where that isn't simple.
+/// The ground of the page lies below everything, whosever it is: `Painter.frame`.
+priv fn Stack.cover_of(s: Stack, images: Images, step: Step) -> Area {
+    let x: view Box = s.t.boxes[step.b.i]
+    let (seat, style, out, r): (Seat, view css.Style, Area, paint.Radii) = (s.seats[step.b.i], s.c.styles[x.style], NO_AREA, paint.SQUARE)
+    if !is_flat(s.panes, seat.pane) || x.cuts.len != 0 { return NO_AREA }
+    if step.does == .Frame && x.kind is .Block | .Replaced && style.background_color.rgba & 255 == 255 && s.c.backgrounds[style.background].all({ g => g.clip == .BorderBox }) && shows_frame(s.t, s.d, x, style) && !(x.pseudo is .Button | .Sign) && flat_style(s.d, s.c, x, style).is_none() && style.extra.kept == 0 && step.b != ground_of(s.t, s.d, s.c) {
+        out = Area { left: seat.x, top: seat.y, right: seat.x + x.width, bottom: seat.y + x.height }
+        r = radii_of(s.c, style, x, x.width, x.height)
+    } else if step.does == .Content && images.films.contains(x.node.i) && is_opaque_picture(s.t, s.c, images, step.b) {
+        let (whole, corners) = s.t.film_place(s.d, s.c, images, step.b, seat, s.panes[seat.pane].to_view)
+        out = whole
+        r = corners
+    } else { return NO_AREA }
+    out = out.but_corners(r)
+    let at = seat.pane
+    while at != 0 && out != NO_AREA {
+        let q = s.panes[at]
+        out = if q.moves is .Some(m) { out.through(m) } else { out.meet(q.clip.but_corners(q.radii)) }
+        at = q.up
+    }
+    out
+}
+
+/// The same for a film with all that is around it, once `film_part` said where it is.
+pub fn Tree.is_solid_film(t: Tree, c: css.Css, images: Images, b: BoxId) -> bool {
+    let .Some(g) = t.stage else { return false }
+    let x: view Box = t.boxes[b.i]
+    if !is_solid(t, c, images, g.panes, g.seats[b.i].pane, b) || !radii_of(c, c.styles[x.style], x, x.width, x.height).is_square() { return false }
+    let at = b
+    while at.is_some() {
+        if lies_apart(c, c.styles[t.boxes[at.i].style]) { return false }
+        at = t.boxes[at.i].parent
+    }
+    true
+}
+
+priv fn Painter.is_covered_by(p: Painter, w: Scene, b: BoxId) -> bool {
+    let (x, seat): (view Box, Seat) = (w.s.t.boxes[b.i], w.s.seats[b.i])
+    let is_frame = kind_of(w.s.d, x.node) == .Frame
+    if !is_solid(w.s.t, w.s.c, w.images, w.s.panes, seat.pane, b, is_frame) { return false }
+    if x.node != w.state.through && w.images.of(x.node).pixels is .Some(picture) && picture.pixels.len() < picture.width.to_u64() * picture.height.to_u64() { return false }
+    let m = p.device.after(w.s.panes[seat.pane].to_view)
+    let (area, corners) = w.s.t.film_place(w.s.d, w.s.c, w.images, b, seat, m)
+    if radii_some(corners) { return false }
+    let near = 0.01f32
+    if is_frame && w.images.of(x.node).pixels is .Some(k) {
+        let part = Area { left: area.left + k.left.to_f32() / m.a, top: area.top + k.top.to_f32() / m.d, right: area.left + (k.left + k.width).to_f32() / m.a, bottom: area.top + (k.top + k.height).to_f32() / m.d }
+        // Its picture is as large as its box was, but for less than a pixel, or only a part of that.
+        let is_whole = (k.left, k.top) == (0, 0) && ((area.right - part.right) * m.a).abs() <= near && ((area.bottom - part.bottom) * m.d).abs() <= near
+        if !is_whole && !((k.density - m.a).abs() * k.width.to_f32() <= near && (k.density - m.d).abs() * k.height.to_f32() <= near) { return false }
+        area = area.meet(part)
+    }
+    let shown = seen_from(w.s.panes, area, seat.pane, 0)
+    shown.left <= p.seen.left + near && shown.top <= p.seen.top + near && shown.right >= p.seen.right - near && shown.bottom >= p.seen.bottom - near
+}
+
+/// Where the content of something replaced shows, and with which corners: as far as its `overflow-clip-margin`, or anywhere to the sides where
+/// nothing cuts it off.
+fn shown_window(s: css.Style, f: Shape, padding: css.Edges<f32>) -> (Area, paint.Radii) {
+    let ((across, down), by) = (cuts_off(s), s.clip_margin.by)
+    let room = (match s.clip_margin.of { .BorderBox => f.outer, .PaddingBox => f.inner, _ => f.content }).grow(by)
+    if across && down {
+        let radii = inner_radii(f.inner_radii, padding)
+        return (room, if by == 0.0 { radii } else { outer_radii(radii, css.all_edges(by), f.content) })
+    }
+    (Area { left: if across { room.left } else { -BEYOND }, top: if down { room.top } else { -BEYOND }, right: if across { room.right } else { BEYOND }, bottom: if down { room.bottom } else { BEYOND } }, paint.SQUARE)
+}
+
+/// An image, fitted into the box as `object-fit` and `object-position` say. It shows in `window`, or just there. In the `hole` nothing is behind it.
+pub fn Painter.picture(mut p: Painter, w: Scene, mut fonts: font.Fonts, x: Picture, s: css.Style, area: Area, radii: paint.Radii, room: Option<Area> = .None, window: Option<Area> = .None, hole: Option<Area> = .None) {
+    if x.is_missing() { return }
+    let (whole, size) = fitted(w.s.c, s, x.size(), room ?? area, .Some(p.m))
+    let crisp = s.image_rendering is .Pixelated | .CrispEdges
+    if x.film is .Some((n, _)) && p.m.is_upright() && !crisp {
+        let (across, down) = ((whole.right - whole.left) * p.m.a.abs(), (whole.bottom - whole.top) * p.m.d.abs())
+        if across * down < paint.MOST_SHOWN { p.canvas.films.push((n, (across.round().to_u32(), down.round().to_u32()))) }
+    }
+    let is_through = w.state.through.is_some() && x.film is .Some((n, _)) && n == w.state.through
+    // Only the part that shows, so that it needs no clip.
+    let window = window ?? area
+    if radii_some(radii) {
+        p.canvas.save()
+        p.canvas.clip_rounded(window.rect(), radii)
+    }
+    if hole is .Some(h) { p.canvas.hollow(h.meet(window).rect()) }
+    if is_through { p.canvas.hollow(whole.meet(window).rect()) } else { p.show(mut fonts, x, size, whole, window, crisp) }
+    if radii_some(radii) { p.canvas.restore() }
+    // The shapes of a drawing tell the canvas themselves what lies there.
+    if p.canvas.way != .Keep && x.drawing.is_none() { p.canvas.lay_picture(whole.meet(window).rect(), x.pixels) }
+}
+
+/// Where all of a picture of that size goes that belongs into `area`, with its edges between the pixels of `m`, and how large it is there.
+fn fitted(c: css.Css, s: css.Style, n: Natural, area: Area, m: Option<paint.Matrix>) -> (Area, (f32, f32)) {
+    let (room_x, room_y) = (area.right - area.left, area.bottom - area.top)
+    let (full_x, full_y) = shown_size(c, n.times(s.zoom), .Auto, room_x, room_y)
+    let view = part_in_view(c, s, Natural { width: full_x, height: full_y, ratio: n.ratio })
+    let (width, height) = if view is .Some(r) { (r.w, r.h) } else { (full_x, full_y) }
+    let (kx, ky) = (room_x / width, room_y / height)
+    let least = kx.min(ky)
+    let (scale_x, scale_y) = match s.object_fit {
+        .Fill => (kx, ky)
+        .Contain => (least, least)
+        .Cover => (kx.max(ky), kx.max(ky))
+        .None => (1.0f32, 1.0f32)
+        .ScaleDown => (least.min(1.0), least.min(1.0))
+    }
+    let left = area.left + c.px(s.object_x, room_x - width * scale_x)
+    let top = area.top + c.px(s.object_y, room_y - height * scale_y)
+    let whole = Area { left, top, right: left + width * scale_x, bottom: top + height * scale_y }
+    if m is .Some(m) { whole = snapped(whole, m) }
+    let size = (full_x * scale_x / s.zoom, full_y * scale_y / s.zoom)
+    if view is .Some(r) {
+        let (kx, ky) = ((whole.right - whole.left) / r.w, (whole.bottom - whole.top) / r.h)
+        whole = Area { left: whole.left - r.x * kx, top: whole.top - r.y * ky, right: whole.left + (full_x - r.x) * kx, bottom: whole.top + (full_y - r.y) * ky }
+    }
+    (whole, size)
+}
+
+/// What an old page shows for a picture that is missing: text around the sign at the top left of `area`.
+priv fn Painter.words(mut p: Painter, mut fonts: font.Fonts, text: str, s: css.Style, area: Area) {
+    let line = line_in(fonts.metrics(s.font(), s.font_size), s, .Image)
+    let sign = 16.0 * s.zoom
+    p.canvas.save()
+    p.canvas.clip_rect(area.rect())
+    let (top, start, x) = (0.0f32, sign, sign)
+    for word in text.split_whitespace() {
+        let (piece, glyphs, width) = ("$word ", Vec.new<font.Glyph>(), 0.0f32)
+        fonts.shape_line(s.font(), s.font_size, piece, false, mut glyphs)
+        for g in glyphs { width += g.advance }
+        if x > start && x + width > area.right - area.left {
+            top += line.height
+            if area.top + top > area.bottom { break }
+            start = if top < sign { sign } else { 0.0 }
+            x = start
+        }
+        p.canvas.tell(piece)
+        p.canvas.draw_glyphs(mut fonts, glyphs, s.font_size, area.left + x, upright_y(area.top + top + line.baseline, p.m), s.ink())
+        x += width
+    }
+    p.canvas.restore()
+}
+
+/// The picture from `content` or `list-style-image` that the box `b` is for. They have boxes in order, in a marker only those that have loaded.
+priv fn generated_picture(w: Scene, b: BoxId, s: css.Style) -> Picture from { w, s } {
+    let (t, c) = (w.s.t, w.s.c)
+    let x = t.boxes[b.i]
+    let before: u32 = 0
+    let at = t.boxes[x.parent.i].first
+    while at.is_some() && at != b {
+        if t.boxes[at.i].kind == x.kind && t.boxes[at.i].node == x.node && t.boxes[at.i].pseudo == x.pseudo { before += 1 }
+        at = t.boxes[at.i].next
+    }
+    for part in c.contents[s.content ?? 0] {
+        let .Image(source) = part else { continue }
+        let .Url(k) = source else { continue }
+        let picture = w.images.named(c, k, s, true)
+        if picture.is_missing() && x.pseudo == .Marker { continue }
+        if before == 0 { return picture }
+        before -= 1
+    }
+    if x.kind == .Marker && s.list_image is .Url(k) { return w.images.named(c, k, s, true) }
+    Picture { pixels: .None, drawing: .None }
+}

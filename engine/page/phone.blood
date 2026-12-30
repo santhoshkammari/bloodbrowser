@@ -1,0 +1,355 @@
+/// Phones, which is where `View.touch` is on. A page says in `<meta name=viewport>` how wide it wants to be laid out, and how
+/// large it shows at first. One that says nothing is laid out as if for a desk, and shown as small as it takes to fit:
+/// https://drafts.csswg.org/css-viewport/
+///
+/// Three sizes come out of that. Styles and layout go by the `room`. `Page.view` is what shows when the page is as far away as it
+/// goes, which is more if something sticks out of the room: fixed boxes and scrolling go by it. And `Page.shows` is the part of
+/// the view behind the glass.
+///
+/// On any computer two fingers bring a page nearer. It is as large as before for styles, layout and scripts, and shows larger behind the
+/// glass, which only `visualViewport` tells.
+namespace page
+
+/// How wide the room is at least for pages that don't say.
+const DESK: f32 = 980.0
+/// How large a side of it can get.
+const WIDEST: f32 = 10_000.0
+/// How small and how large pages can show.
+const SMALLEST: f32 = 0.25
+const LARGEST: f32 = 5.0
+/// How near two taps bring a page at the most, where there is nothing to go by, and how much of the window stays free beside a column.
+const NEAR_ENOUGH: f32 = 2.5
+const NEARER: f32 = 1.5
+const BESIDE: f32 = 12.0
+/// So many milliseconds it takes to get there, and after so many without any news the fingers rest.
+const FLIGHT: f64 = 250.0
+const RESTED: f64 = 100.0
+
+pub struct Phone {
+    /// The view as the browser has it, in pixels of the glass.
+    pub glass: View
+    pub room: (f32, f32)
+    /// Where in the view the glass is.
+    pub at: (f32, f32)
+    /// How many times as large as it fits two fingers made the page.
+    near: f32 = 1.0
+    /// `devicePixelRatio`. Its last digits don't survive that somebody works it out of what is larger.
+    density: f32
+    /// On the way to where two taps lead, and when that or fingers made it larger or smaller the last time.
+    flight: Option<Flight> = .None
+    moved: f64 = std.f64.NEG_INFINITY
+    /// `content` of the last `<meta name=viewport>`.
+    asks: str
+    /// How far to the right the page has something.
+    right: f32
+}
+
+/// From how near and where in the view to where, and since when.
+@derive(Copy)
+priv struct Flight { from: (f32, f32, f32), to: (f32, f32, f32), since: f64 }
+
+fn Phone.new(glass: View) -> Phone { Phone { glass, room: (glass.width, glass.height), at: (0.0, 0.0), density: density_of(glass), asks: "", right: 0.0 } }
+
+priv fn density_of(v: View) -> f32 { if v.zoomed == 1.0 { v.scale } else { (v.scale / v.zoomed * 10000.0).round() / 10000.0 } }
+
+/// What a page asks for, as far as it does.
+priv struct Wish {
+    width: Option<f32> = .None
+    height: Option<f32> = .None
+    zoom: Option<f32> = .None
+    least: f32 = SMALLEST
+    most: f32 = LARGEST
+    /// Nobody can zoom.
+    fixed: bool = false
+}
+
+/// Reads `width=device-width, initial-scale=1`, as every browser has always read it: numbers end where they end, and what makes
+/// no sense isn't there.
+priv fn wish_of(text: str, glass: View) -> Wish {
+    let w = Wish {}
+    let low = text.ascii_lower_str()
+    let b: [u8] = low
+    let i: u64 = 0
+    while i < b.len() {
+        let from = i
+        while i < b.len() && !parts_wish(b[i]) { i += 1 }
+        let name = std.text.from_utf8_lossy(b[from..i])
+        while i < b.len() && !(b[i] is ',' | ';' | '=') { i += 1 }
+        while i < b.len() && (b[i] <= ' ' || b[i] == '=') { i += 1 }
+        let start = i
+        while i < b.len() && !parts_wish(b[i]) { i += 1 }
+        if name != "" && i > start { w.take(name, std.text.from_utf8_lossy(b[start..i]), glass) }
+        while i < b.len() && parts_wish(b[i]) { i += 1 }
+    }
+    w
+}
+
+priv fn parts_wish(c: u8) -> bool { c <= ' ' || c is ',' | ';' | '=' }
+
+priv fn Wish.take(mut w: Wish, name: str, value: str, glass: View) {
+    let end = value.find_byte_from(0, { c => !(std.text.is_ascii_digit(c) || c is '.' | '-' | '+') }) ?? value.len()
+    let number: Option<f32> = if (try std.num.parse_f64(value[..end])) is .Ok(x) { .Some(x.to_f32()) } else { .None }
+    if name is "width" | "height" {
+        let side: Option<f32> = match value { "device-width" => .Some(glass.width), "device-height" => .Some(glass.height), _ => number }
+        // Less than nothing is as if nobody had said anything.
+        let kept: Option<f32> = if side is .Some(x) && x >= 0.0 { .Some(x.clamp(1.0, WIDEST)) } else { .None }
+        if name == "width" { w.width = kept } else { w.height = kept }
+        return
+    }
+    let zoom = number ?? match value { "yes" => 1.0f32, "device-width" | "device-height" => 10.0, _ => 0.0 }
+    match name {
+        "initial-scale" if zoom >= 0.0 => { w.zoom = .Some(zoom.clamp(SMALLEST, LARGEST)) }
+        "minimum-scale" if zoom >= 0.0 => { w.least = zoom.clamp(SMALLEST, LARGEST) }
+        "maximum-scale" if zoom >= 0.0 => { w.most = zoom.clamp(SMALLEST, LARGEST) }
+        "user-scalable" => { w.fixed = zoom.abs() < 1.0 }
+        _ => {}
+    }
+}
+
+/// The room and the view.
+priv fn Phone.fit(q: Phone) -> ((f32, f32), View) {
+    let g = q.glass
+    let w = wish_of(q.asks, g)
+    w.most = w.most.max(w.least)
+    if w.zoom is .Some(z) { w.zoom = .Some(z.clamp(w.least, w.most)) }
+    // What nobody can show any smaller than this fills the glass at least.
+    let nearest = w.most.min(w.zoom ?? LARGEST)
+    let width = if w.width is .Some(x) { x.max(g.width / nearest) } else if w.zoom is .Some(z) { g.width / z } else { g.width.max(DESK) }
+    let height = if w.height is .Some(x) { x.max(g.height / nearest) } else { width * g.height / g.width }
+    let room = ((width + 0.01).floor(), (height + 0.01).floor())
+    let least = if w.fixed { w.zoom ?? (g.width / width).clamp(w.least, w.most) } else { (g.width / width.max(q.right)).clamp(w.least, w.most) }
+    let zoom = w.zoom ?? least
+    (room, View { width: (g.width / least - 0.01).ceil(), height: (g.height / least - 0.01).ceil(), scale: g.scale * zoom, zoomed: zoom, ..g })
+}
+
+/// Another size, or another look.
+fn Page.take_view(mut p: Page, view: View) {
+    // How often the screen shows something changes nothing about that.
+    p.view.rate = view.rate
+    p.phone.glass.rate = view.rate
+    if p.view.ground != view.ground {
+        p.view.ground = view.ground
+        p.phone.glass.ground = view.ground
+        p.screen.changed = true
+    }
+    let size = pixels_of(p.phone.glass)
+    p.view.pane = view.pane
+    p.phone.glass.pane = view.pane
+    // One that only begins elsewhere goes there with what it has: `Page.show`.
+    if pixels_of(p.phone.glass) != size { p.screen.changed = true }
+    if p.view.below != view.below {
+        p.view.below = view.below
+        p.phone.glass.below = view.below
+        p.screen.changed = true
+    }
+    if p.phone.glass == view { return }
+    let (old, density, is_first) = (std.mem.replace(mut p.phone.glass, view), p.phone.density, p.is_sizeless())
+    p.fit_glass()
+    // As in Chrome, frames hear that the page around them is printed.
+    if old.paper != view.paper { p.tell_window(if view.paper { "beforeprint" } else { "afterprint" }) }
+    // On another screen, or a darker one, it is as large as before.
+    if (old.width, old.height, density) != (view.width, view.height, p.phone.density) && !is_first { p.screen.resized = true }
+}
+
+/// Whether the page around this frame doesn't know yet how large it is. Only an empty document hears of the first size, and one whose scripts couldn't ask that
+/// page because it is in another process.
+priv fn Page.is_sizeless(p: Page) -> bool { p.phone.room == (0.0, 0.0) && if p.around.is_some() { p.loader.stage != .Loaded } else { p.loader.parsing == .Idle || p.awaits_size() } }
+
+/// Whether the page around it, in another process, has still to say how large this frame is. There is no picture before that.
+fn Page.is_unsized(p: Page) -> bool { p.view.awaited && p.around.is_none() && p.opening.kind == .Frame }
+
+/// For so many milliseconds the document of such a frame waits: its first script may well ask, and only a page that is busy takes longer to say it.
+const SIZE_WAIT: f64 = 100.0
+
+fn Page.awaits_size(p: Page) -> bool { p.is_unsized() && p.loader.parsing == .Ready && p.now < p.loader.began + SIZE_WAIT }
+
+/// Fits the page behind the glass again after something about either changed. Frames have the size that the page around them gives
+/// them.
+fn Page.fit_glass(mut p: Page) {
+    let (g, density) = (p.phone.glass, p.phone.density)
+    let (room, fits) = if g.touch && p.opening.kind == .Page && g.width > 0.0 && g.height > 0.0 { p.phone.fit() } else { ((g.width, g.height), g) }
+    let view = View { scale: fits.scale * p.phone.near, zoomed: fits.zoomed * p.phone.near, ..fits }
+    if g.zoomed == 1.0 || (density_of(g) - density).abs() > 0.0005 { p.phone.density = density_of(g) }
+    if room == p.phone.room && view == p.view { return }
+    if room != p.phone.room && !p.is_sizeless() { p.screen.resized = true }
+    let is_nearer = room == p.phone.room && density == p.phone.density && View { scale: p.view.scale, zoomed: p.view.zoomed, ..view } == p.view
+    p.phone.room = room
+    p.view = view
+    p.pan_to(p.phone.at.0, p.phone.at.1)
+    p.screen.changed = true
+    if is_nearer {
+        p.screen.pinched = p.opening.kind == .Page
+        return
+    }
+    p.screen.zoomed = true
+    p.styled = std.u64.MAX
+    // Whoever asks for the layout or a picture before the next frame gets the new one.
+    p.effect = .Layout
+    p.fit_sheets()
+}
+
+/// Two fingers there made the page so many times as large.
+fn Page.pinch(mut p: Page, x: f32, y: f32, by: f32) {
+    let at = p.behind(x, y)
+    p.phone.flight = .None
+    p.bring(p.phone.near * by, x, y, at)
+}
+
+/// Shows the page that near, with this place of the view there on the glass. The mouse stays where it is on that.
+priv fn Page.bring(mut p: Page, near: f32, x: f32, y: f32, at: (f32, f32)) {
+    let mouse = p.on_glass(paint.Rect { x: p.web.input.x, y: p.web.input.y, w: 0.0, h: 0.0 })
+    p.phone.near = near.max(1.0).min(LARGEST)
+    p.phone.moved = p.now
+    p.fit_glass()
+    p.pan_to(at.0 - x / p.view.zoomed, at.1 - y / p.view.zoomed)
+    let (left, top) = p.behind(mouse.x, mouse.y)
+    p.web.input.x = left
+    p.web.input.y = top
+    // Nothing of the last picture is of any use in the next one.
+    p.screen.at = p.scroll_pixels()
+}
+
+/// Somebody tapped twice there: what is below that gets about as wide as the glass, or if the page is near already, all of it shows again.
+pub fn Page.tap_twice(mut p: Page, x: f32, y: f32) {
+    let (seen, (left, top), near) = (p.shows(), p.behind(x, y), p.phone.near)
+    let to = (1.0f32, 0.0f32, 0.0f32)
+    if near < 1.01 {
+        let r = web.column_at(mut p, left, top)
+        let nearest = (seen.w / (r.w + 2.0 * BESIDE)).min(NEAR_ENOUGH)
+        // Around that place, or in the middle of a column.
+        let from = r.x + r.w / 2.0 - seen.w / nearest / 2.0
+        // What is as wide already gets larger all the same.
+        if nearest < 1.2 {
+            nearest = NEARER
+            from = left - (left - seen.x) / nearest
+        }
+        to = (nearest, from.min(p.view.width - seen.w / nearest).max(0.0), (top - (top - seen.y) / nearest).min(p.view.height - seen.h / nearest).max(0.0))
+    }
+    let is_still = p.view.reduced_motion || p.css.still || p.agent.busy
+    p.phone.flight = .Some(Flight { from: (near, seen.x, seen.y), to, since: if is_still { p.vm.now - FLIGHT } else { p.vm.now } })
+}
+
+/// Goes on to there: quickly at first, then slower.
+fn Page.fly(mut p: Page) {
+    let f = p.phone.flight ?? return
+    let left = 1.0 - ((p.screen.time - f.since) / FLIGHT).max(0.0).min(1.0).to_f32()
+    if left == 0.0 { p.phone.flight = .None }
+    let k = left * left * left
+    p.bring(1.0 / (1.0 / f.to.0 + (1.0 / f.from.0 - 1.0 / f.to.0) * k), 0.0, 0.0, (f.to.1 + (f.from.1 - f.to.1) * k, f.to.2 + (f.from.2 - f.to.2) * k))
+}
+
+/// `<meta name=viewport>`. The last one counts, and stays when it goes.
+fn Page.fit_wish(mut p: Page, asks: str) {
+    if p.phone.asks == asks { return }
+    p.phone.asks = asks.clone()
+    p.fit_glass()
+}
+
+/// After a layout. Answers whether more or less shows of the page now than fixed boxes went by.
+fn Page.fit_content(mut p: Page) -> bool {
+    // shortcut: what sticks out to the left of a page from right to left stays there, let it count when one shows on phones
+    if !p.view.touch || p.opening.kind != .Page || p.paper.is_some() || p.tree.is_leftwards() { return false }
+    let (right, was) = (p.tree.own.0.round(), p.view)
+    if right == p.phone.right { return false }
+    p.phone.right = right
+    p.fit_glass()
+    p.view.width != was.width || p.view.height != was.height
+}
+
+/// The part of the view that the user sees.
+pub fn Page.shows(p: Page) -> paint.Rect {
+    if p.opening.kind != .Page || p.view.zoomed == 1.0 && p.phone.glass.width == p.view.width && p.phone.glass.height == p.view.height || p.paper.is_some() { return paint.Rect { x: 0.0, y: 0.0, w: p.view.width, h: p.view.height } }
+    paint.Rect { x: p.phone.at.0, y: p.phone.at.1, w: p.phone.glass.width / p.view.zoomed, h: p.phone.glass.height / p.view.zoomed }
+}
+
+/// Moves the glass over the view, as far as there is some.
+pub fn Page.pan_to(mut p: Page, x: f32, y: f32) {
+    let (across, down) = p.glass_room()
+    let (at, was) = ((x.min(across).max(0.0), y.min(down).max(0.0)), p.phone.at)
+    if at == was { return }
+    p.phone.at = at
+    p.web.input.x += at.0 - was.0
+    p.web.input.y += at.1 - was.1
+    if !p.scrolled.contains(dom.NONE) { p.scrolled.push(dom.NONE) }
+}
+
+/// How far the glass can go over the view.
+pub fn Page.glass_room(p: Page) -> (f32, f32) {
+    let seen = p.shows()
+    let (across, down) = ((p.view.width - seen.w).max(0.0), (p.view.height - seen.h).max(0.0))
+    // The view of a phone is a little larger than it has to be: `Phone.fit`.
+    if p.view.touch { (across.floor(), down.floor()) } else { (across, down) }
+}
+
+/// Where in the view the scrollbars of the page are, and how much larger it is, if that isn't all of the view.
+fn Page.glass_area(p: Page) -> Option<(layout.Area, f32)> { if p.phone.near == 1.0 { .None } else { .Some((layout.area_of(p.shows()), p.phone.near)) } }
+
+/// A point of the glass as one of the view.
+pub fn Page.behind(p: Page, x: f32, y: f32) -> (f32, f32) {
+    let seen = p.shows()
+    if p.opening.kind != .Page { (x, y) } else { (x / p.view.zoomed + seen.x, y / p.view.zoomed + seen.y) }
+}
+
+/// A part of the view where the browser has it: on the glass.
+pub fn Page.on_glass(p: Page, r: paint.Rect) -> paint.Rect {
+    let (seen, k) = (p.shows(), p.view.zoomed)
+    if p.opening.kind != .Page { r } else { paint.Rect { x: (r.x - seen.x) * k, y: (r.y - seen.y) * k, w: r.w * k, h: r.h * k } }
+}
+
+/// What the user did on the glass, as something in the view.
+fn Page.through_glass(p: Page, move m: In) -> In {
+    if p.opening.kind != .Page || p.view.zoomed == 1.0 && p.phone.at == (0.0, 0.0) { return move m }
+    match move m {
+        .Mouse(e) => {
+            let (x, y) = p.behind(e.x, e.y)
+            .Mouse(Mouse { x, y, ..e })
+        }
+        .MouseRests { x, y } => {
+            let at = p.behind(x, y)
+            .MouseRests { x: at.0, y: at.1 }
+        }
+        .Files { x, y, files, dropped, ask } => {
+            let at = p.behind(x, y)
+            .Files { x: at.0, y: at.1, files: move files, dropped, ask }
+        }
+        .Wheel { x, y, dx, dy, mods, at: when } => {
+            // How far fingers went apart is the same however near the page is.
+            let (at, k) = (p.behind(x, y), if mods & CONTROL != 0 { 1.0 } else { p.view.zoomed })
+            .Wheel { x: at.0, y: at.1, dx: dx / k, dy: dy / k, mods, at: when }
+        }
+        .Access(.At { ask, x, y }) => {
+            let at = p.behind(x, y)
+            .Access(.At { ask, x: at.0, y: at.1 })
+        }
+        other => move other
+    }
+}
+
+test "how a phone fits pages by what they ask for" {
+    let glass = View { width: 390.0, height: 844.0, scale: 3.0, dark: false, reduced_motion: false, touch: true }
+    // The room, the view, and how large it shows, as in Chrome's emulation of a phone.
+    let cases: Vec<(str, f32, (f32, f32), (f32, f32), f32)> = [
+        ("", 0.0, (980.0, 2120.0), (980.0, 2121.0), 0.398), ("width=device-width", 0.0, (390.0, 844.0), (390.0, 844.0), 1.0),
+        ("width=device-width", 600.0, (390.0, 844.0), (600.0, 1299.0), 0.65), ("width=device-width, initial-scale=1", 600.0, (390.0, 844.0), (600.0, 1299.0), 1.0),
+        ("width=device-width initial-scale=1", 390.4, (390.0, 844.0), (391.0, 845.0), 1.0), ("WIDTH = DEVICE-WIDTH , INITIAL-SCALE = 1.0", 0.0, (390.0, 844.0), (390.0, 844.0), 1.0),
+        ("width=device-width; initial-scale=1; minimum-scale=0.8", 600.0, (390.0, 844.0), (488.0, 1055.0), 1.0), ("width=device-width, user-scalable=no", 600.0, (390.0, 844.0), (390.0, 844.0), 1.0),
+        ("width=device-width, initial-scale=1, maximum-scale=1", 600.0, (390.0, 844.0), (600.0, 1299.0), 1.0), ("width=500, user-scalable=0", 600.0, (500.0, 1082.0), (500.0, 1083.0), 0.78),
+        ("initial-scale=1", 0.0, (390.0, 844.0), (390.0, 844.0), 1.0), ("initial-scale=0.8", 0.0, (487.0, 1055.0), (488.0, 1055.0), 0.8), ("initial-scale=yes", 0.0, (390.0, 844.0), (390.0, 844.0), 1.0),
+        ("initial-scale=foo", 0.0, (1560.0, 3376.0), (1560.0, 3376.0), 0.25), ("initial-scale=-1", 0.0, (980.0, 2120.0), (980.0, 2121.0), 0.398), ("width=600, initial-scale=1", 0.0, (600.0, 1298.0), (600.0, 1299.0), 1.0),
+        ("width=320", 0.0, (320.0, 692.0), (320.0, 693.0), 1.219), ("width=375px", 600.0, (375.0, 811.0), (600.0, 1299.0), 0.65), ("width=foo", 0.0, (980.0, 2120.0), (980.0, 2121.0), 0.398),
+        ("width=0", 0.0, (78.0, 168.0), (78.0, 169.0), 5.0), ("width=20000", 0.0, (10000.0, 21641.0), (1560.0, 3376.0), 0.25), ("width=device-width, initial-scale=2", 0.0, (390.0, 844.0), (390.0, 844.0), 2.0),
+        ("width=device-width, minimum-scale=2", 600.0, (390.0, 844.0), (195.0, 422.0), 2.0), ("minimum-scale=1", 0.0, (980.0, 2120.0), (390.0, 844.0), 1.0), ("maximum-scale=1", 0.0, (980.0, 2120.0), (980.0, 2121.0), 0.398),
+        ("width=320, maximum-scale=1", 0.0, (390.0, 844.0), (390.0, 844.0), 1.0), ("height=400", 0.0, (980.0, 400.0), (980.0, 2121.0), 0.398), ("height=300, width=device-width, initial-scale=1", 0.0, (390.0, 844.0), (390.0, 844.0), 1.0),
+        ("height=device-height", 0.0, (980.0, 844.0), (980.0, 2121.0), 0.398), ("width", 0.0, (980.0, 2120.0), (980.0, 2121.0), 0.398), ("width=device-width,,initial-scale==1", 0.0, (390.0, 844.0), (390.0, 844.0), 1.0),
+    ]
+    for (asks, right, room, view, zoom) in cases {
+        let q = Phone { asks: asks.clone(), right, ..Phone.new(glass) }
+        let (got, v) = q.fit()
+        assert (asks.clone(), got) == (asks.clone(), room)
+        assert (asks.clone(), (v.width, v.height)) == (asks.clone(), view)
+        assert (v.zoomed - zoom).abs() < 0.001 && (v.scale - 3.0 * v.zoomed).abs() < 0.001
+    }
+    // A tablet is as wide as a desk.
+    let q = Phone.new(View { width: 1280.0, height: 800.0, ..glass })
+    assert q.fit().0 == (1280.0, 800.0)
+}

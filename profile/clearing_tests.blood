@@ -1,0 +1,298 @@
+namespace hemo
+
+priv fn cookie(domain: str) -> net.Cookie {
+    net.Cookie { name: "a", value: "1", domain: domain.clone(), host_only: true, path: "/", secure: false, http_only: false, same_site: .Lax, expires: .Some(std.i64.MAX) }
+}
+
+/// Lets the page of an origin keep something of every kind.
+priv fn Browser.fill(mut b: Browser, number: u32, host: str) needs { Machine } {
+    b.say(number, .Store { session: false, key: .Some("k"), value: .Some("v") })
+    b.say(number, .Store { session: true, key: .Some("k"), value: .Some("v") })
+    b.say(number, .DbTake { name: "d", seen: 0 })
+    b.let_run()
+    b.say(number, .DbChange { name: "d", version: 1, schema: .Some([1]), dropped: [], records: [page.DbRecord { store: 1, key: [1], value: .Some([2]) }] })
+    b.say(number, .DbGive("d"))
+    b.let_keep()
+    b.say(number, .Cache { id: 1, ask: .Open("c") })
+    let k = b.services_of("https://$host")
+    let file = page.ServiceFile { url: "https://$host/w.js", media_type: "text/javascript", data: [], policies: [] }
+    b.services[k].all.push(Registration { id: b.take_number(), scope: "https://$host/", imports: "", space: .Public, workers: [ServiceWorker { id: b.take_number(), module: false, state: .Activated, files: [file] }] })
+    b.save_services(k)
+    assert b.net.set_cookie(cookie(host))
+    b.save()
+    b.let_keep()
+}
+
+/// Which kinds of things are kept for an origin, on the disk and in memory.
+priv fn Browser.kinds(mut b: Browser, tab: u32, host: str) -> str needs { Machine } {
+    let owner = "https://$host"
+    let out: Vec<str> = []
+    if b.net.cookies().any({ c => c.domain == host }) { out.push("cookie") }
+    if !b.profile.storage(owner).is_empty() { out.push("storage") }
+    if b.tab(tab) is .Some(t) && b.tabs[t].session.contains(owner) { out.push("session") }
+    if !(std.sys.Fs.list(folder_of(b.profile.folder, owner)) ?? []).is_empty() { out.push("database") }
+    if b.caches.any({ s => s.owner == owner && !s.caches.is_empty() }) { out.push("cache") }
+    if !b.services[b.services_of(owner)].all.is_empty() { out.push("worker") }
+    std.text.join(out, " ")
+}
+
+const ALL: str = "cookie storage session database cache worker"
+
+test "what sites keep goes for one of them, since a time, or for all" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (one, page_a) = b.pretend_tab("https://a.example/x")
+            let (two, page_b) = b.pretend_tab("https://b.example/")
+            b.fill(page_a, "a.example")
+            b.fill(page_b, "b.example")
+            assert b.kinds(one, "a.example") == ALL && b.kinds(two, "b.example") == ALL
+            let (cookies, bytes) = b.kept_for("https://a.example")
+            assert cookies == 1 && bytes > 0
+            // What it got in the pages of others counts as well, and what others got in its own.
+            for (domain, top) in [("a.example", "https://b.example"), ("c.example", "https://a.example"), ("c.example", "https://b.example")] {
+                assert b.net.set_cookie(net.Cookie { same_site: .None, secure: true, ..cookie(domain) }, 0, top)
+            }
+            assert b.kept_for("https://a.example").0 == 3 && b.kept_for("https://b.example").0 == 3
+            // The same with what scripts keep.
+            let guests = [("https://c.example^https://a.example", false), ("https://a.example^https://b.example", false), ("https://c.example^https://b.example", true)]
+            let there = b.profile.folder.clone()
+            for (owner, _) in guests {
+                let piece = std.bytes.Bytes.new()
+                add_piece(mut piece, pack(Heading { format: DB_FORMAT, owner: owner.clone(), name: "d" }))
+                let _ = b.profile.store(owner, .Some("k"), .Some("v"))
+                let index = pack(CacheIndex { format: CACHE_FORMAT, owner: owner.clone(), last: 0, caches: [] })
+                for (kind, file, data) in [("caches", "/index", index), ("databases", "/d", piece.view_of().to_vec()), ("workers", "", pack(ServiceIndex { format: SERVICE_FORMAT, owner: owner.clone(), all: [] }))] {
+                    if file != "" { std.sys.Fs.make_dir_all("$there/$kind/${file_name(owner)}") ?? () }
+                    std.sys.Fs.write("$there/$kind/${file_name(owner)}$file", data) ?? ()
+                }
+            }
+            b.save()
+            let _ = b.sent(page_a)
+            let i = b.page(page_a) ?? 0
+            let k = b.services_of("https://a.example")
+            b.pages[i].controller = b.services[k].all[0].id
+            b.calls.push(ServiceCall { id: 1, worker: b.services[k].all[0].workers[0].id, kind: .Other, since: 0 })
+            b.forget_data(.Of("https://a.example"))
+            // Its service worker answers nothing any more, although the page is still there.
+            assert b.pages[i].controller == 0
+            assert b.kinds(one, "a.example") == "" && b.kinds(two, "b.example") == ALL && b.kept_for("https://a.example") == (0, 0)
+            assert b.net.guest_cookies().len() == 1 && std.text.from_utf8_lossy(std.sys.Fs.read("${b.profile.folder}/$GUESTS") ?? []).contains("https://b.example")
+            for (owner, stays) in guests { for kind in KEPT { assert (std.sys.Fs.exists("$there/$kind/${file_name(owner)}") ?? false) == stays } }
+            // The page that is open hears that its storage is empty.
+            assert b.sent(page_a).any({ m => m is .Stored { session: false, key: .None, .. } })
+            // A cookie that came long ago stays, and so does everything when nothing changed since then.
+            b.fill(page_a, "a.example")
+            let now = wall_seconds()
+            b.forget_data(.Since(now + 100))
+            assert b.kinds(one, "a.example") == ALL && b.kinds(two, "b.example") == ALL
+            b.forget_data(.Since(now - 100))
+            // What a tab keeps as long as it is open says nothing about the time.
+            assert b.kinds(one, "a.example") == "session" && b.kinds(two, "b.example") == "session"
+            b.fill(page_a, "a.example")
+            b.forget_data(.All)
+            assert b.kinds(one, "a.example") == "" && b.kinds(two, "b.example") == "" && b.net.guest_cookies().is_empty()
+        }
+    } }
+}
+
+test "the profile remembers which hosts want https, until the user clears their data" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let now = wall_seconds()
+            b.net.load_strict([net.Strict { host: host.clone(), below: true, since: now - ago, until: now + 100 - ago } for (host, ago) in [("a.example", 0i64), ("b.example", 10), ("old.example", 100)]])
+            b.net.load_lookers([net.Looker { user, host: "a.example", port: .None, since: now } for user in [0u32, 5]])
+            b.options.only_opens = true
+            b.save()
+            b.let_keep()
+            // An agent's own user leaves nothing.
+            assert [x.user for x in unpack<Vec<net.Looker>>(std.sys.Fs.read("${b.profile.folder}/lookers") ?? []) ?? []] == [0]
+            let private = Profile.open("", "test")
+            let hosts = private.strict_hosts()
+            assert hosts.len() == 2 && hosts[0].below && hosts[0].until == now + 100
+            // A session of an agent reads what the profile knows, but doesn't write to it.
+            b.options.only_opens = false
+            b.forget_data(.All)
+            assert b.net.strict_hosts().is_empty() && private.strict_hosts().len() == 2
+            b.options.only_opens = true
+            b.net.load_strict(hosts)
+            b.forget_data(.Since(now - 5))
+            assert [x.host.clone() for x in private.strict_hosts()] == ["b.example"]
+            b.net.load_strict(hosts)
+            b.forget_data(.Of("http://b.example:8080"))
+            assert [x.host.clone() for x in private.strict_hosts()] == ["a.example"]
+            b.forget_data(.All)
+            assert private.strict_hosts().is_empty() && b.net.save_lookers().is_empty()
+            b.options.private_of = std.mem.replace(mut b.options.profile, "")
+            b.profile = move private
+            b.net.load_strict(hosts)
+            b.save()
+            b.let_keep()
+            assert b.profile.strict_hosts().is_empty()
+        }
+    } }
+}
+
+test "the history goes since a time, and open tabs forget the way they came" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, number) = b.pretend_tab("https://old.example/")
+            let t = b.tab(id) ?? 0
+            b.tabs[t].arrive(.Push, "https://new.example/", .None, 91)
+            b.tabs[t].arrive(.Push, "https://here.example/", .None, number)
+            for (address, ago) in [("https://old.example/", 7200i64), ("https://new.example/", 60), ("https://here.example/", 10)] {
+                b.profile.visited(address, "")
+                let last = b.profile.places.len() - 1
+                b.profile.places[last].last -= ago
+            }
+            b.closed = [(PastTab { visits: [("https://new.example/", "", 0.0)], at: 0 }, 0), (PastTab { visits: [("https://old.example/", "", 0.0)], at: 0 }, 1)]
+            let _ = b.sent(number)
+            b.forget_history(wall_seconds() - 3600)
+            assert b.sent(number).any({ m => m is .HistoryLength(2) })
+            assert [x.url.clone() for x in b.profile.places] == ["https://old.example/"] && b.closed.len() == 1
+            assert [v.url.clone() for v in b.tabs[t].visits] == ["https://old.example/", "https://here.example/"] && b.tabs[t].at == 1
+            b.forget_history(0)
+            assert b.sent(number).any({ m => m is .HistoryLength(1) })
+            assert b.profile.places.is_empty() && b.closed.is_empty() && b.tabs[t].visits.len() == 1 && b.tabs[t].at == 0 && b.tabs[t].url == "https://old.example/"
+        }
+    } }
+}
+
+test "tabs come back in their order, and only the one that shows loads" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let ids: Vec<u32> = []
+            for name in ["a", "b", "c"] {
+                let (id, _) = b.pretend_tab("https://$name.example/")
+                ids.push(id)
+            }
+            let _ = b.pretend_tab("about:blank")
+            b.select(ids[1])
+            let c = b.tab(ids[2]) ?? 0
+            b.tabs[c].visits[0].title = "Sea"
+            b.save()
+            b.let_keep()
+            b.closed = b.profile.past_tabs()
+            for id in [t.id for t in b.tabs] { b.close_tab(id) }
+            // Closing them one by one is something else.
+            b.closed = b.profile.past_tabs()
+            assert b.last_tabs() == ["https://a.example/", "https://b.example/", "Sea"]
+            b.reopen_last()
+            assert [t.url.clone() for t in b.tabs] == ["https://a.example/", "https://b.example/", "https://c.example/"] && b.tabs[1].id == b.active() && !b.can_reopen()
+            b.wake_tab()
+            assert [t.going.is_some() for t in b.tabs] == [false, true, false] && [t.is_asleep for t in b.tabs] == [true, false, true]
+            // Whoever goes to another one waits for its page. One that was the answer to a form has none until the user says yes, which is no error.
+            for (i, waits) in [(2u64, true), (0, false)] {
+                if !waits { b.tabs[i].visits[0].form = .Some(("text/plain", [1u8])) }
+                let run = b.take_number()
+                b.run_as(run, "select", "{\"tab\":${b.tabs[i].id}}")
+                assert b.tabs[i].going.is_some() == waits && !b.tabs[i].is_asleep && b.runs.any({ r => r.id == run }) == waits && !b.news.any({ n => n is .Answer(a) && a.id == run && a.failed })
+            }
+            b.select(b.tabs[1].id)
+            // One that closes comes back by itself, and to its place.
+            b.close_tab(b.tabs[1].id)
+            assert b.can_reopen() && b.last_tabs().is_empty()
+            b.reopen()
+            assert [t.url.clone() for t in b.tabs] == ["https://a.example/", "https://b.example/", "https://c.example/"] && b.tabs[1].id == b.active()
+        }
+    } }
+}
+
+/// Writes a temp file of `write_atomic` in a folder of the profile, as a save that stopped would leave it.
+priv fn temp_at(folder: str, dir: str, leaf: str, pid: u64, nonce: u32) -> str needs { std.sys.Fs } {
+    let there = if dir == "" { folder.clone() } else { "$folder/$dir" }
+    std.sys.Fs.make_dir_all(there) ?? ()
+    let file = "$there/.$leaf.blood-tmp-$pid-$nonce"
+    std.sys.Fs.write(file, [1]) ?? ()
+    file
+}
+
+test "temp files of saves that stopped go when the profile opens and with clearing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let folder = b.profile.folder.clone()
+            let (dead, live) = (std.i32.MAX.to_u64() - 1, std.os.current_pid().to_u64())
+            let stay = "$folder/keep"
+            std.sys.Fs.write(stay, [2]) ?? ()
+            let stale: Vec<str> = [
+                temp_at(folder, "", "cookies", dead, 1), temp_at(folder, "", "history", dead, 2),
+                temp_at(folder, "icons", "site", dead, 3), temp_at(folder, "storage", "origin", dead, 4),
+                temp_at(folder, "databases/hash", "db", dead, 5), temp_at(folder, "caches/hash", "index", dead, 6),
+                temp_at(folder, "workers", "w", dead, 7),
+                temp_at(folder, "space-1", "cookies", dead, 8), temp_at(folder, "space-1/storage", "origin", dead, 9),
+                temp_at(folder, "space-1/databases/hash", "db", dead, 10), temp_at(folder, "space-1/caches/hash", "index", dead, 11),
+                temp_at(folder, "space-1/workers", "w", dead, 12), temp_at(folder, "", "guests", 0, 1),
+            ]
+            let going: Vec<str> = [
+                temp_at(folder, "", "cookies", live, 1), temp_at(folder, "storage", "origin", live, 2),
+                temp_at(folder, "space-1", "cookies", live, 3),
+            ]
+            let _ = Profile.open("test", "")
+            for f in stale { assert !(std.sys.Fs.exists(f) ?? true) }
+            for f in going { assert std.sys.Fs.exists(f) ?? false }
+            assert std.sys.Fs.exists(stay) ?? false
+            // Clearing takes the leftovers of the data and of the history, and of spaces and what sites keep.
+            let gone: Vec<str> = [
+                temp_at(folder, "", "history", dead, 20), temp_at(folder, "icons", "site2", dead, 21),
+                temp_at(folder, "storage", "origin2", dead, 22), temp_at(folder, "databases/hash", "db2", dead, 23),
+                temp_at(folder, "caches/hash", "index2", dead, 24), temp_at(folder, "workers", "w2", dead, 25),
+                temp_at(folder, "space-1", "history", dead, 26), temp_at(folder, "space-1/storage", "origin2", dead, 27),
+                temp_at(folder, "space-1/caches/hash", "index2", dead, 28),
+            ]
+            b.forget_data(.All)
+            for f in gone { assert !(std.sys.Fs.exists(f) ?? true) }
+            for f in going { assert std.sys.Fs.exists(f) ?? false }
+            let old: Vec<str> = [
+                temp_at(folder, "", "history", dead, 30), temp_at(folder, "icons", "site3", dead, 31),
+                temp_at(folder, "space-1", "trails", dead, 32),
+            ]
+            b.forget_history(0)
+            for f in old { assert !(std.sys.Fs.exists(f) ?? true) }
+            for f in going { assert std.sys.Fs.exists(f) ?? false }
+            assert std.sys.Fs.exists(stay) ?? false
+        }
+    } }
+}
+
+test "the profile keeps what it cannot read until the user clears it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer home.close() ?? ()
+        for name in ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] { std.sys.Env.TestControl.set(name, home.path()) }
+        let folder = profile_folder("test")
+        std.sys.Fs.make_dir_all("$folder/space-1")?
+        std.sys.write_text("$folder/spaces", "1 sand apart Work\n")?
+        // Two newer formats, a cut in each kind of file and one with nothing in it.
+        let files: Vec<(str, Vec<u8>)> = [("cookies", [3, 0]), ("tabs", [5, 0]), ("history", [1]), ("trails", [1]), ("forms", [1]), ("https-only", [1]), ("lookers", [1]), ("space-1/cookies", [2]), ("space-1/$GUESTS", [128])]
+        for (name, data) in files { std.sys.Fs.write("$folder/$name", data)? }
+        std.sys.Fs.write("$folder/$GUESTS", [])?
+        // A private window reads the policy but never changes the profile.
+        let private = Profile.open("", "test")
+        assert private.strict_hosts().is_empty() && !(std.sys.Fs.exists("$folder/https-only.kept") ?? true)
+        for i in 0..2 {
+            if i == 1 { std.sys.Fs.write_atomic("$folder/cookies", [2])? }
+            let _ = with_browser(Options { program: "", view: DEFAULT_VIEW, window: true, profile: "test", only_opens: true }, { mut b =>
+                let said = b.profile_notice()
+                assert said.contains(if i == 0 { "cookies.kept" } else { "changes won't be saved" }) && b.profile_notice() == ""
+                if i == 1 { b.profile.wrote("$folder/history", "full") }
+                b.profile.visited("https://a.example/", "")
+                b.save()
+                b.let_keep()
+                assert b.profile.failed == "" && !b.profile.places_changed
+                for (name, data) in files { assert (std.sys.Fs.read("$folder/$name.kept") ?? []) == data }
+                assert !(std.sys.Fs.exists("$folder/$GUESTS.kept") ?? true)
+                if i == 1 {
+                    b.forget_history(wall_seconds())
+                    b.forget_data(.Since(wall_seconds()))
+                    assert (std.sys.Fs.exists("$folder/tabs.kept") ?? false) && (std.sys.Fs.exists("$folder/cookies.kept") ?? false)
+                    // There was nowhere to put this one: neither it nor its predecessor is overwritten.
+                    assert (std.sys.Fs.read("$folder/cookies") ?? []) == [2u8]
+                    b.forget_history(0)
+                    assert !(std.sys.Fs.exists("$folder/tabs.kept") ?? true) && (std.sys.Fs.exists("$folder/cookies.kept") ?? false)
+                    b.forget_data(.All)
+                    for (name, _) in files { assert !(std.sys.Fs.exists("$folder/$name.kept") ?? true) }
+                    assert (std.sys.Fs.read("$folder/cookies") ?? []) == b.net.save_cookies()
+                }
+            })?
+        }
+    } }
+}

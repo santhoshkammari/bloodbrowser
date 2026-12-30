@@ -1,0 +1,220 @@
+/// Where the parts of a drawing are: what `script/svg.blood` asks for `getBBox`, `getCTM` and the like.
+namespace web
+
+@derive(Copy, js.Builtins)
+pub enum SvgHelper {
+    /// `(element)`: x, y, width and height of what it shows, in its own coordinates, or `null` when it has no place.
+    SvgBox
+    /// `(element, on screen)`: the six numbers of the matrix from its coordinates to those of the `<svg>` around it, or
+    /// to those of the window. `null` when it has no place.
+    SvgMatrix
+    /// `(element, length)`: how long its outline is, and the point after so much of it. `null` without one.
+    SvgAlong
+    /// `(element, x, y, on line)`: whether the point is inside of its outline, or on the line.
+    SvgHolds
+    /// `(element)`: for each UTF-16 unit of its text where its cell is on the line, x and y, how wide it is, and how
+    /// far it goes up and down.
+    SvgCells
+    /// `(element, from, count)`: selects so many of these units.
+    SvgChoose
+    /// `(element, name)`: what `<animate>` and its like make of an attribute, or `null`.
+    SvgMoved
+    /// `(element or null, text, whole)`: how many pixels a length is, with percentages of `whole`. `null` for any other text.
+    SvgPixels
+    /// `(element, what, seconds)`: asks or tells the clock of a drawing, or one of the elements that go by it.
+    SvgClock
+}
+
+/// A part of a drawing, and the matrix from the drawing's box to the view.
+priv fn svg_part_of(p: page.Page, n: dom.NodeId) -> Option<(paint.Part, paint.Matrix)> {
+    if !p.dom.is_connected(n) { return .None }
+    let (root, width, height, place) = p.tree.drawing_of(p.dom, p.css, n)?
+    .Some((paint.svg_part(p.dom, p.css, root, width, height, n)?, place))
+}
+
+/// Where a part of a drawing shows, in page coordinates.
+priv fn svg_rect(mut p: page.Page, n: dom.NodeId) -> Option<paint.Rect> {
+    let (part, place) = svg_part_of(p, n)?
+    if part.unseen { return .None }
+    let r = place.after(part.whole).bounds(part.extent(p.dom, p.css, mut p.fonts, p.images.nodes))
+    let (left, top) = page_scroll(p)
+    .Some(paint.Rect { x: r.x + left.to_f32(), y: r.y + top.to_f32(), ..r })
+}
+
+/// The part of the drawing `root` at a point of the page, or `all` there, the topmost first.
+priv fn svg_parts_at(mut p: page.Page, root: dom.NodeId, x: f32, y: f32, all: bool) -> Vec<dom.NodeId> {
+    let Some((_, width, height, place)) = p.tree.drawing_of(p.dom, p.css, root) else { return [] }
+    let Some(back) = place.inverse() else { return [] }
+    let (left, top) = page_scroll(p)
+    let (px, py) = back.apply(x - left.to_f32(), y - top.to_f32())
+    paint.svg_hits(p.dom, p.css, mut p.fonts, p.images.nodes, root, width, height, px, py, all)
+}
+
+/// The `<text>` of a drawing that a node is in, or `NONE`.
+priv fn text_around(d: dom.Dom, n: dom.NodeId) -> dom.NodeId {
+    let at = if d.is_element(n) { n } else { d.nodes[n.i].parent }
+    while at.is_some() && d.is_element(at) && d.nodes[at.i].space == .Svg {
+        if d.tag_name(at) == "text" { return at }
+        at = d.nodes[at.i].parent
+    }
+    dom.NONE
+}
+
+/// Whether there is text in a drawing.
+priv fn has_drawn_text(d: dom.Dom, root: dom.NodeId) -> bool {
+    let at = d.following(root, root)
+    while at.is_some() {
+        if d.is_element(at) && d.nodes[at.i].space == .Svg && d.tag_name(at) == "text" { return true }
+        at = d.following(at, root)
+    }
+    false
+}
+
+/// The texts in an element of a drawing, each with the matrix from its coordinates to those of the page.
+priv fn texts_at(mut p: page.Page, n: dom.NodeId) -> Vec<(paint.Matrix, paint.Lines)> {
+    let Some((root, width, height, place)) = p.tree.drawing_of(p.dom, p.css, n) else { return [] }
+    let (left, top) = page_scroll(p)
+    let to_page = paint.Matrix { e: left.to_f32(), f: top.to_f32(), ..paint.IDENTITY }.after(place)
+    let out: Vec<(paint.Matrix, paint.Lines)> = []
+    for (m, t) in move paint.texts_drawn(p.dom, p.css, mut p.fonts, root, width, height, n) { out.push((to_page.after(m), move t)) }
+    out
+}
+
+/// Where such parts of a `<text>` show, by the bytes of its text nodes, in page coordinates.
+priv fn drawn_rects(mut p: page.Page, text: dom.NodeId, parts: Vec<(dom.NodeId, u32, u32)>) -> Vec<paint.Rect> {
+    let out: Vec<paint.Rect> = []
+    for (m, t) in texts_at(mut p, text) {
+        for r in t.runs {
+            let .Some((_, from, to)) = parts.find({ x => x.0 == r.source }) else { continue }
+            for (place, q) in paint.cells_between(t.letters(r, p.css, mut p.fonts, m.scale()), from, to) {
+                // A caret is where the next letter begins.
+                if from == to { out.clear() }
+                out.push(m.after(place).bounds(q))
+            }
+        }
+    }
+    out
+}
+
+/// The place in the texts of an element of a drawing that is nearest to a point of the page.
+priv fn drawn_place(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) -> Option<dom.Point> {
+    let best: Option<(f32, dom.NodeId, u32)> = .None
+    let text = text_around(p.dom, n)
+    for (m, t) in texts_at(mut p, if text.is_some() { text } else { n }) {
+        for r in t.runs {
+            if !r.look.visible { continue }
+            for c in t.letters(r, p.css, mut p.fonts, m.scale()) {
+                let whole = m.after(c.place)
+                let .Some(back) = whole.inverse() else { continue }
+                let (at_x, at_y) = back.apply(x, y)
+                let (dx, dy) = ((c.r.x - at_x).max(at_x - c.r.x - c.r.w).max(0.0), (c.r.y - at_y).max(at_y - c.r.y - c.r.h).max(0.0))
+                let far = (dx * dx + dy * dy).sqrt() * whole.scale()
+                if best is .Some(b) && b.0 <= far { continue }
+                best = .Some((far, r.source, if (at_x < c.r.x + c.r.w / 2.0) != c.back { c.from } else { c.to }))
+            }
+        }
+    }
+    let (_, node, at) = best?
+    .Some(point_of(p.dom, layout.Place { node, at }))
+}
+
+priv fn numbers(mut p: page.Page, all: [f32]) -> js.Value { p.vm.new_array([js.Value.num(x.to_f64()) for x in all]).value() }
+
+priv fn svg_help(mut p: page.Page, f: SvgHelper, a: js.Args) -> js.Value fails { js.Throw } {
+    let n = node_of(p, p.vm.arg(a, 0))
+    if f is .SvgPixels {
+        let (text, whole) = (p.vm.text(js.to_str(mut p, p.vm.arg(a, 1))?), js.to_number(mut p, p.vm.arg(a, 2))?.to_f32())
+        p.update_styles()
+        let found = p.css.length_of(p.dom, mut p.fonts, n, p.viewport(), text) ?? return js.NULL
+        let zoom = p.css.style(n).zoom
+        return js.Value.num((p.css.px(found, whole * zoom) / zoom).to_f64())
+    }
+    if f is .SvgMoved | .SvgClock { return if n.is_some() { svg_clock(mut p, n, f is .SvgClock, p.vm.text(js.to_str(mut p, p.vm.arg(a, 1))?), js.to_number(mut p, p.vm.arg(a, 2))?) } else { js.NULL } }
+    let (x, y) = (js.to_number(mut p, p.vm.arg(a, 1))?.to_f32(), js.to_number(mut p, p.vm.arg(a, 2))?.to_f32())
+    if n.is_none() { return js.NULL }
+    p.update_layout()
+    let hides = show_hidden(mut p, n)
+    let v = svg_value(mut p, f, n, x, y, p.vm.to_bool(p.vm.arg(a, if f is .SvgHolds { 3 } else { 1 })))
+    if hides { hide_again(mut p) }
+    v
+}
+
+/// `is_on`: on the line, or on screen.
+priv fn svg_value(mut p: page.Page, f: SvgHelper, n: dom.NodeId, x: f32, y: f32, is_on: bool) -> js.Value {
+    let found = svg_part_of(p, n)
+    if f is .SvgAlong {
+        // This one also counts for elements that are nowhere.
+        let path = if found is .Some((part, _)) { part.outline(p.dom, p.css) } else { paint.loose_outline(p.dom, p.css, n) }
+        let Some(all) = path else { return js.NULL }
+        if all.commands.is_empty() { return js.NULL }
+        let spot = all.at(x)
+        return numbers(mut p, [all.length(), spot.x, spot.y])
+    }
+    let Some((part, place)) = found else { return js.NULL }
+    match f {
+        .SvgBox => {
+            // A shape in a group that doesn't show is where it would be.
+            if part.gone { return if p.css.style(n).display != .None && !paint.is_left_out(p.dom, n) && part.outline(p.dom, p.css) is .Some(path) { let r = path.extent(); numbers(mut p, [r.x, r.y, r.w, r.h]) } else { js.NULL } }
+            let r = part.extent(p.dom, p.css, mut p.fonts, p.images.nodes)
+            numbers(mut p, [r.x, r.y, r.w, r.h])
+        }
+        .SvgMatrix => {
+            let m = if is_on { place.after(part.whole) } else { part.near }
+            numbers(mut p, [m.a, m.b, m.c, m.d, m.e, m.f])
+        }
+        .SvgHolds => js.Value.bool(part.holds(p.dom, p.css, x, y, is_on))
+        .SvgCells => {
+            let out: Vec<f32> = []
+            if !part.gone { for c in part.cells(p.dom, p.css, mut p.fonts) { for v in c { out.push(v) } } }
+            numbers(mut p, out)
+        }
+        .SvgChoose => {
+            // Those of a character that takes two are one place.
+            let units: Vec<(dom.NodeId, u32, u32)> = []
+            for (_, t) in texts_at(mut p, text_around(p.dom, n)) {
+                for r in t.runs {
+                    if !p.dom.is_inside(r.source, n) { continue }
+                    let i: u64 = 0
+                    while i < r.text.len() {
+                        let c = r.text.decode_char(i)
+                        for _ in 0..if c.c > 0xFFFF { 2u64 } else { 1 } { units.push((r.source, r.places[i], r.places[i + c.len])) }
+                        i += c.len
+                    }
+                }
+            }
+            let from = x.to_u64()
+            if from >= units.len() { return js.NULL }
+            let to = std.num.min(from + y.to_u64(), units.len())
+            let (a, b) = (units[from], if to > from { units[to - 1] } else { (units[from].0, 0u32, units[from].1) })
+            select_span(mut p, point_of(p.dom, layout.Place { node: a.0, at: a.1 }), point_of(p.dom, layout.Place { node: b.0, at: b.2 }))
+            js.NULL
+        }
+        _ => js.NULL
+    }
+}
+
+priv fn svg_clock(mut p: page.Page, n: dom.NodeId, is_clock: bool, what: str, seconds: f64) -> js.Value {
+    if !is_clock {
+        if p.dom.animators.is_empty() { return js.NULL }
+        p.update_layout()
+        return if p.dom.moved_to(n, what) is .Some(text) { text_value(mut p, text.to_owned()) } else { js.NULL }
+    }
+    let (now, root) = (p.shared_time(p.vm.now), css.outermost(p.dom, n))
+    match what {
+        "begin" | "end" => p.css.begin_drawn(mut p.dom, n, what == "end", if seconds.is_nan() { 0.0 } else { seconds * 1000.0 }, now)
+        "set" => p.css.set_drawn_time(mut p.dom, root, .Some(seconds.max(0.0) * 1000.0), .None, now)
+        "pause" | "go" => p.css.set_drawn_time(mut p.dom, root, .None, .Some(what == "pause"), now)
+        "paused" => return js.Value.bool(p.css.drawn_time(root, now) is .Some((_, true)))
+        "time" => return js.Value.num(if p.css.drawn_time(root, now) is .Some((time, _)) { time / 1000.0 } else { since_start(p) / 1000.0 })
+        "target" => {
+            let at = css.animator_target(p.dom, n)
+            return if at.is_some() { wrap(mut p, at) } else { js.NULL }
+        }
+        _ => {
+            p.update_layout()
+            let (start, once) = p.css.drawn_span(n)
+            if (if what == "start" { start } else { once }) is .Some(ms) { return js.Value.num(ms / 1000.0) }
+        }
+    }
+    js.NULL
+}

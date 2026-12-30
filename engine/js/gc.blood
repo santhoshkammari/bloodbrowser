@@ -1,0 +1,963 @@
+namespace js
+
+/// Collect after this many bytes at first; later, after as many as were in use the last time. Little enough that programs which make many
+/// short-lived objects find the memory of the last ones still in the processor's cache.
+const FIRST_LIMIT: u64 = 8 * 1024 * 1024
+/// But not for more than this: to find what is new and still in use takes the longer the more of it there is, and the page stands still meanwhile.
+const MOST_NEW: u64 = 48 * 1024 * 1024
+/// What a shape with a few properties takes, and what it has of a row.
+const SHAPE_SIZE: u64 = 128
+/// So many bytes may come while a builtin calls scripts over and over, when nothing can be collected.
+pub const MAX_DEBT: u64 = 1536 * 1024 * 1024
+
+/// A bit for each cell of a kind, by its number.
+pub struct Bits { words: Vec<u64> }
+
+/// For `count` cells, at least one: with `on` in all places, or nowhere but for cell 0, which nobody frees.
+fn Bits.new(count: u64, on: bool) -> Bits {
+    let b = Bits { words: Vec.filled((count + 63) / 64, if on { std.u64.MAX } else { 0 }) }
+    b.words[0] |= 1
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+fn Bits.has(b: Bits, i: u32) -> bool { b.words[(i >> 6).to_u64()] & (1u64 << (i & 63)) != 0 }
+
+/// Answers whether it is new.
+@inline(always)
+@overflow(wrap)
+fn Bits.put(mut b: Bits, i: u32) -> bool {
+    let (at, bit) = ((i >> 6).to_u64(), 1u64 << (i & 63))
+    let old = b.words[at]
+    if old & bit != 0 { return false }
+    b.words[at] = old | bit
+    true
+}
+
+/// Those that are in `a`, in `b` or in both. Either can be shorter.
+priv fn Bits.join(mut a: Bits, b: Bits) {
+    a.reach(b.words.len() * 64)
+    for w in 0..b.words.len() { a.words[w] |= b.words[w] }
+}
+
+/// There are `count` cells now. All sets for a kind are of one length then.
+@inline(always)
+fn Bits.reach(mut b: Bits, count: u64) { while b.words.len() * 64 < count { b.words.push(0) } }
+
+/// Nobody has seen this cell yet: it is another one now.
+@inline(always)
+@overflow(wrap)
+fn Bits.drop(mut b: Bits, i: u32) { if ((i >> 6).to_u64()) < b.words.len() { b.words[(i >> 6).to_u64()] &= ~(1u64 << (i & 63)) } }
+
+/// The numbers of those with a bit, in order.
+fn Bits.list(b: Bits) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in 0..b.words.len() {
+        let rest = b.words[w]
+        while rest != 0 {
+            out.push((w * 64 + rest.trailing_zeros()).to_u32())
+            rest &= rest - 1
+        }
+    }
+    out
+}
+
+/// What the collector still has to visit, and what it has found to be in use. Tracing only reads the heap and writes here.
+pub struct Marker {
+    objs: Vec<Object> = []
+    strs: Vec<Str> = []
+    /// Parts of strings that are more than twice as long. None keeps such a one alive: see `collect_from`.
+    parts: Vec<Str> = []
+    atoms: Vec<Key> = []
+    shapes: Vec<u32> = []
+    seen_objs: Bits
+    seen_strs: Bits
+    seen_atoms: Bits
+    seen_shapes: Bits
+    /// Weak collections and references in use, and how many of them `drain` has dealt with.
+    weak: Vec<Object> = []
+    weak_done: u64 = 0
+    /// Values in WeakMaps whose keys nobody was seen to use yet: by the bits of the key, where the
+    /// chain starts in `later`.
+    waiting: Map<u64, u32>
+    later: Vec<Later> = []
+    /// The realms that something in use was made in.
+    reached: Vec<bool>
+    /// The highest numbers of codes and of names in use.
+    code: u32 = 0
+    names: u32 = 0
+    /// The scripts that something in use has code of, counted from 1.
+    seen_sources: Bits
+    /// The bytes of the objects that it visited, of the strings, and of ArrayBuffers.
+    size: u64 = 0
+    text: u64 = 0
+    buffers: u64 = 0
+    /// What `visit_some` read only to have it near.
+    near: u64 = 0
+    /// See `Kept`.
+    quiet: Bits
+    large: Map<u32, u64>
+    /// It reads what the last collection has counted already.
+    again: bool = false
+    /// Of a look ahead: the objects that changed since it began, but for those since the last collection, which `Kept` still has.
+    changed: Bits = Bits { words: [] }
+}
+
+/// `all`: all shapes and names count as in use.
+fn Marker.new(vm: Vm, all: bool) -> Marker {
+    Marker {
+        seen_objs: Bits.new(vm.objs.len(), false), seen_strs: Bits.new(vm.strs.len(), false), seen_atoms: Bits.new(vm.atoms.len(), all), seen_shapes: Bits.new(vm.shapes.len(), all),
+        waiting: Map.new(), reached: Vec.filled(vm.realms.len(), false), seen_sources: Bits.new(vm.exec.sources.len() + 1, false), quiet: Bits.new(vm.objs.len(), false), large: Map.new(),
+    }
+}
+
+/// Room for all that there is now.
+priv fn Marker.reach(mut m: Marker, vm: Vm) {
+    m.seen_objs.reach(vm.objs.len())
+    m.seen_strs.reach(vm.strs.len())
+    m.seen_atoms.reach(vm.atoms.len())
+    m.seen_shapes.reach(vm.shapes.len())
+    m.quiet.reach(vm.objs.len())
+    m.seen_sources.reach(vm.exec.sources.len() + 1)
+    while m.reached.len() < vm.realms.len() { m.reached.push(false) }
+}
+
+@derive(Copy)
+priv struct Later {
+    value: Value
+    /// The next one for this key, plus one.
+    next: u32
+}
+
+@inline(always)
+pub fn Marker.value(mut m: Marker, v: Value) {
+    if v.is_obj() || v.is_bigint() { m.object(v.as_obj()) } else if v.is_str() { m.str(v.as_str()) } else if v.is_symbol() { m.key(v.as_key()) }
+}
+
+/// The same for 64 bits that may be a value or anything else.
+pub fn Marker.maybe(mut m: Marker, vm: Vm, bits: u64) {
+    let v = Value { bits }
+    let i = bits.to_u32().to_u64()
+    let is_one = if v.is_obj() || v.is_bigint() { i < vm.objs.len() } else if v.is_str() { i < vm.strs.len() } else if v.is_symbol() { i < vm.atoms.len() } else { false }
+    if is_one { m.value(v) }
+}
+
+@inline(always)
+pub fn Marker.object(mut m: Marker, o: Object) { if m.seen_objs.put(o.id) { m.objs.push(o) } }
+
+/// Something can still run this code, so what its script mentions stays: texts, BigInts and the arrays of tagged templates.
+fn Marker.uses(mut m: Marker, vm: Vm, code: u32) {
+    m.code = std.num.max(m.code, code)
+    m.source(vm, vm.exec.codes[code].source.to_u64())
+}
+
+fn Marker.source(mut m: Marker, vm: Vm, s: u64) {
+    if !m.seen_sources.put(s.to_u32() + 1) { return }
+    let (from, to) = vm.exec.part(s)
+    m.values(vm.exec.consts[from.consts..to.consts])
+    m.values(vm.exec.templates[from.templates..to.templates])
+}
+
+@inline(always)
+pub fn Marker.str(mut m: Marker, s: Str) { if m.seen_strs.put(s.id) { m.strs.push(s) } }
+
+pub fn Marker.key(mut m: Marker, k: Key) { if !k.is_index() && m.seen_atoms.put(k.bits) { m.atoms.push(k) } }
+
+pub fn Marker.values(mut m: Marker, vs: [Value]) { for v in vs { m.value(v) } }
+
+/// Something is about to happen in this realm, whoever knows an object of it.
+pub fn Marker.realm(mut m: Marker, r: u8) { m.reached[r] = true }
+
+/// Whether there is something new since the last round, that it still has to visit.
+pub fn Marker.has_more(m: Marker) -> bool { !m.objs.is_empty() || !m.strs.is_empty() || !m.atoms.is_empty() || !m.shapes.is_empty() }
+
+/// Whether it was found to be in use.
+pub fn Marker.has(m: Marker, o: Object) -> bool { m.seen_objs.has(o.id) }
+
+/// The same for whatever a weak collection can have as its key.
+fn Marker.has_value(m: Marker, v: Value) -> bool {
+    if v.is_obj() { return m.seen_objs.has(v.index()) }
+    !v.is_symbol() || m.seen_atoms.has(v.as_key().bits)
+}
+
+/// `key` turned out to be in use, and with it what WeakMaps have for it.
+priv fn Marker.wake(mut m: Marker, key: Value) {
+    if m.waiting.is_empty() { return }
+    let at = m.waiting.remove(key.bits) ?? 0
+    while at != 0 {
+        m.value(m.later[at - 1].value)
+        at = m.later[at - 1].next
+    }
+}
+
+/// What the last collection found out about everything that it left there. As long as an object stays as it was, all that it refers to is still there, too, so
+/// `collect_new` only reads those again that are something else now.
+pub struct Kept {
+    /// Those that got something to refer to since then: whoever gives it to them says so with `Vm.note_change`.
+    pub changed: Bits
+    /// Those that change without a word, and are read each time: `Kind.tells`.
+    quiet: Bits = Bits { words: [] }
+    /// What they had to do with: see `Marker`.
+    reached: Vec<bool> = []
+    code: u32 = 0
+    names: u32 = 0
+    sources: Bits = Bits { words: [] }
+    /// The bytes of the objects, and of each that has at least `LARGE`.
+    size: u64 = 0
+    large: Map<u32, u64>
+    /// Tests have everything read again, to find out who changed an object without a word: `wrong` says which was the first.
+    pub is_doubted: bool = false
+    pub wrong: str = ""
+}
+
+fn Kept.new() -> Kept { Kept { changed: Bits.new(1, false), large: Map.new() } }
+
+/// Notes that an object, by its number, refers to something else now.
+@inline(always)
+@overflow(wrap)
+fn Kept.note(mut k: Kept, id: u32) { k.changed.words[(id >> 6).to_u64()] |= 1u64 << (id & 63) }
+
+/// The same for whoever changes `items`, slots or the kind of an object that isn't brand-new.
+@inline(always)
+pub fn Vm.note_change(mut vm: Vm, o: Object) { vm.kept.note(o.id) }
+
+/// Whether whoever changes such an object says so. What the others refer to is in a pool, or the page keeps it in `items`.
+@inline(always)
+priv fn Kind.tells(k: Kind) -> bool {
+    match k {
+        .Plain | .Array | .SlowArray(_) | .Function(_) | .Native(_) | .Bound { .. } | .Accessor { .. } | .Scope { .. } | .View(_) | .Proxy { .. } | .Boolean(_) | .Number(_) | .String(_)
+        | .Symbol(_) | .BigIntObject(_) | .Date(_) | .BigInt(_) | .RawJson | .Values => true
+        .Arguments { id, .. } => id == 0
+        .Host { class, .. } => class == web.NODE
+        _ => false
+    }
+}
+
+/// Objects and strings that a collection found to be gone, a bit for each, which nobody has given back yet. Whoever needs a cell next does that for a few:
+/// for all at once a page stands still for as long as it takes to find them.
+pub struct Gone {
+    objs: Vec<u64> = []
+    strs: Vec<u64> = []
+    /// The first words that may still have some.
+    obj: u64 = 0
+    str: u64 = 0
+}
+
+/// Gives back at least so many objects that are gone, if there are any.
+@inline(never)
+@overflow(wrap)
+fn Vm.give_back_objs(mut vm: Vm, count: u64) {
+    let enough = vm.free_objs.len() + count
+    while vm.gone.obj < vm.gone.objs.len() && vm.free_objs.len() < enough {
+        let w = vm.gone.obj
+        let dead = vm.gone.objs[w]
+        vm.used_objs.words[w] &= ~dead
+        while dead != 0 {
+            vm.free_object(Object { id: (w * 64 + dead.trailing_zeros()).to_u32() })
+            dead &= dead - 1
+        }
+        vm.gone.obj += 1
+    }
+}
+
+/// The same for strings.
+@inline(never)
+@overflow(wrap)
+fn Vm.give_back_strs(mut vm: Vm, count: u64) {
+    let enough = vm.free_strs.len() + count
+    while vm.gone.str < vm.gone.strs.len() && vm.free_strs.len() < enough {
+        let w = vm.gone.str
+        let dead = vm.gone.strs[w]
+        vm.used_strs.words[w] &= ~dead
+        while dead != 0 {
+            let i = w * 64 + dead.trailing_zeros()
+            vm.strs[i].chars = .Free
+            vm.free_strs.push(i.to_u32())
+            dead &= dead - 1
+        }
+        vm.gone.str += 1
+    }
+}
+
+/// Whether nobody has this object any more.
+pub fn Vm.is_gone(vm: Vm, o: Object) -> bool {
+    let w = (o.id / 64).to_u64()
+    vm.objs[o.id].kind is .Free || w >= vm.gone.obj && w < vm.gone.objs.len() && vm.gone.objs[w] >> (o.id % 64) & 1 != 0
+}
+
+/// How many cells to give back when somebody needs one.
+const A_FEW: u64 = 64
+
+/// Gives back some of what is gone, for as long as nobody notices, when there is nothing else to do. Answers whether there was anything.
+pub fn Vm.give_back_some(mut vm: Vm) -> bool {
+    let (objs, strs) = (vm.gone.obj < vm.gone.objs.len(), vm.gone.str < vm.gone.strs.len())
+    if objs { vm.give_back_objs(20_000) } else if strs { vm.give_back_strs(20_000) }
+    objs || strs
+}
+
+/// Rows of free cells, from one number to another: of objects, of the room for their properties, and of texts. Most of what a program makes at its start is soon gone, and the lists
+/// never get shorter: of 1.6 million objects of StackBlitz 1.5 million were free, and of a million texts of npr.org 780,000. Whoever can gives the memory behind a row back to the
+/// system. It may read as zeros then, which is what a free cell looks like.
+pub fn Vm.holes(vm: Vm) -> (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    // A bit for four of them: no block is smaller.
+    let free = Vec.filled(vm.slots.len() / 256 + 1, 0u64)
+    for class in 1..vm.free_slots.len() {
+        let bases: [u32] = vm.free_slots[class]
+        for base in bases {
+            let first = base.to_u64() / 4
+            for i in first..first + slot_room(class.to_u8()) / 4 { free[i / 64] |= 1u64 << (i % 64).to_u32() }
+        }
+    }
+    (rows_of(vm.used_objs.words, 0, 64, vm.objs.len()), rows_of(free, std.u64.MAX, 256, vm.slots.len()), rows_of(vm.used_strs.words, 0, 64, vm.strs.len()))
+}
+
+/// Where at least two words behind each other are `whole`, if each stands for `each` of `count` cells.
+priv fn rows_of(words: [u64], whole: u64, each: u64, count: u64) -> Vec<(u64, u64)> {
+    let (rows, from): (Vec<(u64, u64)>, u64) = ([], 0)
+    let end = std.num.min(words.len, count / each)
+    for w in 0..end + 1 {
+        if w < end && words[w] == whole { continue }
+        if w > from + 1 { rows.push((from * each, w * each)) }
+        from = w + 1
+    }
+    rows
+}
+
+/// What was made while builtins wait for scripts: the numbers of the cells, in order.
+///
+/// A builtin that waits keeps values in Blood locals, which the collector can't see. But all of them were there before
+/// it called the script. So nothing that came later is in such hands, and that much can go when nobody else has it.
+pub struct Fresh {
+    /// Whether a builtin waits.
+    on: bool = false
+    /// Objects, strings, atoms and shapes.
+    made: [Vec<u32>; 4] = [[], [], [], []]
+    /// How many of each there were when the innermost of the builtins began to wait.
+    from: [u64; 4] = [0, 0, 0, 0]
+}
+
+/// A builtin begins to wait. `go_on` wants the answer back.
+fn Fresh.wait(mut f: Fresh) -> [u64; 4] {
+    f.on = true
+    std.mem.replace(mut f.from, [f.made[0].len(), f.made[1].len(), f.made[2].len(), f.made[3].len()])
+}
+
+fn Fresh.go_on(mut f: Fresh, before: [u64; 4], others: bool) {
+    f.from = before
+    if others { return }
+    f.on = false
+    for list in mut f.made { if list.cap() > 1 << 20 { list = [] } else { list.clear() } }
+}
+
+/// The cells of a kind that came after the innermost builtin began to wait.
+priv fn Fresh.came(f: Fresh, kind: u64, count: u64) -> Bits {
+    let out = Bits.new(count, false)
+    for id in f.made[kind][f.from[kind]..] { let _ = out.put(id) }
+    out
+}
+
+/// Takes those off the lists that are about to go.
+priv fn forget_fresh(mut vm: Vm, m: Marker) {
+    for kind in 0..4u64 {
+        let from = vm.fresh.from[kind]
+        let kept = [id for id in vm.fresh.made[kind][from..] if match kind { 0 => m.seen_objs.has(id), 1 => m.seen_strs.has(id), 2 => m.seen_atoms.has(id), _ => m.seen_shapes.has(id) }]
+        vm.fresh.made[kind].truncate(from)
+        vm.fresh.made[kind].append_copy(kept)
+    }
+}
+
+/// Frees everything no script, call or part of the page can reach any more. While a builtin waits for a script, only
+/// what came since then: see `Fresh`.
+pub fn collect(mut p: page.Page) {
+    collect_from(mut p, true)
+    while p.vm.give_back_some() {}
+}
+
+/// The same for objects and strings that came since the last collection, of which few are still in use. All others count as in use without
+/// a closer look, until they have become twice as many: then `look_ahead` looks, or this does if somebody can't wait for that. It takes a fraction of the
+/// time: see `Kept`.
+pub fn collect_new(mut p: page.Page) { collect_from(mut p, p.vm.has_looked() || p.vm.live_limit <= 1) }
+
+/// The same in the middle of a script. A look at everything can wait there: most likely the page has nothing to do soon.
+fn collect_within(mut p: page.Page) { collect_from(mut p, p.vm.live > 2 * p.vm.live_limit) }
+
+/// Has the next collection look at everything, and come before anything else happens.
+pub fn Vm.look_at_all(mut vm: Vm) { if vm.live_limit != 0 { vm.live_limit = 1 } }
+
+priv fn collect_from(mut p: page.Page, whole: bool) {
+    while p.vm.give_back_some() {}
+    let roams = stay(mut p)
+    let waits = p.vm.exec.nesting > 0
+    // Nor does anybody need the texts in there any more, most likely.
+    if whole { p.vm.exec.answers = Answers {} }
+    let n = p.vm.realms.len()
+    let is_ahead = whole && !waits && !p.vm.ahead.is_empty()
+    let m = if is_ahead { p.vm.ahead.try_pop() ?? Marker.new(p.vm, false) } else { Marker.new(p.vm, !whole) }
+    if is_ahead { m.changed.join(p.vm.kept.changed) }
+    // What it knows, and what of that may have changed.
+    let (known, changed) = if is_ahead { split(m.seen_objs, m.changed, m.quiet) } else if whole { (Bits { words: [] }, Bits { words: [] }) } else { split(p.vm.kept_objs, p.vm.kept.changed, p.vm.kept.quiet) }
+    if is_ahead { take_ahead(p.vm, mut m) } else if !whole { take_kept(mut p.vm, mut m) }
+    if whole { p.vm.ahead = [] }
+    if waits { mark_older(p.vm, mut m) }
+    if is_ahead { read_again(p.vm, mut m, changed) } else if waits || !whole { read_seen(p.vm, mut m, known, changed, whole) }
+    mark_roots(p.vm, mut m)
+    // The realms that stay, and the trees outside of their documents that are marked.
+    let kept = Vec.filled(n, false)
+    let trees: Vec<Set<u32>> = [Set.new() for _ in 0..n]
+    let home = p.vm.realm
+    m.reached[home] = true
+    let more = true
+    while more {
+        drain(p.vm, mut m, std.u64.MAX)
+        more = false
+        for i in 0..n {
+            let r = i.to_u8()
+            if p.vm.realms[i].free || !waits && !m.reached[i] && !page.is_held(p, r) { continue }
+            if r != p.vm.realm { turn(mut p, r) }
+            if !kept[i] {
+                mark_realm(p.vm, mut m)
+                web.trace(p, mut m)
+                kept[i] = true
+                more = true
+            } else if web.trace_detached(p, mut trees[i], mut m) { more = true }
+        }
+    }
+    for s in m.parts {
+        if !(p.vm.strs[s.id].chars is .Part { of, .. }) || m.seen_strs.has(of.id) { continue }
+        m.text += p.vm.str_len(s)
+        p.vm.flatten(s)
+    }
+    if (is_ahead || !whole) && p.vm.kept.is_doubted && p.vm.kept.wrong == "" { p.vm.kept.wrong = doubt(p.vm, mut m, whole) }
+    p.vm.forget_dead(m)
+    if waits { forget_fresh(mut p.vm, m) }
+    for x in p.vm.modules { m.names = std.num.max(m.names, x.names) }
+    if !waits { p.vm.exec.forget_scripts(m.seen_sources) }
+    p.vm.exec.drop_scripts(m.code, m.names)
+    // While a builtin waits, everything that is older than its script seems to be in use.
+    if !waits { p.vm.exec.code_kept = p.vm.exec.code_size() }
+    page.forget_code(mut p)
+    sweep(mut p, move m, whole)
+    if !waits { p.vm.node_bytes = 0 }
+    for i in 0..n {
+        let r = i.to_u8()
+        if p.vm.realms[i].free { continue }
+        if !kept[i] {
+            p.vm.realms[i] = Realm { free: true, ..Realm.new() }
+            p.vm.forget_modules(r)
+            page.drop_realm(mut p, r)
+            continue
+        }
+        if r != p.vm.realm { turn(mut p, r) }
+        web.free_machines(mut p)
+        // Such a builtin may have nodes in its hands too.
+        if waits { continue }
+        web.free_nodes(mut p)
+        p.vm.node_bytes += (p.dom.nodes.len() - p.dom.free.len()) * dom.NODE_SIZE
+    }
+    web.free_modules(mut p)
+    if p.vm.realm != home { turn(mut p, home) }
+    p.vm.exec.roams = roams
+    if !waits { p.vm.realms_made = 0 }
+}
+
+/// Everything that a builtin which waits may have in its hands counts as in use.
+priv fn mark_older(vm: Vm, mut m: Marker) {
+    let came = vm.fresh.came(0, vm.objs.len())
+    for w in 0..came.words.len() { m.seen_objs.words[w] |= vm.used_objs.words[w] & ~came.words[w] }
+    came = vm.fresh.came(1, vm.strs.len())
+    for w in 0..came.words.len() {
+        let add = vm.used_strs.words[w] & ~came.words[w] & ~m.seen_strs.words[w]
+        m.seen_strs.words[w] |= add
+        let rest = add
+        while rest != 0 {
+            m.text += vm.strs[w * 64 + rest.trailing_zeros()].chars.size()
+            rest &= rest - 1
+        }
+    }
+    came = vm.fresh.came(2, vm.atoms.len())
+    for w in 0..came.words.len() { m.seen_atoms.words[w] |= ~came.words[w] }
+    came = vm.fresh.came(3, vm.shapes.len())
+    for w in 0..came.words.len() { m.seen_shapes.words[w] |= ~came.words[w] }
+}
+
+/// Of objects that were read before, those that are as they were, all of whose references are still there, and those that somebody may have changed.
+@overflow(wrap)
+priv fn split(seen: Bits, noted: Bits, quiet: Bits) -> (Bits, Bits) {
+    let known = Bits { words: seen.words.clone() }
+    let changed = Bits { words: Vec.filled(seen.words.len(), 0u64) }
+    for w in 0..known.words.len() {
+        changed.words[w] = known.words[w] & ((if w < noted.words.len() { noted.words[w] } else { 0 }) | if w < quiet.words.len() { quiet.words[w] } else { 0 })
+        known.words[w] &= ~changed.words[w]
+    }
+    (move known, move changed)
+}
+
+/// What the last collection knew of the objects that this one doesn't read.
+priv fn take_kept(mut vm: Vm, mut m: Marker) {
+    m.seen_objs = std.mem.replace(mut vm.kept_objs, Bits { words: [] })
+    m.seen_strs = std.mem.replace(mut vm.kept_strs, Bits { words: [] })
+    m.reach(vm)
+    for i in 0..std.num.min(m.reached.len(), vm.kept.reached.len()) { m.reached[i] = vm.kept.reached[i] }
+    m.code = vm.kept.code
+    m.names = vm.kept.names
+    m.size = vm.kept.size
+    m.large = std.mem.replace(mut vm.kept.large, Map.new())
+    m.sources(vm, vm.kept.sources)
+}
+
+/// The scripts that were in use still are, and may have more constants by now.
+priv fn Marker.sources(mut m: Marker, vm: Vm, used: Bits) { for i in 0..vm.exec.sources.len() { if (i + 1) / 64 < used.words.len() && used.has(i.to_u32() + 1) { m.source(vm, i) } } }
+
+/// The same for a look ahead, which goes on itself. All that it can't be told of is read again.
+priv fn take_ahead(vm: Vm, mut m: Marker) {
+    m.reach(vm)
+    m.quiet = Bits.new(vm.objs.len(), false)
+    m.weak = []
+    m.weak_done = 0
+    m.waiting = Map.new()
+    m.later = []
+    m.buffers = 0
+    // Scripts can be gone by now that were in use.
+    m.code = std.num.min(m.code, vm.exec.codes.len().to_u32().saturating_sub(1))
+    let used = std.mem.replace(mut m.seen_sources, Bits.new(vm.exec.sources.len() + 1, false))
+    m.sources(vm, used)
+}
+
+/// Whether a look ahead has found all that it can: what is left is little, and takes one `collect_new`.
+pub fn Vm.has_looked(vm: Vm) -> bool { !vm.ahead.is_empty() && !vm.ahead[0].has_more() }
+
+/// How many objects or texts a look ahead takes at a time: some two milliseconds.
+const A_WHILE: u64 = 20_000
+
+/// Looks at everything bit by bit, when there is nothing else to do. Scripts go on in between, and whoever changes an object says so, as for `Kept`: the
+/// collection at the end only reads those again. `is_time`: it may begin. Answers whether there was anything to do.
+pub fn look_ahead(mut p: page.Page, is_time: bool) -> bool {
+    if !p.vm.ahead.is_empty() {
+        if !p.vm.ahead[0].has_more() { return false }
+        let m = p.vm.ahead.try_pop() ?? return false
+        m.reach(p.vm)
+        drain(p.vm, mut m, A_WHILE)
+        p.vm.ahead.push(move m)
+        return true
+    }
+    if !is_time { return false }
+    let roams = stay(mut p)
+    let home = p.vm.realm
+    let m = Marker.new(p.vm, false)
+    mark_roots(p.vm, mut m)
+    for i in 0..p.vm.realms.len() {
+        let r = i.to_u8()
+        if p.vm.realms[i].free || !page.is_held(p, r) { continue }
+        if r != p.vm.realm { turn(mut p, r) }
+        mark_realm(p.vm, mut m)
+        web.trace(p, mut m)
+    }
+    if p.vm.realm != home { turn(mut p, home) }
+    p.vm.exec.roams = roams
+    p.vm.ahead.push(move m)
+    true
+}
+
+/// A look ahead hears of what no object says: a new shape, a new name or one that something has now, and the list that a shape keeps.
+fn Vm.see_shape(mut vm: Vm, s: u32) {
+    if vm.ahead.is_empty() { return }
+    vm.ahead[0].seen_shapes.reach(vm.shapes.len())
+    if vm.ahead[0].seen_shapes.put(s) { vm.ahead[0].shapes.push(s) }
+}
+
+fn Vm.see_name(mut vm: Vm, k: Key) {
+    if vm.ahead.is_empty() { return }
+    vm.ahead[0].seen_atoms.reach(vm.atoms.len())
+    vm.ahead[0].key(k)
+}
+
+fn Vm.see_object(mut vm: Vm, o: Object) {
+    if vm.ahead.is_empty() { return }
+    vm.ahead[0].seen_objs.reach(vm.objs.len())
+    vm.ahead[0].object(o)
+}
+
+/// Reads everything that was there before, whether it changed or not. Answers what changed, or is of the page, without a word.
+priv fn doubt(vm: Vm, mut m: Marker, with_names: bool) -> str {
+    let wrong = ""
+    for i in m.seen_objs.list() {
+        m.again = true
+        visit(vm, Object { id: i }, mut m)
+        m.again = false
+        let is_noted = if vm.objs[i].kind is .Host { class, .. } { !web.keeps(class) || vm.at_once.has(i) } else { true }
+        if !m.has_more() && is_noted { continue }
+        if wrong == "" { wrong = "object $i, ${Name.name(Name.index(vm.type_name(Object { id: i }.value())))} with ${vm.objs[i].items.len()} items and room for ${slot_room(vm.objs[i].class)} slots" }
+        drain(vm, mut m, std.u64.MAX)
+    }
+    if with_names {
+        for i in m.seen_strs.list() { m.key(vm.strs[i].key) }
+        read_names(vm, mut m, true)
+        if wrong == "" && m.has_more() { wrong = "${m.objs.len()} objects, ${m.strs.len()} texts and ${m.atoms.len()} names of shapes and texts" }
+        drain(vm, mut m, std.u64.MAX)
+    }
+    wrong
+}
+
+/// Visits everything that counts as in use from the start, for what it refers to, but for the `known` ones: the `changed` ones of the last collection,
+/// then all others. What a rope is made of was there before it, and what a part is of.
+priv fn read_seen(vm: Vm, mut m: Marker, known: Bits, changed: Bits, with_names: bool) {
+    let rest = Bits { words: m.seen_objs.words.clone() }
+    for w in 0..known.words.len() { rest.words[w] &= ~(known.words[w] | changed.words[w]) }
+    read_again(vm, mut m, changed)
+    visit_all(vm, rest.list(), mut m)
+    if with_names { for i in m.seen_strs.list() { m.key(vm.strs[i].key) } }
+    read_names(vm, mut m, with_names)
+}
+
+/// Visits objects that were visited before.
+priv fn read_again(vm: Vm, mut m: Marker, changed: Bits) {
+    m.again = true
+    visit_all(vm, changed.list(), mut m)
+    m.again = false
+}
+
+/// What the names and shapes in use refer to.
+priv fn read_names(vm: Vm, mut m: Marker, with_names: bool) {
+    for i in 1..vm.atoms.len() { if m.seen_atoms.has(i.to_u32()) { m.str(vm.atoms[i].text) } }
+    for i in 1..vm.shapes.len() {
+        if !m.seen_shapes.has(i.to_u32()) { continue }
+        m.object(vm.shapes[i].proto)
+        m.object(vm.shapes[i].names)
+        // One that only one object has can get younger names. Without them all names stay.
+        if with_names { for x in vm.props_of(i.to_u32()) { m.key(x.key) } }
+    }
+}
+
+priv fn mark_realm(vm: Vm, mut m: Marker) {
+    m.object(vm.global)
+    for o in vm.protos { m.object(o) }
+    for o in vm.ctors { m.object(o) }
+    for (o, _) in vm.rejections { m.object(o) }
+    vm.exec.lexical.for_each { _, found => m.object(found.0) }
+    m.values([vm.exec.from_sync, vm.exec.using, vm.exec.run_modules])
+    // Or a page could get the number of a function it replaced for one of its own.
+    for (_, f) in vm.regexp.methods { m.value(f) }
+    for i in 0..vm.modules.len() {
+        if vm.modules[i].realm != vm.realm { continue }
+        vm.modules[i].trace(mut m)
+        let first = vm.modules[i].first_import.to_u64()
+        for (cell, _) in vm.exec.imports[first..first + vm.modules[i].imports.len()] { m.object(cell) }
+        m.uses(vm, vm.modules[i].code)
+    }
+}
+
+/// What all realms share.
+priv fn mark_roots(vm: Vm, mut m: Marker) {
+    m.object(vm.shared_symbols)
+    m.str(vm.empty)
+    for i in 0..vm.jobs.len() { if vm.jobs.get(i) is .Some(j) { j.trace(mut m) } }
+    for s in vm.ascii_strs { m.str(s) }
+    for f in vm.exec.running() {
+        m.reached[f.realm] = true
+        m.uses(vm, f.code)
+    }
+    // While a builtin waits it may have any of them in its hands. Those of the engine are good for all realms.
+    for i in 0..vm.exec.sources.len() { if vm.exec.nesting > 0 || vm.exec.sources[i].builtin { m.source(vm, i) } }
+    m.values(vm.roots)
+    for w in vm.waiters {
+        m.object(w.buffer)
+        m.object(w.promise)
+    }
+    let fixed = Name.count() + WellKnown.count()
+    for i in 1..(fixed + 1) { m.key(Key { bits: i.to_u32() }) }
+    vm.regexp.trace(mut m)
+    vm.exec.trace(mut m)
+}
+
+/// Visits what is still to visit, but no more than `most` or a few more.
+priv fn drain(vm: Vm, mut m: Marker, most: u64) {
+    let left = most
+    while left > 0 {
+        left -= 1
+        if !m.objs.is_empty() {
+            let some: [u32; 16] = [0; 16]
+            let n = std.num.min(m.objs.len(), some.len())
+            left = left.saturating_sub(n)
+            let from = m.objs.len() - n
+            for k in 0..n { some[k] = m.objs[from + k].id }
+            m.objs.truncate(from)
+            visit_some(vm, some[..n], mut m)
+            if !m.waiting.is_empty() { for i in some[..n] { m.wake(Object { id: i }.value()) } }
+            continue
+        }
+        if m.shapes.try_pop() is .Some(s) {
+            m.object(vm.shapes[s].proto)
+            m.object(vm.shapes[s].names)
+            for x in vm.props_of(s) { m.key(x.key) }
+            let from = vm.shapes[s].from
+            if from != 0 && m.seen_shapes.put(from) { m.shapes.push(from) }
+            continue
+        }
+        if m.strs.try_pop() is .Some(s) {
+            m.text += vm.strs[s.id].chars.size()
+            match vm.strs[s.id].chars {
+                .Rope { left, right } => {
+                    m.str(left)
+                    m.str(right)
+                }
+                .Part { of, .. } => if 2 * vm.str_len(s) >= vm.str_len(of) { m.str(of) } else { m.parts.push(s) }
+                _ => {}
+            }
+            // Or its name would have to forget it, too.
+            m.key(vm.strs[s.id].key)
+            continue
+        }
+        if m.atoms.try_pop() is .Some(k) {
+            m.str(vm.atoms[k.bits].text)
+            m.wake(Value.symbol(k))
+            continue
+        }
+        // Whatever is in use without the help of WeakMaps is marked now, so few of their values wait.
+        if m.weak_done < m.weak.len() {
+            let o = m.weak[m.weak_done]
+            m.weak_done += 1
+            if vm.objs[o.id].kind is .WeakMap(id) { trace_weak(vm, id, mut m) }
+            continue
+        }
+        break
+    }
+}
+
+/// A value in a WeakMap counts only while its key is in use for another reason.
+priv fn trace_weak(vm: Vm, id: u32, mut m: Marker) {
+    for e in vm.tables.cells[id].entries {
+        if m.has_value(e.key) {
+            m.value(e.value)
+        } else {
+            m.later.push(Later { value: e.value, next: m.waiting.get_cloned(e.key.bits) ?? 0 })
+            m.waiting.insert(e.key.bits, m.later.len().to_u32())
+        }
+    }
+}
+
+/// How many objects are looked at together.
+const BATCH: u64 = 16
+
+/// `visit` for a few of them. It asks for the memory of all first, since waiting for one after the other takes longer than the rest.
+priv fn visit_some(vm: Vm, ids: [u32], mut m: Marker) {
+    let near: u64 = 0
+    for i in ids { near ^= vm.objs[i].base.to_u64() }
+    for i in ids {
+        near ^= vm.slots[vm.objs[i].base].bits
+        if !vm.objs[i].items.is_empty() { near ^= vm.objs[i].items[0].bits }
+    }
+    m.near = near
+    for i in ids { visit(vm, Object { id: i }, mut m) }
+}
+
+priv fn visit_all(vm: Vm, all: Vec<u32>, mut m: Marker) {
+    for k in 0..(all.len() + BATCH - 1) / BATCH { visit_some(vm, all[k * BATCH..std.num.min((k + 1) * BATCH, all.len())], mut m) }
+}
+
+/// Objects of so many bytes are counted anew when they changed.
+const LARGE: u64 = 64 * 1024
+
+/// Adds up how many bytes objects have. Those that are read again were counted the last time, and only a large one can have become much larger since.
+@inline(always)
+priv fn Marker.count(mut m: Marker, o: Object, size: u64) { if size >= LARGE { m.count_large(o, size) } else if !m.again { m.size += size } }
+
+@inline(never)
+priv fn Marker.count_large(mut m: Marker, o: Object, size: u64) {
+    m.size += size.saturating_sub(m.large.get_cloned(o.id) ?? 0)
+    m.large.insert(o.id, size)
+}
+
+/// Finds what an object refers to. Registers that nobody uses any more can have the number of one that is gone.
+@inline(never)
+priv fn visit(vm: Vm, o: Object, mut m: Marker) {
+    if vm.objs[o.id].kind is .Free { return }
+    // The first is a value like a string, wherever it was made, and the second only a list for the engine.
+    if !(vm.objs[o.id].kind is .BigInt(_) | .Values) { m.reached[vm.objs[o.id].realm] = true }
+    if !vm.objs[o.id].kind.tells() { let _ = m.quiet.put(o.id) }
+    let shape = vm.objs[o.id].shape
+    if m.seen_shapes.put(shape) { m.shapes.push(shape) }
+    let base = vm.objs[o.id].base.to_u64()
+    // A scope has slots without names, so go by what is reserved.
+    let room = slot_room(vm.objs[o.id].class)
+    for i in 0..room { m.value(vm.slots[base + i]) }
+    if vm.objs[o.id].kind is .Wasm { refs, .. } {
+        if refs { for v in vm.objs[o.id].items { m.maybe(vm, v.bits) } }
+    } else { for v in vm.objs[o.id].items { m.value(v) } }
+    let more: u64 = if vm.objs[o.id].kind is .Map(id) | .Set(id) | .WeakMap(id) | .WeakSet(id) { vm.tables.cells[id].size() } else { 0 }
+    m.count(o, 64 + (room + vm.objs[o.id].items.len()) * 8 + more)
+    match vm.objs[o.id].kind {
+        .Function(f) => {
+            m.uses(vm, f.code)
+            f.trace(vm, mut m)
+        }
+        .Native(f) => m.value(f.data)
+        .Bound { target, this } => {
+            m.object(target)
+            m.value(this)
+        }
+        .String(s) => m.str(s)
+        .Symbol(k) => m.key(k)
+        .BigIntObject(big) => m.object(big)
+        .Map(id) | .Set(id) => vm.tables.cells[id].trace(mut m)
+        .WeakMap(_) | .WeakSet(_) => m.weak.push(o)
+        // Memories of WebAssembly have a limit of their own.
+        .Buffer(id) => { if !vm.buffers.cells[id].kept { m.buffers += vm.buffers.cells[id].bytes.len() / vm.buffers.cells[id].objects.to_u64() } }
+        .WeakRef { target, turn } => if turn == vm.turn { m.value(target) } else { m.weak.push(o) }
+        .Registry(id) => {
+            vm.registries.cells[id].trace(mut m)
+            m.weak.push(o)
+        }
+        .Iterator(id) => vm.iters.cells[id].trace(mut m)
+        .Arguments { id, callee } => {
+            m.object(vm.followed.cells[id].cell)
+            m.object(callee)
+        }
+        .Promise(id) => vm.promises.cells[id].trace(mut m)
+        .Proxy { target, handler } => {
+            m.object(target)
+            m.object(handler)
+        }
+        .View(v) => m.object(v.buffer)
+        .RegExp(id) => vm.regexps.cells[id].trace(mut m)
+        .Generator(id) => {
+            m.uses(vm, vm.suspended.cells[id].code)
+            vm.suspended.cells[id].trace(mut m)
+        }
+        .Accessor { get, set } => {
+            m.value(get)
+            m.value(set)
+        }
+        .Scope { parent, names } => {
+            m.names = std.num.max(m.names, names)
+            m.object(parent)
+        }
+        .Intl { id, .. } => m.value(vm.intls.cells[id].bound)
+        _ => {}
+    }
+}
+
+priv fn sweep(mut p: page.Page, move m: Marker, whole: bool) {
+    let gone = Gone {}
+    let count: u64 = 0
+    for w in 0..p.vm.used_objs.words.len() {
+        let used = p.vm.used_objs.words[w]
+        let dead = used & ~m.seen_objs.words[w]
+        m.seen_objs.words[w] &= used
+        let now = dead & p.vm.at_once.words[w]
+        p.vm.at_once.words[w] &= ~now
+        p.vm.used_objs.words[w] &= ~now
+        gone.objs.push(dead & ~now)
+        count += (dead & ~now).popcount()
+        while now != 0 {
+            let o = Object { id: (w * 64 + now.trailing_zeros()).to_u32() }
+            if p.vm.objs[o.id].kind is .Host { class, id } { web.release(mut p, p.vm.objs[o.id].realm, class, id) }
+            p.vm.free_object(o)
+            now &= now - 1
+        }
+    }
+    for w in 0..p.vm.used_strs.words.len() {
+        let used = p.vm.used_strs.words[w]
+        gone.strs.push(used & ~m.seen_strs.words[w])
+        count += (used & ~m.seen_strs.words[w]).popcount()
+        m.seen_strs.words[w] &= used
+    }
+    p.vm.gone = move gone
+    // A few take no time, and may be large.
+    if count < 20_000 && !p.vm.kept.is_doubted { while p.vm.give_back_some() {} }
+    for s in mut p.vm.index_strs { if !m.seen_strs.has(s.id) { s = NO_STR } }
+    p.vm.bare_proto = NO_OBJECT
+    p.vm.bare_above = NO_OBJECT
+    p.vm.silent_proto = NO_OBJECT
+    if whole {
+        sweep_shapes(mut p.vm, m.seen_shapes)
+        sweep_atoms(mut p.vm, m.seen_atoms)
+    }
+    if !p.vm.ahead.is_empty() { p.vm.ahead[0].changed.join(p.vm.kept.changed) }
+    p.vm.kept_objs = std.mem.replace(mut m.seen_objs, Bits { words: [] })
+    p.vm.kept_strs = std.mem.replace(mut m.seen_strs, Bits { words: [] })
+    p.vm.kept = Kept {
+        changed: Bits.new(p.vm.objs.len(), false), quiet: std.mem.replace(mut m.quiet, Bits { words: [] }), reached: std.mem.take(mut m.reached), code: m.code, names: m.names,
+        sources: std.mem.replace(mut m.seen_sources, Bits { words: [] }), size: m.size, large: std.mem.replace(mut m.large, Map.new()), is_doubted: p.vm.kept.is_doubted, wrong: std.mem.take(mut p.vm.kept.wrong),
+    }
+    p.vm.text_bytes = if whole { m.text } else { p.vm.text_bytes + m.text }
+    p.vm.buffer_bytes = m.buffers
+    p.vm.debt = 0
+    p.vm.has_swept = true
+    // Shapes and names go only when everything is looked at, so they have to lead to that.
+    let named = (p.vm.shapes.len() - p.vm.free_shapes.len()) * SHAPE_SIZE + (p.vm.atoms.len() - p.vm.free_atoms.len()) * 32
+    p.vm.live = m.size + p.vm.text_bytes + m.buffers + p.vm.node_bytes + p.vm.exec.code_size() + named
+    // What came since then has to pay for reading what was there. Of Workers a page can have many, and what each of them leaves lying about adds up.
+    p.vm.debt_limit = std.num.clamp(if p.vm.thread == 0 { p.vm.live } else { p.vm.live / 4 }, FIRST_LIMIT, MOST_NEW)
+    // Tests set it to 0, to look at everything each time.
+    if whole && p.vm.live_limit != 0 { p.vm.live_limit = 2 * std.num.max(p.vm.live, FIRST_LIMIT) }
+}
+
+/// Gives back the cell of an object. If the page keeps something for it, that went before.
+fn Vm.free_object(mut vm: Vm, o: Object) {
+    let class = vm.objs[o.id].class
+    if class != 0 { vm.free_slots[class].push(vm.objs[o.id].base) }
+    match vm.objs[o.id].kind {
+        .Map(id) | .Set(id) | .WeakMap(id) | .WeakSet(id) => vm.tables.remove(id)
+        .Iterator(id) => vm.iters.remove(id)
+        .Arguments { id, .. } => { if id != 0 { vm.followed.remove(id) } }
+        .Promise(id) => vm.promises.remove(id)
+        .Registry(id) => vm.registries.remove(id)
+        .RegExp(id) => vm.release_regexp(id)
+        .Buffer(id) => vm.let_go(id)
+        .BigInt(id) => vm.bigints.remove(id)
+        .Generator(id) => vm.suspended.remove(id)
+        .Intl { id, .. } => vm.intls.remove(id)
+        _ => {}
+    }
+    vm.objs[o.id].kind = .Free
+    vm.objs[o.id].class = 0
+    vm.objs[o.id].flags = 0
+    if vm.objs[o.id].items.cap() != 0 { vm.give_room(std.mem.take(mut vm.objs[o.id].items)) }
+    vm.free_objs.push(o.id)
+}
+
+/// Drops dead shapes. Their numbers will name other shapes, so everything remembered goes too.
+priv fn sweep_shapes(mut vm: Vm, seen: Bits) {
+    for s in mut vm.recent_roots { s = 0 }
+    for x in mut vm.recent_steps { x.0 = 0 }
+    for x in mut vm.added { x.key = NO_KEY }
+    let dead = vm.root_shapes.entries()
+    for (proto, s) in dead { if !seen.has(s) { let _ = vm.root_shapes.remove(proto) } }
+    for i in 1..vm.shapes.len() {
+        if !seen.has(i.to_u32()) || vm.shapes[i].steps.is_empty() { continue }
+        let kept = [x for x in vm.shapes[i].steps if seen.has(x.shape)]
+        vm.shapes[i].steps = move kept
+    }
+    for i in 1..vm.shapes.len() {
+        if !seen.has(i.to_u32()) && (vm.shapes[i].row != 0 || vm.shapes[i].proto.is_some() || vm.shapes[i].owned) {
+            vm.shapes[i] = Shape { proto: NO_OBJECT, owned: false }
+            vm.free_shapes.push(i.to_u32())
+        }
+    }
+    let used = Vec.filled(vm.rows.len(), 0u32)
+    for s in vm.shapes { used[s.row] = std.num.max(used[s.row], s.count) }
+    for i in 1..vm.rows.len() {
+        if vm.rows[i].props.len() <= used[i].to_u64() { continue }
+        if used[i] == 0 {
+            vm.rows[i] = Row {}
+            vm.free_rows.push(i.to_u32())
+        } else { vm.rows[i].cut(used[i].to_u64()) }
+    }
+    for i in 0..vm.lookups.len() { vm.lookups[i] = Lookup { shape: 0, key: NO_KEY, slot: NO_SLOT } }
+    vm.regexp.forget_shapes()
+    vm.exec.forget_shapes()
+}
+
+priv fn sweep_atoms(mut vm: Vm, seen: Bits) {
+    let dropped = false
+    for i in 1..vm.atoms.len() {
+        if !seen.has(i.to_u32()) && vm.atoms[i].kind != .Free {
+            vm.atoms[i].kind = .Free
+            vm.atoms[i].text = NO_STR
+            vm.free_atoms.push(i.to_u32())
+            dropped = true
+        }
+    }
+    if dropped { vm.rebuild_atom_table(vm.atom_table.len()) }
+}

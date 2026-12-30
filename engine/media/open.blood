@@ -1,0 +1,481 @@
+namespace media
+
+// What a player needs, whatever kind of file it has.
+
+/// A file with sound or pictures that comes in pieces.
+pub struct File {
+    kind: FileKind
+    // Only the one of its kind is in use.
+    priv mp4: Mp4
+    priv frames: FrameFile
+    priv wav: Wav
+    priv webm: Webm
+    priv ogg: Ogg
+    priv flac: FlacFile
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileKind { Mp4, Frames, Wav, Webm, Ogg, Flac }
+
+/// Finds out from the start of a file what it is. 12 bytes say it, and `size` is that of the whole file, or 0. `None` for
+/// files that nobody here can read.
+pub fn File.open(start: [u8], size: u64) -> Option<File> {
+    let .Some(kind) = kind_of(start) else { return .None }
+    .Some(File { kind, mp4: Mp4.new(), frames: FrameFile.new(size), wav: Wav.new(), webm: Webm.new(), ogg: Ogg.new(size), flac: FlacFile.new(size) })
+}
+
+priv fn kind_of(start: [u8]) -> Option<FileKind> {
+    if start.len < 12 { return .None }
+    let (a, b) = (std.bytes.load_u32_be(start, 0), std.bytes.load_u32_be(start, 4))
+    // `ftyp`, and what others start with: `moov`, `mdat`, `free`, `skip`, `wide`, `styp` and `moof`.
+    if b is 0x6674_7970 | 0x6D6F_6F76 | 0x6D64_6174 | 0x6672_6565 | 0x736B_6970 | 0x7769_6465 | 0x7374_7970 | 0x6D6F_6F66 { return .Some(.Mp4) }
+    // `RIFF` with `WAVE` in it, and a title of `ID3`.
+    if a == 0x5249_4646 && std.bytes.load_u32_be(start, 8) == 0x5741_5645 { return .Some(.Wav) }
+    if a.to_u64() == EBML { return .Some(.Webm) }
+    if a == OGGS { return .Some(.Ogg) }
+    // `fLaC`
+    if a == 0x664C_6143 { return .Some(.Flac) }
+    if tag_at(start) != 0 || frame_head(start) is .Some(_) { .Some(.Frames) } else { .None }
+}
+
+/// Adds bytes from the place `at` in a file to those that are held, which begin at `start`. If something is missing between them, they come
+/// in their place.
+fn hold_bytes(mut held: Vec<u8>, mut start: u64, at: u64, bytes: [u8]) fails { Broken } {
+    if at >= MAX_PLACE { fail Broken { why: "a file without an end" } }
+    let end = start + held.len()
+    if at > end || at < start {
+        held = bytes.to_vec()
+        start = at
+    } else if at + bytes.len() > end { held.push_bytes(bytes[end - at..]) }
+}
+
+/// Where in the file it goes on, or `None` when nothing that comes matters any more.
+pub fn File.wants(f: File) -> Option<u64> { match f.kind { .Mp4 => f.mp4.wants(), .Frames => f.frames.wants(), .Wav => f.wav.wants(), .Webm => f.webm.wants(), .Ogg => f.ogg.wants(), .Flac => f.flac.wants() } }
+
+/// Takes bytes from the place `at` in the file, and answers the samples that are complete with them.
+pub fn File.feed(mut f: File, at: u64, bytes: [u8]) -> Vec<Sample> fails { Broken } {
+    match f.kind { .Mp4 => f.mp4.feed(at, bytes)?, .Frames => f.frames.feed(at, bytes)?, .Wav => f.wav.feed(at, bytes)?, .Webm => f.webm.feed(at, bytes)?, .Ogg => f.ogg.feed(at, bytes)?, .Flac => f.flac.feed(at, bytes)? }
+}
+
+/// Goes to a time, or to a key frame before it: `wants` says where that is. Answers `false` when it can't.
+pub fn File.seek(mut f: File, time: f64) -> bool { match f.kind { .Mp4 => f.mp4.seek(time), .Frames => f.frames.seek(time), .Wav => f.wav.seek(time), .Webm => f.webm.seek(time), .Ogg => f.ogg.seek(time), .Flac => f.flac.seek(time) } }
+
+/// Forgets what is only half there, as something new starts at `at`: for `SourceBuffer.abort()`.
+pub fn File.restart(mut f: File, at: u64) {
+    match f.kind {
+        .Mp4 => f.mp4.restart(at)
+        .Webm => f.webm.restart(at)
+        _ => {}
+    }
+}
+
+/// Whether the rest of a part with samples is still missing.
+pub fn File.is_inside(f: File) -> bool { match f.kind { .Mp4 => f.mp4.is_inside(), .Frames => f.frames.is_inside(), _ => false } }
+
+/// What is in it, as soon as that is known.
+pub fn File.tracks(f: File) -> view Vec<Track> from { f } { match f.kind { .Mp4 => f.mp4.tracks, .Frames => f.frames.tracks, .Wav => f.wav.tracks, .Webm => f.webm.tracks, .Ogg => f.ogg.tracks, .Flac => f.flac.tracks } }
+
+/// In seconds, or 0 when the file doesn't say.
+pub fn File.duration(f: File) -> f64 { match f.kind { .Mp4 => f.mp4.duration, .Frames => f.frames.duration, .Wav => f.wav.duration, .Webm => f.webm.duration, .Ogg => f.ogg.duration, .Flac => f.flac.duration } }
+
+/// Unpacks the sound of a track, whatever it is packed with.
+pub struct Voice {
+    // One of these has one.
+    priv aac: Vec<Aac>
+    priv mp3: Vec<Mp3>
+    priv opus: Vec<Opus>
+    priv vorbis: Vec<Vorbis>
+    priv flac: Vec<Flac>
+    priv pcm: Vec<Pcm>
+}
+
+pub fn Voice.new(t: Track) -> Voice fails { Broken } {
+    let v = Voice { aac: [], mp3: [], opus: [], vorbis: [], flac: [], pcm: [] }
+    match t.codec {
+        .Aac => v.aac.push(Aac.new(t.setup)?)
+        .Mp3 => v.mp3.push(Mp3.new())
+        .Opus => v.opus.push(Opus.new(t.setup)?)
+        .Vorbis => v.vorbis.push(Vorbis.new(t.setup)?)
+        .Flac => v.flac.push(Flac.new(t.setup)?)
+        .Pcm => v.pcm.push(Pcm.new(t.setup)?)
+        _ => fail Broken { why: "sound of an unknown kind" }
+    }
+    v
+}
+
+/// Unpacks a sample: numbers from -1 to 1 for each channel, in turns. The channels are left, right, middle, low, and
+/// those behind.
+pub fn Voice.push(mut v: Voice, data: [u8]) -> Vec<f32> fails { Broken } {
+    if !v.aac.is_empty() { return v.aac[0].push(data)? }
+    if !v.mp3.is_empty() { return v.mp3[0].push(data)? }
+    if !v.opus.is_empty() { return v.opus[0].push(data)? }
+    if !v.vorbis.is_empty() { return v.vorbis[0].push(data)? }
+    if !v.flac.is_empty() { return v.flac[0].push(data)? }
+    v.pcm[0].push(data)
+}
+
+/// How many channels the last sample had. MP3 can change that.
+pub fn Voice.channels(v: Voice) -> u32 { if !v.aac.is_empty() { v.aac[0].channels } else if !v.mp3.is_empty() { v.mp3[0].channels } else if !v.opus.is_empty() { v.opus[0].channels } else if !v.vorbis.is_empty() { v.vorbis[0].channels } else if !v.flac.is_empty() { v.flac[0].channels } else { v.pcm[0].channels } }
+
+/// How many samples of each channel make a second, or 0 if only its file says that.
+pub fn Voice.rate(v: Voice) -> u32 { if !v.aac.is_empty() { v.aac[0].rate } else if !v.mp3.is_empty() { v.mp3[0].rate } else if !v.vorbis.is_empty() { v.vorbis[0].rate } else if !v.opus.is_empty() { 48_000 } else { 0 } }
+
+/// Forgets what came before, after a jump.
+pub fn Voice.reset(mut v: Voice) {
+    for x in mut v.aac { x.reset() }
+    for x in mut v.mp3 { x.reset() }
+    for x in mut v.opus { x.reset() }
+    for x in mut v.vorbis { x.reset() }
+}
+
+/// Unpacks the pictures of a track, whatever they are packed with: all three parts of that, one after the other.
+pub struct Film {
+    priv reader: FilmReader
+    priv brightness: FilmMaker
+    priv colours: FilmMaker
+}
+
+pub fn Film.new(t: Track) -> Film fails { Broken } { Film { reader: FilmReader.new(t)?, brightness: FilmMaker.new(false), colours: FilmMaker.new(true) } }
+
+/// Unpacks a sample, which is one picture, or none for now. They come out in the order they have to be unpacked, not in that
+/// they are shown. `is_late`: it is left out if no other needs it.
+pub fn Film.push(mut f: Film, s: Sample, is_late: bool) -> Option<Picture> fails { Broken } {
+    let plan = f.reader.read(s, is_late)?
+    let (y, uv) = (f.brightness.make(plan), f.colours.make(plan))
+    f.reader.take_back(move plan)
+    whole_picture(move y, move uv)
+}
+
+/// A picture of what both makers made. Some kinds have the colours with the brightness, and then the second one has nothing.
+pub fn whole_picture(move y: Option<Picture>, move uv: Option<Picture>) -> Option<Picture> {
+    let .Some(p) = move y else { return .None }
+    if move uv is .Some(c) { p.join(move c) }
+    .Some(move p)
+}
+
+/// The first of three parts that unpack a film. It reads samples in their order, and makes no pictures. A maker for brightness and one
+/// for colours do that, and need nothing of each other. So all three can work at the same time, this one on the next sample already.
+pub struct FilmReader {
+    // One of these has one.
+    priv h264: Vec<H264>
+    priv vp8: Vec<Vp8> = []
+    priv vp9: Vec<Vp9>
+    priv av1: Vec<Av1> = []
+    /// For how much one sees of the pictures, once they say so.
+    priv alpha8: Vec<Vp8> = []
+    priv alpha: Vec<Vp9> = []
+    /// A sample that can't be shared, and whether it is late.
+    priv whole: Option<(Sample, bool)> = .None
+}
+
+/// A part of a picture that can be read beside its others.
+pub struct FilmPart {
+    // One of these is there.
+    priv column: Vec<Vp9Column> = []
+    priv tile: Vec<Av1Tile> = []
+}
+
+/// What a reader found in a sample: all that makers have to know.
+pub struct FilmPlan {
+    priv h264: Vec<H264Plan> = []
+    priv vp8: Vec<Vp8Plan> = []
+    priv vp9: Vec<Vp9Plan> = []
+    priv av1: Vec<Av1Plan> = []
+    priv alpha8: Vec<Vp8Plan> = []
+    priv alpha: Vec<Vp9Plan> = []
+}
+
+/// Makes the brightness of pictures, or their colours. It has to see all plans in their order.
+pub struct FilmMaker {
+    priv colours: bool
+    priv h264: H264Maker
+    priv vp8: Vp8Maker
+    priv vp9: Vp9Maker
+    /// It makes all planes, so only that for brightness has something to do.
+    priv av1: Av1Maker
+    priv alpha8: Vp8Maker
+    priv alpha: Vp9Maker
+}
+
+pub fn FilmReader.new(t: Track) -> FilmReader fails { Broken } {
+    let r = FilmReader { h264: [], vp9: [] }
+    match t.codec {
+        .H264 => r.h264.push(H264.new(t.setup)?)
+        .Vp8 => r.vp8.push(Vp8.new())
+        .Vp9 => r.vp9.push(Vp9.new())
+        .Av1 => r.av1.push(Av1.new(t.setup))
+        _ => fail Broken { why: "pictures of an unknown kind" }
+    }
+    r
+}
+
+/// Reads a sample. `is_late`: a picture that no other needs is left out.
+pub fn FilmReader.read(mut r: FilmReader, s: Sample, is_late: bool) -> FilmPlan fails { Broken } {
+    r.open(s, is_late)
+    loop {
+        let parts = r.begin()
+        if parts.is_empty() { return r.close()? }
+        for t in mut parts { r.read_part(mut t) }
+        r.end(move parts)
+    }
+}
+
+/// The same in steps, for many threads: once a sample is open, `begin` gives parts of it that can be read side by side by `read_part`, and
+/// `end` takes them back, as long as there are any. Then `close` has what came of it.
+pub fn FilmReader.open(mut r: FilmReader, s: Sample, is_late: bool) {
+    r.whole = .None
+    if !r.av1.is_empty() { return r.av1[0].open(s.data, s.time, is_late) }
+    if r.vp9.is_empty() || !s.alpha.is_empty() { r.whole = .Some((s.clone(), is_late)) } else { r.vp9[0].open(s.data, s.time, is_late) }
+}
+
+pub fn FilmReader.begin(mut r: FilmReader) -> Vec<FilmPart> {
+    let out: Vec<FilmPart> = []
+    if !r.av1.is_empty() { for t in move r.av1[0].begin() { out.push(FilmPart { tile: [move t] }) } } else if r.whole.is_none() && !r.vp9.is_empty() { for t in move r.vp9[0].begin() { out.push(FilmPart { column: [move t] }) } }
+    out
+}
+
+pub fn FilmReader.read_part(r: FilmReader, mut p: FilmPart) {
+    for t in mut p.column { t.read(r.vp9[0]) }
+    for t in mut p.tile { t.read(r.av1[0]) }
+}
+
+pub fn FilmReader.end(mut r: FilmReader, move parts: Vec<FilmPart>) {
+    let (columns, tiles): (Vec<Vp9Column>, Vec<Av1Tile>) = ([], [])
+    for p in move parts {
+        let FilmPart { column, tile } = move p
+        columns.append_move(move column)
+        tiles.append_move(move tile)
+    }
+    if r.av1.is_empty() { r.vp9[0].end(move columns) } else { r.av1[0].end(move tiles) }
+}
+
+pub fn FilmReader.close(mut r: FilmReader) -> FilmPlan fails { Broken } {
+    let whole = std.mem.replace(mut r.whole, .None)
+    if move whole is .Some(x) { return r.read_whole(x.0, x.1)? }
+    if !r.av1.is_empty() { return FilmPlan { av1: r.av1[0].close()? } }
+    FilmPlan { vp9: r.vp9[0].close()? }
+}
+
+priv fn FilmReader.read_whole(mut r: FilmReader, s: Sample, is_late: bool) -> FilmPlan fails { Broken } {
+    let out = FilmPlan {}
+    if !r.vp8.is_empty() {
+        if !s.alpha.is_empty() {
+            if r.alpha8.is_empty() { r.alpha8.push(Vp8.new()) }
+            if move r.alpha8[0].read(s.alpha, s.time, is_late)? is .Some(x) { out.alpha8.push(move x) }
+        }
+        match try r.vp8[0].read(s.data, s.time, is_late) {
+            .Ok(all) => { if move all is .Some(x) { out.vp8.push(move x) } }
+            // The makers have to hear of what was fine.
+            .Err(e) => if out.alpha8.is_empty() { fail e }
+        }
+        return out
+    }
+    if r.vp9.is_empty() {
+        if move r.h264[0].read(s.data, s.time, is_late)? is .Some(x) { out.h264.push(move x) }
+        return out
+    }
+    if !s.alpha.is_empty() {
+        if r.alpha.is_empty() { r.alpha.push(Vp9.new()) }
+        out.alpha = r.alpha[0].read(s.alpha, s.time, is_late)?
+    }
+    match try r.vp9[0].read(s.data, s.time, is_late) {
+        .Ok(all) => { out.vp9 = move all }
+        // The makers have to hear of what was fine.
+        .Err(e) => if out.alpha.is_empty() { fail e }
+    }
+    out
+}
+
+/// Takes the memory of a plan back that is over, for the next one.
+pub fn FilmReader.take_back(mut r: FilmReader, move p: FilmPlan) {
+    let FilmPlan { h264, vp8, vp9, av1, alpha8, alpha } = move p
+    for x in move h264 { if !r.h264.is_empty() { r.h264[0].take_back(move x) } }
+    for x in move vp8 { if !r.vp8.is_empty() { r.vp8[0].take_back(move x) } }
+    for x in move alpha8 { if !r.alpha8.is_empty() { r.alpha8[0].take_back(move x) } }
+    for x in move vp9 { if !r.vp9.is_empty() { r.vp9[0].take_back(move x) } }
+    for x in move av1 { if !r.av1.is_empty() { r.av1[0].take_back(move x) } }
+    for x in move alpha { if !r.alpha.is_empty() { r.alpha[0].take_back(move x) } }
+}
+
+/// Whether many threads should share the work. Waking them costs more than they save on small pictures.
+pub fn FilmPlan.is_large(p: FilmPlan) -> bool {
+    p.vp9.any({ x => x.wide * x.high >= LARGE_FILM }) || p.vp8.any({ x => x.wide * x.high >= LARGE_FILM }) || p.h264.any({ x => x.wide * x.high * 256 >= LARGE_FILM }) || p.av1.any({ x => x.h.full_wide * x.h.high >= LARGE_FILM })
+}
+
+priv const LARGE_FILM: u64 = 1280 * 720
+
+/// How many pictures of a plan have to be made one after the other.
+pub fn FilmPlan.steps(p: FilmPlan) -> u64 { std.num.max(std.num.max(p.vp9.len(), p.av1.len()), 1) }
+
+pub fn FilmMaker.new(colours: bool) -> FilmMaker { FilmMaker { colours, h264: H264Maker.new(colours), vp8: Vp8Maker.new(colours), vp9: Vp9Maker.new(colours), av1: Av1Maker.new(), alpha8: Vp8Maker.new(false), alpha: Vp9Maker.new(false) } }
+
+/// The picture that is to be seen after this sample, with only the planes that this one makes.
+pub fn FilmMaker.make(mut m: FilmMaker, plan: FilmPlan) -> Option<Picture> {
+    let out: Option<Picture> = .None
+    for step in 0..plan.steps() { out = m.make_step(plan, step, true, std.mem.replace(mut out, .None)) }
+    move out
+}
+
+/// A plan has steps, one after the other. `before`: what the step before gave. After the last one it is the picture that is to be seen, if
+/// somebody `wants` it.
+pub fn FilmMaker.make_step(mut m: FilmMaker, plan: FilmPlan, step: u64, wants: bool, move before: Option<Picture>) -> Option<Picture> {
+    if step < plan.vp9.len() { if m.vp9.make(plan.vp9[step], wants) is .Some(p) { before = .Some(p) } }
+    if step < plan.av1.len() && !m.colours { if m.av1.make(plan.av1[step], wants) is .Some(p) { before = .Some(p) } }
+    if step + 1 < plan.steps() { move before } else { m.make_rest(plan, move before) }
+}
+
+/// AV1 has its own way for many threads, which is no more work than for one. The maker of brightness lends a picture, whose chunks they make behind each
+/// other, each in a band of its own; then it takes that back, and lends the picture that is to be seen, for which they make the rows. `None` when there is
+/// nothing to do.
+pub fn FilmMaker.lend_chunks(mut m: FilmMaker, plan: FilmPlan, step: u64) -> Option<Chunks> { if step < plan.av1.len() && !m.colours { m.av1.lend(plan.av1[step]) } else { .None } }
+
+pub fn FilmMaker.make_chunk<T: Dot>(m: FilmMaker, plan: FilmPlan, step: u64, k: u64, mut out: [T], mut band: Band1) { T.make_chunk(m.av1, plan.av1[step], k, mut out, mut band) }
+
+pub fn FilmMaker.take_chunks(mut m: FilmMaker, move c: Chunks) { m.av1.take(move c) }
+
+pub fn FilmMaker.lend_picture(mut m: FilmMaker, plan: FilmPlan, step: u64, wants: bool) -> Option<Picture> { if step < plan.av1.len() && !m.colours { m.av1.lend_picture(plan.av1[step], wants) } else { .None } }
+
+pub fn FilmMaker.make_rows(m: FilmMaker, plan: FilmPlan, step: u64, plane: u64, from: u64, mut out: [u8]) { m.av1.make_rows(plan.av1[step], plane, from, mut out) }
+
+/// Whether it goes that way.
+pub fn FilmPlan.has_chunks(p: FilmPlan) -> bool { !p.av1.is_empty() }
+
+/// A step for many threads, which is sooner done but more work in all. It has two rounds: `late` is the second one. In a round every plane (0 for
+/// brightness, and 1 and 2) has its strips lent, made side by side and taken back, if there are any, and then the same with its bands. The makers
+/// `finish` each round, which they can do side by side.
+pub fn FilmMaker.lend_strips(mut m: FilmMaker, plan: FilmPlan, step: u64, late: bool, plane: u64) -> Vec<Strip9> {
+    if step >= plan.vp9.len() || m.colours != (plane > 0) { return [] }
+    if !late && plane < 2 { m.vp9.begin(plan.vp9[step]) }
+    m.vp9.lend_strips(plan.vp9[step], plane, late)
+}
+
+pub fn FilmMaker.make_strip(m: FilmMaker, plan: FilmPlan, step: u64, late: bool, plane: u64, mut t: Strip9) { m.vp9.make_strip(plan.vp9[step], plane, late, mut t) }
+
+pub fn FilmMaker.take_strips(mut m: FilmMaker, plane: u64, move all: Vec<Strip9>) { m.vp9.strips[plane] = move all }
+
+/// `None`: there is nothing to share.
+pub fn FilmMaker.lend(mut m: FilmMaker, plan: FilmPlan, step: u64, late: bool, plane: u64) -> Option<Lent> {
+    if step >= plan.vp9.len() || m.colours != (plane > 0) { return .None }
+    .Some(m.vp9.lend(plan.vp9[step], plane, late))
+}
+
+pub fn FilmMaker.make_band(m: FilmMaker, plan: FilmPlan, step: u64, late: bool, plane: u64, band: u64, mut out: [u8]) { m.vp9.make_band(plan.vp9[step], plane, late, band, mut out) }
+
+pub fn FilmMaker.give_back(mut m: FilmMaker, plane: u64, move all: Vec<u8>) { m.vp9.now.planes[plane] = move all }
+
+/// `wants` and `before` are those of `make_step`.
+pub fn FilmMaker.finish(mut m: FilmMaker, plan: FilmPlan, step: u64, late: bool, wants: bool, move before: Option<Picture>) -> Option<Picture> {
+    if !late {
+        if step < plan.vp9.len() { m.vp9.mend(plan.vp9[step]) }
+        return move before
+    }
+    if step < plan.vp9.len() { if m.vp9.finish(plan.vp9[step], wants) is .Some(p) { before = .Some(p) } }
+    if step + 1 < plan.steps() { move before } else { m.make_rest(plan, move before) }
+}
+
+/// Makes pictures of other kinds than VP9, and what one sees through.
+priv fn FilmMaker.make_rest(mut m: FilmMaker, plan: FilmPlan, move out: Option<Picture>) -> Option<Picture> {
+    let over: Option<Picture> = .None
+    for i in 0..plan.h264.len() { out = .Some(m.h264.make(plan.h264[i])) }
+    for i in 0..plan.vp8.len() { if m.vp8.make(plan.vp8[i]) is .Some(p) { out = .Some(p) } }
+    if !m.colours {
+        for i in 0..plan.alpha8.len() { if m.alpha8.make(plan.alpha8[i]) is .Some(p) { over = .Some(p) } }
+        for i in 0..plan.alpha.len() { if m.alpha.make(plan.alpha[i], true) is .Some(p) { over = .Some(p) } }
+    }
+    let .Some(p) = move out else { return .None }
+    // The brightness of the other one says it.
+    if move over is .Some(a) && a.width == p.width && a.height == p.height { p.alpha = std.mem.take(mut a.y) }
+    .Some(move p)
+}
+
+/// Puts the colours of a picture to its brightness.
+pub fn Picture.join(mut p: Picture, move colours: Picture) {
+    p.u = std.mem.take(mut colours.u)
+    p.v = std.mem.take(mut colours.v)
+}
+
+/// `Unsaid`: it may well play, but Chrome says no to it, and pages go by that. They often have another film for Chrome, and this one, which one sees through, for Safari.
+@derive(Copy, Eq, Show)
+pub enum Plays { No, Maybe, Probably, Unsaid }
+
+/// Whether something of this type can be played, such as `video/mp4; codecs="avc1.42E01E, mp4a.40.2"`: the answer of
+/// `canPlayType()`. `MediaSource.isTypeSupported()` is true for everything but `.No`, as long as it is MP4. `hevc`: whether a chip here unpacks that, where
+/// `Unsaid` means that nobody has seen it yet.
+pub fn plays(mime: str, hevc: Plays = .No) -> Plays {
+    let parts = mime.split(";")
+    let kind = parts[0].trim().ascii_lower_str()
+    let codecs = ""
+    for i in 1..parts.len() {
+        let pair = parts[i].split("=")
+        if pair.len() == 2 && pair[0].trim().eq_ignore_ascii_case("codecs") { codecs = pair[1].trim().replace("\"", "").replace("'", "") }
+    }
+    // What cameras write is of the same kind as MP4.
+    let is_unsaid = kind == "video/quicktime"
+    if codecs == "" {
+        return if is_unsaid { .Unsaid } else if kind is "audio/mpeg" | "audio/mp3" | "audio/aac" | "audio/flac" { .Probably } else if kind is "video/mp4" | "audio/mp4" | "video/x-m4v" | "audio/x-m4a" | "video/webm" | "audio/webm" | "video/x-matroska"
+            | "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/aacp" | "audio/ogg" | "video/ogg" | "application/ogg" { .Maybe } else { .No }
+    }
+    for codec in codecs.split(",") {
+        let c = codec.trim()
+        let is_bare = c is "hvc1" | "hev1"
+        if hevc != .No && (is_bare || plays_hevc(c)) && kind is "video/mp4" | "video/x-m4v" | "video/quicktime" { is_unsaid = is_unsaid || is_bare || hevc == .Unsaid; continue }
+        let fits = match kind {
+            "video/mp4" | "video/x-m4v" | "video/quicktime" => plays_h264(c) || plays_vp9(c) || plays_av1(c) || plays_aac(c) || c is "opus" | "Opus" || c.eq_ignore_ascii_case("flac")
+            "audio/mp4" | "audio/x-m4a" => plays_aac(c) || c is "opus" | "Opus" || c.eq_ignore_ascii_case("flac")
+            "video/x-matroska" => plays_h264(c) || plays_vp8(c) || plays_vp9(c) || plays_av1(c) || plays_aac(c) || c is "opus" | "vorbis" | "flac"
+            "video/webm" => plays_vp8(c) || plays_vp9(c) || plays_av1(c) || c is "opus" | "vorbis"
+            "audio/webm" => c is "opus" | "vorbis"
+            "audio/ogg" | "video/ogg" | "application/ogg" => c is "opus" | "vorbis" || c.eq_ignore_ascii_case("flac")
+            "audio/mpeg" | "audio/mp3" => c == "mp3"
+            "audio/wav" | "audio/x-wav" | "audio/wave" => c is "1" | "3" | "6" | "7"
+            "audio/aac" | "audio/aacp" => plays_aac(c)
+            _ => false
+        }
+        if !fits { return .No }
+    }
+    // Of H.264 with fuller colours Chrome isn't sure.
+    if is_unsaid { .Unsaid } else if codecs.contains(".F4") || codecs.contains(".f4") { .Maybe } else { .Probably }
+}
+
+/// `avc1.PPCCLL`, up to the High profile, and High 4:4:4 Predictive.
+priv fn plays_h264(codec: str) -> bool {
+    if !codec.starts_with("avc1.") && !codec.starts_with("avc3.") { return false }
+    let digits = codec[5..]
+    if digits.len() != 6 { return false }
+    let numbers = [0u32; 6]
+    for i in 0..6 {
+        let c = digits.byte(i)
+        numbers[i] = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { return false }
+    }
+    let (profile, level) = (numbers[0] * 16 + numbers[1], numbers[4] * 16 + numbers[5])
+    profile is 0x42 | 0x4D | 0x58 | 0x64 | 0xF4 && level > 0 && level <= MAX_LEVEL
+}
+
+priv fn plays_vp8(codec: str) -> bool { codec is "vp8" | "vp8.0" }
+
+/// `vp9`, or `vp09.PP.LL.DD` with up to five more numbers behind it: no HDR (16 or 18 as the seventh), whose colours nobody converts yet.
+priv fn plays_vp9(codec: str) -> bool {
+    let parts = codec.split(".")
+    if codec is "vp9" | "vp9.0" { return true }
+    if parts.len() < 4 || parts.len() > 9 || parts[0] != "vp09" || !(parts[1] is "00" | "01" | "02" | "03") || !(parts[3] is "08" | "10" | "12") || parts.len() > 6 && parts[6] is "16" | "18" { return false }
+    (std.num.parse_u64(parts[2]) ?? 99) <= MAX_LEVEL.to_u64()
+}
+
+/// `av01.P.LLT.DD`, with up to six more numbers behind it: a level up to 5.3, and no HDR (16 or 18 as the eighth) either.
+priv fn plays_av1(codec: str) -> bool {
+    let parts = codec.split(".")
+    if parts.len() < 4 || parts.len() > 10 || parts.any({ p => p.is_empty() }) || parts[0] != "av01" || !(parts[1] is "0" | "1" | "2") || !(parts[3] is "08" | "10" | "12") || parts.len() > 7 && parts[7] is "16" | "18" { return false }
+    let level = parts[2]
+    level.len() == 3 && (level.ends_with("M") || level.ends_with("H")) && (std.num.parse_u64(level[..2]) ?? 99) < 16
+}
+
+/// `hvc1.P.C.TLL`, with more behind it: 8 or 10 bits, and a level up to 6.2.
+priv fn plays_hevc(codec: str) -> bool {
+    let parts = codec.split(".")
+    if parts.len() < 4 || !(parts[0] is "hvc1" | "hev1") || !(parts[1] is "1" | "2") { return false }
+    let level = parts[3]
+    (level.starts_with("L") || level.starts_with("H")) && (std.num.parse_u64(level[1..]) ?? 999) <= 186
+}
+
+/// AAC in the kinds that can be played, of which some only without what makes them richer.
+priv fn plays_aac(codec: str) -> bool { codec is "mp4a.40.2" | "mp4a.40.02" | "mp4a.40.5" | "mp4a.40.05" | "mp4a.40.29" | "mp4a.67" | "mp4a.69" | "mp4a.6B" | "mp4a.6b" | "mp3" }

@@ -1,0 +1,90 @@
+# For agents and test suites
+
+[The README](../README.md#test-with-it) shows what answers look like. This is the rest, and `hemo help` lists all commands.
+
+## The first minute
+
+The same at a terminal, and with the tools of `hemo mcp`:
+
+    hemo --once open localhost:3000 then fill Email ada@example.com then click Join
+
+    open {"url": "localhost:3000"}
+    do   {"steps": [["fill", "Email", "ada@example.com"], ["click", "Join"]]}
+
+- A step is a list of words, numbers too: `["wait", "Saved", "5000"]`. `hemo help wait`, or `["help", "wait"]`, explains a command. `look {"what": "snapshot", "target": "main"}` shows a part of the page, and `eval {"script": "document.title"}` runs JavaScript.
+- `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` is no failure: a click has worked even if the page threw an error over it, so look for what should be there now.
+- Read the answer first. Commands wait until the page is at rest, so there is no need for a `wait` or a `snapshot` behind each. If something is still to come, the answer says so: wait for what you expect then, as with `wait '[role=alert]' 2000`, which gives up after 2 s. Timers more than 3 s away aren't reported.
+- `fill` replaces what a field holds, `type` adds to it, key by key. Many pages check a field only when it is left: `press Tab`. A dialog of the page is dismissed, unless `dialog accept` comes before the command that leads to it. `downloads` says where files were saved.
+- The first command starts a browser in the background, and the next ones use it, until `hemo quit` or 30 minutes without one. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `hemo mcp`.
+
+## What answers say
+
+- `+` came, `-` went, `~` is different now, `=` is a word of the browser, and `!` went wrong or needs a look. Lines without a sign are on the page. One there that begins with a sign itself is in quotes, so no page can speak for the browser.
+- `= sent:` and `= copied:` say what went to the server and to the clipboard, `= meanwhile: Loading…` what showed only until the page had an answer. An address is told unless it is the one that you opened, and the focus when it isn't where the command was.
+- `!` stands before errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs and crashes.
+- What looks like the row of a table is told as one: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.
+- Where several rows end in the same field, its name may stand once above them: `rows with textbox "Count" (required):`, then `Tea | e7 = "3"`, `Milk | e8 = "4"` and so on.
+- In a series of steps, `= As asked.` means the field you named by number changed just as you asked. Over MCP several of these count as one line: `= 3 steps as asked.` Other changes, such as a new total, are told instead.
+- Of a page that you saw before only what is different is told, with `= As before in tab 2 at /list?page=1` if it was like that elsewhere. `snapshot` shows the page again. Long lists are shortened, and logs to the last 20 entries. `snapshot '[role=log]'` asks for the whole log. Very long answers still have a limit.
+- An empty page gets up to 5 s more if something is still on its way. Where scripts only draw, as in a game, it says `canvas`: take a `screenshot`.
+
+## What commands act on
+
+- `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a name or a text as answers have it, such as `Add` or `'button "Add"'`, a CSS selector, or a point of a screenshot such as `120,300`. `'dialog "Your cart" button "Remove"'` is a thing in another one.
+- If a name fits several things equally well, also in frames, nothing is done, and the answer has up to five of them with their references. Take one of these, and go on from that step.
+- Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
+- `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
+- `hemo new localhost:3000 ada` opens a tab for another user, whose cookies and storage nobody else has, to see what two people do at the same time. `tabs` lists all, and `select 1` goes back to the first.
+- `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say. A PDF file is a page, too: `fill`, `check` and `choose` work on its form, and `pdf` saves the file itself with what stands in there.
+
+## Looking for faults
+
+- `hemo audit` finds what the text can't show: things covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` tries a phone.
+- `hemo styles e5` says why something looks as it does: its box, the CSS rules that apply to it, the strongest first, and what it inherits. `(lost)` stands behind what others decide.
+
+      e5 <button class="btn primary">
+      120 x 36 at 40,300: content 88 x 20, padding 8 16, margin 0 8 0 0; display inline-flex
+
+      .primary { background: var(--accent) } (/app.css:12:1)
+      .btn { padding: 8px 16px; background: silver (lost) } (/app.css:3:1, @layer base)
+
+- `hemo network /api` shows what was sent there and what came back, also over a WebSocket. `network slow 8000 /api` has answers from there come 8 s later, to look at the page while it waits, and `network fail /api` none, until `network ok`.
+- `hemo location America/New_York then reload` shows the page in the time zone there.
+- In `eval`, `$('p')` finds the first element and `$$('p')` an array of all, unless the page calls something else so. What somebody picked in the developer tools of the window (`F12`) is `$0` there, and `picked` as a target.
+
+## In the browser of a user
+
+Commands work in a browser of their own unless you say otherwise. `--window`, over MCP `window: "front"`, asks for the tab in front of the user and stays with it if they switch tabs. `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
+
+- Each `--session NAME` has its own tabs, cookies and storage until `hemo --behind --session NAME quit`, 30 minutes without a command, or the end of `hemo mcp`. Tabs still in a window then belong to the user.
+- While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into a field or an editor is told as `(filled in by the user)`, with all else that is in it, until you `fill` it, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.
+- `show "Please sign in here"` asks them to do something and waits up to 45 s for the tab back. A number after the text sets the wait in milliseconds (under 1,000 means seconds), at most 10 minutes. Repeat the same words to wait on without telling them twice. In a browser of your own, `show` alone opens a window until they close it or you run `hide`.
+- `hemo --behind --session NAME open https://mail.example --as-user` asks for a tab there with their own sign-in, and nothing loads before they agree. The question stands for 45 s, and longer if you try again. The yes counts for that tab, that website and you, until the tab closes. If it goes elsewhere, whoever led it there, you hear only which website that is, and `open` asks before it does so. `cookies`, `login` and `network slow` don't work there, links open no tabs, and files of other websites aren't kept. Over MCP it needs no NAME.
+- Commands see ads and trackers, but not in the tab of a user who wants none, nor where you work as them. `hemo --window network` says what was blocked there.
+
+In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` count, and `SSL_CERT_FILE` for the certificate of a proxy that reads along. If the environment names no proxy, the settings of Windows, macOS, GNOME or Plasma count.
+
+## Playwright, Puppeteer, Selenium and WebdriverIO
+
+Playwright, from version 1.57 on, and Puppeteer start `hemo` over [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/). Both need a path, not just a command on `PATH`. Use `./hemo` from its folder or give the full path:
+
+    use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
+    puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
+
+Suites for [WebDriver](https://w3c.github.io/webdriver/) need a driver, and `hemo` as their `browserName`:
+
+    ./hemo driver                   # http://127.0.0.1:4444
+
+    options = ArgOptions()          # selenium.webdriver.common.options
+    options.set_capability("browserName", "hemo")
+    driver = webdriver.Remote("http://127.0.0.1:4444", options=options)
+
+The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
+
+- Every session is a browser of its own, with its own cookies, so suites can run side by side.
+- `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
+- `acceptInsecureCerts` and `ignoreHTTPSErrors` count for servers on this computer. From elsewhere pages with bad certificates never open.
+- Passkeys and security keys are tried with [virtual authenticators](https://w3c.github.io/webauthn/#sctn-automation), as in Selenium's `add_virtual_authenticator()`.
+- Only programs on this computer can connect, and no website can.
+- Of BiDi, screencasts, extensions, `setBypassCSP` and the emulation of forced colours, scrollbars, text layout and the viewport tag are missing, and a new window is a new tab.
+- Playwright and Puppeteer can't do everything over BiDi yet, whatever the browser. In Playwright touch, `postData()` of requests, `emulateMedia` for more than the colour scheme and transparent screenshots are missing, in Puppeteer `resourceType()`, `emulateMediaFeatures()`, `metrics()` and `accessibility`.

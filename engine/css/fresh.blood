@@ -1,0 +1,441 @@
+namespace css
+
+// A sheet that comes late, or a rule that a script inserts, changes nothing for most elements. They keep what they
+// matched, and only those that something new fits, or that had something which is gone, are matched again.
+
+/// Which block of declarations it is, whatever its number: its tree, its sheet and how many of the same come before that, and the
+/// first declaration.
+@derive(Copy, Eq, Hash)
+pub struct BlockId {
+    tree: u32
+    sheet: u32
+    copy: u32
+    /// Another one when the sheet's place was given to a new one.
+    serial: u32
+    decls: u32
+    share: Share
+}
+
+/// What `Cascade.build` made of the rules, as far as the next time has to compare.
+pub struct Built {
+    /// For each block, and the place of its layer.
+    ids: Vec<BlockId>
+    layers: Vec<u64>
+    /// The marks, by tree and hash.
+    marks: Set<(u32, u64)>
+    /// A number for the document's `@keyframes`, one for all `@position-try`, and one for the types of custom properties.
+    frames: u64
+    tries: u64
+    types: u32
+    /// `Cascade.trees`
+    trees: Map<u32, u32>
+    /// For each mark about elements inside: what those have that the rules with it are for, as in `Wanted`. Rules that are for any element are in
+    /// `broad`, each with what stands left of the mark in it. An empty part is for one that always counts.
+    seekers: Map<u64, Vec<u16>> = Map.new()
+    broad: Map<u64, Vec<Span>> = Map.new()
+}
+
+/// Elements with one of these names, ids, classes or attributes have to be matched again.
+priv struct Wanted {
+    bits: Around
+}
+
+/// What elements inside need to have for the change from the marks `was` to those of `n`, which was just matched, to matter to
+/// them, together with what `Cascade.wants` has under number `with`. Answers the number of that, or nothing if it can be all of them.
+fn Cascade.want(mut k: Cascade, d: dom.Dom, n: dom.NodeId, was: u64, with: u32) -> Option<u32> {
+    let none: Vec<u64> = []
+    let before = if was == 0 { none } else { k.fitting.get_cloned(was)? }
+    let changed = [x for x in before if !k.fits.contains(x)]
+    for x in k.fits { if !before.contains(x) { changed.push(x) } }
+    let all = Wanted { bits: k.wants[with].bits }
+    for x in changed {
+        let bits = k.built.seekers.get_cloned(x)?
+        for b in bits { all.bits.add(b.to_u64()) }
+        // Such a rule only matters where the rest of it fits: `.menu > :first-child > *` not to the first child of something else.
+        for left in k.built.broad.get_cloned(x) ?? [] { if left.from == left.to || k.sel.matches(d, mut k.m, left, n) { return .None } }
+    }
+    k.wants.push(move all)
+    .Some((k.wants.len() - 1).to_u32())
+}
+
+/// Whether `n` has something that a frame looks for.
+fn Cascade.is_wanted(k: Cascade, d: dom.Dom, n: dom.NodeId, by: u32) -> bool {
+    if by == 0 { return false }
+    let w: view Wanted = k.wants[by]
+    let e: view dom.Node = d.nodes[n.i]
+    if w.bits.has_all(name_bit(WITH_NAME, k.sel.name_of(d, e))) || e.id != dom.NO_WORD && w.bits.has_all(name_bit(WITH_ID, k.sel.folded(e.id))) { return true }
+    for c in e.classes { if w.bits.has_all(name_bit(WITH_CLASS, k.sel.folded(c))) { return true } }
+    for a in e.attrs { if d.words.find(a.name) is .Some(x) && w.bits.has_all(name_bit(WITH_ATTR, x)) { return true } }
+    false
+}
+
+pub fn Built.new() -> Built { Built { ids: [], layers: [], marks: Set.new(), frames: 0, tries: 0, types: 0, trees: Map.new() } }
+
+/// Renumbers what elements matched when `old` was built, and marks those that have to be matched again. Answers
+/// `false` when it is better to start with all of them.
+pub fn Cascade.keep_matches(mut k: Cascade, c: Css, mut d: dom.Dom, old: Built) -> bool {
+    if k.lists.is_empty() || old.tries != k.built.tries { return false }
+    let places: Map<BlockId, u32> = Map.new()
+    for i in 0..k.built.ids.len() { places.insert(k.built.ids[i], i.to_u32()) }
+    // The same sheet twice in a tree, by an `@import`.
+    if places.len() < k.built.ids.len() { return false }
+    // The new numbers of the old blocks, which have to come in the same order in each tree.
+    let to: Vec<u32> = Vec.with_capacity(old.ids.len())
+    let is_old = Vec.filled<bool>(k.blocks.len(), false)
+    let next: Map<u32, u32> = Map.new()
+    for i in 0..old.ids.len() {
+        let j = places.get_cloned(old.ids[i]) ?? NOTHING
+        to.push(j)
+        if j == NOTHING { continue }
+        let tree = old.ids[i].tree
+        if j < (next.get_cloned(tree) ?? 0) || old.layers[i] != k.built.layers[j] { return false }
+        next.insert(tree, j + 1)
+        is_old[j] = true
+    }
+    if is_old.count({ x => x }) < k.blocks.len() / 2 { return false }
+
+    // The slots that weren't there, by the bucket they are in.
+    let fresh: Map<u64, Vec<Slot>> = Map.new()
+    // The trees that have new ones about elements outside of them: the host, what is in slots, and parts.
+    let reaching: Set<u32> = Set.new()
+    for key in k.buckets.keys() {
+        let at = k.buckets.get_cloned(key) ?? continue
+        for i in at.from..at.to {
+            let slot = k.slots[i]
+            let known = if slot.about == .Rule { is_old[slot.rank & ORDER_MASK] } else { old.marks.contains(((key >> 35).to_u32(), slot.rank)) }
+            if known { continue }
+            // Those for `::view-transition` are for nobody else.
+            if key >> 32 & 7 == PARTS.to_u64() && key & 0xFFFF_FFFF != dom.NO_WORD.id.to_u64() { continue }
+            if key >> 32 & 7 >= HOSTS.to_u64() { reaching.insert((key >> 35).to_u32()) } else { fresh.push_entry(key, slot) }
+        }
+    }
+
+    k.renumber(c, mut d, to, fresh, reaching, old.trees, old.frames != k.built.frames)
+}
+
+/// Takes in the sheets that came or went since the last `build`, without going through all of the others again. Answers whether elements keep
+/// what they matched, or nothing if that takes a `build`: when rules of other kinds came or went, or a lot.
+pub fn Cascade.build_more(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: font.Fonts) -> Option<bool> {
+    if k.stood.is_empty() || k.lists.is_empty() || k.basis != k.mark_of_browser(d) || k.slots.len() + k.blocks.len() > 3 * k.whole + 10_000 { return .None }
+    let numbers: Map<Vec<u64>, u32> = Map.new()
+    for i in 2..k.stood.len() { if !k.stood[i].is_empty() { numbers.insert([x.mark for x in k.stood[i]], i.to_u32()) } }
+    let (now, came, trees, used): (Vec<Stood>, Vec<Vec<Stood>>, Map<u32, u32>, Set<u32>) = ([], [], Map.new(), Set.new())
+    for (root, all) in k.standing(d) {
+        if all.any({ x => k.sheets[x.sheet].for_cues }) { return .None }
+        if root == dom.DOCUMENT {
+            now = all.clone()
+            continue
+        }
+        let key = [x.mark for x in all]
+        let i = numbers.get_cloned(key) ?? NOTHING
+        if i == NOTHING {
+            if !all.all({ x => x.is_plain }) { return .None }
+            i = (k.stood.len() + came.len()).to_u32()
+            numbers.insert(move key, i)
+            came.push(all.clone())
+        }
+        trees.insert(root.i, i)
+        let _ = used.insert(i)
+    }
+    // What a tree that went called by a name for all would still be found, without its sheet.
+    for i in 2..k.stood.len() { if !used.contains(i.to_u32()) && !k.stood[i].all({ x => x.is_plain && x.is_local }) { return .None } }
+    // Those of the document that stand in the same order as before keep their rules: which one of the old ones each is, or none if it has to be
+    // sorted in.
+    // shortcut: with one that went to the front all that it passed are sorted in again, find the longest row that stayed if pages move large ones
+    let (old, kept, next): (Vec<Stood>, Vec<Option<u64>>, u64) = (k.stood[0].clone(), [], 0)
+    for x in now {
+        let i = next
+        // The element around it can be the root of an `@scope`.
+        while i < old.len() && (old[i].mark != x.mark || !x.is_plain && old[i].around != x.around) { i += 1 }
+        kept.push(if i < old.len() { .Some(i) } else { .None })
+        if i < old.len() { next = i + 1 }
+    }
+    let news = [j for j in 0..now.len() if kept[j].is_none()]
+    let gone = [i for i in 0..old.len() if !kept.contains(.Some(i))]
+    if news.any({ j => !now[j].is_plain }) || gone.any({ i => !old[i].is_plain }) { return .None }
+    // A name that goes brings back what it hid, unless it only has other rules beside it now. And those of other trees count more.
+    let has_names = news.any({ j => !now[j].names.is_empty() })
+    if gone.any({ i => !old[i].names.all({ n => news.any({ j => now[j].names.contains(n) }) }) }) { return .None }
+    for i in if has_names { 2 } else { k.stood.len() }..k.stood.len() { if k.stood[i].any({ x => !x.is_plain || !x.is_local }) { return .None } }
+
+    let g = Gathered { tree: 0, copy: 0, slots: [], layers: [], named: [], within: 0, scope: 0, starts: false, owner: dom.NONE, marked: std.mem.replace(mut k.built.marks, Set.new()), subjects: [] }
+    let first = k.blocks.len()
+    k.stood[0] = move now
+    for j in 0..kept.len() { if kept[j] is .Some(i) { k.stood[0][j].blocks = old[i].blocks } }
+    k.gather_tree(mut c, 0, kept, false, mut g)
+    // One in a layer is from a sheet behind a new one, and any other counts more.
+    let named = [x.clone() for (layer, x) in std.mem.take(mut g.named) if has_names && layer == 0]
+
+    let ids = k.built.ids.clone()
+    let to = k.make_place(old, kept, gone, first)
+    if !to.is_empty() { for x in mut g.slots { if x.slot.about == .Rule { x.slot.rank = renumbered(x.slot.rank, to) } } }
+    // Where a sheet has another rule, the rest of it is the same as before.
+    let is_old = Vec.filled<bool>(k.blocks.len(), false)
+    if !gone.is_empty() {
+        let places: Map<BlockId, u32> = Map.new()
+        for j in news { for b in k.stood[0][j].blocks.from..k.stood[0][j].blocks.to { places.insert(k.built.ids[b], b) } }
+        // Between these it has to be, or lists of elements would be in the wrong order.
+        let (low, high): (u32, u32) = (0, 0)
+        for i in 0..old.len() {
+            let own = old[i].blocks
+            if own.from == own.to { continue }
+            if !gone.contains(i) {
+                low = to[own.to - 1] + 1
+                continue
+            }
+            high = k.blocks.len().to_u32()
+            for x in i + 1..old.len() { if old[x].blocks.from < old[x].blocks.to && !gone.contains(x) {
+                high = to[old[x].blocks.from]
+                break
+            } }
+            for b in own.from..own.to {
+                let at = places.get_cloned(ids[b]) ?? continue
+                if at < low || at >= high { continue }
+                to[b] = at
+                is_old[at] = true
+                low = at + 1
+            }
+        }
+    }
+    // A tree that nobody has any more keeps its rules, in case somebody has it again, but its animations may not outlive their sheet.
+    let had: Set<u32> = Set.new()
+    for i in k.trees.values() { let _ = had.insert(i) }
+    for i in 2..k.stood.len() {
+        let n = i.to_u32()
+        if had.contains(n) == used.contains(n) || k.stood[i].all({ x => x.names.is_empty() }) { continue }
+        if had.contains(n) {
+            for name in k.poses.keys() { if name.0 == n { let _ = k.poses.remove(name) } }
+            for name in k.plain_poses.keys() { if name.0 == n { let _ = k.plain_poses.remove(name) } }
+            continue
+        }
+        k.gather_tree(mut c, n, [.Some(0) for _ in k.stood[i]], false, mut g)
+        for (_, x) in std.mem.take(mut g.named) { if x is .Frames(name, poses) { k.name_frames(mut c, (n, name), poses) } }
+    }
+    for all in came {
+        k.stood.push(all.clone())
+        k.gather_tree(mut c, (k.stood.len() - 1).to_u32(), [], true, mut g)
+        // Only this tree can see its new animations. It is matched again below.
+        for (_, x) in std.mem.take(mut g.named) {
+            if x is .Frames(name, poses) { k.name_frames(mut c, (g.tree, name), poses) } else if !(x is .Font(_)) { named.push(x.clone()) }
+        }
+    }
+    let moves_anew = false
+    if !named.is_empty() {
+        let (faces, types) = (k.faces.clone(), k.vars.registered.clone())
+        for x in named {
+            match x {
+                .Frames(name, poses) => k.name_frames(mut c, (0, name), poses)
+                .Font(f) => faces.push(f.clone())
+                .Property(sheet, r) => k.read_type(mut c, sheet, r, mut types)
+                _ => {}
+            }
+        }
+        k.declare(mut fonts, faces)
+        k.give_types(mut c, move types)
+        let frames = k.frames_hashes().0
+        moves_anew = std.mem.replace(mut k.built.frames, frames) != frames
+    }
+
+    // With so much that is new, to start with all elements takes less.
+    let is_much = ids.len() - first > k.blocks.len() / 2 + is_old.count({ x => x })
+    let fresh: Map<u64, Vec<Slot>> = Map.new()
+    let reaching: Set<u32> = Set.new()
+    if !is_much { for x in g.slots {
+        let (tree, kind) = ((x.key >> 35).to_u32(), (x.key >> 32 & 7).to_u32())
+        if tree == 0 && x.slot.about == .Rule && is_old[x.slot.rank & ORDER_MASK] || kind == PARTS && x.key & 0xFFFF_FFFF != dom.NO_WORD.id.to_u64() { continue }
+        // Whatever has a new tree is matched again as a whole.
+        if kind >= HOSTS { let _ = reaching.insert(tree) } else if tree == 0 { fresh.push_entry(x.key, x.slot) }
+    } }
+    k.place(d, mut g.slots)
+    k.built.marks = std.mem.replace(mut g.marked, Set.new())
+    let before = std.mem.replace(mut k.trees, move trees)
+    k.built.trees = k.trees.clone()
+    .Some(!is_much && k.renumber(c, mut d, to, fresh, reaching, before, moves_anew))
+}
+
+@inline
+priv fn renumbered(rank: u64, to: Vec<u32>) -> u64 { rank & ~ORDER_MASK | to[rank & ORDER_MASK].to_u64() }
+
+/// Moves the blocks from `first` on, which are those of the new sheets of the document, to where these stand, and takes out what is `gone`. Answers the
+/// new numbers of all blocks by the old ones, or nothing if they are the same.
+priv fn Cascade.make_place(mut k: Cascade, old: Vec<Stood>, kept: Vec<Option<u64>>, gone: Vec<u64>, first: u64) -> Vec<u32> {
+    // What goes in front of a block.
+    let (all, waits): (Vec<(u64, Span)>, Vec<Span>) = ([], [])
+    for j in 0..kept.len() {
+        let own = k.stood[0][j].blocks
+        if own.from == own.to { continue }
+        if kept[j].is_none() {
+            waits.push(own)
+            continue
+        }
+        for x in waits { all.push((own.from.to_u64(), x)) }
+        waits.clear()
+    }
+    if gone.is_empty() && all.is_empty() { return [] }
+    for x in waits { all.push((first, x)) }
+    let (is_gone, order, next) = (Vec.filled<bool>(first, false), Vec<u32>.with_capacity(k.blocks.len()), 0u64)
+    for i in gone { for b in old[i].blocks.from..old[i].blocks.to { is_gone[b] = true } }
+    for b in 0..=first {
+        while next < all.len() && all[next].0 == b {
+            for x in all[next].1.from..all[next].1.to { order.push(x) }
+            next += 1
+        }
+        if b < first && !is_gone[b] { order.push(b.to_u32()) }
+    }
+
+    let to = Vec.filled<u32>(k.blocks.len(), NOTHING)
+    for i in 0..order.len() { to[order[i]] = i.to_u32() }
+    k.blocks = [k.blocks[b] for b in order]
+    k.built.ids = [k.built.ids[b] for b in order]
+    k.built.layers = [k.built.layers[b] for b in order]
+    for i in 0..k.stood.len() { for j in 0..k.stood[i].len() {
+        let own = k.stood[i][j].blocks
+        if own.from < own.to { k.stood[i][j].blocks = Span { from: to[own.from], to: to[own.to - 1] + 1 } }
+    } }
+    for (key, s) in k.buckets.entries() {
+        let end = s.from
+        for i in s.from..s.to {
+            let x = k.slots[i]
+            if x.about == .Rule {
+                if to[x.rank & ORDER_MASK] == NOTHING { continue }
+                x.rank = renumbered(x.rank, to)
+            }
+            k.slots[end] = x
+            k.names_around[end] = k.names_around[i]
+            end += 1
+        }
+        if end == s.from { let _ = k.buckets.remove(key) } else if end < s.to { k.buckets.insert(key, Span { from: s.from, to: end }) }
+    }
+    to
+}
+
+/// Gives the lists the numbers that blocks have now, and marks the elements that have to be matched again: whose rules are gone, and which
+/// one of the `fresh` slots may fit. `to`: by the old numbers, or empty if they are all the same. Answers `false` when it is better to start
+/// with all of them.
+priv fn Cascade.renumber(mut k: Cascade, c: Css, mut d: dom.Dom, to: Vec<u32>, fresh: Map<u64, Vec<Slot>>, reaching: Set<u32>, old_trees: Map<u32, u32>, moves_anew: bool) -> bool {
+    let gone = Vec.filled<bool>(k.lists.len(), false)
+    if !to.is_empty() { k.known_lists = Map.new() }
+    for i in 1..if to.is_empty() { 1 } else { k.lists.len() } {
+        let m = k.lists[i]
+        for j in m.at[0]..m.at[LISTS] {
+            let r = k.ranks[j]
+            if r >> ATTRIBUTE & 1 != 0 { continue }
+            let block = to[r & ORDER_MASK]
+            if block == NOTHING { gone[i] = true } else { k.ranks[j] = r & ~ORDER_MASK | block.to_u64() }
+        }
+        if gone[i] {
+            // Nobody will look at it again, least of all the next time.
+            k.lists[i].at = [m.at[0]; 27]
+            continue
+        }
+        k.known_lists.insert(list_hash(k.ranks.view_of()[m.at[0]..m.at[LISTS]], Matched { flags: m.flags & ~MEASURES, ..m }, m.at[0]), i.to_u32())
+    }
+    k.made_poses = Map.new()
+
+    // Where only rules of some trees are new, nobody has to go through the others. Some rules of the document reach into all of them, and trees
+    // without sheets, which are all number 1, are in no list.
+    let trees: Set<u32> = Set.new()
+    for key in fresh.keys() { let _ = trees.insert((key >> 35).to_u32()) }
+    let is_wide = moves_anew || gone.any({ x => x }) || reaching.contains(0) || trees.contains(1)
+    // A bit for each name that they are for, by the kind of their bucket. Most elements have none of those.
+    let asked: [u64; 5] = [0; 5]
+    for key in fresh.keys() { asked[key >> 32 & 7] |= 1 << (key & 63) }
+    let roots: Vec<dom.NodeId> = [dom.DOCUMENT]
+    if !is_wide {
+        for i in k.trees.keys() { roots.push(dom.NodeId { i }) }
+        for i in old_trees.keys() { if !k.trees.contains(i) && d.nodes[i].host.is_some() { roots.push(dom.NodeId { i }) } }
+    }
+    while roots.try_pop() is .Some(root) {
+        let host = d.nodes[root.i].host
+        k.m.host = host
+        let tree = k.tree_of(root)
+        if root != dom.DOCUMENT {
+            if reaching.contains(0) { return false }
+            // Those of a host that has a style already may concern the host, what it has in slots, and all in the tree. A tree with
+            // other sheets than before has another number.
+            let is_known = (c.of_node.get_cloned(host.i.to_u64()) ?? 0) != 0 && d.nodes[host.i].dirty != .All
+            if is_known && (reaching.contains(tree) || (old_trees.get_cloned(root.i) ?? 1) != tree) {
+                // What is in slots of slots is anywhere.
+                let at = d.nodes[host.i].first
+                while at.is_some() {
+                    if d.is_tag(at, .Slot) { return false }
+                    at = d.nodes[at.i].next
+                }
+                mark_as(mut d, host, .Children)
+                d.nodes[root.i].dirty = .All
+            }
+        }
+        if !is_wide && !trees.contains(tree) { continue }
+        let at = d.following(root, root)
+        while at.is_some() {
+            if is_wide && d.nodes[at.i].shadow.is_some() { roots.push(d.nodes[at.i].shadow) }
+            if at.i < k.rows.len() && k.rows[at.i].from != NOTHING && d.is_element(at) {
+                let turns = moves_anew && k.is_animated(c, at)
+                if turns { k.rows[at.i].from = NOTHING }
+                if turns || gone[k.rows[at.i].list] || k.try_fresh(d, at, tree, fresh, asked) { mark(mut d, at) }
+            }
+            at = d.following(at, root)
+        }
+    }
+    k.m.host = dom.NONE
+    mark_curtain(mut d)
+    true
+}
+
+/// Whether `n` or one of its pseudo-elements names an animation.
+fn Cascade.is_animated(k: Cascade, c: Css, n: dom.NodeId) -> bool {
+    let m = k.lists[k.rows[n.i].list]
+    c.styles[c.of_node[n.i]].animation != 0 || m.at[1] != m.at[LISTS] && STYLED_PSEUDOS.any({ p => c.pseudo(n, p) is .Some(s) && c.styles[s].animation != 0 })
+}
+
+@inline(always)
+priv fn is_asked(asked: [u64; 5], kind: u32, w: dom.Word) -> bool { asked[kind] >> (w.id & 63) & 1 != 0 }
+
+/// Whether one of these new rules may fit `n`. Adds what is new about others to its marks.
+@overflow(wrap)
+priv fn Cascade.try_fresh(mut k: Cascade, d: dom.Dom, n: dom.NodeId, tree: u32, fresh: Map<u64, Vec<Slot>>, asked: [u64; 5]) -> bool {
+    let e: view dom.Node = d.nodes[n.i]
+    let keys: Vec<u64> = []
+    if asked[ANY_ELEMENT] != 0 {
+        keys.push(bucket(tree, ANY_ELEMENT, dom.NO_WORD))
+        if State.Root.holds(d, k.m, n) { keys.push(bucket(tree, ANY_ELEMENT, ROOT)) }
+    }
+    if asked[WITH_NAME] != 0 && is_asked(asked, WITH_NAME, k.sel.name_of(d, e)) { keys.push(bucket(tree, WITH_NAME, k.sel.name_of(d, e))) }
+    if e.id != dom.NO_WORD && is_asked(asked, WITH_ID, k.sel.folded(e.id)) { keys.push(bucket(tree, WITH_ID, k.sel.folded(e.id))) }
+    if asked[WITH_CLASS] != 0 { for w in e.classes { if is_asked(asked, WITH_CLASS, k.sel.folded(w)) { keys.push(bucket(tree, WITH_CLASS, k.sel.folded(w))) } } }
+    if asked[WITH_ATTR] != 0 { for a in e.attrs { if d.words.find(a.name) is .Some(w) && is_asked(asked, WITH_ATTR, w) { keys.push(bucket(tree, WITH_ATTR, w)) } } }
+    if keys.is_empty() { return false }
+    let found = false
+    let more: Vec<u64> = []
+    k.turn_to(d, n)
+    for key in keys {
+        let .Some(slots) = fresh.get_view(key) else { continue }
+        for i in 0..slots.len() {
+            let slot = slots[i]
+            if slot.about == .Rule && found { continue }
+            if slot.rooted {
+                k.m.place = BY_ANY
+                found = found || (if slot.about == .Rule { k.hops_to_root(d, slot.scope, slot.parts, n).is_some() } else { k.fits_some_root(d, slot.parts, n) != 0 })
+                continue
+            }
+            if !slot.sure && !k.sel.matches(d, mut k.m, slot.parts, n) { continue }
+            match slot.about {
+                .Rule => { found = true }
+                .Inside => more.push(slot.rank)
+                .Beside => { k.rows[n.i].marks.beside += slot.rank }
+            }
+        }
+    }
+    k.rows[n.i].place |= k.m.place
+    if more.is_empty() { return found }
+    let was = k.rows[n.i].marks.inside
+    if was == 0 || k.fitting.contains(was) {
+        let all = k.fitting.get_cloned(was) ?? []
+        all.append_copy(more)
+        let now = was
+        for x in more { now += x }
+        k.fitting.insert(now, move all)
+    }
+    for x in more { k.rows[n.i].marks.inside += x }
+    found
+}

@@ -1,0 +1,357 @@
+namespace css
+
+/// Custom properties: their values, and the sets that `Style.vars` names by number.
+pub struct Vars {
+    /// Values by number, and their numbers by text. Value 0 stands for none.
+    pub values: Vec<Known>
+    priv known: Map<str, u32>
+    /// Set 0 is empty.
+    pub sets: Vec<VarSet>
+    priv known_sets: Map<u64, u32>
+    /// What `@property` or a script says about a name.
+    pub registered: Map<dom.Word, Registered>
+    /// What `syntax` allows, by the numbers in `Registered`. The first one takes anything.
+    pub syntaxes: Vec<Vec<Allowed>>
+    /// Whether some length in a typed value was a share of a container, or as long as something in the font.
+    pub shares: bool
+    pub measures: bool = false
+    /// Whether one of them waits for the size of the font.
+    pub waits: bool = false
+    /// The sets that rules gave, by that of the parent and the ranks of their blocks, for as long as those have these numbers. And whether
+    /// something else had a say in the last one, such as an attribute or the size of the font: then it isn't in there.
+    pub made: Map<Vec<u64>, u32>
+    pub depends: bool = false
+}
+
+/// A value that is ready to use: every `var()` in it is replaced.
+pub struct Known {
+    pub text: str
+    pub tokens: Vec<Token>
+}
+
+/// The custom properties of an element. Those without a value aren't in it.
+pub struct VarSet {
+    /// Sorted by name.
+    pub items: Vec<VarItem>
+    /// The set that children start from.
+    pub inherited: u32
+}
+
+@derive(Copy, Eq)
+pub struct VarItem {
+    /// In `Css.words`.
+    pub name: dom.Word
+    /// In `Vars.values`.
+    pub value: u32
+}
+
+@derive(Copy, Eq)
+pub struct Registered {
+    pub inherits: bool
+    /// The value where nothing sets one, or 0.
+    pub initial: u32
+    /// In `Vars.syntaxes`.
+    pub syntax: u32
+}
+
+/// The declaration of a custom property that won, on the way to its value. Or an attribute whose text counts as one.
+@derive(Copy)
+pub struct Won {
+    name: dom.Word
+    rank: u64
+    /// Or `OF_ATTRIBUTE`.
+    sheet: u32
+    /// In `Sheet.texts`, or in `VarScope.read`.
+    text: u32
+    decl: Decl
+    done: bool
+    /// When it waits for itself, and so has no value: the outermost one in the circle, in `VarScope.won`.
+    circle: Option<u64>
+    value: u32
+}
+
+/// For values that no declaration gives.
+priv const NO_DECL: Decl = Decl { prop: .Custom, important: false, value: .Plain, name: dom.NO_WORD, tokens: Span { from: 0, to: 0 } }
+
+/// What stands in for `Won.sheet` with an attribute.
+priv const OF_ATTRIBUTE: u32 = NOTHING
+
+/// Where `var()` and the others find the values of an element.
+pub struct VarScope {
+    /// The custom properties that it declares itself, sorted by name, as long as they are being worked out. After these `names`
+    /// come the attributes that were read so far.
+    won: Vec<Won> = []
+    names: u64 = 0
+    /// Which of them wait for others, the outermost first.
+    busy: Vec<u64> = []
+    /// Of the parent, and what of that is inherited. Or the finished set, twice.
+    parent: u32 = 0
+    start: u32 = 0
+    read: Vec<Known> = []
+    /// The sheet of the declaration, whose prefixes `attr()` can use.
+    sheet: u32 = 0
+    /// Something that an attribute says had a say in a condition.
+    is_tainted: bool = false
+}
+
+// How large a value may get, since each one can be several times the one it is made of.
+priv const MAX_TOKENS: u64 = 20_000
+priv const MAX_TEXT: u64 = 1_000_000
+/// How many custom properties can wait for each other in a row.
+priv const MAX_CHAIN: u64 = 100
+
+pub fn Vars.new() -> Vars {
+    Vars {
+        values: [Known { text: "", tokens: [] }], known: Map.new(), sets: [VarSet { items: [], inherited: 0 }],
+        known_sets: Map.new(), registered: Map.new(), syntaxes: [[]], shares: false, made: Map.new(),
+    }
+}
+
+/// The number of a value. Equal texts have the same.
+pub fn Vars.value(mut s: Vars, text: str, tokens: [Token]) -> u32 {
+    // The same words can stand for different addresses in different sheets.
+    let key = text.clone()
+    for t in tokens { if t.kind == .Url { key.push(" ${t.word.id}") } }
+    // And those that came out of an attribute can do less.
+    for i in 0..tokens.len() { if tokens[i].flags & TAINTED != 0 { key.push("\n$i") } }
+    if s.known.get_cloned(key) is .Some(i) { return i }
+    let i = s.values.len().to_u32()
+    s.values.push(Known { text: text.clone(), tokens: tokens.to_vec() })
+    s.known.insert(move key, i)
+    i
+}
+
+/// The value that a set has for a name, or 0.
+pub fn Vars.find(s: Vars, set: u32, name: dom.Word) -> u32 {
+    let items: view Vec<VarItem> = s.sets[set].items
+    let i = items.view_of().partition_point({ x => x.name.id < name.id })
+    if i < items.len() && items[i].name == name { items[i].value } else { 0 }
+}
+
+/// The value of a name for elements with a set, or 0.
+pub fn Vars.get(s: Vars, set: u32, name: dom.Word) -> u32 {
+    let found = s.find(set, name)
+    if found != 0 { return found }
+    if s.registered.get_cloned(name) is .Some(r) { r.initial } else { 0 }
+}
+
+pub fn Vars.is_typed(s: Vars, name: dom.Word) -> bool { s.registered.get_cloned(name) is .Some(r) && r.syntax != 0 }
+
+/// The number of a set. Equal ones have the same.
+priv fn Vars.keep(mut s: Vars, items: Vec<VarItem>) -> u32 {
+    if items.is_empty() { return 0 }
+    let hash = items_hash(items)
+    if s.known_sets.get_cloned(hash) is .Some(i) && s.sets[i].items == items { return i }
+    let i = s.sets.len().to_u32()
+    s.sets.push(VarSet { items: items.clone(), inherited: i })
+    s.known_sets.insert(hash, i)
+    if !s.registered.is_empty() {
+        let kept = items.clone()
+        kept.retain { x => if s.registered.get_cloned(x.name) is .Some(r) { r.inherits } else { true } }
+        if kept.len() < items.len() { s.sets[i].inherited = s.keep(kept) }
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn items_hash(items: Vec<VarItem>) -> u64 {
+    let h: u64 = items.len()
+    for x in items { h = (h ^ (x.name.id.to_u64() << 32 | x.value.to_u64())).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
+    h ^ h >> 32
+}
+
+/// The value of a custom property in a style, as text. Empty when it has none, and a space for an empty one. `set` is `Style.vars`.
+pub fn Css.variable(c: Css, set: u32, name: str) -> str {
+    let vars: view Vars = c.cascade.vars
+    let .Some(word) = c.words.find(name) else { return "" }
+    let value = if set < vars.sets.len() { vars.get(set, word) } else { 0 }
+    let text = vars.values[value].text.clone()
+    if value != 0 && text == "" { " " } else { text }
+}
+
+/// A text with every `var()` replaced by the custom properties of `set`, or nothing when one stands for nothing.
+pub fn Css.filled(c: Css, set: u32, text: view str) -> str {
+    let out = text.trim()
+    while (try out.find("var(")).ok() is .Some(from) {
+        let to = from + 4
+        let depth: u64 = 1
+        while to < out.len() && depth > 0 {
+            if out.byte(to) == '(' { depth += 1 } else if out.byte(to) == ')' { depth -= 1 }
+            to += 1
+        }
+        let inside = out[from + 4..std.num.max(to - 1, from + 4)].clone()
+        let end = inside.find(",") ?? inside.len()
+        let value = c.variable(set, inside[..end].trim())
+        if value == "" && end == inside.len() { return "" }
+        out = "${out[..from]}${if value != "" { value } else { inside[end + 1..].trim() }}${out[to..]}"
+    }
+    out
+}
+
+// --- The custom properties of an element --------------------------------------------------------
+
+/// The set of an element from what matched. `parent` is the set of its parent, and lengths are worked out
+/// in `x`.
+pub fn Cascade.vars_for(mut k: Cascade, mut c: Css, ranks: Vec<u64>, parent: u32, x: Cx) -> u32 {
+    let start = k.vars.sets[parent].inherited
+    let ranks = [r for r in ranks if k.block(r).flags & CUSTOM != 0 && k.block(r).share != .Colors]
+    if ranks.is_empty() && k.forced.is_empty() { return start }
+    let key: Vec<u64> = [parent.to_u64()]
+    key.append_copy(ranks)
+    // All poses have the same rank.
+    let is_kept = k.forced.is_empty() && !ranks.contains(POSE)
+    if is_kept && k.vars.made.get_cloned(key) is .Some(known) { return known }
+    k.vars.depends = false
+    let made = k.new_vars(mut c, ranks, parent, start, x)
+    if is_kept && !k.vars.depends { k.vars.made.insert(move key, made) }
+    made
+}
+
+priv fn Cascade.new_vars(mut k: Cascade, mut c: Css, ranks: Vec<u64>, parent: u32, start: u32, x: Cx) -> u32 {
+    let all: Vec<Won> = []
+    let normal = ranks.find_index({ r => r >> LEVEL >= PAGE_IMPORTANT }) ?? ranks.len()
+    for i in 0..=ranks.len() {
+        // What moves is stronger than everything but `!important`.
+        if i == normal { for f in k.forced { all.push(Won { name: f.name, rank: POSE, sheet: 0, text: 0, decl: NO_DECL, done: true, circle: .None, value: f.value }) } }
+        if i == ranks.len() { break }
+        let rank = ranks[i]
+        let block = k.block(rank)
+        for j in block.decls.from..block.decls.to {
+            let decl = k.sheets[block.sheet].decls[j]
+            if decl.prop != .Custom || decl.important != (rank >> LEVEL >= PAGE_IMPORTANT) { continue }
+            all.push(Won { name: decl.name, rank, sheet: block.sheet, text: block.text, decl, done: false, circle: .None, value: 0 })
+        }
+    }
+    if all.is_empty() { return start }
+    js.sort_by(mut all, { a, b => a.name.id.cmp(b.name.id) })
+    // The last one of each name, unless it goes back to the layers below.
+    k.scope = VarScope { parent, start }
+    let i: u64 = 0
+    while i < all.len() {
+        let end = i
+        while end < all.len() && all[end].name == all[i].name { end += 1 }
+        let last = end - 1
+        while all[last].decl.value is .Common(.RevertLayer) | .Common(.RevertRule) {
+            // All of the same rule, or of the same layer, are passed over.
+            let some = if all[last].decl.value is .Common(.RevertRule) { 0u64 } else { LAYER }
+            let own = all[last].rank >> some
+            let below = last
+            while below > i && all[below].rank >> some == own { below -= 1 }
+            if all[below].rank >> some == own { break }
+            last = below
+        }
+        k.scope.won.push(all[last])
+        i = end
+    }
+    let names = k.scope.won.len()
+    k.scope.names = names
+    for j in 0..names { let _ = k.settle(mut c, x, j) }
+
+    // Both lists are sorted by name.
+    let old = k.vars.sets[start].items.clone()
+    let items: Vec<VarItem> = []
+    let same = true
+    let next: u64 = 0
+    for w in k.scope.won.slice(0, names) {
+        while next < old.len() && old[next].name.id < w.name.id {
+            items.push(old[next])
+            next += 1
+        }
+        let had = next < old.len() && old[next].name == w.name
+        same = same && w.value == (if had { old[next].value } else { 0 })
+        if had { next += 1 }
+        if w.value != 0 { items.push(VarItem { name: w.name, value: w.value }) }
+    }
+    if same { return start }
+    while next < old.len() {
+        items.push(old[next])
+        next += 1
+    }
+    k.vars.keep(items)
+}
+
+/// Works out the value of `won[i]`, after those it refers to.
+fn Cascade.settle(mut k: Cascade, mut c: Css, x: Cx, i: u64) -> u32 {
+    let w = k.scope.won[i]
+    let first = w.circle ?? i
+    if k.scope.busy.find_index({ b => b == first }) is .Some(place) {
+        // Everything from there to here waits for itself. It goes on nevertheless, since there may be more circles.
+        for j in place..k.scope.busy.len() { k.scope.won[k.scope.busy[j]].circle = .Some(first) }
+        return 0
+    }
+    if w.done { return w.value }
+    if k.scope.busy.len() >= MAX_CHAIN { return 0 }
+    let value: u32 = match w.decl.value {
+        .Common(word) => k.common(w.name, word)
+        .Plain => {
+            let sheet: view Sheet = k.sheets[w.sheet]
+            let (text, v) = (sheet.text_of(w.text, w.decl.tokens), sheet.tokens.view_of()[w.decl.tokens.from..w.decl.tokens.to])
+            if !sheet.for_cues && v.any({ t => t.kind == .Url }) && !k.vars.is_typed(w.name) {
+                k.vars.value(text, sheet.with_own_addresses(mut c, w.text, w.decl.tokens))
+            } else { k.vars.value(text, v) }
+        }
+        .Open => {
+            k.scope.busy.push(i)
+            let out = Known { text: "", tokens: [] }
+            let ok = if w.sheet == OF_ATTRIBUTE { k.fill_attribute(mut c, x, w.text, mut out) } else { k.fill_decl(mut c, x, w.sheet, w.text, w.decl, mut out) }
+            k.scope.busy.truncate(k.scope.busy.len() - 1)
+            if k.scope.won[i].circle is .Some(_) {
+                k.scope.won[i].done = true
+                return 0
+            }
+            let (a, b) = trim(out.tokens, 0, out.tokens.len())
+            let v: [Token] = out.tokens.view_of()[a..b]
+            // shortcut: `revert-layer` out of a `var()` doesn't find the layers below, and counts as `unset`
+            if ok && w.sheet != OF_ATTRIBUTE && v.len() == 1 && v[0].kind == .Name && keyword<Common>(c.words.text(v[0].word)) is .Some(word) {
+                k.common(w.name, word)
+            } else if ok { k.vars.value(out.text.trim(), v) } else { 0 }
+        }
+    }
+    // A value that the type doesn't allow is as good as none.
+    if value != 0 && w.sheet != OF_ATTRIBUTE && k.vars.registered.get_cloned(w.name) is .Some(r) && r.syntax != 0 {
+        k.vars.depends = k.vars.depends || x.s.zoom != 1.0 || !is_alike(c, k.vars.values[value].tokens)
+        if x.settled_size.is_none() && k.vars.values[value].tokens.any({ t => t.kind == .BadString || t.kind == .Dimension && t.unit.is_of_font() && (x.root || !t.unit.is_of_root()) }) {
+            // The font can't go by a length that goes by the font: until its size is known no declaration with this in it is valid.
+            k.vars.waits = true
+            value = k.vars.value("\"\n", [Token { kind: .BadString, unit: .Other, flags: 0, word: dom.NO_WORD, n: 0, at: 0, num: 0.0 }])
+        } else {
+            value = k.vars.type_value(mut c, x, r.syntax, value)
+            if value == 0 && r.inherits { value = k.vars.find(k.scope.start, w.name) }
+        }
+    }
+    k.scope.won[i].done = true
+    k.scope.won[i].value = value
+    value
+}
+
+/// Whether a value with a type comes to the same for all elements. A length can go by the font, and a name can be `currentcolor`.
+priv fn is_alike(c: Css, v: [Token]) -> bool {
+    v.all({ t => match t.kind {
+        .Number | .Percent | .Hash | .Space | .Comma | .Delim | .OpenRound | .CloseRound => true
+        .Dimension => !t.unit.is_of_font() && !t.unit.is_of_container()
+        .Function => is_math(c.words.text(t.word)) && !is_counting(c.words.text(t.word))
+        _ => false
+    } })
+}
+
+/// The value that a keyword gives to a custom property.
+fn Cascade.common(k: Cascade, name: dom.Word, word: Common) -> u32 {
+    match word {
+        .Initial => 0
+        .Inherit => k.vars.find(k.scope.parent, name)
+        _ => k.vars.find(k.scope.start, name)
+    }
+}
+
+/// The value that `var(name)` stands for, or 0.
+fn Cascade.look_up(mut k: Cascade, mut c: Css, x: Cx, name: dom.Word) -> u32 {
+    let i = k.scope.won.view_of()[..k.scope.names].partition_point({ x => x.name.id < name.id })
+    if i >= k.scope.names || k.scope.won[i].name != name { return k.vars.get(k.scope.start, name) }
+    let found = k.settle(mut c, x, i)
+    if found != 0 { found } else { k.vars.get(0, name) }
+}
+
+/// The value `0px`.
+fn Vars.zero(mut s: Vars) -> u32 {
+    s.value("0px", [Token { kind: .Dimension, unit: .Px, flags: INTEGER, word: dom.NO_WORD, n: 0, at: 0, num: 0.0 }])
+}

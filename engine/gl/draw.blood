@@ -1,0 +1,906 @@
+/// Draw calls: corners through the vertex shader, and points, lines and triangles out of them.
+namespace gl
+
+/// What a draw call says. `indices` is their type and where they begin in their buffer.
+@derive(Copy)
+pub struct Call { pub mode: u32, pub first: i32, pub count: i32, pub times: i32, pub indices: Option<(u32, i64)> }
+
+/// Corners that go through the vertex shader before anything is made of them.
+const ROOM: u64 = 960
+priv const CACHE: u64 = 2048
+/// About fifteen seconds. See `Ins.cost`.
+const FUEL: u64 = 1_500_000_000
+
+/// The corners that wait: which, and of which instance. And where each of the last ones is, by its number.
+priv struct Waiting {
+    vertices: Vec<u32>
+    instances: Vec<u32>
+    /// Number, round and place.
+    known: Vec<(u32, u32, u32)>
+    round: u32
+    /// What to draw: a point, line or triangle by the places of its corners, and how many more than one it has.
+    shapes: Vec<[u32; 4]>
+}
+
+priv fn Waiting.new() -> Waiting { Waiting { vertices: [], instances: [], known: Vec.filled(CACHE, (0, 0, 0)), round: 1, shapes: [] } }
+
+@inline(always)
+priv fn Waiting.place(mut w: Waiting, vertex: u32, instance: u32) -> u32 {
+    let i = vertex.to_u64() % CACHE
+    let (v, round, at) = w.known[i]
+    if v == vertex && round == w.round { return at }
+    let at = w.put(vertex, instance)
+    w.known[i] = (vertex, w.round, at)
+    at
+}
+
+/// The same for a corner that isn't there yet for sure.
+@inline(always)
+priv fn Waiting.put(mut w: Waiting, vertex: u32, instance: u32) -> u32 {
+    let at = w.vertices.len().to_u32()
+    w.vertices.push(vertex)
+    w.instances.push(instance)
+    at
+}
+
+/// Whether a draw call can go through. Remembers what is wrong if not.
+priv fn Gl.can_draw(mut g: Gl, c: Call) -> bool {
+    if c.mode > 6 {
+        g.wrong(INVALID_ENUM)
+        return false
+    }
+    if c.first < 0 || c.count < 0 || c.times < 0 {
+        g.wrong(INVALID_VALUE)
+        return false
+    }
+    let unit: i64 = if c.indices is .Some((kind, at)) {
+        let n: i64 = match kind {
+            UNSIGNED_BYTE => 1
+            UNSIGNED_SHORT => 2
+            UNSIGNED_INT if !g.is_old || g.has("oes_element_index_uint") => 4
+            _ => {
+                g.wrong(INVALID_ENUM)
+                return false
+            }
+        }
+        if at < 0 {
+            g.wrong(INVALID_VALUE)
+            return false
+        }
+        if at % n != 0 {
+            g.wrong(INVALID_OPERATION)
+            return false
+        }
+        n
+    } else { 0 }
+    let v = g.state.vertices
+    let p = g.state.program
+    let has_program = p != 0 && g.programs.items[p].linked.get_view(0) is .Some(_) && g.programs.items[p].is_linked
+    if c.indices is .Some(_) && g.arrays.items[v].indices == 0 || !has_program {
+        g.wrong(INVALID_OPERATION)
+        return false
+    }
+    let x = g.feedbacks.items[g.state.feedback].mode
+    let f: view Feedback = g.feedbacks.items[g.state.feedback]
+    if f.is_active && !f.is_paused {
+        let kind: u32 = if c.mode == 0 { 0 } else if c.mode < 4 { 1 } else { 4 }
+        if c.indices is .Some(_) || kind != x || f.program != p || c.mode != x {
+            g.wrong(INVALID_OPERATION)
+            return false
+        }
+    }
+    if g.frame_status(g.state.draw_frame) != COMPLETE {
+        g.wrong(INVALID_FRAMEBUFFER_OPERATION)
+        return false
+    }
+    let (front, back) = (g.state.stencil[0], g.state.stencil[1])
+    if g.state.has_stencil && g.has_parts(g.state.draw_frame).1 && (front.read & 255 != back.read & 255 || front.write & 255 != back.write & 255 || std.num.min(std.num.max(front.reference, 0), 255) != std.num.min(std.num.max(back.reference, 0), 255)) {
+        g.wrong(INVALID_OPERATION)
+        return false
+    }
+    // What the arrays have must be enough.
+    let all_step = true
+    let has_attribute = false
+    let .Some(l) = g.programs.items[p].linked.get_view(0) else { return false }
+    let is_short = false
+    for i in 0..MAX_ATTRIBUTES {
+        let s = g.arrays.items[v].sources[i]
+        let used = l.attributes.find({ a => i.to_u32() >= a.location && i.to_u32() < a.location + a.ty.cols.to_u32() })
+        if s.is_on && s.buffer == 0 { is_short = true }
+        if used is .Some(a) {
+            has_attribute = true
+            if s.divisor == 0 { all_step = false }
+            let base: Base = if s.is_on { if !s.is_whole { .Float } else if s.kind is BYTE | SHORT | INT_TYPE { .Int } else { .Uint } } else { g.state.generic[i].1 }
+            if base != a.ty.base { is_short = true }
+            if !s.is_on || s.buffer == 0 || c.count == 0 || c.times == 0 { continue }
+            let last: u64 = if s.divisor == 0 { if c.indices is .Some(_) { continue } else { (c.first.to_i64() + c.count.to_i64() - 1).to_u64() } } else { (c.times.to_u32() - 1).to_u64() / s.divisor.to_u64() }
+            let size = source_bytes(s).to_u64()
+            let step = if s.stride == 0 { size } else { s.stride.to_u64() }
+            if s.offset.to_u64() + last * step + size > g.buffers.items[s.buffer].size { is_short = true }
+        }
+    }
+    // What a transform feedback writes to can't be read, nor be bound as anything else while it runs.
+    let captured = g.feedbacks.items[g.state.feedback].buffers
+    for (b, _, _) in captured {
+        if b == 0 { continue }
+        let is_read = g.arrays.items[v].sources.any({ s => s.is_on && s.buffer == b }) || c.indices is .Some(_) && g.arrays.items[v].indices == b || l.blocks.any({ x => g.state.blocks[x.binding].0 == b })
+        if is_read || g.feedbacks.items[g.state.feedback].is_active && !g.feedbacks.items[g.state.feedback].is_paused && g.is_torn(b) { is_short = true }
+    }
+    if c.indices is .Some((_, at)) { if c.count > 0 && c.times > 0 && at + unit * c.count.to_i64() > g.buffers.items[g.arrays.items[v].indices].size.to_i64() { is_short = true } }
+    if g.is_old && has_attribute && all_step { is_short = true }
+    if is_short || !g.blocks_are_there(p) || !g.samplers_agree(p) || !g.outputs_fit(p) || !g.can_capture(c) {
+        g.wrong(INVALID_OPERATION)
+        return false
+    }
+    c.count > 0 && c.times > 0
+}
+
+/// The bytes that an attribute takes.
+priv fn source_bytes(s: Source) -> u32 { if s.kind is 0x8368 | 0x8D9F { 4 } else { s.size * unit_bytes(s.kind) } }
+
+priv fn Gl.blocks_are_there(g: Gl, p: u32) -> bool {
+    let .Some(l) = g.programs.items[p].linked.get_view(0) else { return false }
+    for b in l.blocks {
+        let (i, from, size) = g.state.blocks[b.binding]
+        if i == 0 { return false }
+        let n = g.buffers.items[i].size
+        let has = if size == 0 { n } else { std.num.min(size.to_u64(), n - std.num.min(n, from.to_u64())) }
+        if has < b.size.to_u64() * 4 { return false }
+    }
+    true
+}
+
+/// Whether no unit is read in two ways, and nothing is read that is drawn on.
+priv fn Gl.samplers_agree(g: Gl, p: u32) -> bool {
+    let .Some(l) = g.programs.items[p].linked.get_view(0) else { return false }
+    let kinds: [u32; 32] = [NONE; 32]
+    let drawn: Vec<u32> = []
+    if g.state.draw_frame != 0 { for x in g.frames.items[g.state.draw_frame].parts() { if x is .Texture(t, _, _) { drawn.push(t) } } }
+    for s in l.slots {
+        let unit = l.seen.words[s.word]
+        if unit >= MAX_UNITS.to_u32() { return false }
+        if kinds[unit] != NONE && kinds[unit] != s.kind { return false }
+        kinds[unit] = s.kind
+        let t = g.state.units[unit].textures[shape_place(SAMPLERS[s.kind.to_u64()].shape)]
+        if t != 0 && drawn.contains(t) && g.is_seen(t, unit) { return false }
+        if t != 0 && !g.is_old && g.textures[t].image(std.num.min(g.textures[t].base, 31), 0) is .Some(i) {
+            // Whole numbers are read as such, and nothing else is. Only depths are compared, if they are to be.
+            let f = format_at(g.textures[t].images[i].format)
+            if (f.kept == .Depth && g.rules_for(t, unit).compare != 0) != SAMPLERS[s.kind.to_u64()].is_shadow { return false }
+            let gives: Base = if f.kept == .Wholes { if f.kind == .Int { .Int } else { .Uint } } else { .Float }
+            if gives != SAMPLERS[s.kind.to_u64()].gives { return false }
+        }
+    }
+    true
+}
+
+/// Whether a texture that is drawn on can be read at the same time: one of its levels that are read is. One with something
+/// missing isn't read at all.
+priv fn Gl.is_seen(g: Gl, t: u32, unit: u32) -> bool {
+    let x: view Texture = g.textures[t]
+    let rules = g.rules_for(t, unit)
+    if x.view_with(t, rules, g.is_old, g.smooth).is_none() { return false }
+    // Of a texture that was made at once, no level is farther out than its last.
+    let base = if x.levels > 0 { std.num.min(x.base, x.levels - 1) } else { x.base }
+    let last = if !rules.needs_levels() { base } else if x.levels > 0 { std.num.max(x.last, base) } else { x.last }
+    g.frames.items[g.state.draw_frame].parts().any({ p => match p { .Texture(i, level, _) => i == t && level >= base && level <= last, _ => false } })
+}
+
+/// How a texture is read in a unit: as its sampler says, if there is one there.
+priv fn Gl.rules_for(g: Gl, t: u32, unit: u32) -> Rules { if g.state.units[unit].sampler != 0 { g.samplers.items[g.state.units[unit].sampler].rules } else { g.textures[t].rules } }
+
+fn shape_place(s: Shape) -> u64 { match s { .Flat => 0, .Cube => 1, .Deep => 2, .Layers => 3 } }
+
+/// Whether the shader has a colour for each of the images that are drawn on, of the kind that it takes.
+priv fn Gl.outputs_fit(g: Gl, p: u32) -> bool {
+    let (m, on_canvas) = (g.state.color_mask, g.state.draw_frame == 0)
+    if !(m[0] || m[1] || m[2] || m[3]) || g.state.has_discard || on_canvas && g.screen_draws.get_cloned(0) != .Some(0) { return true }
+    let .Some(l) = g.programs.items[p].linked.get_view(0) else { return false }
+    let f: view Framebuffer = g.frames.items[g.state.draw_frame]
+    for i in 0..(if on_canvas { 1 } else { f.draws.len() }) {
+        if !on_canvas && (f.draws[i] == NONE || f.colors[f.draws[i]] == .Nothing) { continue }
+        let kind: Base = if on_canvas { .Float } else { match format_at(g.shape_of(g.owner_of(f.colors[f.draws[i]]).0).2).kind { .Int => .Int, .Uint => .Uint, _ => .Float } }
+        let o = l.outputs.find({ o => o.location == i.to_u32() || o.location == NONE }) ?? return false
+        if o.base != kind { return false }
+    }
+    true
+}
+
+/// Whether the buffers of a running transform feedback have room for what comes, and aren't in use elsewhere.
+priv fn Gl.can_capture(g: Gl, c: Call) -> bool {
+    let f: view Feedback = g.feedbacks.items[g.state.feedback]
+    if !f.is_active || f.is_paused { return true }
+    let .Some(l) = g.programs.items[f.program].linked.get_view(0) else { return false }
+    let vertices = (if c.mode == 4 { c.count / 3 * 3 } else if c.mode == 1 { c.count / 2 * 2 } else { c.count }).to_u64() * c.times.to_u64()
+    let is_together = g.programs.items[f.program].is_interleaved
+    for k in 0..(if is_together { 1 } else { l.captured.len() }) {
+        let each: u64 = if is_together { l.former.captured } else { l.captured[k].count.to_u64() }
+        let (b, from, size) = f.buffers[k]
+        let n = g.buffers.items[b].size
+        let room = if size == 0 { n - std.num.min(n, from.to_u64()) } else { std.num.min(size.to_u64(), n - std.num.min(n, from.to_u64())) }
+        if b == 0 || f.written[k].to_u64() + vertices * each * 4 > room { return false }
+    }
+    true
+}
+
+/// Brings the uniforms and textures of a program in shape for a draw.
+priv fn Gl.ready(mut g: Gl, mut l: Linked) {
+    // Blocks are read from their buffers, unless nothing changed there.
+    let from: Vec<(u32, u64, u64)> = []
+    for b in l.blocks {
+        let (i, at, _) = g.state.blocks[b.binding]
+        from.push((i, g.buffers.items[i].version, at.to_u64()))
+    }
+    if from != l.from {
+        for k in 0..l.blocks.len() {
+            if l.from.get_cloned(k) == .Some(from[k]) { continue }
+            let (at, size) = (l.blocks[k].at.to_u64(), l.blocks[k].size.to_u64())
+            g.bring_buffer(from[k].0)
+            let data: [u8] = g.buffers.items[from[k].0].data
+            for w in 0..size { l.seen.words[at + w] = std.bytes.load_u32_le(data, from[k].2 + w * 4) }
+        }
+        l.from = from
+        l.is_fresh = true
+    }
+    if l.depth_range != NONE {
+        let (near, far) = g.state.range
+        for (i, x) in [(0u32, near), (1, far), (2, far - near)] {
+            if l.seen.words[l.depth_range + i] != x.to_bits() {
+                l.seen.words[l.depth_range + i] = x.to_bits()
+                l.is_fresh = true
+            }
+        }
+    }
+    l.seen.views.clear()
+    for s in l.slots {
+        let u = g.state.units[std.num.min(l.seen.words[s.word], MAX_UNITS.to_u32() - 1)]
+        let t = u.textures[shape_place(SAMPLERS[s.kind.to_u64()].shape)]
+        let rules = if u.sampler != 0 { g.samplers.items[u.sampler].rules } else { g.textures[t].rules }
+        l.seen.views.push(if t == 0 { NO_VIEW } else { g.textures[t].view_with(t, rules, g.is_old, g.smooth) ?? NO_VIEW })
+    }
+}
+
+/// `room`: how much it may take, besides `Gl.fuel`. What its fragments take counts once they are painted, and so do its corners if they wait.
+pub fn Gl.draw(mut g: Gl, c: Call, room: u64 = FUEL) {
+    if g.is_tired { g.lose() }
+    if g.is_lost || !g.can_draw(c) { return }
+    g.aim()
+    let p = g.state.program
+    let l = g.programs.items[p].linked.try_pop() ?? return
+    g.ready(mut l)
+    let fuel = std.num.min(g.fuel, room)
+    if g.can_wait(c, l) { g.leave(c, mut l, fuel) } else { g.draw_now(c, mut l, fuel) }
+    g.programs.items[p].linked.push(move l)
+    g.go_on(WORTH * 2)
+    if g.is_tired { g.lose() }
+}
+
+/// With fewer corners than this a call isn't worth to be left to others, and with more of them in one piece, or altogether, it would take too much memory.
+priv const FEW: u64 = 256
+priv const MANY_NUMBERS: u64 = 1 << 22
+priv const MANY_CORNERS: u64 = 1 << 24
+
+/// Whether the corners of a call can wait until somebody else has time for them. What goes to buffers can't.
+priv fn Gl.can_wait(mut g: Gl, c: Call, l: Linked) -> bool {
+    let f: view Feedback = g.feedbacks.items[g.state.feedback]
+    if g.easel == 0 || f.is_active && !f.is_paused { return false }
+    let corners = c.count.to_u64().saturating_mul(c.times.to_u64())
+    if corners > MANY_CORNERS { return false }
+    // Not even a few, if the page had to wait for what they are read from.
+    let v = g.state.vertices
+    let is_apart = !l.former.stage.lookups.is_empty() || c.indices is .Some(_) && g.buffers.items[g.arrays.items[v].indices].is_away || g.arrays.items[v].sources.any({ s => s.is_on && g.buffers.items[s.buffer].is_away })
+    if corners <= FEW && !is_apart { return false }
+    c.count.to_u64() * l.former.size(c.mode) <= MANY_NUMBERS || g.is_loose(c)
+}
+
+/// About as many numbers come of a corner: itself, its shape, and the planes of that if it isn't a triangle.
+fn Former.size(f: Former, mode: u32) -> u64 { f.gives.len() + (if mode < 4 { f.wide * 3 + 40 } else { 18 }) }
+
+/// Whether a call can be cut anywhere between its triangles, lines or points.
+priv fn Gl.is_loose(mut g: Gl, c: Call) -> bool {
+    if !(c.mode is 0 | 1 | 4) { return false }
+    let .Some((kind, _)) = c.indices else { return true }
+    if g.is_old { return true }
+    // Where a number ends a strip, those after it aren't where they were otherwise.
+    let i = g.arrays.items[g.state.vertices].indices
+    let unit = unit_bytes(kind).to_u64()
+    if g.buffers.items[i].breaks is .Some((known, has)) { if known == unit { return !has } }
+    g.bring_buffer(i)
+    let data: [u8] = g.buffers.items[i].data
+    let has = false
+    for k in 0..data.len / unit { if index_at(data, unit, k * unit) == last_index(unit) { has = true } }
+    g.buffers.items[i].breaks = .Some((unit, has))
+    !has
+}
+
+/// The number that ends a strip, for indices of so many bytes.
+priv fn last_index(unit: u64) -> u32 { match unit { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFFFFFF } }
+
+@inline(always)
+priv fn index_at(data: [u8], unit: u64, at: u64) -> u32 { match unit { 1 => data[at].to_u32(), 2 => std.bytes.load_u16_le(data, at).to_u32(), _ => std.bytes.load_u32_le(data, at) } }
+
+/// A buffer that a call reads, as it was then: which, and its bytes once they are needed here.
+struct Stock { buffer: u32, version: u64, data: Vec<u8>, is_here: bool }
+
+/// A column of an attribute: its registers, where it is from, and the place of that among the `Stock`, or `NONE` for the same numbers everywhere.
+@derive(Copy)
+struct Fetch { r: u32, rows: u32, source: Source, place: u32, fixed: [u32; 4] }
+
+/// A draw call with all that its corners go by.
+struct Raw {
+    call: Call
+    plan: Plan
+    /// Its shader in `Pass.formers`.
+    former: u32
+    viewport: [f32; 4]
+    range: (f32, f32)
+    draw_number: u32
+    /// A number among the indices ends a strip.
+    has_breaks: bool
+    /// It can be cut in pieces.
+    is_loose: bool
+    /// Nothing is painted.
+    is_unseen: bool
+    fuel: u64
+    /// The place of the indices among the `Stock`.
+    indices: u32
+    reads: Vec<Fetch>
+}
+
+/// The place of a buffer among what a call reads.
+priv fn Gl.place_of(g: Gl, mut stock: Vec<Stock>, i: u32) -> u32 {
+    let k = stock.find_index({ s => s.buffer == i }) ?? stock.len()
+    if k == stock.len() { stock.push(Stock { buffer: i, version: g.buffers.items[i].version, data: [], is_here: false }) }
+    k.to_u32()
+}
+
+/// The place of a buffer among those of the pass.
+priv fn Gl.place_in_pass(mut g: Gl, i: u32) -> u32 {
+    let (number, at) = g.buffers.items[i].noted
+    if number == g.pass.number { return at }
+    let k = g.pass.stock.len().to_u32()
+    g.pass.stock.push(Stock { buffer: i, version: g.buffers.items[i].version, data: [], is_here: false })
+    g.buffers.items[i].noted = (g.pass.number, k)
+    k
+}
+
+/// What a call goes by. The buffers that it reads get their places in the pass if it waits there, and else in `stock`.
+priv fn Gl.raw(mut g: Gl, c: Call, l: Linked, plan: Plan, fuel: u64, waits: bool, mut stock: Vec<Stock>) -> Raw {
+    let reads: Vec<Fetch> = []
+    for a in l.attributes {
+        for k in 0..a.ty.cols.to_u32() {
+            let source = g.arrays.items[g.state.vertices].sources[a.location + k]
+            let place = if !source.is_on || source.buffer == 0 { NONE } else if waits { g.place_in_pass(source.buffer) } else { g.place_of(mut stock, source.buffer) }
+            reads.push(Fetch { r: a.r + k * a.ty.rows.to_u32(), rows: a.ty.rows.to_u32(), source, place, fixed: g.state.generic[a.location + k].0 })
+        }
+    }
+    let i = g.arrays.items[g.state.vertices].indices
+    let indices = if c.indices.is_none() { NONE } else if waits { g.place_in_pass(i) } else { g.place_of(mut stock, i) }
+    let v = g.state.viewport
+    Raw {
+        call: c, plan, former: 0, viewport: [v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32()], range: g.state.range, draw_number: g.draw_number, has_breaks: !g.is_old && c.indices.is_some(), is_loose: false,
+        is_unseen: g.state.has_discard, fuel, indices, reads: move reads,
+    }
+}
+
+/// How what a call makes is painted. Notes in the pass what that needs.
+priv fn Gl.plan(mut g: Gl, mut l: Linked) -> Plan {
+    let tests = g.tests(g.pass.targets)
+    let alpha = if tests.is_smooth && g.state.has_alpha_coverage && l.outputs.find({ o => o.location is 0 | NONE && o.count == 4 && o.base == .Float }) is .Some(o) { o.r + 3 } else { NONE }
+    let (brush, seen) = g.pass.note(mut l)
+    let inks = g.pass.inks.len()
+    let has_colors = false
+    for i in 0..g.pass.targets.colors.len() {
+        let (o, _, location) = g.pass.targets.colors[i]
+        let ink = g.ink_for(l, location, g.shape_of(o).2)
+        has_colors = has_colors || ink.count > 0
+        g.pass.inks.push(ink)
+    }
+    let b: view Brush = l.brush
+    let is_early = !b.can_kill && b.frag_depth == NONE && alpha == NONE
+    // Where two are as far away the last one counts, whoever knows that.
+    let is_solid = is_early && has_colors && b.cost >= DEAR && g.state.samples_query == 0 && tests.has_depth && tests.writes_depth && tests.depth_function is 0x0203 | 0x0206 && tests.stencil.is_none() && tests.blend.is_none()
+        && [i for i in inks..g.pass.inks.len()].all({ i => g.pass.inks[i].count > 0 && g.pass.inks[i].changes == NONE })
+    Plan {
+        made: 0, brush, seen, inks, shapes: (0, 0), sorted: 0, tests, wide: l.former.wide, plane: HEAD + l.former.wide * 3 + (if l.former.has_point_coord { 6 } else { 0 }), out: l.former.gives.len(), from: (0, 0), left: 0, right: 0, low: 0, high: 0,
+        area: 0, is_solid, is_early, needs_depth: tests.has_depth || b.frag_coord != NONE, has_colors, alpha, cost: b.cost, query: g.state.samples_query,
+    }
+}
+
+/// Leaves a call in the pass, corners and all.
+priv fn Gl.leave(mut g: Gl, c: Call, mut l: Linked, fuel: u64) {
+    if g.state.has_discard { return }
+    let is_loose = c.count.to_u64() > PIECE && g.is_loose(c)
+    let plan = g.plan(mut l)
+    let nothing: Vec<Stock> = []
+    let x = g.raw(c, l, plan, fuel, true, mut nothing)
+    let former = g.pass.note_former(mut l)
+    g.pass.work += (c.count.to_u64() * c.times.to_u64() / LANES + 1) * l.former.cost
+    g.pass.strokes.push(.Raw(g.pass.raws.len()))
+    g.pass.raws.push(Raw { former, is_loose, ..x })
+}
+
+/// Puts the corners of a call through their shader right here. What they make waits in the pass.
+priv fn Gl.draw_now(mut g: Gl, c: Call, mut l: Linked, fuel: u64) {
+    let f: view Feedback = g.feedbacks.items[g.state.feedback]
+    let is_captured = f.is_active && !f.is_paused
+    // Corners that read textures do that now, and so does whoever needs more than one pass.
+    if !l.former.stage.lookups.is_empty() {
+        g.collect()
+        for v in l.seen.views { if v.texture != NONE { for x in mut g.textures[v.texture].images { x.join() } } }
+    }
+    if c.count.to_u64() * c.times.to_u64() > FEW && !g.pass.raws.is_empty() { g.start() }
+    if l.is_fresh || !l.has_uniforms {
+        l.former.stage.prepare(mut l.regs, l.seen, !l.has_constants)
+        l.has_constants = true
+    }
+    let plan = g.plan(mut l)
+    l.has_uniforms = true
+    let reads: Vec<Stock> = []
+    let x = g.raw(c, l, plan, fuel, false, mut reads)
+    for s in reads { g.bring_buffer(s.buffer) }
+    let (d, w) = g.tools.try_pop() ?? (Draw.new(), Walk.new())
+    d.made = std.mem.take(mut g.pass.own)
+    d.is_captured = is_captured
+    d.begin(x)
+    w.go((0, c.count.to_u32()), (0, c.times.to_u32()))
+    loop {
+        for s in mut reads { s.data = std.mem.take(mut g.buffers.items[s.buffer].data) }
+        let is_through = d.walk(x, l.former, l.seen, g.textures, reads, mut l.regs, mut w, MANY)
+        for s in mut reads { g.buffers.items[s.buffer].data = std.mem.take(mut s.data) }
+        if is_captured { g.capture(l, mut d) }
+        let plan = d.end()
+        if plan.shapes.0 < plan.shapes.1 { g.pass.strokes.push(.Plan(plan)) }
+        g.pass.own = std.mem.take(mut d.made)
+        g.pass.work += std.mem.replace(mut d.work, 0)
+        if is_through || g.is_tired { break }
+        g.start()
+        for s in reads { g.bring_buffer(s.buffer) }
+        if !l.former.stage.lookups.is_empty() { g.collect() }
+        d.made = std.mem.take(mut g.pass.own)
+        d.go_on(g.plan(mut l))
+    }
+    g.spent += fuel - d.course.fuel
+    g.is_tired = g.is_tired || d.is_tired
+    g.wants_help = g.wants_help || fuel - d.course.fuel > WORTH
+    g.tools.push((move d, move w))
+}
+
+fn Draw.new() -> Draw {
+    Draw { made: Made.default(), plan: NO_PLAN, course: Course { killed: EMPTY, covered: EMPTY, fuel: 0 }, viewport: [0.0; 4], range: (0.0, 1.0), blank: [], outs: [], work: 0, is_captured: false, captured: [], count: 0, is_tired: false }
+}
+
+/// Gets ready for a call.
+fn Draw.begin(mut d: Draw, x: Raw) {
+    d.is_tired = false
+    d.viewport = x.viewport
+    d.range = x.range
+    d.course.fuel = x.fuel
+    if d.blank.len() != x.plan.plane { d.blank = Vec.filled(x.plan.plane, 0.0f32) }
+    if d.outs.len() != LANES * x.plan.out { d.outs = Vec.filled(LANES * x.plan.out, 0.0f32) }
+    d.go_on(x.plan)
+}
+
+/// What it makes from here on is painted so.
+priv fn Draw.go_on(mut d: Draw, x: Plan) {
+    d.plan = Plan { from: (d.made.corners.len(), d.made.outs.len()), shapes: (d.made.shapes.len(), 0), sorted: 0, left: std.i32.MAX, right: std.i32.MIN, low: std.i32.MAX, high: std.i32.MIN, area: 0, ..x }
+}
+
+/// How to paint what there is of it now.
+fn Draw.end(d: Draw) -> Plan { Plan { shapes: (d.plan.shapes.0, d.made.shapes.len()), ..d.plan } }
+
+/// How the colour of a shader for this place goes in an image. Without one what is there stays.
+priv fn Gl.ink_for(g: Gl, l: Linked, location: u32, format: u16) -> Ink {
+    let f = format_at(format)
+    let o = l.outputs.find({ o => o.location == location || o.location == NONE }) ?? return Ink { r: 0, count: 0, format: f, keep: 0, fill: 0, changes: 0 }
+    let (keep, fill) = lacks(f)
+    let changes: u32 = 0
+    for c in 0..4u64 { if g.state.color_mask[c] { changes = changes | 255 << (c.to_u32() * 8) } }
+    Ink { r: o.r, count: o.count, format: f, keep, fill, changes }
+}
+
+/// Work besides that of the shaders takes from what a draw may take, too, in units of `Ins.cost`. Otherwise a call with two billion
+/// corners goes on for minutes.
+fn Draw.spend(mut d: Draw, cost: u64) {
+    d.is_tired = d.is_tired || d.course.fuel < cost
+    d.course.fuel = d.course.fuel.saturating_sub(cost)
+}
+
+/// The state that fragments go by.
+priv fn Gl.tests(g: Gl, all: Targets) -> Tests {
+    let s: view State = g.state
+    let (w, h) = g.target_size(all)
+    let area: [i32; 4] = [std.num.max(s.viewport[0], 0), std.num.max(s.viewport[1], 0), std.num.min(s.viewport[0].saturating_add(s.viewport[2]), w.to_i32()), std.num.min(s.viewport[1].saturating_add(s.viewport[3]), h.to_i32())]
+    if s.has_scissor {
+        area = [std.num.max(area[0], s.scissor[0]), std.num.max(area[1], s.scissor[1]), std.num.min(area[2], s.scissor[0].saturating_add(s.scissor[2])), std.num.min(area[3], s.scissor[1].saturating_add(s.scissor[3]))]
+    }
+    let depth: view Image = g.image_at(all.depth.0)
+    let is_there = all.depth.0 != .Nobody && depth.is_there()
+    let f = format_at(depth.format)
+    let has = g.has_parts(s.draw_frame)
+    let has_depth = s.has_depth && f.bits[4] > 0 && is_there && has.0
+    // Only floats go beyond 1.
+    let is_free = all.colors.any({ c => format_at(g.shape_of(c.0).2).kind == .Float })
+    let is_smooth = is_there && depth.is_smooth || all.colors.any({ c => g.image_at(c.0).is_smooth })
+    let samples = ALL
+    if is_smooth && s.has_coverage {
+        for k in 0..4u32 { if k.to_f32() + 0.5 > s.coverage.0 * 4.0 { samples = samples & ~(0xFFFFu64 << (k * 16)) } }
+        if s.coverage.1 { samples = ~samples }
+    }
+    Tests {
+        left: area[0], low: area[1], right: if s.has_discard { area[0] } else { area[2] }, high: area[3], has_depth, writes_depth: s.depth_mask, depth_function: s.depth_function,
+        depth_step: if f.bits[4] == 16 { 1.0 / 65536.0 } else { 1.0 / 16777216.0 }, is_depth_float: f.bits[4] == 32,
+        stencil: if s.has_stencil && is_there && f.bits[5] > 0 && has.1 { .Some(s.stencil) } else { .None }, blend: if s.has_blend { .Some(if is_free { s.blend } else { Blend { color: held(s.blend.color), ..s.blend } }) } else { .None }, mask: s.color_mask,
+        cull: if s.has_cull { s.cull } else { 0 }, is_front_clockwise: s.front == 0x0900, offset: if s.has_offset { .Some(s.offset) } else { .None }, is_smooth, samples,
+    }
+}
+
+/// How far the corners of a call are.
+struct Walk {
+    /// Which of its corners, and of which instances: from here to there.
+    corners: (u32, u32)
+    instances: (u32, u32)
+    /// The next one.
+    k: u32
+    instance: u32
+    /// The first and the last corner of what is being made, and how many it has.
+    a: u32
+    b: u32
+    n: u32
+    waiting: Waiting
+}
+
+fn Walk.new() -> Walk { Walk { corners: (0, 0), instances: (0, 0), k: 0, instance: 0, a: 0, b: 0, n: 0, waiting: Waiting.new() } }
+
+/// Starts with these corners.
+fn Walk.go(mut w: Walk, corners: (u32, u32), instances: (u32, u32)) {
+    w.corners = corners
+    w.instances = instances
+    w.k = corners.0
+    w.instance = instances.0
+    w.n = 0
+    // What is left of a call that took too long.
+    w.waiting.vertices.clear()
+    w.waiting.instances.clear()
+    w.waiting.shapes.clear()
+    if w.waiting.round > 1 << 30 { w.waiting = Waiting.new() }
+}
+
+/// Goes through corners and makes shapes of them, until there are none left or `room` is full. Answers whether that was all.
+fn Draw.walk(mut d: Draw, x: Raw, f: Former, seen: Seen, textures: [Texture], stock: [Stock], mut regs: [Reg], mut w: Walk, room: u64) -> bool {
+    let (mode, first) = (x.call.mode, x.call.first.to_u32())
+    let (unit, at): (u64, u64) = if x.call.indices is .Some((kind, from)) { (unit_bytes(kind).to_u64(), from.to_u64()) } else { (0, 0) }
+    let nothing: Vec<u8> = []
+    let data: [u8] = if unit > 0 { stock[x.indices].data } else { nothing }
+    let restart = last_index(unit)
+    let (a, b, n) = (w.a, w.b, w.n)
+    while w.instance < w.instances.1 {
+        if w.k == w.corners.0 {
+            // Corners that make nothing take a bit of time as well.
+            d.spend(1 + (w.corners.1 - w.corners.0).to_u64() / 8)
+            if d.is_tired { return true }
+            // A corner of another instance is another corner, even with the same number.
+            w.waiting.round += 1
+            n = 0
+        }
+        let instance = w.instance
+        let k = w.k
+        while k < w.corners.1 {
+            // Triangles each for itself are most of what there is, and go at once.
+            if mode == 4 && n == 0 && k + 3 <= w.corners.1 && w.waiting.vertices.len() + 6 <= ROOM {
+                let at = at + k.to_u64() * unit
+                if unit == 0 {
+                    let shape: [u32; 4] = [w.waiting.put(first + k, instance), w.waiting.put(first + k + 1, instance), w.waiting.put(first + k + 2, instance), 2]
+                    w.waiting.shapes.push(shape)
+                    k += 3
+                    continue
+                }
+                let (p, q, r) = (index_at(data, unit, at), index_at(data, unit, at + unit), index_at(data, unit, at + unit * 2))
+                if !(x.has_breaks && (p == restart || q == restart || r == restart)) {
+                    let shape: [u32; 4] = [w.waiting.place(p, instance), w.waiting.place(q, instance), w.waiting.place(r, instance), 2]
+                    w.waiting.shapes.push(shape)
+                    k += 3
+                    continue
+                }
+            }
+            let i = if unit == 0 { first + k } else { index_at(data, unit, at + k.to_u64() * unit) }
+            if x.has_breaks && i == restart {
+                if mode == 2 && n > 1 { w.waiting.add(1, [b, a, 0, 0], instance) }
+                n = 0
+                k += 1
+                continue
+            }
+            if w.waiting.vertices.len() + 6 > ROOM {
+                d.flush(x, f, seen, textures, stock, mut regs, mut w.waiting)
+                if d.is_tired { return true }
+                if d.made.size() > room {
+                    w.k = k
+                    w.a = a
+                    w.b = b
+                    w.n = n
+                    return false
+                }
+            }
+            n += 1
+            match mode {
+                0 => w.waiting.add(0, [i, 0, 0, 0], instance)
+                1 => {
+                    if n == 2 {
+                        w.waiting.add(1, [b, i, 0, 0], instance)
+                        n = 0
+                    }
+                    b = i
+                }
+                2 | 3 => {
+                    if n == 1 { a = i } else { w.waiting.add(1, [b, i, 0, 0], instance) }
+                    b = i
+                }
+                4 => {
+                    if n == 3 {
+                        w.waiting.add(2, [a, b, i, 0], instance)
+                        n = 0
+                    }
+                    a = b
+                    b = i
+                }
+                5 => {
+                    // Every other one goes the other way around.
+                    if n > 2 { w.waiting.add(2, if n % 2 == 1 { [a, b, i, 0] } else { [b, a, i, 0] }, instance) }
+                    a = b
+                    b = i
+                }
+                _ => {
+                    if n == 1 { a = i } else if n > 2 { w.waiting.add(2, [a, b, i, 0], instance) }
+                    b = i
+                }
+            }
+            k += 1
+        }
+        if mode == 2 && n > 1 { w.waiting.add(1, [b, a, 0, 0], instance) }
+        w.k = w.corners.0
+        w.instance += 1
+    }
+    d.flush(x, f, seen, textures, stock, mut regs, mut w.waiting)
+    true
+}
+
+/// Something to draw: how many corners it has more than one, and their numbers. The last one tells what is flat.
+priv fn Waiting.add(mut w: Waiting, more: u32, corners: [u32; 4], instance: u32) {
+    let out: [u32; 4] = [0; 4]
+    for i in 0..more.to_u64() + 1 { out[i] = w.place(corners[i], instance) }
+    out[3] = more
+    w.shapes.push(out)
+}
+
+/// Puts the corners that wait through the vertex shader and makes shapes of them.
+priv fn Draw.flush(mut d: Draw, x: Raw, f: Former, seen: Seen, textures: [Texture], stock: [Stock], mut regs: [Reg], mut w: Waiting) {
+    // The corners that wait come after those that are there.
+    let first = d.made.corners.len().to_u32()
+    let count = w.vertices.len()
+    d.spend(count * 8 + w.shapes.len() * 4)
+    if d.is_tired { return }
+    let at: u64 = 0
+    while at < count {
+        let n = std.num.min(count - at, LANES)
+        for s in x.reads {
+            if s.place == NONE { for k in 0..s.rows { regs[s.r + k] = filled(s.fixed[k]) } } else { fetch_source(mut regs, s.r, s.rows, s.source, stock[s.place].data, w.vertices.view_of()[at..at + n], w.instances.view_of()[at..at + n]) }
+        }
+        if f.vertex_id != NONE { for i in 0..n { regs[f.vertex_id].set(i, w.vertices[at + i]) } }
+        if f.draw_id != NONE { regs[f.draw_id] = filled(x.draw_number) }
+        if f.instance_id != NONE { for i in 0..n { regs[f.instance_id].set(i, w.instances[at + i]) } }
+        if !run(f.stage.code, mut regs, f.stage.lookups, seen, textures, mut d.course) {
+            d.is_tired = true
+            return
+        }
+        d.collect(f, regs, n)
+        at += n
+    }
+    if d.is_captured {
+        d.count += w.shapes.len()
+        for s in w.shapes { for c in 0..s[3].to_u64() + 1 {
+            let from = d.plan.out_at(first + s[c]) + f.wide
+            for k in 0..f.captured { d.captured.push(d.made.outs[from + k]) }
+        } }
+    }
+    if !x.is_unseen {
+        for s in w.shapes {
+            match s[3] { 0 => d.point(f, first + s[0]), 1 => d.any_line(f, first + s[0], first + s[1], first + s[1]), _ => d.any_triangle(first + s[0], first + s[1], first + s[2], first + s[2]) }
+            if d.is_tired { break }
+        }
+    }
+    w.vertices.clear()
+    w.instances.clear()
+    w.shapes.clear()
+    w.round += 1
+}
+
+/// Reads an attribute for up to 64 corners.
+priv fn fetch_source(mut regs: [Reg], r: u32, rows: u32, s: Source, data: [u8], vertices: [u32], instances: [u32]) {
+    let size = source_bytes(s).to_u64()
+    let step = if s.stride == 0 { size } else { s.stride.to_u64() }
+    let one: u32 = if s.is_whole { 1 } else { 1.0f32.to_bits() }
+    let unit = unit_bytes(s.kind).to_u64()
+    let count = std.num.min(rows, s.size)
+    for k in count..rows { regs[r + k] = filled(if k == 3 { one } else { 0 }) }
+    if s.kind == FLOAT_TYPE {
+        // Most are floats, which stay as they are. Numbers past the end read as 0.
+        for i in 0..vertices.len {
+            let at = s.offset.to_u64() + step * (if s.divisor == 0 { vertices[i] } else { instances[i] / s.divisor }).to_u64()
+            let is_there = at + size <= data.len
+            for k in 0..count { regs[r + k].set(i, if is_there { std.bytes.load_u32_le(data, at + k.to_u64() * 4) } else { 0 }) }
+        }
+        return
+    }
+    for i in 0..vertices.len {
+        let at = s.offset.to_u64() + step * (if s.divisor == 0 { vertices[i] } else { instances[i] / s.divisor }).to_u64()
+        if at + size > data.len {
+            // Numbers past the end read as 0.
+            for k in 0..count { regs[r + k].set(i, 0) }
+            continue
+        }
+        if s.kind is 0x8368 | 0x8D9F {
+            let v = std.bytes.load_u32_le(data, at)
+            for k in 0..count {
+                let bits: u32 = if k == 3 { 2 } else { 10 }
+                let part = v >> (k * 10) & ((1 << bits) - 1)
+                let most = ((1u32 << bits) - 1).to_f32()
+                let x = if s.kind == 0x8368 { part.to_f32() / (if s.is_normalized { most } else { 1.0 }) } else {
+                    let n = if part >> (bits - 1) != 0 { part.to_i32() - (1i32 << bits.to_i32()) } else { part.to_i32() }
+                    if s.is_normalized { std.num.max(n.to_f32() / ((1i32 << (bits.to_i32() - 1)) - 1).to_f32(), -1.0) } else { n.to_f32() }
+                }
+                regs[r + k].set(i, x.to_bits())
+            }
+            continue
+        }
+        for k in 0..count {
+            let p = at + k.to_u64() * unit
+            let v: u32 = match s.kind {
+                HALF_FLOAT => std.f16.from_bits(std.bytes.load_u16_le(data, p)).to_f32().to_bits()
+                _ => {
+                    let (n, most): (i64, f64) = match s.kind {
+                        BYTE => (data[p].to_i8().to_i64(), 127.0)
+                        UNSIGNED_BYTE => (data[p].to_i64(), 255.0)
+                        SHORT => (std.bytes.load_i16_le(data, p).to_i64(), 32767.0)
+                        UNSIGNED_SHORT => (std.bytes.load_u16_le(data, p).to_i64(), 65535.0)
+                        INT_TYPE => (std.bytes.load_i32_le(data, p).to_i64(), 2147483647.0)
+                        _ => (std.bytes.load_u32_le(data, p).to_i64(), 4294967295.0)
+                    }
+                    if s.is_whole { n.to_u32() } else if s.is_normalized { std.num.max(n.to_f64() / most, -1.0).to_f32().to_bits() } else { n.to_f32().to_bits() }
+                }
+            }
+            regs[r + k].set(i, v)
+        }
+    }
+}
+
+/// Takes what the vertex shader gave for `n` corners.
+priv fn Draw.collect(mut d: Draw, f: Former, r: [Reg], n: u64) {
+    let (first, out) = (d.made.outs.len(), d.plan.out)
+    d.made.outs.append_copy(d.outs)
+    d.made.outs.truncate(first + n * out)
+    for g in 0..(n + 7) / 8 {
+        // Eight numbers of eight corners at a time. The last ones begin a bit earlier, if they are fewer.
+        let next: u64 = if out < 8 { out } else { 0 }
+        while next < out {
+            let k = std.num.min(next, out - 8)
+            let v: [[f32; 8]; 8] = [[0.0; 8]; 8]
+            for j in 0..8u64 { if f.gives[k + j] != NONE { v[j] = std.simd.f32x8.to_array(float_at(r, f.gives[k + j].to_u64(), g)) } }
+            for i in 0..std.num.min(n - g * 8, 8) { std.simd.f32x8.store_slice(std.simd.f32x8.from_array([v[0][i], v[1][i], v[2][i], v[3][i], v[4][i], v[5][i], v[6][i], v[7][i]]), mut d.made.outs, first + (g * 8 + i) * out + k) }
+            next += 8
+        }
+        if out < 8 { for j in 0..out { if f.gives[j] != NONE { for i in 0..std.num.min(n - g * 8, 8) { d.made.outs[first + (g * 8 + i) * out + j] = r[f.gives[j]].float(g * 8 + i) } } } }
+        let some = d.corners_at(float_at(r, 0, g), float_at(r, 1, g), float_at(r, 2, g), float_at(r, 3, g))
+        for i in 0..std.num.min(n - g * 8, 8) { d.made.corners.push(if f.has_point_size { Corner { size: r[POINT_SIZE].float(g * 8 + i), ..some[i] } } else { some[i] }) }
+    }
+}
+
+const NEEDS_CLIP: u32 = 256
+/// Its place is no number, or endless. Shaders make such corners by dividing by nothing, and what has one isn't there, as with graphics cards.
+const NOWHERE: u32 = 512
+/// No place on the screen is farther out than this, in pixels.
+priv const FAR_OUT: f32 = 16000.0
+
+/// Eight places in space on the screen.
+priv fn Draw.corners_at(d: Draw, x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>, w: simd<f32, 8>) -> [Corner; 8] {
+    let (one, half, minus) = (all(1.0), all(0.5), all(0.0) - w)
+    let rw = one / w
+    let (sx, sy) = (all(d.viewport[0]) + (x * rw + one) * all(d.viewport[2]) * half, all(d.viewport[1]) + (y * rw + one) * all(d.viewport[3]) * half)
+    let (near, far) = d.range
+    // Written so that what isn't a number is outside of everything.
+    let depth = beyond(z >= minus, 16) | beyond(z <= w, 32)
+    let sides = beyond(x >= minus, 1) | beyond(x <= w, 2) | beyond(y >= minus, 4) | beyond(y <= w, 8)
+    let clip = beyond(depth == whole(0), NEEDS_CLIP) | beyond(w > all(1.0e-7), NEEDS_CLIP) | beyond(std.simd.f32x8.abs(sx) < all(FAR_OUT), NEEDS_CLIP) | beyond(std.simd.f32x8.abs(sy) < all(FAR_OUT), NEEDS_CLIP)
+    let (px, py) = (std.simd.i32x8.to_array(on_grid(sx)), std.simd.i32x8.to_array(on_grid(sy)))
+    let (pz, inverse) = (std.simd.f32x8.to_array(z * rw * all(far - near) * half + all((near + far) * 0.5)), std.simd.f32x8.to_array(rw))
+    let out = std.simd.u32x8.to_array(depth | sides | clip | beyond((x - x) + (y - y) + (z - z) + (w - w) == all(0.0), NOWHERE))
+    let made: [Corner; 8] = [Corner { x: 0, y: 0, z: 0.0, rw: 0.0, out: 0, size: 1.0 }; 8]
+    for i in 0..8u64 { made[i] = Corner { x: px[i], y: py[i], z: pz[i], rw: inverse[i], out: out[i], size: 1.0 } }
+    made
+}
+
+/// A bit for those that aren't inside.
+@inline(always)
+priv fn beyond(is_in: simd<bool, 8>, bit: u32) -> simd<u32, 8> { std.simd.u32x8.select(is_in, whole(0), whole(bit)) }
+
+/// In parts of 256 of a pixel. What is farther out than that can hold has to be clipped anyway.
+@inline(always)
+priv fn on_grid(v: simd<f32, 8>) -> simd<i32, 8> { as_signed(small_whole(std.simd.f32x8.min(std.simd.f32x8.max(v * all(256.0), all(-4194304.0)), all(4194304.0)))) }
+
+/// A corner between two others. Answers its place.
+priv fn Draw.between(mut d: Draw, a: u32, b: u32, t: f32) -> u32 {
+    let (from, to, start) = (d.plan.out_at(a) - 4, d.plan.out_at(b) - 4, d.made.outs.len())
+    for k in 0..d.plan.out { d.made.outs.push(d.made.outs[from + k] + (d.made.outs[to + k] - d.made.outs[from + k]) * t) }
+    d.made.corners.push(d.corners_at(all(d.made.outs[start]), all(d.made.outs[start + 1]), all(d.made.outs[start + 2]), all(d.made.outs[start + 3]))[0])
+    (d.made.corners.len() - 1).to_u32()
+}
+
+/// How far a corner is on the inner side of a plane: near, far, just in front of the eye, and four far out at the sides.
+priv fn Draw.inside_of(d: Draw, i: u32, plane: u32) -> f32 {
+    let at = d.plan.out_at(i) - 4
+    let (x, y, z, w) = (d.made.outs[at], d.made.outs[at + 1], d.made.outs[at + 2], d.made.outs[at + 3])
+    // Where the sides are so many pixels away that nothing can be seen there.
+    let (gx, gy) = (FAR_OUT / std.num.max(d.viewport[2], 1.0), FAR_OUT / std.num.max(d.viewport[3], 1.0))
+    match plane { 0 => w - 1.0e-6, 1 => z + w, 2 => w - z, 3 => gx * w + x, 4 => gx * w - x, 5 => gy * w + y, _ => gy * w - y }
+}
+
+priv fn Draw.any_triangle(mut d: Draw, a: u32, b: u32, c: u32, last: u32) {
+    let (p, q, r) = (d.made.corners[a].out, d.made.corners[b].out, d.made.corners[c].out)
+    if p & q & r & 63 != 0 { return }
+    if (p | q | r) & NEEDS_CLIP == 0 { return d.triangle(a, b, c, last) }
+    if (p | q | r) & NOWHERE != 0 { return }
+    d.spend(60)
+    let shape: Vec<u32> = [a, b, c]
+    for plane in 0..7u32 {
+        let next: Vec<u32> = []
+        for i in 0..shape.len() {
+            let (s, t) = (shape[i], shape[(i + 1) % shape.len()])
+            let (u, v) = (d.inside_of(s, plane), d.inside_of(t, plane))
+            if u >= 0.0 { next.push(s) }
+            if (u >= 0.0) != (v >= 0.0) { next.push(d.between(s, t, u / (u - v))) }
+        }
+        shape = move next
+        if shape.len() < 3 { return }
+    }
+    for i in 1..shape.len() - 1 { d.triangle(shape[0], shape[i], shape[i + 1], last) }
+}
+
+priv fn Draw.any_line(mut d: Draw, f: Former, a: u32, b: u32, last: u32) {
+    let (p, q) = (d.made.corners[a].out, d.made.corners[b].out)
+    if p & q & 63 != 0 || (p | q) & NOWHERE != 0 { return }
+    let (s, t) = (a, b)
+    if (p | q) & NEEDS_CLIP != 0 {
+        d.spend(20)
+        for plane in 0..7u32 {
+            let (u, v) = (d.inside_of(s, plane), d.inside_of(t, plane))
+            if u < 0.0 && v < 0.0 { return }
+            if u < 0.0 { s = d.between(s, t, u / (u - v)) } else if v < 0.0 { t = d.between(s, t, u / (u - v)) }
+        }
+    }
+    d.line(f, s, t, last)
+}
+
+/// Writes what a transform feedback asks for in its buffers.
+priv fn Gl.capture(mut g: Gl, l: Linked, mut d: Draw) {
+    let i = g.state.feedback
+    let (buffers, written) = (g.feedbacks.items[i].buffers, g.feedbacks.items[i].written)
+    let is_together = g.programs.items[g.feedbacks.items[i].program].is_interleaved
+    for (b, _, _) in buffers { if b != 0 { g.free_buffer(b, false) } }
+    let k: u64 = 0
+    while k < d.captured.len() {
+        for v in 0..l.captured.len() {
+            let to = if is_together { 0 } else { v }
+            let (b, from, _) = buffers[to]
+            for _ in 0..l.captured[v].count {
+                let at = from.to_u64() + written[to].to_u64()
+                if at + 4 <= g.buffers.items[b].data.len() { std.bytes.store_u32_le_slice(mut g.buffers.items[b].data, at, d.captured[k].to_bits()) }
+                written[to] += 4
+                k += 1
+            }
+        }
+    }
+    d.captured.clear()
+    g.feedbacks.items[i].written = written
+    for (b, _, _) in buffers { if b != 0 { g.buffers.items[b].version += 1 } }
+    let count = std.mem.replace(mut d.count, 0)
+    if g.state.primitives_query != 0 { g.queries.items[g.state.primitives_query].result += count }
+}

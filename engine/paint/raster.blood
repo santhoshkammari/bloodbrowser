@@ -1,0 +1,584 @@
+/// From outlines to pixels: how much of each pixel a shape covers, worked out from the exact area
+/// and not by sampling. Everything with an edge goes through here, glyphs included.
+///
+/// Every row keeps, per pixel, how much the coverage changes from the pixel before it. An edge
+/// touches only the pixels it crosses, and adding up from the left fills in the rest.
+namespace paint
+
+/// Use it as `begin`, `add` for each path, then `next_row` until it says no. It keeps its memory,
+/// so one raster serves many shapes.
+pub struct Raster {
+    /// The pixels that matter. Nothing outside is worked out.
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    /// The row `next_row` found, and its pixels in order. What no span names is empty.
+    pub row: i32
+    pub spans: Vec<Span>
+    /// A pixel is covered as a whole or not at all, as its middle is.
+    pub crisp: bool
+
+    priv edges: Vec<Edge>
+    /// The first edge that starts in each row, counted from `y`.
+    priv starts: Vec<u32>
+    /// The edges that cross the current row.
+    priv active: Vec<u32>
+    priv changes: Vec<f32>
+    /// The next row to look at, and the end of the last one with an edge.
+    priv at: u64
+    priv end: u64
+    /// Rows before this one look like the last, unless an edge starts in them.
+    priv same_until: u64
+    /// How many rows all edges cross, added up. That is what a shape costs, apart from its pixels.
+    pub crossed: f64
+}
+
+/// `len` pixels from `x` on with the same coverage, 1 to 255.
+@derive(Copy)
+pub struct Span {
+    pub x: i32
+    pub len: u32
+    pub cover: u8
+}
+
+/// A straight piece of an outline, relative to the raster's corner, going down.
+@derive(Copy)
+priv struct Edge {
+    /// Where it is at `top`, and how far it moves sideways per row.
+    priv x: f32
+    priv slope: f32
+    priv top: f32
+    priv bottom: f32
+    /// 1 when the outline went down here, -1 when it went up.
+    priv winding: f32
+    /// The next edge that starts in the same row.
+    priv next: u32
+}
+
+const NO_EDGE: u32 = 0xFFFF_FFFF
+/// More edges than any drawing needs, and more rows for them to cross. A shape with as many isn't drawn.
+const MAX_EDGES: u64 = 2_000_000
+const MAX_CROSSED: f64 = 2.0e8
+/// Coordinates are kept below this, where f32 still tells neighbours apart well enough.
+const FAR: f32 = 1.0e7
+/// How far, in pixels, a line may stray from the curve it stands for. On average it doesn't at all.
+const TOLERANCE: f32 = 0.05
+
+pub fn Raster.new() -> Raster {
+    Raster {
+        x: 0, y: 0, width: 0, height: 0, row: 0, spans: [], crisp: false, edges: [], starts: [], active: [], changes: [],
+        at: 0, end: 0, same_until: 0, crossed: 0.0,
+    }
+}
+
+/// Forgets the last shape and starts one inside this area.
+pub fn Raster.begin(mut r: Raster, x: i32, y: i32, width: u32, height: u32) {
+    // An abandoned shape can leave edges and changes behind.
+    for row in r.at..r.end { r.starts[row] = NO_EDGE }
+    r.edges.clear()
+    r.active.clear()
+    r.spans.clear()
+    r.x = x
+    r.y = y
+    r.width = width
+    r.height = height
+    if r.starts.len() < height { r.starts = Vec.filled<u32>(height.to_u64(), NO_EDGE) }
+    if r.changes.len() < width.to_u64() + 2 { r.changes = Vec.filled<f32>(width.to_u64() + 2, 0.0) }
+    r.at = height.to_u64()
+    r.end = 0
+    r.same_until = 0
+    r.crossed = 0.0
+}
+
+/// Adds a path, moved by `m`. Pieces that were left open are closed.
+pub fn Raster.add(mut r: Raster, path: Path, m: Matrix) {
+    for v in path.points { if !v.is_finite() { return } }
+    if m.leans() && m.passes_eye(path.bounds()) { return r.add_front(path, m) }
+    let start = (0.0f32, 0.0f32)
+    let pen = start
+    let i: u64 = 0
+    for command in path.commands {
+        match command {
+            .Move => {
+                r.add_line(pen.0, pen.1, start.0, start.1)
+                start = place(m, path.points, i)
+                pen = start
+                i += 2
+            }
+            .Line => {
+                let end = place(m, path.points, i)
+                r.add_line(pen.0, pen.1, end.0, end.1)
+                pen = end
+                i += 2
+            }
+            .Quad => {
+                let end = place(m, path.points, i + 2)
+                r.add_quad(pen, place(m, path.points, i), end)
+                pen = end
+                i += 4
+            }
+            .Cubic => {
+                let end = place(m, path.points, i + 4)
+                r.add_cubic(pen, place(m, path.points, i), place(m, path.points, i + 2), end)
+                pen = end
+                i += 6
+            }
+            .Close => {
+                r.add_line(pen.0, pen.1, start.0, start.1)
+                pen = start
+            }
+        }
+    }
+    r.add_line(pen.0, pen.1, start.0, start.1)
+}
+
+/// The same for a path that reaches behind the eye: only what is in front of it, with curves made of short lines.
+priv fn Raster.add_front(mut r: Raster, path: Path, m: Matrix) {
+    let (at, i): (Vec<(f32, f32)>, u64) = ([], 0)
+    let p = path.points.view_of()
+    for command in path.commands {
+        let a = if at.is_empty() { (0.0f32, 0.0f32) } else { at[at.len() - 1] }
+        match command {
+            .Move => {
+                r.add_seen(at, m)
+                at = [(p[i], p[i + 1])]
+                i += 2
+            }
+            .Line => {
+                at.push((p[i], p[i + 1]))
+                i += 2
+            }
+            .Quad | .Cubic => {
+                let n: u64 = if command is .Quad { 2 } else { 3 }
+                let (b, c, d) = ((p[i], p[i + 1]), (p[i + 2 * n - 4], p[i + 2 * n - 3]), (p[i + 2 * n - 2], p[i + 2 * n - 1]))
+                for k in 1..=16u32 {
+                    let t = k.to_f32() / 16.0
+                    let u = 1.0 - t
+                    let (wa, wb, wc, wd) = if n == 2 { (u * u, u * t, u * t, t * t) } else { (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t) }
+                    at.push((a.0 * wa + b.0 * wb + c.0 * wc + d.0 * wd, a.1 * wa + b.1 * wb + c.1 * wc + d.1 * wd))
+                }
+                i += 2 * n
+            }
+            .Close => {
+                r.add_seen(at, m)
+                if !at.is_empty() { at.truncate(1) }
+            }
+        }
+    }
+    r.add_seen(at, m)
+}
+
+priv fn Raster.add_seen(mut r: Raster, points: Vec<(f32, f32)>, m: Matrix) {
+    let seen = [m.apply(p.0, p.1) for p in m.in_front(points)]
+    for i in 0..seen.len() {
+        let (a, b) = (seen[i], seen[(i + 1) % seen.len()])
+        r.add_line(a.0, a.1, b.0, b.1)
+    }
+}
+
+/// Cuts out a path that lies inside of what was added. Fill with `.NonZero`.
+pub fn Raster.cut(mut r: Raster, path: Path, m: Matrix) {
+    let first = r.edges.len()
+    r.add(path, m)
+    for i in first..r.edges.len() { r.edges[i].winding = -r.edges[i].winding }
+}
+
+@inline
+priv fn place(m: Matrix, points: Vec<f32>, i: u64) -> (f32, f32) {
+    let (x, y) = m.apply(points[i], points[i + 1])
+    (x.max(-FAR).min(FAR), y.max(-FAR).min(FAR))
+}
+
+/// Into how many lines to cut a curve whose worst corner is `bend` pixels sharp.
+priv fn pieces(bend: f32) -> u32 { (bend / TOLERANCE).sqrt().max(1.0).min(200.0).ceil().to_u32() }
+
+/// Whether a curve between these heights is above or below all that matters, also with its points `moved_out`.
+@inline(always)
+priv fn Raster.misses(r: Raster, a: f32, c: f32, d: f32, b: f32) -> bool {
+    let (top, bottom) = (r.y.to_f32() - 1.0, r.y.to_f32() + r.height.to_f32() + 1.0)
+    a < top && c < top && d < top && b < top || a > bottom && c > bottom && d > bottom && b > bottom
+}
+
+priv fn Raster.add_quad(mut r: Raster, a: (f32, f32), c: (f32, f32), b: (f32, f32)) {
+    if r.misses(a.1, c.1, c.1, b.1) { return }
+    let n = pieces(hypot(a.0 - 2.0 * c.0 + b.0, a.1 - 2.0 * c.1 + b.1) * 0.25)
+    let step = 1.0 / n.to_f32()
+    let x = moved_out([a.0, 2.0 * (c.0 - a.0), a.0 - 2.0 * c.0 + b.0, 0.0], step)
+    r.add_curve(a, x, moved_out([a.1, 2.0 * (c.1 - a.1), a.1 - 2.0 * c.1 + b.1, 0.0], step), n, b)
+}
+
+priv fn Raster.add_cubic(mut r: Raster, a: (f32, f32), c: (f32, f32), d: (f32, f32), b: (f32, f32)) {
+    if r.misses(a.1, c.1, d.1, b.1) { return }
+    let n = pieces(cubic_bend(a, c, d, b))
+    let step = 1.0 / n.to_f32()
+    let x = moved_out(cubic(a.0, c.0, d.0, b.0), step)
+    r.add_curve(a, x, moved_out(cubic(a.1, c.1, d.1, b.1), step), n, b)
+}
+
+/// Adds a curve from `a` to `b` as `n` lines. `x` and `y` are its polynomials.
+priv fn Raster.add_curve(mut r: Raster, a: (f32, f32), x: [f32; 4], y: [f32; 4], n: u32, b: (f32, f32)) {
+    let step = 1.0 / n.to_f32()
+    let (px, py) = a
+    for i in 1..n {
+        let t = i.to_f32() * step
+        let (qx, qy) = (value(x, t), value(y, t))
+        r.add_line(px, py, qx, qy)
+        px = qx
+        py = qy
+    }
+    r.add_line(px, py, b.0, b.1)
+}
+
+/// How sharply a cubic bends, for `pieces`.
+priv fn cubic_bend(a: (f32, f32), c: (f32, f32), d: (f32, f32), b: (f32, f32)) -> f32 {
+    hypot(a.0 - 2.0 * c.0 + d.0, a.1 - 2.0 * c.1 + d.1).max(hypot(c.0 - 2.0 * d.0 + b.0, c.1 - 2.0 * d.1 + b.1)) * 0.75
+}
+
+/// One coordinate of a cubic, as the factors of 1, t, t^2 and t^3.
+priv fn cubic(a: f32, c: f32, d: f32, b: f32) -> [f32; 4] {
+    let (k1, k2) = (3.0 * (c - a), 3.0 * (a - 2.0 * c + d))
+    [a, k1, k2, b - a - k1 - k2]
+}
+
+@inline(always)
+priv fn value(k: [f32; 4], t: f32) -> f32 { ((k[3] * t + k[2]) * t + k[1]) * t + k[0] }
+
+/// Lines between points on a curve cut off a little of what it holds. Points that are outside by two
+/// thirds of that, which is its second derivative times `step^2 / 12`, make up for it.
+priv fn moved_out(k: [f32; 4], step: f32) -> [f32; 4] {
+    let s = step * step / 6.0
+    [k[0] - k[2] * s, k[1] - 3.0 * k[3] * s, k[2], k[3]]
+}
+
+priv fn hypot(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+/// Adds one straight piece of an outline, in pixels. The pieces together must be closed.
+pub fn Raster.add_line(mut r: Raster, ax: f32, ay: f32, bx: f32, by: f32) {
+    let down = ay < by
+    let (x0, y0) = if down { (ax, ay) } else { (bx, by) }
+    let (x1, y1) = if down { (bx, by) } else { (ax, ay) }
+    let top = y0 - r.y.to_f32()
+    let bottom = y1 - r.y.to_f32()
+    let height = r.height.to_f32()
+    // Written so that anything that isn't a number leaves here too.
+    if !(bottom - top > 1.0e-6) || bottom <= 0.0 || top >= height || r.edges.len() >= MAX_EDGES { return }
+    let slope = (x1 - x0) / (bottom - top)
+    let x = x0 - r.x.to_f32()
+    if top < 0.0 {
+        x -= top * slope
+        top = 0.0
+    }
+    if bottom > height { bottom = height }
+    let row = top.to_u64()
+    if row >= r.height { return }
+    r.crossed += (bottom - top).to_f64()
+    let id = r.edges.len().to_u32()
+    r.edges.push(Edge { x, slope, top, bottom, winding: if down { 1.0 } else { -1.0 }, next: r.starts[row] })
+    r.starts[row] = id
+    r.at = std.num.min(r.at, row)
+    r.end = std.num.max(r.end, bottom.ceil().to_u64())
+}
+
+/// Moves on to the next row that has anything in it, and puts it in `row` and `spans`.
+pub fn Raster.next_row(mut r: Raster, rule: FillRule) -> bool {
+    if r.edges.len() >= MAX_EDGES || r.crossed > MAX_CROSSED { return false }
+    while r.at < r.end {
+        let y = r.at
+        r.at += 1
+        if r.starts[y] == NO_EDGE && y < r.same_until {
+            if r.spans.is_empty() { continue }
+            r.row = r.y + y.to_i32()
+            return true
+        }
+        r.spans.clear()
+        r.take_in(y)
+        if r.active.is_empty() { continue }
+        let (row_top, row_bottom) = (y.to_f32(), (y + 1).to_f32())
+        // The pixels between these have changes to add up.
+        let from = r.width.to_u64()
+        let to: u64 = 0
+        // Edges that go straight down through the whole row do the same to the next.
+        let same = r.height.to_f32()
+        let i: u64 = 0
+        while i < r.active.len() {
+            let e = r.edges[r.active[i]]
+            let (first, last) = if r.crisp { r.pass(e, row_top + 0.5) } else {
+                let (lo, hi, turn) = e.through(row_top, row_bottom)
+                cover(mut r.changes, r.width, lo, hi, turn)
+            }
+            from = std.num.min(from, first)
+            to = std.num.max(to, last)
+            if e.slope != 0.0 || e.top > row_top { same = 0.0 } else if e.bottom < same { same = e.bottom }
+            if e.bottom <= row_bottom {
+                let last = r.active.len() - 1
+                r.active[i] = r.active[last]
+                r.active.truncate(last)
+            } else {
+                i += 1
+            }
+        }
+        r.same_until = same.to_u64()
+        r.add_up(from, std.num.min(to, r.width.to_u64()), rule)
+        if !r.spans.is_empty() {
+            r.row = r.y + y.to_i32()
+            return true
+        }
+    }
+    false
+}
+
+/// The edges that start in a row go through it, too.
+priv fn Raster.take_in(mut r: Raster, y: u64) {
+    let id = std.mem.replace(mut r.starts[y], NO_EDGE)
+    while id != NO_EDGE {
+        r.active.push(id)
+        id = r.edges[id].next
+    }
+}
+
+/// From where to where an edge goes in a row, and how much of the row it passes, below 0 when the outline goes up.
+@inline(always)
+priv fn Edge.through(e: Edge, row_top: f32, row_bottom: f32) -> (f32, f32, f32) {
+    // Plain comparisons: `min` and `max` look for more than these can be.
+    let top = if e.top > row_top { e.top } else { row_top }
+    let bottom = if e.bottom < row_bottom { e.bottom } else { row_bottom }
+    let (a, b) = (e.x + (top - e.top) * e.slope, e.x + (bottom - e.top) * e.slope)
+    let turn = (bottom - top) * e.winding
+    if a < b { (a, b, turn) } else { (b, a, turn) }
+}
+
+/// The same as `cover` where only the middles of pixels count: what is on an edge belongs to its left or its upper side.
+priv fn Raster.pass(mut r: Raster, e: Edge, middle: f32) -> (u64, u64) {
+    if !(e.top < middle && middle <= e.bottom) { return (r.width.to_u64(), 0) }
+    let x = (e.x + (middle - e.top) * e.slope + 0.5).floor().clamp(0.0, r.width.to_f32()).to_u64()
+    r.changes[x] += e.winding
+    (x, x + 1)
+}
+
+/// Notes what an edge does to one row: it goes from `lo` to `hi` while passing `height` of the row.
+/// Answers which pixels changed, as the first and the one past the last.
+@inline(always)
+priv fn cover(mut changes: Vec<f32>, width: u32, lo: f32, hi: f32, height: f32) -> (u64, u64) {
+    // Most edges stay in one pixel.
+    if lo >= 0.0 && hi < width.to_f32() {
+        let first = lo.to_u32()
+        let x = first.to_f32()
+        if hi < x + 1.0 {
+            let right = height * ((lo + hi) * 0.5 - x)
+            changes[first] += height - right
+            changes[first + 1] += right
+            return (first.to_u64(), first.to_u64() + 2)
+        }
+    }
+    cover_wide(mut changes, width, lo, hi, height)
+}
+
+priv fn cover_wide(mut changes: Vec<f32>, width: u32, from: f32, to: f32, height: f32) -> (u64, u64) {
+    let w = width.to_f32()
+    let d = height
+    let (lo, hi) = (from, to)
+    if !(lo < w) { return (width.to_u64(), 0) }
+    if hi <= 0.0 {
+        changes[0] += d
+        return (0, 1)
+    }
+    // Left of the area it covers the whole row; right of it, nothing we show.
+    let begin: Option<u64> = .None
+    if lo < 0.0 {
+        let part = d * (-lo / (hi - lo))
+        changes[0] += part
+        d -= part
+        lo = 0.0
+        begin = .Some(0)
+    }
+    if hi > w {
+        d *= (w - lo) / (hi - lo)
+        hi = w
+    }
+    let first = lo.to_u64()
+    let last = hi.to_u64()
+    if first == last {
+        let right = d * ((lo + hi) * 0.5 - first.to_f32())
+        changes[first] += d - right
+        changes[first + 1] += right
+        return (begin ?? first, first + 2)
+    }
+    // The area to the right of a slanted edge, up to x, is (x - lo)^2 / 2 (hi - lo). What each
+    // pixel gets is the difference between its two sides.
+    let k = d * 0.5 / (hi - lo)
+    let before = 0.0f32
+    let shown = 0.0f32
+    for i in first..=last {
+        let x = (i + 1).to_f32()
+        let along = x.min(hi) - lo
+        let area = k * along * along + d * (x - hi).max(0.0)
+        let covered = area - before
+        changes[i] += covered - shown
+        before = area
+        shown = covered
+    }
+    changes[last + 1] += d - shown
+    (begin ?? first, last + 2)
+}
+
+/// With more edges than this in a row, `next_row` is quicker.
+const FEW_EDGES: u64 = 8
+
+/// Where an edge goes through a row, as `Edge.through` says it.
+@derive(Copy)
+priv struct Crossing {
+    priv lo: f32
+    priv hi: f32
+    priv turn: f32
+}
+
+/// Puts one colour on the next row of the shape, if only a few edges go through that, as with lines and circles: eight pixels at a time around them, without spans.
+/// Otherwise that is still to be done by `next_row`, and so are rows where `mask` cuts something off. It fills as `.NonZero` does.
+fn Raster.put_few(mut r: Raster, mut to: Bitmap, color: u32, mask: Option<view Mask>) -> bool {
+    let y = r.at
+    if y >= r.end || y < r.same_until || r.crisp || r.edges.len() >= MAX_EDGES || r.crossed > MAX_CROSSED { return false }
+    r.take_in(y)
+    let n = r.active.len()
+    if n > FEW_EDGES { return false }
+    // From left to right.
+    let all = [Crossing { lo: 0.0, hi: 0.0, turn: 0.0 }; 8]
+    let (row_bottom, slanted) = ((y + 1).to_f32(), false)
+    for i in 0..n {
+        let e = r.edges[r.active[i]]
+        let (lo, hi, turn) = e.through(y.to_f32(), row_bottom)
+        slanted = slanted || e.slope != 0.0
+        let k = i
+        while k > 0 && all[k - 1].lo > lo {
+            all[k] = all[k - 1]
+            k -= 1
+        }
+        all[k] = Crossing { lo, hi, turn }
+    }
+    // Where all go straight down, `next_row` does many rows at once.
+    if !slanted { return false }
+    let width = r.width.to_u64()
+    if mask is .Some(m) {
+        let (open, hi, sum) = (m.open[(r.y + y.to_i32() - m.area.y0).to_u64()], 0.0f32, 0.0f32)
+        for k in 0..n {
+            hi = hi.max(all[k].hi)
+            sum += all[k].turn
+        }
+        let end = if share(sum, .NonZero) == 0 { pixel_at(hi + 1.0, width) } else { width }
+        if r.x + pixel_at(all[0].lo, width).to_i32() < open.0 || r.x + end.to_i32() > open.1 { return false }
+    }
+    r.at += 1
+    let i: u64 = 0
+    while i < r.active.len() {
+        if r.edges[r.active[i]].bottom > row_bottom { i += 1 } else {
+            r.active[i] = r.active[r.active.len() - 1]
+            r.active.truncate(r.active.len() - 1)
+        }
+    }
+    let from = (r.y + y.to_i32()).to_u64() * to.width.to_u64() + r.x.to_u64()
+    let row = to.pixels.slice_mut(from, from + width)
+    let x = pixel_at(all[0].lo, width)
+    while x < width {
+        let end = (x + 8).to_f32()
+        let (cover, sum, last, k) = (std.simd.f32x8.splat(0.0), 0.0f32, 0.0f32, 0u64)
+        while k < n && all[k].lo < end {
+            cover = cover + all[k].cover8(x.to_f32())
+            sum += all[k].turn
+            if all[k].hi > last { last = all[k].hi }
+            k += 1
+        }
+        put_covered8(mut row, x, color, cover)
+        x += 8
+        if last <= end {
+            // All is the same until the next edge.
+            let next = if k < n { pixel_at(all[k].lo, width) } else { width }
+            let inside = share(sum, .NonZero)
+            if next > x {
+                if inside > 0 { put_color(mut row[x..next], times(color, inside.to_u32())) }
+                x = next
+            }
+        }
+    }
+    true
+}
+
+/// The pixel that this is in, or the first of the row, or the one after its last.
+priv fn pixel_at(x: f32, width: u64) -> u64 { if x < width.to_f32() { x.max(0.0).to_u64() } else { width } }
+
+/// How much an edge makes the shape cover of eight pixels from `x` on: what is to the right of it, by the exact area.
+@inline(always)
+priv fn Crossing.cover8(c: Crossing, x: f32) -> simd<f32, 8> {
+    let (none, wide) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(c.hi - c.lo))
+    let right = std.simd.f32x8.from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]) + std.simd.f32x8.splat(x - c.lo)
+    let left = right - std.simd.f32x8.splat(1.0)
+    let (a, b) = (left.max(none).min(wide), right.max(none).min(wide))
+    let under = (b - a) * (b + a) * std.simd.f32x8.splat(0.5 / (c.hi - c.lo).max(1.0e-9))
+    (under + (right - left.max(wide)).max(none)) * std.simd.f32x8.splat(c.turn)
+}
+
+/// Puts one colour on eight pixels from `x` on, or on those that are left, each as much as it is covered.
+@inline(always)
+@overflow(wrap)
+priv fn put_covered8(mut to: [u32], x: u64, color: u32, cover: simd<f32, 8>) {
+    // Halves go up, as in `share`.
+    let much = cover.abs().min(std.simd.f32x8.splat(1.0)) * std.simd.f32x8.splat(255.0) + std.simd.f32x8.splat(0.001)
+    let p = times8(std.simd.u32x8.splat(color), std.simd.u32x8.from_array(rounded8(much)))
+    if x + 8 <= to.len { return over8(std.simd.u32x8.load_slice(to, x), p).store_slice(mut to, x) }
+    let some = p.to_array()
+    for i in x..to.len { to[i] = over(to[i], some[i - x]) }
+}
+
+/// Adds the changes up from the left, leaving zeros behind, and makes spans of the result.
+priv fn Raster.add_up(mut r: Raster, from: u64, to: u64, rule: FillRule) {
+    let sum = 0.0f32
+    let x = from
+    while x < to {
+        sum += r.changes[x]
+        r.changes[x] = 0.0
+        let end = quiet_until(r.changes, x + 1, to)
+        push_span(mut r.spans, r.x + x.to_i32(), end - x, share(sum, rule))
+        x = end
+    }
+    // Edges beyond the right side were left out, so the shape may go on until there.
+    if to > from { push_span(mut r.spans, r.x + to.to_i32(), r.width.to_u64() - to, share(sum, rule)) }
+    r.changes[r.width] = 0.0
+    r.changes[r.width.to_u64() + 1] = 0.0
+}
+
+/// The first place from `from` on where the coverage changes, or `to`.
+@inline
+priv fn quiet_until(changes: [f32], from: u64, to: u64) -> u64 {
+    let x = from
+    if x < to && changes[x] != 0.0 { return x }
+    let zero = std.simd.f32x8.splat(0.0)
+    while x + 8 <= to {
+        let hit = (std.simd.f32x8.load_slice(changes, x) != zero).bitmask()
+        if hit != 0 { return x + hit.trailing_zeros().to_u64() }
+        x += 8
+    }
+    while x < to && changes[x] == 0.0 { x += 1 }
+    x
+}
+
+/// How much of a pixel is inside, given how often the outline winds around it.
+@inline
+priv fn share(winding: f32, rule: FillRule) -> u8 {
+    let w = winding.abs()
+    if rule == .EvenOdd {
+        w -= (w * 0.5).floor() * 2.0
+        if w > 1.0 { w = 2.0 - w }
+    }
+    ((if w < 1.0 { w } else { 1.0 }) * 255.0 + 0.5).to_u8()
+}
+
+/// Adds pixels to the end of a row, unless they are empty.
+@inline
+priv fn push_span(mut spans: Vec<Span>, x: i32, len: u64, cover: u8) {
+    if cover == 0 || len == 0 { return }
+    let n = spans.len()
+    if n > 0 && spans[n - 1].cover == cover && spans[n - 1].x + spans[n - 1].len.to_i32() == x {
+        spans[n - 1].len += len.to_u32()
+        return
+    }
+    spans.push(Span { x, len: len.to_u32(), cover })
+}

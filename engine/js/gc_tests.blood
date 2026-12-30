@@ -1,0 +1,274 @@
+namespace js
+
+/// Whether whatever the cells in use refer to is in use as well.
+priv fn is_whole(mut vm: Vm) -> bool {
+    while vm.give_back_some() {}
+    let m = Marker.new(vm, false)
+    for i in vm.used_objs.list() { visit(vm, Object { id: i }, mut m) }
+    m.objs.all({ o => vm.used_objs.has(o.id) }) && m.strs.all({ s => vm.used_strs.has(s.id) })
+}
+
+priv fn in_use(mut p: page.Page) -> u64 {
+    while p.vm.give_back_some() {}
+    p.vm.used_objs.list().len()
+}
+
+test "collecting only what is new keeps what old objects refer to, and forgets the rest" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "const old = { list: [], map: new Map(), set: new Set(), weak: new WeakMap(), later: Promise.resolve(1), made: (function* () { let x = yield; while (true) x = yield [x] })() }; const kept = {}; let variable; old.made.next()")
+    collect(mut p)
+    let before = in_use(mut p)
+    let _ = eval_text(mut p, "for (let i = 0; i < 2000; i++) ({ i, s: 's' + i, f: () => i, a: [i] })")
+    collect_new(mut p)
+    assert in_use(mut p) < before + 50 && is_whole(mut p.vm)
+    // Each way in which something old can get to know something new.
+    let _ = eval_text(mut p, "old.list.push({ a: 'new' + 1 }); old['name' + 1] = [2]; old.map.set('key' + 1, { b: 3 }); old.set.add('in' + 4); old.weak.set(kept, { c: 'weak' + 5 }); old.weak.set({}, { lost: 1 }); variable = (() => { const inner = 'inner' + 6; return () => inner })(); old.later.then(x => { old.told = 'told' + x }); Object.setPrototypeOf(kept, { up: 'up' + 7 }); old.next = old.made.next('sent' + 8).value; Object.defineProperty(old, 'got', { get: (n => () => 'got' + n)(9) })")
+    for _ in 0..3u32 {
+        let _ = eval_text(mut p, "for (let i = 0; i < 500; i++) ({ i, s: 's' + i })")
+        collect_new(mut p)
+        assert is_whole(mut p.vm)
+    }
+    let all = "[old.list[0].a, old.name1, old.map.get('key1').b, [...old.set], old.weak.get(kept).c, variable(), old.told, kept.up, old.next, old.got].join()"
+    assert eval_text(mut p, all) == "new1,2,3,in4,weak5,inner6,told1,up7,sent8,got9"
+    // What was in use once stays until somebody looks at everything.
+    let _ = eval_text(mut p, "old.list = Array.from({ length: 1000 }, (_, i) => ({ i }))")
+    collect_new(mut p)
+    let _ = eval_text(mut p, "old.list = 0")
+    collect_new(mut p)
+    let most = in_use(mut p)
+    collect(mut p)
+    assert most > in_use(mut p) + 1000 && is_whole(mut p.vm) && eval_text(mut p, all.replace("old.list[0].a", "old.list")) == "0,2,3,in4,weak5,inner6,told1,up7,sent8,got9"
+}
+
+test "whoever changes an old object says so" {
+    // What makes something old, how it gets to know something new, and what it says then.
+    for (make, change, want) in [
+        ("var o = { a: 0 }", "o.a = { v: 1 }; o['b'] = { v: 2 }; o['c' + 1] = { v: 3 }; [o.a.v, o.b.v, o.c1.v].join('')", "123"),
+        ("var o = {}, put = (k, v) => { o[k] = v }; put('x', 0); put('y', 0)", "o = {}; put('x', { v: 1 }); put('y', { v: 2 }); o.x.v + '' + o.y.v", "12"),
+        ("var o = {}, keys = ['x', 'y']", "for (const k of keys) o[k] = { v: k }; for (const k of keys) o[k] = { v: k + k }; o.x.v + o.y.v", "xxyy"),
+        ("var o = { get g() { return this.h }, set g(v) { this.h = v } }", "o.g = { v: 1 }; o.g.v", "1"),
+        ("var o = Object.create({ set s(v) { this.t = v } }); o.z = 1", "o.s = [5]; Reflect.set(o, 'u', [6]); Reflect.set({}, 'z', [7], o); [o.t, o.u, o.z].join()", "5,6,7"),
+        ("var o = { a: 1 }", "Object.defineProperty(o, 'a', { get: (x => () => x)([8]) }); Object.defineProperty(o, 'b', { value: [9] }); o.__defineGetter__('c', (x => () => x)([4])); [o.a, o.b, o.c].join()", "8,9,4"),
+        ("var o = {}", "Object.assign(o, { a: [1] }); o.a + ''", "1"),
+        ("var o = {}", "Object.assign(o, { a: [1] }, { b: [2] }); Object.setPrototypeOf(o, { c: [3] }); [o.a, o.b, o.c].join()", "1,2,3"),
+        ("var l = [1, 2, 3]", "l[0] = [4]; l[1] = { toString: () => 5 }; l.push([6]); l[l.length] = [7]; l.join()", "4,5,3,6,7"),
+        ("var l = [1, 2, 3], set = (i, v) => { l[i] = v }; set(0, 1); set(1, 1)", "set(0, [8]); set(2, [9]); l.join()", "8,1,9"),
+        ("var l = [1, 2, 3]", "l.unshift([0]); l.splice(1, 1, [7], [8]); l.fill([9], 4); l.copyWithin(0, 1); l.reverse(); l.join()", "9,9,2,8,7"),
+        ("var l = [3, 1, 2]", "l.sort((a, b) => a - b); l = [{ v: 3 }, { v: 1 }].concat(l); l.sort((a, b) => ({ d: (a.v ?? a) - (b.v ?? b) }).d); l.map(x => x.v ?? x).join('')", "11233"),
+        ("var l = ['b', 'a']", "l.push({ toString: () => 'c' + 1 }); l.sort(); l.join()", "a,b,c1"),
+        ("var l = []; for (let i = 0; i < 200; i++) l.push(i); for (let i = 0; i < 90; i++) l.shift()", "l.push([1]); l[5] = [2]; l.at(-1) + '' + l[5]", "12"),
+        ("var l = [1]", "l[40] = [1]; l[2000] = [2]; l.length = 3000; l[30] = [3]; [l[40], l[2000], l[30]].join()", "1,2,3"),
+        ("var l = [], add = (...x) => { l = [...l, ...x] }", "add([1], [2]); l = Array.from(l, x => [x, 3]); l.join()", "1,3,2,3"),
+        ("var l = [0, 0]", "({ a: l[0], b: l[1] } = { a: [1], b: [2] }); [l[1], l[0]] = l; l.join()", "1,1"),
+        ("var a = (function (x, y) { return { arguments, set: v => { x = v }, get: () => y } })(1, 2)", "a.set([3]); a.arguments[1] = [4]; a.arguments[0] + '' + a.get()", "34"),
+        ("var a = (function () { 'use strict'; return arguments })(1, 2)", "a[0] = [3]; Object.defineProperty(a, 1, { value: [4] }); a.length = [5]; [...[0, 1].map(i => a[i]), a.length].join()", "3,4,5"),
+        ("var f = (() => { let x = 0, y; return { set: v => { x = v; y ??= [v] }, get: () => x + '' + y, far: v => () => (() => { x = v })() } })()", "f.set([1]); f.far([2])(); f.get()", "21"),
+        ("function f() {}", "f.prototype.m = [1]; f.x = [2]; f.name === 'f' && Object.defineProperty(f, 'name', { value: { v: 3 } }); [new f().m, f.x, f.name.v].join()", "1,2,3"),
+        ("class A { #p = 0; q = 0; static s = 0; set p(v) { this.#p = v } get p() { return this.#p } } var a = new A", "a.p = [1]; a.q = [2]; A.s = [3]; A.prototype.r = [4]; [a.p, a.q, A.s, a.r].join()", "1,2,3,4"),
+        ("class B { constructor(o) { return o } } class C extends B { #late; constructor(o, v) { super(o); this.#late = v } static of(o) { return o.#late } } var c = {}", "new C(c, [6]); C.of(c) + ''", "6"),
+        ("var m = new Map([[1, 1]]), s = new Set, w = new WeakMap, k = {}", "m.set(1, [1]); m.set('n' + 1, [2]); s.add([3]); w.set(k, [4]); [m.get(1), m.get('n1'), [...s], w.get(k)].join()", "1,2,3,4"),
+        ("var g = (function* () { let x = 0; while (true) x = yield [x] })(); g.next()", "g.next({ v: 5 }).value; g.next([6]); g.next([7]).value.join()", "7"),
+        ("var p = new Promise(r => { globalThis.done = r }), told; p.then(v => { told = v })", "done([7]); told", "undefined"),
+        ("var t = o => { var { a, ...rest } = o; return rest }, e = new Error('e')", "e.cause = [1]; Error.captureStackTrace(e); e.stack = [2]; [t({ a: 1, b: [3] }).b, e.cause, e.stack].join()", "3,1,2"),
+        ("var r = /(.)/g, u = new Uint8Array(4)", "r.lastIndex = { valueOf: () => 1 }; const x = r.exec('abc'); u.mine = [x[1]]; r.compile('b'); u.mine + r.source", "bb"),
+        ("var x = 1, h = globalThis; let y = 2", "x = [3]; y = [4]; h.z = [5]; (0, eval)('var x2 = [6]'); [x, y, z, x2].join()", "3,4,5,6"),
+        ("var d = new Date(0), n = Object(1), b = (() => 1).bind({})", "d.x = [1]; n.x = [2]; b.x = [3]; [d.x, n.x, b.x].join()", "1,2,3"),
+        ("var j = [[1], [2]], o = { n: 0 }", "JSON.parse('[1,[2]]', (k, v) => { o.n = { k, v, before: o.n?.k }; return v }); j.forEach((x, i, l) => { l[i] = [x, i] }); o.n.before + j.join()", "11,0,2,1"),
+        ("var y = Symbol('y'), o = {}", "o[y] = [1]; Object.groupBy([1, 2], x => o['g' + x] = { x }); Reflect.defineProperty(o, 'd', { value: [2], configurable: true }); delete o.d; o[y] + '' + o.g1.x + o.g2.x", "112"),
+    ] {
+        // Right after a collection, and while one looks ahead: with the first of its steps done, and with all.
+        for steps in [0u64, 1, 1000] {
+            let p = page.Page.new()
+            p.vm.kept.is_doubted = true
+            let _ = eval_text(mut p, make)
+            collect(mut p)
+            for _ in 0..steps { if !look_ahead(mut p, true) { break } }
+            assert eval_text(mut p, change) == want
+            while look_ahead(mut p, false) {}
+            assert p.vm.has_looked() == (steps != 0)
+            collect_new(mut p)
+            assert p.vm.kept.wrong == "" && is_whole(mut p.vm) && !p.vm.has_looked()
+        }
+    }
+}
+
+test "the collector waits until a builtin that waits for a script is through, but not for ever" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "var work = n => { for (let i = 0; i < n; i++) [i] }")
+    collect(mut p)
+    let before = in_use(mut p)
+    p.vm.debt_limit = 100_000
+    // All that came before the builtin counts as in use while it waits.
+    let _ = eval_text(mut p, "work(900); 'x'.replace('x', () => work(900)); work(9)")
+    collect_new(mut p)
+    assert in_use(mut p) < before + 100 && is_whole(mut p.vm)
+    p.vm.debt_limit = 100_000
+    let _ = eval_text(mut p, "'x'.replace('x', () => work(9000))")
+    assert p.vm.debt < 700_000
+}
+
+test "a regular expression like one that is just gone has a text of its own" {
+    let p = page.Page.new()
+    p.vm.kept.is_doubted = true
+    // The name has a text already, so that of the pattern goes with it.
+    let _ = eval_text(mut p, "var o = { lost1: 1 }, r = new RegExp('lost' + 1); r = 0")
+    collect_new(mut p)
+    assert eval_text(mut p, "r = new RegExp('lost' + 1); const all = []; for (let i = 0; i < 300; i++) all.push('text' + i); r.source + r.test('lost1')") == "lost1true"
+}
+
+test "a page that keeps making new names and shapes doesn't grow for ever" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "for (let i = 0; i < 1000000; i++) ({ ['n' + i]: i })")
+    assert p.vm.shapes.len() < 600_000 && p.vm.atoms.len() < 600_000 && is_whole(mut p.vm)
+}
+
+test "any number of cells will do" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "const all = [], work = x => { ({ x }) }")
+    for _ in 0..70u32 {
+        // One more of each kind. The sets of the collector grow by 64 at a time.
+        let _ = eval_text(mut p, "all.push({}); 'n' + all.length")
+        for (limit, whole) in [(0u64, 0u64), (0, 1 << 30)] {
+            p.vm.free_objs = []
+            p.vm.free_strs = []
+            p.vm.debt_limit = limit
+            p.vm.live_limit = whole
+            assert eval_text(mut p, "[1, 2].map(work).length") == "2"
+            p.vm.debt_limit = 1 << 30
+        }
+    }
+    assert is_whole(mut p.vm)
+}
+
+test "text stays counted when a builtin waits" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "const big = 'x'.repeat(500000); globalThis.work = () => { for (let i = 0; i < 20; i++) [i] }")
+    collect(mut p)
+    let full = p.vm.text_bytes
+    assert full > 500000
+    let k = p.vm.key("work")
+    let g = p.vm.global
+    let work = get(mut p, g, k)?
+    // Looking at everything while it waits.
+    p.vm.live_limit = 0
+    p.vm.debt_limit = 0
+    let _ = call(mut p, work, UNDEFINED, [])?
+    assert p.vm.text_bytes >= full
+    // And only at what is new, with a string that came since the last collection.
+    p.vm.debt_limit = 1 << 30
+    let _ = eval_text(mut p, "let extra = 'y'.repeat(2000)")
+    let before = p.vm.text_bytes
+    p.vm.live_limit = 1 << 40
+    p.vm.debt_limit = 0
+    let _ = call(mut p, work, UNDEFINED, [])?
+    assert p.vm.text_bytes >= before + 2000
+}
+
+test "an object takes one line of the processor's cache, and what is in a builtin one step" { assert std.mem.size_of<ObjCell>() == 64 && std.mem.size_of<StrCell>() == 48 && std.mem.size_of<Native>() == 5 }
+
+test "objects that are made alike share a shape, however many kinds a page has" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "for (let i = 0; i < 900; i++) { const o = {}; o['k' + i] = 1 }")
+    let before = p.vm.shapes.len()
+    let _ = eval_text(mut p, "var many = []; for (let i = 0; i < 1000; i++) { const o = {}; o.k800 = i; o.more = i; many.push(o) }")
+    assert p.vm.shapes.len() < before + 20
+    // All of them once more, in another order, and after some are gone.
+    let _ = eval_text(mut p, "var kept = []; for (let i = 0; i < 900; i += 7) kept.push({ ['k' + i]: 1 }); for (let i = 899; i >= 0; i--) many.push(Object.freeze({ ['k' + i]: 1 }))")
+    assert p.vm.shapes.len() < before + 930
+    let _ = eval_text(mut p, "many = 0")
+    collect(mut p)
+    let used = p.vm.shapes.len() - p.vm.free_shapes.len()
+    assert eval_text(mut p, "for (let i = 0; i < 900; i += 7) { const o = {}; o['k' + i] = 1; kept.push(o) } kept.length") == "258"
+    assert p.vm.shapes.len() - p.vm.free_shapes.len() < used + 5
+    // More names to begin with than a shape keeps track of: what `arguments` have is the same all the same.
+    let _ = eval_text(mut p, "for (let i = 1000; i < 2200; i++) kept.push({ ['k' + i]: 1 }); function ask() { kept.push(arguments); return arguments.callee } const askStrictly = function () { 'use strict'; kept.push(arguments); return Object.keys(arguments).length }")
+    let used = p.vm.shapes.len() - p.vm.free_shapes.len()
+    assert eval_text(mut p, "for (let i = 0; i < 500; i++) { ask(i); askStrictly(i) } [ask(1) === ask, askStrictly(1, 2), Object.getOwnPropertyNames(kept[kept.length - 1]).join()].join()") == "true,2,0,1,length,callee"
+    assert p.vm.shapes.len() - p.vm.free_shapes.len() < used + 10
+    // Objects with many properties share one as well, if a script names them all.
+    let many = ""
+    for i in 0..150u32 { many.push("this.n$i = $i; ") }
+    let _ = eval_text(mut p, "class Many { constructor() { $many } } var all = [new Many()]")
+    let used = p.vm.shapes.len() - p.vm.free_shapes.len()
+    assert eval_text(mut p, "for (let i = 0; i < 100; i++) all.push(new Many()); all[100].n149") == "149" && p.vm.shapes.len() - p.vm.free_shapes.len() < used + 5
+    // The same with names that a script has, and not with those that it makes up.
+    assert eval_text(mut p, "for (let i = 0; i < 500; i++) { const o = {}; o.fresh = i; o.other = i; kept.push(o); const d = {}; d['x' + i] = 1; d['y' + i] = 2; kept.push(d) } kept.length") == "3460"
+    assert p.vm.shapes.len() - p.vm.free_shapes.len() < used + 520
+}
+
+test "what is made after a collection has the shape of what was made in the same way before it" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "class A { constructor() { this.a = 1; this.b = 2; this.c = 3 } } const make = () => { const o = {}; o.x = 1; o.y = 2; return [new A(), o, { p: 1, q: 2, r: 3 }, Object.freeze({ s: 1, t: 2 })] }; var all = make()")
+    collect(mut p)
+    let _ = eval_text(mut p, "all.push(...make())")
+    let (global, name) = (p.vm.global, p.vm.key("all"))
+    let all = get(mut p, global, name)?.as_obj()
+    assert p.vm.objs[all.id].items.len() == 8
+    for i in 0..4u64 {
+        let (x, y) = (p.vm.objs[all.id].items[i], p.vm.objs[all.id].items[i + 4])
+        assert p.vm.objs[x.index()].shape == p.vm.objs[y.index()].shape
+    }
+}
+
+test "the text of a script is packed once it is compiled, and there when somebody asks" {
+    let p = page.Page.new()
+    let long = "function long() { return 1 // ${"what it does ".repeat(5000)}\n}\nfunction wrong() { null.x }\n"
+    let _ = eval_text(mut p, long)
+    let where = "(() => { try { wrong() } catch (e) { return e.stack.includes(':3:') + ' ' + e.message } })()"
+    let before = eval_text(mut p, where)
+    assert p.vm.exec.pack() && !p.vm.exec.pack()
+    let i = p.vm.exec.sources.find_index({ s => s.was_packed }) ?? 0
+    assert p.vm.exec.sources[i].text == "" && p.vm.exec.sources[i].packed.len() < 2000
+    assert before.starts_with("true ") && eval_text(mut p, where) == before
+    assert eval_text(mut p, "long.toString().length") == "${long.find("\nfunction wrong") ?? 0}"
+    assert !p.vm.exec.sources[i].was_packed && p.vm.exec.pack() && p.vm.exec.sources[i].text == "" && !p.vm.exec.pack()
+}
+
+test "all instructions of a hidden page are packed and wake again, also for new code and paused calls" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "function twice(x) { let s = x; for (let i = 3; i > 0; i--) s += i; return s } var gen = (function* () { yield 1; return 2 })(); gen.next().value")
+    assert eval_text(mut p, "twice(2)") == "8"
+    assert p.vm.exec.park() && !p.vm.exec.naps.is_empty()
+    // A function that ran before wakes with its code, and a new script compiles behind what is parked.
+    assert eval_text(mut p, "twice(4)") == "10"
+    assert eval_text(mut p, "new Function('return twice(10)')()") == "16"
+    // A paused generator wakes its function too.
+    assert eval_text(mut p, "gen.next().value") == "2"
+    // Packing again gives that code back.
+    assert p.vm.exec.park()
+    assert eval_text(mut p, "twice(1) + (gen.next().done ? 100 : 0)") == "107"
+}
+
+test "the instructions of functions that nobody calls are packed until somebody does" {
+    let p = page.Page.new()
+    let all = ""
+    for i in 0..4000u32 { all.push("function f$i(a) { let sum = a; for (let i = 0; i < 3; i++) sum += i * $i; return sum }\n") }
+    let _ = eval_text(mut p, "$all var before = f7(1) + f3999(1)")
+    while p.vm.exec.pack_code() {}
+    let count = p.vm.exec.naps.len()
+    assert count > 3
+    // The system takes their memory away.
+    for i in 0..count { for k in p.vm.exec.naps[i].from..p.vm.exec.naps[i].to { p.vm.exec.code[k] = Word.of(0) } }
+    assert eval_text(mut p, "[before, f7(1) + f3999(1), f8(1), f2000(1), f2001(2), new Function('return f1000(5)')()].join()") == "12020,12020,25,6001,6005,3005"
+    assert p.vm.exec.naps.len() < count && p.vm.exec.naps.len() + 4 > count - 1
+    assert eval_text(mut p, "let sum = 0; for (let i = 0; i < 4000; i++) sum += globalThis['f' + i](0); sum") == "23994000" && p.vm.exec.naps.is_empty()
+}
+
+test "what a script mentions stays as long as one of its functions, and goes with the last one" {
+    let p = page.Page.new()
+    let _ = compile_script(mut p, "var tag = x => x", "first.js", 1)?
+    let source = r"var tag = x => x; var get = () => tag`a${1}b`; var big = () => 123456789012345678901234567890n; get().join()"
+    assert eval_text(mut p, source) == "a,b" && eval_text(mut p, "var same = get(); same === get()") == "true"
+    let before = p.vm.exec.sources.len()
+    let _ = eval_text(mut p, "function after() { return 1 }")
+    collect(mut p)
+    assert is_whole(mut p.vm) && eval_text(mut p, "same === get() && big() + ''") == "123456789012345678901234567890"
+    let gone = fn_gone(p.vm)
+    let _ = eval_text(mut p, "tag = get = big = same = null")
+    collect(mut p)
+    // Those after it are still in use, so its number stays taken.
+    assert is_whole(mut p.vm) && fn_gone(p.vm) > gone && p.vm.exec.sources.len() >= before && eval_text(mut p, "after()") == "1"
+}
+
+/// How many scripts are gone while later ones aren't.
+priv fn fn_gone(vm: Vm) -> u64 { [i for i in 0..vm.exec.sources.len() if vm.exec.sources[i].is_gone].len() }

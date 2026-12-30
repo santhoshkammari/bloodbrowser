@@ -1,0 +1,143 @@
+/// Keeps what painting and hit tests know of all boxes when `mend` puts other boxes in the place of some: only those are looked at, and how far
+/// the ones around them reach. A clock on a page of 10,000 boxes would have all of them looked at for each picture.
+namespace layout
+
+/// Whether a box was one of those that others take the place of.
+fn Graft.held(g: Graft, b: BoxId) -> bool { b.i >= g.b.i && b.i < g.b.i + g.size || g.pieces.any({ x => b.i >= x.from && b.i < x.from + x.len }) }
+
+/// The numbers of those, from one up to another.
+fn Graft.old_ones(g: Graft) -> Vec<(u32, u32)> {
+    let out = [(g.b.i, g.b.i + g.size)]
+    for x in g.pieces { out.push((x.from, x.from + x.len)) }
+    out
+}
+
+/// The numbers of those that came.
+fn Graft.new_ones(g: Graft) -> Vec<(u32, u32)> {
+    let out = [(g.b.i, g.b.i + g.count)]
+    for k in 0..g.pieces.len() {
+        let from = brought_range(Range { from: g.pieces[k].new, len: 0 }, g.pieces, k).from.wrapping_add(g.count).wrapping_sub(g.size)
+        out.push((from, from + g.pieces[k].count))
+    }
+    out
+}
+
+/// The same for what is known of each: those that came aren't yet.
+fn Graft.make_room<T: std.Copy>(g: Graft, mut v: Vec<T>, blank: T) {
+    for k in 0..g.pieces.len() {
+        let x = g.pieces[g.pieces.len() - 1 - k]
+        put(mut v, x.from, x.len, Vec.filled<T>(x.count.to_u64(), blank.clone()))
+    }
+    put(mut v, g.b.i, g.size, Vec.filled<T>(g.count.to_u64(), blank.clone()))
+}
+
+/// The stage of `t`, which has its new boxes, made from that of the boxes before. `None` if all of them have to be looked at.
+fn Graft.renewed(g: Graft, mut t: Tree, d: dom.Dom, c: css.Css, move old: Stage) -> Option<Stage> {
+    let drawn = std.mem.replace(mut t.drawn, .None) ?? return .None
+    if !t.shots.is_empty() || g.up.is_none() { return .None }
+    let Stage { panes, seats, marks, contexts, loose, glass, round, scroll, still, own } = move old
+
+    // Those that go leave the lists of the stacking contexts around them.
+    if g.lifts(marks) { for b in contexts { if !g.held(b) { g.unlink(mut marks, b) } } }
+    let gone = g.panes_of(panes, seats)
+    let kept = [i for i in 0..contexts.len() if !g.held(contexts[i])]
+    own = [own[i] for i in kept]
+    contexts = [g.moved(contexts[i]) for i in kept]
+    let (loosened, was) = (loose.any({ b => g.held(b) }), marks[g.b.i].role)
+    loose = [g.moved(b) for b in loose if !g.held(b)]
+    glass = [g.moved(b) for b in glass if !g.held(b)]
+    g.make_room(mut seats, NO_SEAT)
+    g.make_room(mut marks, UNKNOWN_MARK)
+    if g.count != g.size || g.pieces.any({ x => x.count != x.len }) {
+        for m in mut marks {
+            m.context = g.moved(m.context)
+            m.whole = g.moved(m.whole)
+            m.lifted = g.moved(m.lifted)
+            m.next = g.moved(m.next)
+            m.lined = g.moved(m.lined)
+        }
+        for x in mut panes { x.slides = match x.slides { .No => .No, .Scroll(b) => .Scroll(g.moved(b)), .Stick(b) => .Stick(g.moved(b)), .Turn(b) => .Turn(g.moved(b)) } }
+        for x in mut panes {
+            if x.pieces is .Some((b, left, top)) { x.pieces = .Some((g.moved(b), left, top)) }
+            if x.bent is .Some((b, left, top)) { x.bent = .Some((g.moved(b), left, top)) }
+        }
+        let moved: Map<u32, Area> = Map.new()
+        for (i, a) in drawn.entries() { if !g.held(BoxId { i }) { moved.insert(g.moved(BoxId { i }).i, a) } }
+        drawn = move moved
+    } else { for i in drawn.keys() { if g.held(BoxId { i }) { let _ = drawn.remove(i) } } }
+    if !gone.is_empty() { drop_panes(mut panes, mut seats, gone) }
+    for (from, to) in g.new_ones() { for (i, a) in drawn_outside(t, d, c, from, to) { drawn.insert(i, a) } }
+    t.drawn = .Some(move drawn)
+
+    let up = g.moved(g.up)
+    let (count, others, around) = (panes.len(), contexts.len(), marks[up.i])
+    let s = Stack.on(t, d, c, Stage { panes, seats, marks, contexts, loose, glass, round, scroll, still, own })
+    s.visit(g.b)
+    for i in others..s.contexts.len() { s.own.push(s.marks[s.contexts[i].i].reach) }
+    s.marks[up.i].reach = around.reach
+    s.marks[up.i].has_floats = around.has_floats
+    let role = s.marks[g.b.i].role
+    // An inline element may have had no other block in it.
+    if role != was && s.t.boxes[up.i].kind == .Inline { return .None }
+    // What was lifted and still is counts only for its stacking context.
+    if !(was == .Lifted && role == .Lifted) && !s.reach_out(s.t.boxes[g.b.i].parent) { return .None }
+    s.spread()
+    // Where the page and what is in it are scrolled to may have changed since, but other boxes are where they were only then.
+    if !gone.is_empty() || s.panes.len() != count || loosened { s.still = if scroll == scroll_mark(d, []) { s.stays() } else { .None } }
+    .Some(s.leave_stage(scroll))
+}
+
+/// Whether some of those that go are painted by a stacking context, and not where their parent is.
+fn Graft.lifts(g: Graft, marks: Vec<Mark>) -> bool {
+    for (from, to) in g.old_ones() { for i in from..to { if marks[i].role == .Lifted { return true } } }
+    false
+}
+
+/// Takes those that go off the list of what a stacking context lifts.
+fn Graft.unlink(g: Graft, mut marks: Vec<Mark>, context: BoxId) {
+    while marks[context.i].lifted.is_some() && g.held(marks[context.i].lifted) { marks[context.i].lifted = marks[marks[context.i].lifted.i].next }
+    let at = marks[context.i].lifted
+    while at.is_some() {
+        while marks[at.i].next.is_some() && g.held(marks[at.i].next) { marks[at.i].next = marks[marks[at.i].next.i].next }
+        at = marks[at.i].next
+    }
+}
+
+/// The panes that only those that go are in, by number.
+fn Graft.panes_of(g: Graft, panes: Vec<Pane>, seats: Vec<Seat>) -> Set<u32> {
+    let (around, out, at): (Set<u32>, Set<u32>, u32) = (Set.new(), Set.new(), seats[g.up.i].inner)
+    while at != 0 {
+        around.insert(at)
+        at = panes[at].up
+    }
+    for (from, to) in g.old_ones() { for i in from..to {
+        for first in [seats[i].pane, seats[i].inner] {
+            at = first
+            while at != 0 && !around.contains(at) && out.insert(at) { at = panes[at].up }
+        }
+    } }
+    out
+}
+
+priv fn drop_panes(mut panes: Vec<Pane>, mut seats: Vec<Seat>, gone: Set<u32>) {
+    let (now, k, first): (Vec<u32>, u32, u32) = ([], 0, panes.len().to_u32())
+    for i in 0..panes.len().to_u32() {
+        now.push(k)
+        if gone.contains(i) {
+            first = std.num.min(first, i)
+            continue
+        }
+        let x = panes[i]
+        x.up = now[x.up]
+        if x.depth is .Some((root, way)) { x.depth = .Some((now[root], way)) }
+        panes[k] = x
+        k += 1
+    }
+    panes.truncate(k.to_u64())
+    // The last ones were in nobody's way.
+    if first == k { return }
+    for x in mut seats {
+        x.pane = now[x.pane]
+        x.inner = now[x.inner]
+    }
+}

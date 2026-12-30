@@ -1,0 +1,313 @@
+namespace css
+
+/// Every property of a background makes another copy of all its layers, so there is an end to them.
+priv const MAX_LAYERS: u64 = 200
+
+/// A layer that says nothing.
+priv const EMPTY_LAYER: Background = Background {
+    image: .None, x: ZERO_PERCENT, y: ZERO_PERCENT, size: .Auto, repeat_x: .Repeat, repeat_y: .Repeat, origin: .PaddingBox,
+    clip: .BorderBox, fixed: false, mode: .MatchSource, composite: .Add, blend: .Normal,
+}
+priv const EMPTY_MASK: Background = Background { origin: .BorderBox, ..EMPTY_LAYER }
+
+/// The part of a background that this part of a mask reads like, or `p` itself.
+pub fn Prop.like_background(p: Prop) -> Prop {
+    match p {
+        .MaskImage => .BackgroundImage
+        .MaskPosition => .BackgroundPosition
+        .MaskSize => .BackgroundSize
+        .MaskRepeat => .BackgroundRepeat
+        .MaskOrigin => .BackgroundOrigin
+        .MaskClip => .BackgroundClip
+        _ => p
+    }
+}
+
+fn Prop.is_of_mask(p: Prop) -> bool { Prop.index(p) >= Prop.index(.MaskImage) && Prop.index(p) <= Prop.index(.MaskComposite) }
+
+/// Reads one of the longhands of `background` or `mask` that have a value for each layer.
+pub fn Reader.layers(mut r: Reader, mut c: Css, mut x: Cx, p: Prop) fails { Bad } {
+    let values: Vec<Background> = []
+    loop {
+        let value = if p.is_of_mask() { EMPTY_MASK } else { EMPTY_LAYER }
+        r.layer_part(mut c, p, mut value)?
+        values.push(value)
+        if !r.comma() { break }
+    }
+    x.put_layers(mut c, p, values)
+}
+
+/// Takes the part `p` of the layers of another style, for words such as `initial` and `inherit`. Answers whether it is one.
+pub fn Cx.copy_layers(mut x: Cx, mut c: Css, p: Prop, from: Style) -> bool {
+    if !p.is_of_mask() && !(Prop.index(p) >= Prop.index(.BackgroundImage) && Prop.index(p) <= Prop.index(.BackgroundBlendMode)) { return false }
+    x.put_layers(mut c, p, c.layer_values(from, p))
+    true
+}
+
+/// Puts the part `p` of each of these into the layers there are.
+priv fn Cx.put_layers(mut x: Cx, mut c: Css, p: Prop, values: Vec<Background>) {
+    let is_mask = p.is_of_mask()
+    let made = c.background(take_layers(c.layers(x.s, p), p, values), is_mask)
+    if is_mask { x.s.mask = made } else { x.s.background = made }
+}
+
+/// How many layers have a value of their own for a property. The first one always has.
+fn given_layers(all: Vec<Background>, p: Prop) -> u64 {
+    let n: u64 = 1
+    while n < all.len() && all[n].given & p.layer_bit() != 0 { n += 1 }
+    n
+}
+
+/// The bits of `Background.given` for a property of `background`, or one of masks only.
+priv fn Prop.layer_bit(p: Prop) -> u16 {
+    match p {
+        .BackgroundImage => 1
+        .BackgroundPosition => 6
+        .BackgroundPositionX => 2
+        .BackgroundPositionY => 4
+        .BackgroundSize => 8
+        .BackgroundRepeat => 16
+        .BackgroundOrigin => 32
+        .BackgroundClip => 64
+        .BackgroundBlendMode => 128
+        .MaskMode => 256
+        .MaskComposite => 512
+        _ => 1024
+    }
+}
+
+/// Takes the part `p` of another layer.
+priv fn Background.take(mut layer: Background, p: Prop, v: Background) {
+    let q = p.like_background()
+    if q == .BackgroundPosition {
+        layer.x = v.x
+        layer.y = v.y
+    } else { let _ = css.Held.take(q, v, mut layer) }
+}
+
+fn Prop.is_of_layers(p: Prop) -> bool { p.is_of_mask() || Prop.index(p) >= Prop.index(.BackgroundImage) && Prop.index(p) <= Prop.index(.BackgroundBlendMode) }
+
+/// The layers of a style, or one that says nothing.
+fn Css.layers(c: Css, s: Style, p: Prop) -> Vec<Background> {
+    let out = c.backgrounds[if p.is_of_mask() { s.mask } else { s.background }].clone()
+    if out.is_empty() { out.push(if p.is_of_mask() { EMPTY_MASK } else { EMPTY_LAYER }) }
+    out
+}
+
+/// What a style says of `p`: a layer for each of its values.
+fn Css.layer_values(c: Css, s: Style, p: Prop) -> Vec<Background> {
+    let out = c.layers(s, p)
+    out.truncate(given_layers(out, p.like_background()))
+    out
+}
+
+/// Whether the part `p` is the same in both.
+fn same_layers(a: Vec<Background>, b: Vec<Background>, p: Prop) -> bool {
+    if p.like_background() == .BackgroundImage && a.len() != b.len() { return false }
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = a[i % a.len()]
+        x.take(p, b[i % b.len()])
+        if x != a[i % a.len()] { return false }
+    }
+    true
+}
+
+/// What lies between two lists of values for `p`. Both start over until they end together. `None` when nothing does.
+fn mix_layers(p: Prop, a: Vec<Background>, b: Vec<Background>, t: f32) -> Option<Vec<Background>> {
+    if p == .BackgroundImage {
+        // shortcut: only pictures from files, no gradients and no masks, until a page is found that fades those
+        if a.len() != b.len() || a.any({ x => !x.image.is_picture() }) || b.any({ x => !x.image.is_picture() }) { return .None }
+    } else if !(p.like_background() is .BackgroundPosition | .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize) { return .None }
+    let count = a.len()
+    while count % b.len() != 0 && count < MAX_LAYERS { count += a.len() }
+    let out: Vec<Background> = []
+    for i in 0..std.num.min(count, MAX_LAYERS) {
+        let (x, y) = (a[i % a.len()], b[i % b.len()])
+        if p.like_background() == .BackgroundSize && !x.size.is_like(y.size) { return .None }
+        let mixed = css.Mix.mix(x, y, t)
+        if p == .BackgroundImage { mixed.image = fade(x.image, y.image, t) }
+        if mixed.size is .Sizes { width, height } { mixed.size = .Sizes { width: width.not_below_zero(), height: height.not_below_zero() } }
+        out.push(mixed)
+    }
+    .Some(out)
+}
+
+/// The values `from` of `p` in layers that are like those of `now` else. The images say how many that is. Until there are images, every
+/// property adds the layers it needs.
+fn take_layers(now: Vec<Background>, p: Prop, from: Vec<Background>) -> Vec<Background> {
+    let count = if p.like_background() == .BackgroundImage { from.len() } else if now.any({ layer => !(layer.image is .None) }) { now.len() } else { std.num.max(now.len(), from.len()) }
+    let bit = p.like_background().layer_bit()
+    let out: Vec<Background> = []
+    for i in 0..std.num.min(count, MAX_LAYERS) {
+        let layer = now[i % now.len()]
+        layer.take(p, from[i % from.len()])
+        if i > 0 { layer.given = (if i < now.len() { layer.given } else { 0 }) & ~bit | (if i < from.len() { bit } else { 0 }) }
+        out.push(layer)
+    }
+    out
+}
+
+priv fn ImageSource.is_picture(x: ImageSource) -> bool { x is .Url(_) | .Fade { .. } }
+
+/// One picture on its way to another one. If the first was on its way already, what showed more of it counts.
+priv fn fade(a: ImageSource, b: ImageSource, t: f32) -> ImageSource {
+    let was = if a is .Fade { from, to, share } { ImageSource.Url(if share < 0.5 { from } else { to }) } else { a }
+    if was is .Url(from) && b is .Url(to) && from != to && t > 0.0 && t < 1.0 { .Fade { from, to, share: t } } else { half(a, b, t) }
+}
+
+/// Whether there is something between two sizes.
+priv fn BackgroundSize.is_like(a: BackgroundSize, b: BackgroundSize) -> bool {
+    if a is .Sizes { width, height } && b is .Sizes { width: wide, height: high } { width.is_like(wide) && height.is_like(high) } else { a == b }
+}
+
+/// The number of these layers in `Css.backgrounds`.
+priv fn Css.background(mut c: Css, move layers: Vec<Background>, is_mask: bool) -> u32 {
+    let empty = if is_mask { EMPTY_MASK } else { EMPTY_LAYER }
+    if layers.all({ layer => layer == empty }) { return 0 }
+    intern(mut c.backgrounds, mut c.known, 4, move layers)
+}
+
+/// Whether the masks of an element have a picture.
+fn Css.masks(c: Css, s: Style) -> bool { c.backgrounds[s.mask].any({ x => x.image != .None }) }
+
+/// Reads what `p` has for one layer.
+priv fn Reader.layer_part(mut r: Reader, mut c: Css, p: Prop, mut layer: Background) fails { Bad } {
+    match p.like_background() {
+        .BackgroundImage => {
+            layer.image = if r.eat(c, "none") { .None } else { r.image(mut c)? }
+            if p == .MaskImage { layer.image = c.readable(layer.image) }
+        }
+        .BackgroundPosition => {
+            let (x, y) = r.position(mut c, if p == .MaskPosition { 4 } else { 3 })?
+            layer.x = x
+            layer.y = y
+        }
+        .BackgroundPositionX => { layer.x = r.position_along(mut c, false)? }
+        .BackgroundPositionY => { layer.y = r.position_along(mut c, true)? }
+        .BackgroundSize => {
+            layer.size = if r.eat(c, "cover") {
+                .Cover
+            } else if r.eat(c, "contain") {
+                .Contain
+            } else {
+                let width = r.layer_size(mut c)?
+                let height = if r.at_number(c) || r.word(c) == "auto" { r.layer_size(mut c)? } else { Size.Auto }
+                if width is .Auto && height is .Auto { .Auto } else { .Sizes { width, height } }
+            }
+        }
+        .BackgroundRepeat => {
+            if r.eat(c, "repeat-x") {
+                layer.repeat_y = .NoRepeat
+            } else if r.eat(c, "repeat-y") {
+                layer.repeat_x = .NoRepeat
+            } else {
+                layer.repeat_x = r.keyword(c)?
+                layer.repeat_y = if keyword<Repeat>(r.word(c)) is .Some(_) { r.keyword(c)? } else { layer.repeat_x }
+            }
+        }
+        .BackgroundOrigin => {
+            layer.origin = r.area(c, p == .MaskOrigin)?
+        }
+        .BackgroundClip => {
+            let (text, line) = (p == .BackgroundClip && r.eat(c, "text"), p == .BackgroundClip && r.eat(c, "border-area"))
+            layer.clip = if line { if text || r.eat(c, "text") { .BorderAreaText } else { .BorderArea } } else if text { .Text } else if p == .MaskClip && r.eat(c, "no-clip") { .NoClip } else { r.area(c, p == .MaskClip)? }
+        }
+        .MaskMode => { layer.mode = r.keyword(c)? }
+        .MaskComposite => {
+            // The other names go with `-webkit-mask-composite`.
+            layer.composite = match r.word(c) {
+                "add" | "source-over" => .Add
+                "subtract" | "source-out" => .Subtract
+                "intersect" | "source-in" => .Intersect
+                "exclude" | "xor" => .Exclude
+                _ => { fail Bad {} }
+            }
+            r.next()
+        }
+        .BackgroundBlendMode => {
+            layer.blend = r.keyword(c)?
+            // This one is only for whole elements.
+            if layer.blend is .PlusLighter { fail Bad {} }
+        }
+        .BackgroundAttachment => {
+            layer.local = r.eat(c, "local")
+            layer.fixed = !layer.local && r.either(c, "scroll", "fixed")?
+        }
+        _ => { fail Bad {} }
+    }
+}
+
+priv fn Reader.layer_size(mut r: Reader, mut c: Css) -> Size fails { Bad } {
+    if r.eat(c, "auto") { .Auto } else { .Length(r.length(mut c, 0.0)?) }
+}
+
+/// Reads the name of a box. `svg`: those of drawings, too.
+pub fn Reader.area(mut r: Reader, c: Css, svg: bool) -> BoxArea fails { Bad } {
+    let out: BoxArea = r.keyword(c)?
+    if !(out is .BorderBox | .PaddingBox | .ContentBox) && !(svg && out is .FillBox | .StrokeBox | .ViewBox) { fail Bad {} }
+    out
+}
+
+/// `background`: layers with their parts in any order, and a colour in the last one.
+pub fn Reader.background(mut r: Reader, mut c: Css, mut x: Cx) fails { Bad } {
+    let (layers, color, bits) = r.layers_of(mut c, [
+        .BackgroundImage, .BackgroundRepeat, .BackgroundAttachment, .BackgroundPosition, .BackgroundOrigin, .BackgroundClip,
+    ], EMPTY_LAYER)?
+    x.s.background_color = color ?? TRANSPARENT
+    x.s.own_edges = x.s.own_edges & ~LIKE_TEXT | bits
+    x.s.background = c.background(layers.clone(), false)
+}
+
+pub fn Reader.mask(mut r: Reader, mut c: Css, mut x: Cx) fails { Bad } {
+    let (layers, color, _) = r.layers_of(mut c, [
+        .MaskImage, .MaskRepeat, .MaskMode, .MaskPosition, .MaskOrigin, .MaskClip, .MaskComposite,
+    ], EMPTY_MASK)?
+    if color is .Some(_) { fail Bad {} }
+    x.s.mask = c.background(layers.clone(), true)
+}
+
+/// Layers, the colour behind them if there is one, and the bits for `Style.own_edges`.
+priv fn Reader.layers_of(mut r: Reader, mut c: Css, parts: [Prop], empty: Background) -> (Vec<Background>, Option<Color>, u8) fails { Bad } {
+    let layers: Vec<Background> = []
+    let (color, bits): (Option<Color>, u8) = (.None, 0)
+    loop {
+        // The colour was not in the last layer.
+        if color is .Some(_) { fail Bad {} }
+        let layer = empty
+        let seen = [false; 8]
+        let start = r.i
+        while !r.done() && r.peek().kind != .Comma {
+            let hit = false
+            for i in 0..parts.len() {
+                if hit || seen[i] { continue }
+                let (at, end, depth) = (r.i, r.end, r.depth)
+                hit = try {
+                    r.layer_part(mut c, parts[i], mut layer)?
+                    true
+                } catch { Bad => false }
+                if hit {
+                    seen[i] = true
+                    // The size goes right behind the position, and one box is for both purposes.
+                    if i == 3 && r.slash() { r.layer_part(mut c, .BackgroundSize, mut layer)? }
+                    if i == 4 { layer.clip = layer.origin }
+                } else {
+                    r.i = at
+                    r.end = end
+                    r.depth = depth
+                    r.channels = .None
+                }
+            }
+            if !hit {
+                if color is .Some(_) { fail Bad {} }
+                if r.word(c) == "currentcolor" { bits = LIKE_TEXT }
+                color = .Some(r.color(mut c)?)
+            }
+        }
+        if r.i == start { fail Bad {} }
+        // This one comes with a box of its own.
+        if layer.clip is .BorderArea | .BorderAreaText && !seen[4] { layer.origin = .BorderBox }
+        if layers.len() < MAX_LAYERS { layers.push(Background { given: if layers.is_empty() { 0 } else { 0x7FF }, ..layer }) }
+        if !r.comma() { break }
+    }
+    (layers, color, bits)
+}

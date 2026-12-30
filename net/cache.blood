@@ -1,0 +1,242 @@
+namespace hemo.net
+
+/// Responses in memory, for as long as the browser runs, and for one that keeps things in files, too.
+struct Cache {
+    all: Vec<Stored> = []
+    size: u64 = 0
+    /// Counts up with every use, to tell old from new.
+    clock: u64 = 0
+    /// Where the boxes are, and how many bytes are on their way there.
+    folder: str = ""
+    to_file: u64 = 0
+}
+
+@derive(bind.Pack)
+struct Stored {
+    /// The site of the page, and how far away it is. Pages of other sites can't tell what is here,
+    /// and what an outside server gave never ends up in a page from this computer.
+    owner: str
+    url: str
+    answer: Answer
+    body: Vec<u8>
+    space: Space
+    /// When it came and when it gets stale, in seconds since 1970.
+    came: i64
+    stale: i64
+    /// The headers of the request that decided about the answer (`Vary`).
+    varied: Vec<(str, str)>
+    used: u64 = 0
+}
+
+const MAX_CACHE: u64 = 64 * 1024 * 1024
+/// Of all boxes.
+const MAX_FILED: u64 = 256 * 1024 * 1024
+const MAX_STORED: u64 = MAX_FILED / 8
+
+/// Only two jobs may collect more than 16 MiB for the cache at once. Finishing gives the place back.
+fn Net.keeps_more(n: Net, key: u64, was: u64, size: u64) -> bool {
+    if size <= MAX_STORED / 2 || was > MAX_STORED / 2 && size <= MAX_STORED { return true }
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.job(key) ?? return false
+        let count: u64 = 0
+        for j in s.jobs.view_linear() { if j.keeps_large { count += 1 } }
+        let keep = size <= MAX_STORED && count < 2
+        s.jobs[i].keeps_large = keep
+        keep
+    })
+}
+
+/// Something to keep for later, or `None` when the server doesn't want that or it's no use. The
+/// body comes afterwards. `sent` are the headers of the request. `is_page`: it is no part of a page.
+fn Stored.of(owner: str, address: str, a: Answer, sent: [(str, str)], space: Space, now: i64, is_page: bool = false) -> Option<Stored> {
+    let varied: Vec<(str, str)> = []
+    for name in (header(a.headers, "vary") ?? "").split(",") {
+        let name = std.text.lower(name.trim())
+        // Every name costs a copy of what we sent, which can be long, and a server can write many.
+        if name == "*" || varied.len() == 20 { return .None }
+        if !name.is_empty() { varied.push((name.clone(), sent_value(sent, name))) }
+    }
+    // Others are only good for as long as the server says.
+    if a.status is 206 | 304 || a.status < 200 || !is_usual(a) && !is_dated(a) || has_directive(a, "no-store") { return .None }
+    let stale = good_until(a, space, now, is_page)
+    // Somebody may go back to a page, or open it again after closing it, and then it is there at once.
+    if stale <= now && header(a.headers, "etag").is_none() && header(a.headers, "last-modified").is_none() && !(is_page && space is .Public) { return .None }
+    // Cookies are taken in once, when the answer comes.
+    let kept = Answer { status: a.status, reason: a.reason.clone(), headers: a.headers.clone(), keeps: false }
+    kept.headers.retain({ h => h.0 != "set-cookie" })
+    .Some(Stored { owner: owner.clone(), url: address.clone(), answer: move kept, body: [], space, came: now, stale, varied: move varied })
+}
+
+priv fn is_usual(a: Answer) -> bool { a.status is 200 | 203 | 204 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501 }
+
+/// Whether the server says how long it is good.
+priv fn is_dated(a: Answer) -> bool { has_directive(a, "max-age") || header(a.headers, "expires").is_some() }
+
+/// Whether the server wants to be asked each time.
+priv fn is_asked(a: Answer) -> bool { has_directive(a, "no-cache") || std.text.lower(header(a.headers, "pragma") ?? "").contains("no-cache") }
+
+/// Until when we don't ask again.
+priv fn good_until(a: Answer, space: Space, now: i64, is_page: bool, followed: bool = false) -> i64 {
+    // Somebody may be editing files on this computer. Only guess for them when following a link.
+    now + if is_usual(a) && !is_dated(a) && (space != .Local || followed) && (!is_page || a.status is 301 | 308) { guess(a, now) } else { lifetime(a, now) }
+}
+
+/// How many seconds the answer is good by what the server says.
+priv fn lifetime(a: Answer, now: i64) -> i64 {
+    if is_asked(a) { return 0 }
+    let age = seconds(header(a.headers, "age") ?? "")
+    if directive(a, "max-age") is .Some(text) { return std.num.max(seconds(text) - age, 0) }
+    let expires = moment(header(a.headers, "expires") ?? return 0) ?? return 0
+    let date = moment(header(a.headers, "date") ?? "") ?? now
+    std.num.clamp(expires - date - age, 0, YEAR)
+}
+
+/// The same when the server says nothing, as others guess: a tenth of the time since the last change, but a week at most.
+priv fn guess(a: Answer, now: i64) -> i64 {
+    if is_asked(a) || has_directive(a, "must-revalidate") { return 0 }
+    if a.status is 301 | 308 { return DAY }
+    let changed = moment(header(a.headers, "last-modified") ?? return 0) ?? return 0
+    let date = moment(header(a.headers, "date") ?? "") ?? now
+    std.num.clamp((date - changed) / 10 - seconds(header(a.headers, "age") ?? ""), 0, 7 * DAY)
+}
+
+const DAY: i64 = 86400
+const YEAR: i64 = 366 * DAY
+
+/// A number of seconds as a server writes it, from 0 to a year.
+priv fn seconds(text: str) -> i64 { std.num.clamp(std.num.parse_i64(text) ?? 0, 0, YEAR) }
+
+/// What `Cache-Control` says after `name=`.
+fn directive(a: Answer, name: str) -> Option<str> { directive_in(header(a.headers, "cache-control") ?? "", name) }
+
+fn directive_in(says: str, name: str) -> Option<str> {
+    for part in says.split(",") {
+        let (key, value) = split_pair(part)
+        if std.text.eq_ignore_ascii_case(key, name) { return .Some(value.replace("\"", "")) }
+    }
+    .None
+}
+
+fn has_directive(a: Answer, name: str) -> bool { directive(a, name).is_some() }
+
+/// What a request said there. Who somebody is doesn't get into a file.
+priv fn sent_value(sent: [(str, str)], name: str) -> str {
+    for i in 0..sent.len() {
+        if std.text.eq_ignore_ascii_case(sent[i].0, name) { return if name is "cookie" | "authorization" { hexed(std.crypto.sha256(sent[i].1)) } else { sent[i].1.clone() } }
+    }
+    ""
+}
+
+/// Whether this will do without asking the server again, by what the request itself says in `Cache-Control`.
+fn Stored.will_do(s: Stored, says: str, now: i64, followed: bool = false) -> bool {
+    let until = if s.space is .Local && followed { good_until(s.answer, s.space, s.came, false, true) } else { s.stale }
+    let left = until.saturating_sub(now)
+    // Of one that came while the clock was ahead nobody knows how old it is.
+    if s.came > now || directive_in(says, "no-cache").is_some() { return false }
+    if directive_in(says, "max-age") is .Some(most) && now.saturating_sub(s.came).saturating_add(seconds(header(s.answer.headers, "age") ?? "")) >= seconds(most) { return false }
+    if directive_in(says, "min-fresh") is .Some(least) && left < seconds(least) { return false }
+    if directive_in(says, "max-stale") is .Some(most) && !has_directive(s.answer, "must-revalidate") && !is_asked(s.answer) { left = left.saturating_add(if most == "" { YEAR } else { seconds(most) }) }
+    left > 0
+}
+
+/// Whether it will do for somebody who goes back in the history, whatever the server says. That holds for an hour, since who opens the tabs of yesterday wants to see what is there
+/// today, and not for servers near here, which somebody may be working on.
+fn Stored.is_recent(s: Stored, now: i64) -> bool { s.space is .Public && now.saturating_sub(s.came) < 3600 }
+
+// --- Files --------------------------------------------------------------------------------------
+
+/// What the user of the browser loaded from the Internet lasts longer than the browser runs: `Boxes`.
+fn Stored.lasts(s: Stored) -> bool { s.owner.starts_with("0 ") && s.space is .Public }
+
+/// Reads one. What somebody broke is none.
+fn read_stored(bytes: [u8], owner: str, address: str) -> Option<Stored> {
+    // The body alone may be larger than bind's 16 MiB.
+    let r = bind.reader_with_limit(bytes, MAX_CACHE) catch { bind.TooLarge { .. } => return .None }
+    let s: Stored = bind.Pack.unpack(bytes, mut r) catch { std.Malformed { .. } => return .None }
+    if s.owner == owner && s.url == address { .Some(move s) } else { .None }
+}
+
+priv fn hexed(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// `https://a.example:8443` of an address there.
+fn origin_in(address: str) -> str {
+    let from = (address.find("://") ?? return "") + 3
+    address[..from + (address[from..].find("/") ?? address.len() - from)].clone()
+}
+
+/// What is there for a request with the headers `sent`.
+fn Cache.find(mut c: Cache, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> {
+    let at = c.place(owner, address) ?? return .None
+    for i in 0..c.all[at].varied.len() {
+        if sent_value(sent, c.all[at].varied[i].0) != c.all[at].varied[i].1 { return .None }
+    }
+    c.clock += 1
+    c.all[at].used = c.clock
+    .Some(c.all[at].clone())
+}
+
+fn Cache.place(c: Cache, owner: str, address: str) -> Option<u64> {
+    for i in 0..c.all.len() { if c.all[i].url == address && c.all[i].owner == owner { return .Some(i) } }
+    .None
+}
+
+fn Cache.put(mut c: Cache, move s: Stored) {
+    c.drop(s.owner, s.url)
+    if s.body.len() > MAX_STORED { return }
+    c.clock += 1
+    s.used = c.clock
+    c.size += s.cost()
+    c.all.push(move s)
+    while c.size > MAX_CACHE {
+        let oldest: u64 = 0
+        for i in 1..c.all.len() { if c.all[i].used < c.all[oldest].used { oldest = i } }
+        c.size -= c.all[oldest].cost()
+        let _ = c.all.swap_remove(oldest) ?? return
+    }
+}
+
+/// Forgets an answer, because a request changed what is there.
+fn Cache.drop(mut c: Cache, owner: str, address: str) {
+    let at = c.place(owner, address) ?? return
+    c.size -= c.all[at].cost()
+    let _ = c.all.swap_remove(at) ?? return
+}
+
+/// Forgets all answers of an origin to the same pages.
+fn Cache.drop_origin(mut c: Cache, owner: str, origin: str) {
+    for url in [s.url.clone() for s in c.all if s.owner == owner && origin_in(s.url) == origin] { c.drop(owner, url) }
+}
+
+/// Forgets all answers for a user. Only those of the usual one are in files.
+fn Cache.drop_user(mut c: Cache, user: u32) {
+    for (owner, url) in [(s.owner.clone(), s.url.clone()) for s in c.all if s.owner.starts_with("$user ")] { c.drop(owner, url) }
+}
+
+/// Its bytes. Small ones count for more, so that there are never more than 4000 to look through.
+priv fn Stored.cost(s: Stored) -> u64 {
+    let n = s.body.len() + s.url.len() + 16_000
+    for i in 0..s.answer.headers.len() { n += s.answer.headers[i].0.len() + s.answer.headers[i].1.len() }
+    for i in 0..s.varied.len() { n += s.varied[i].0.len() + s.varied[i].1.len() }
+    n
+}
+
+/// Takes over what a `304 Not Modified` says.
+fn Stored.renew(mut s: Stored, a: Answer, now: i64, is_page: bool = false) {
+    for i in 0..a.headers.len() {
+        let name = a.headers[i].0.clone()
+        match name { "content-length" | "content-encoding" | "content-type" | "transfer-encoding" | "set-cookie" | "connection" => continue, _ => {} }
+        s.answer.headers.retain({ h => h.0 != name })
+    }
+    for i in 0..a.headers.len() {
+        match a.headers[i].0 {
+            "content-length" | "content-encoding" | "content-type" | "transfer-encoding" | "set-cookie" | "connection" => {}
+            _ => s.answer.headers.push((a.headers[i].0.clone(), a.headers[i].1.clone()))
+        }
+    }
+    s.came = now
+    s.stale = good_until(s.answer, s.space, now, is_page)
+}

@@ -1,0 +1,107 @@
+/// Pages that see a screen or a window of the user: `getDisplayMedia`. The desktop asks which one, every time, and nobody else does. A process for each brings
+/// the pictures: `window/sharing.blood`. The sign for it is the one of cameras: `capturing.blood`.
+namespace hemo
+
+const SCREEN: str = "screen"
+
+/// A page with the question of its script, the number that it has for the pictures, and the process that has them.
+struct ScreenShare {
+    page: u32
+    ask: u32
+    id: u32
+    pace: f64
+    process: Process
+    /// The user picked something, and the page knows it.
+    is_on: bool = false
+    /// The last picture and when to send it again. Zero for one the page hasn't seen yet.
+    held: Option<(u32, u32, Vec<u8>)> = .None
+    due: u64 = std.u64.MAX
+}
+
+/// `Out.Capture` of a screen. The tabs of agents never get one, nor does anybody behind the window.
+fn Browser.ask_screen(mut b: Browser, number: u32, c: page.Capture) needs { Machine } {
+    let (_, id) = b.top_of(number) ?? return
+    let t = b.tab(id) ?? return
+    let is_asked = b.captures.shares.any({ s => s.page == number && !s.is_on })
+    if !b.shows_screens || b.is_driven || !b.has_window(t) || !b.tabs[t].is_own() || is_asked || !b.lets_use(number, "display-capture") || !b.is_real(number) { return b.refuse_capture(number, c.id, "NotAllowedError") }
+    b.news.push(.WantsScreen { page: number, capture: c.clone() })
+}
+
+/// `News.WantsScreen`: the desktop asks the user now, in front of the window that it calls `parent`.
+pub fn Browser.share_screen(mut b: Browser, number: u32, c: page.Capture, parent: str) needs { Machine } {
+    // One picker of macOS is there for all of them, and macOS 15 tells the first one what the user picks.
+    if std.os.target() is .MacOs { for k in 0..b.captures.shares.len() { if b.captures.shares[k].is_on { b.captures.shares[k].want(false) } } }
+    let env: Vec<str> = ["HEMO_PARENT=$parent", "HEMO_PACE=${c.pace.clamp(1.0, 60.0).round().to_u32()}"]
+    for (name, x) in std.sys.Env.vars() { if std.os.windows() || (name is "DBUS_SESSION_BUS_ADDRESS" | "XDG_RUNTIME_DIR") { env.push("$name=$x") } }
+    match try Process.start(first_program(), "--share", env) {
+        .Ok(process) => b.captures.shares.push(ScreenShare { page: number, ask: c.id, id: c.eye, pace: c.pace, process: move process })
+        .Err(_) => b.refuse_capture(number, c.id, "NotReadableError")
+    }
+}
+
+/// One of those processes said something. `false` if none of them is behind this descriptor.
+fn Browser.hear_share(mut b: Browser, fd: i32) -> bool needs { Machine } {
+    let k = b.captures.shares.find_index({ s => s.process.fd == fd }) ?? return false
+    let is_over = b.captures.shares[k].process.read() is .Ended(_)
+    if !b.obey_share(k) || is_over { b.end_shares([b.captures.shares[k].id]) }
+    true
+}
+
+/// Takes in what it said. `false` if that makes no sense.
+fn Browser.obey_share(mut b: Browser, k: u64) -> bool needs { Machine } {
+    loop {
+        let said: Option<desk.Showing> = b.captures.shares[k].process.take() catch { std.Malformed { .. } => return false }
+        match move said {
+            .None => return true
+            .Some(.Begins { is_window, width, height }) => {
+                let (number, ask, pace) = (b.captures.shares[k].page, b.captures.shares[k].ask, b.captures.shares[k].pace)
+                b.captures.shares[k].is_on = true
+                b.captures.shares[k].want()
+                if b.page(number) is .Some(i) { b.pages[i].send(.Captured { id: ask, why: "", ear: page.Device {}, eye: page.Device { name: SCREEN, label: if is_window { "window" } else { "screen" }, width, height, pace } }) }
+                b.note_captures()
+            }
+            .Some(.Picture { width, height, data }) => {
+                b.captures.shares[k].held = .Some((width, height, move data))
+                b.captures.shares[k].due = 0
+            }
+        }
+    }
+}
+
+/// Has it send the next picture, once there is one, or on a Mac without `picture` leave the picker to the next process.
+priv fn ScreenShare.want(mut s: ScreenShare, picture: bool = true) needs { std.os.Libc } {
+    s.process.send(picture)
+    let _ = s.process.flush()
+}
+
+/// Gives pages the last picture they can take. Even a screen that stands still has to reach those who join a call or ask for a whole picture.
+fn Browser.show_shares(mut b: Browser) -> bool needs { Machine } {
+    let some = false
+    for k in 0..b.captures.shares.len() {
+        let (number, due, now) = (b.captures.shares[k].page, b.captures.shares[k].due, std.sys.Clock.now())
+        if due > now || b.is_full(number) { continue }
+        let i = b.page(number) ?? continue
+        let (width, height, data) = std.mem.replace(mut b.captures.shares[k].held, .None) ?? continue
+        let picture = page.In.Seen { id: b.captures.shares[k].id, kind: media.NV12, width, height, data }
+        b.pages[i].send(picture)
+        if move picture is .Seen { data, .. } { b.captures.shares[k].held = .Some((width, height, move data)) }
+        if due == 0 { b.captures.shares[k].want() }
+        b.captures.shares[k].due = now + SECOND
+        some = true
+    }
+    some
+}
+
+/// Ends those with these numbers. Their pages hear of it.
+fn Browser.end_shares(mut b: Browser, ids: Vec<u32>) needs { Machine } {
+    let k: u64 = 0
+    while k < b.captures.shares.len() {
+        if !ids.contains(b.captures.shares[k].id) { k += 1; continue }
+        b.unwatch(b.captures.shares[k].process.fd)
+        let .Some(s) = b.captures.shares.try_remove(k) else { return }
+        let ScreenShare { page: number, ask, id, is_on, process, .. } = move s
+        process.stop()
+        if !is_on { b.refuse_capture(number, ask, "NotAllowedError") } else if b.page(number) is .Some(i) { b.pages[i].send(.CaptureEnds(id)) }
+    }
+    b.note_captures()
+}

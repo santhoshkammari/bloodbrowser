@@ -1,0 +1,735 @@
+/// CSSStyleDeclaration: `el.style`, which shows and changes the `style` attribute, the same for a rule of a
+/// stylesheet, and what `getComputedStyle` gives.
+namespace web
+
+@derive(Copy, js.Builtins)
+pub enum StyleProp { @js.Builtins(length: 1) CssText, Length, ParentRule }
+
+@derive(Copy, js.Builtins)
+@js.Builtins(length: 1)
+pub enum StyleDo { Item, GetPropertyValue, GetPropertyPriority, @js.Builtins(length: 2) SetProperty, RemoveProperty }
+
+/// What a CSSStyleDeclaration is about.
+@derive(Copy)
+priv enum Styled {
+    /// The `style` attribute of an element.
+    Attribute(dom.NodeId)
+    /// Everything that applies to an element, or to a part of it.
+    Computed { node: dom.NodeId, part: Which }
+    /// A rule of a stylesheet, by the numbers that `sheets.blood` gives out.
+    Rule { sheet: u32, rule: u32 }
+}
+
+/// The element itself with `.None`, or a pseudo-element. `name` is that of a `.Highlight`.
+@derive(Copy)
+priv struct Which { pseudo: css.Pseudo, name: dom.Word }
+
+priv const WHOLE: Which = Which { pseudo: .None, name: dom.NO_WORD }
+
+// --- CSSStyleDeclaration ------------------------------------------------------------------------
+
+/// What an object is about, if it is a CSSStyleDeclaration.
+priv fn styled(p: page.Page, o: js.Object) -> Option<Styled> {
+    let .Host { class, id } = p.vm.objs[o.id].kind else { return .None }
+    match class {
+        STYLE => .Some(.Attribute(dom.NodeId { i: id }))
+        COMPUTED => {
+            let part = Which { pseudo: css.Pseudo.at(p.vm.element(o, 1).as_num().to_u64()), name: dom.Word { id: p.vm.element(o, 2).as_num().to_u32() } }
+            if p.vm.objs[o.id].items.len() < 5 { return .Some(.Computed { node: dom.NodeId { i: id }, part }) }
+            // A part of a view transition. One that isn't there is like any other pseudo-element that isn't.
+            let n = find_cast(p, dom.Word { id: p.vm.element(o, 3).as_num().to_u32() }, dom.Word { id: p.vm.element(o, 4).as_num().to_u32() })
+            .Some(if n.is_none() { .Computed { node: dom.NodeId { i: id }, part: Which { pseudo: .Placeholder, ..part } } } else { .Computed { node: n, part } })
+        }
+        RULE_STYLE => .Some(.Rule { sheet: p.vm.element(o, 1).as_num().to_u32(), rule: id })
+        _ => .None
+    }
+}
+
+priv fn this_style(mut p: page.Page, this: js.Value) -> Styled fails { js.Throw } {
+    if this.is_obj() && styled(p, this.as_obj()) is .Some(x) { return x }
+    fail illegal(mut p)
+}
+
+/// What a `style` attribute or a rule said when a script last looked at it or changed it. Pages set dozens of properties one by one, and
+/// some of many elements for every frame of an animation.
+pub struct KnownStyle {
+    text: str = ""
+    list: Vec<Declared> = []
+    /// What `names_in` says of the list, once somebody asked.
+    names: Vec<str> = []
+    /// The text is as `written` makes it.
+    is_ours: bool = false
+    /// Of a style rule: `rule_mark` when this was read.
+    mark: Option<(u32, u32)> = .None
+}
+
+/// How many `Web.styled` keeps.
+priv const MAX_STYLED: u64 = 16384
+
+priv fn Styled.key(x: Styled) -> u64 {
+    match x {
+        .Attribute(n) => n.i.to_u64()
+        .Rule { sheet, rule } => 1 << 63 | sheet.to_u64() << 32 | rule.to_u64()
+        .Computed { .. } => std.u64.MAX
+    }
+}
+
+/// The declarations that scripts can change. A computed style has none. Whoever takes them gives them back with `keep_style`.
+priv fn take_style(mut p: page.Page, x: Styled) -> KnownStyle {
+    let known = p.web.styled.remove(x.key()) ?? KnownStyle {}
+    match x {
+        .Attribute(n) => {
+            if p.dom.nodes[n.i].flags & dom.STYLE_OFF != 0 { return KnownStyle {} }
+            if known.text != "" && p.dom.attr(n, "style") is .Some(text) && text == known.text { return known }
+            let text = p.dom.attr_or_empty(n, "style")
+            if text == "" { return KnownStyle {} }
+            let list = read_declared(mut p, text)
+            KnownStyle { text: move text, list: move list }
+        }
+        .Rule { sheet, rule } => {
+            let mark = rule_mark(p, sheet, rule)
+            if mark.is_some() && known.mark == mark { known } else { KnownStyle { list: rule_declared(mut p, sheet, rule), mark } }
+        }
+        .Computed { .. } => KnownStyle {}
+    }
+}
+
+priv fn keep_style(mut p: page.Page, x: Styled, move k: KnownStyle) {
+    if k.text == "" && k.mark.is_none() { return }
+    if p.web.styled.len() >= MAX_STYLED { p.web.styled = Map.new() }
+    p.web.styled.insert(x.key(), move k)
+}
+
+/// A copy of them.
+priv fn declarations(mut p: page.Page, x: Styled) -> Vec<Declared> {
+    let k = take_style(mut p, x)
+    let all = k.list.clone()
+    keep_style(mut p, x, move k)
+    all
+}
+
+/// `longer`: what they are as text once the last one was added to what was there, unless some of them become a shorthand.
+priv fn put_declarations(mut p: page.Page, x: Styled, move all: Vec<Declared>, move longer: Option<str>) fails { js.Throw } {
+    let text = if fold(mut p.css, mut all, longer.is_some()) { written(all) } else { longer ?? written(all) }
+    match x {
+        .Attribute(n) => {
+            if all.is_empty() && !p.dom.has_attr(n, "style") { return }
+            keep_style(mut p, x, KnownStyle { text: text.clone(), list: move all, is_ours: true })
+            p.dom.set_attr(n, "style", move text)
+            p.dom.nodes[n.i].flags |= dom.STYLE_FINE
+            changed(mut p)?
+        }
+        .Rule { sheet, rule } => {
+            set_rule_declared(mut p, sheet, rule, text)
+            let mark = rule_mark(p, sheet, rule)
+            keep_style(mut p, x, KnownStyle { text: move text, list: move all, is_ours: true, mark })
+        }
+        .Computed { .. } => { fail dom_error(mut p, "NoModificationAllowedError", "These styles are computed, and therefore read-only.") }
+    }
+}
+
+/// The kind of rule that it is about, if it is about one.
+priv fn rule_kind(p: page.Page, x: Styled) -> Option<css.RuleKind> {
+    let .Rule { sheet, rule } = x else { return .None }
+    .Some(p.css.cascade.sheets[p.web.sheets.known.get_cloned(sheet)?].rules[rule].kind)
+}
+
+/// Whether `name` is a descriptor in there and no property: all in `@font-face`, and what `@page` says about the paper.
+priv fn is_descriptor(p: page.Page, x: Styled, name: str) -> bool {
+    match rule_kind(p, x) {
+        .Some(.FontFace) => !(name is "size" | "page-orientation")
+        .Some(.Page | .Margin) => name is "size" | "page-orientation"
+        _ => false
+    }
+}
+
+/// Whether such a rule can say something about a property.
+priv fn takes(kind: Option<css.RuleKind>, prop: css.Prop) -> bool {
+    match kind {
+        .Some(.Keyframe) => prop.is_framed()
+        .Some(.PositionTry) => prop.is_tried()
+        _ => true
+    }
+}
+
+/// The value of such a descriptor, if it is valid.
+priv fn descriptor(mut p: page.Page, name: str, value: str) -> Option<str> {
+    let s = css.Sheet.new(p.css.base)
+    let _ = s.add(mut p.css, value)
+    if name is "size" | "page-orientation" { return p.css.sheet_text(name, s.tokens) }
+    p.css.descriptor(css.Cx.new(css.Style.initial(), css.NO_VIEW), name, s.tokens, s.text_of(0, css.span(0, s.tokens.len())))
+}
+
+/// `style.name = value`. An empty value takes the property away, and a wrong one changes nothing.
+priv fn set_style(mut p: page.Page, x: Styled, name: str, value: str, important: bool) fails { js.Throw } {
+    let text = value.trim()
+    if text == "" {
+        let _ = remove_style(mut p, x, name)?
+        return
+    }
+    if is_descriptor(p, x, name) {
+        let value = descriptor(mut p, name, text) ?? return
+        let all = declarations(mut p, x)
+        if all.find_index({ d => d.name == name }) is .Some(i) { all[i].value = move value } else { all.push(Declared { prop: .Custom, name: name.clone(), value: move value, important: false }) }
+        return put_declarations(mut p, x, move all, .None)?
+    }
+    let .Some(d) = declare(mut p, name, text, important) else { return }
+    if !takes(rule_kind(p, x), d.prop) { return }
+    let k = take_style(mut p, x)
+    let all = std.mem.take(mut k.list)
+    // Pages often write what is there already, for every frame of an animation.
+    if all.find_index({ y => y.prop == d.prop && y.name == d.name && y.value == d.value && y.important == d.important }) is .Some(i) && !all.slice(i + 1, all.len()).any({ y => y.meets(d) || y.is_rival(d.parts()) }) {
+        k.list = move all
+        return keep_style(mut p, x, move k)
+    }
+    // Libraries that copy styles set hundreds, one after the other.
+    if k.is_ours && !is_shorthand(d.prop) && !all.any({ y => y.meets(d) }) {
+        let longer = "${k.text} ${written([d.clone()])}"
+        all.push(move d)
+        return put_declarations(mut p, x, move all, .Some(move longer))?
+    }
+    set_declared(mut all, move d, true)
+    put_declarations(mut p, x, move all, .None)?
+}
+
+/// `style.removeProperty(name)`. Answers with the value it had.
+priv fn remove_style(mut p: page.Page, x: Styled, name: str) -> str fails { js.Throw } {
+    let all = declarations(mut p, x)
+    let count = all.len()
+    if name.starts_with("--") || is_descriptor(p, x, name) {
+        let old = (find_declared(all, name) ?? ("", false)).0.clone()
+        all.retain { d => d.name != name }
+        if all.len() != count { put_declarations(mut p, x, move all, .None)? }
+        return old
+    }
+    let prop = p.css.find_prop(name) ?? return ""
+    let old = (declared_value(all, prop) ?? ("", false)).0.clone()
+    if drop_declared(mut all, prop) { put_declarations(mut p, x, move all, .None)? }
+    old
+}
+
+/// The names that `style[0]` and so on give: shorthands as their parts.
+priv fn names_in(all: Vec<Declared>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in all {
+        if d.prop == .Custom { out.push(d.name.clone()) } else { for q in d.prop.longhands() { out.push(q.css_name()) } }
+    }
+    // What is set twice has its last place.
+    if out.len() < 2 { return out }
+    let known: Set<str> = Set.new()
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        if !known.insert(out[i].clone()) { let _ = out.try_remove(i) }
+    }
+    out
+}
+
+/// Name `i` of those, and how many there are. Recorders of sessions ask for all, of themes with hundreds, after each change.
+priv fn listed(mut p: page.Page, x: Styled, i: u64) -> (Option<str>, u64) {
+    let k = take_style(mut p, x)
+    if k.names.is_empty() { k.names = names_in(k.list) }
+    let found = (k.names.get_cloned(i), k.names.len())
+    keep_style(mut p, x, move k)
+    found
+}
+
+/// How many names there are.
+priv fn style_count(mut p: page.Page, x: Styled) -> u64 {
+    if x is .Computed { node, part } {
+        if !p.dom.is_connected(node) { return 0 }
+        list_custom(mut p, node, part)
+        return COMPUTED_COUNT + p.web.listed_custom.2.len()
+    }
+    listed(mut p, x, 0).1
+}
+
+/// The number of the set of custom properties that an element has.
+priv fn var_set(mut p: page.Page, n: dom.NodeId, which: Which) -> u32 {
+    p.update_styles()
+    let set = style_of(mut p, n, which).vars
+    if set < p.css.cascade.vars.sets.len() { set } else { 0 }
+}
+
+priv fn style_name_at(mut p: page.Page, x: Styled, i: u32) -> Option<str> {
+    if x is .Computed { node, part } {
+        if i.to_u64() >= style_count(mut p, x) { return .None }
+        // The custom ones come last.
+        if i >= COMPUTED_COUNT { return p.web.listed_custom.2.get_cloned(i.to_u64() - COMPUTED_COUNT) }
+        if p.web.listed.is_empty() {
+            let all = [(css.Prop.at(k).css_name(), k.to_u32()) for k in 2..COMPUTED_COUNT + 2]
+            all.sort_by { a, b => if a.0.starts_with("-") != b.0.starts_with("-") { a.0.starts_with("-").cmp(b.0.starts_with("-")) } else { a.0.cmp(b.0) } }
+            p.web.listed = [x.1 for x in all]
+        }
+        return .Some(css.Prop.at(p.web.listed[i].to_u64()).css_name())
+    }
+    listed(mut p, x, i.to_u64()).0
+}
+
+/// Notes the custom properties of an element: those that it has, and those with a type that have a value everywhere.
+priv fn list_custom(mut p: page.Page, n: dom.NodeId, which: Which) {
+    let set = var_set(mut p, n, which)
+    let vars: view css.Vars = p.css.cascade.vars
+    let size = vars.sets[set].items.len() << 32 | vars.registered.len()
+    if p.web.listed_custom.0 == set && p.web.listed_custom.1 == size { return }
+    let known: Set<dom.Word> = Set.new()
+    let (names, more): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..vars.sets[set].items.len() {
+        let name = vars.sets[set].items[i].name
+        let _ = known.insert(name)
+        names.push(p.css.words.text(name).to_owned())
+    }
+    vars.registered.for_each { name, r => if r.initial != 0 && !known.contains(name) { more.push(p.css.words.text(name).to_owned()) } }
+    more.sort()
+    names.append_move(more)
+    p.web.listed_custom = (set, size, move names)
+}
+
+/// How many properties a computed style lists besides custom ones: all but `.All` and the shorthands.
+priv const COMPUTED_COUNT: u64 = css.Prop.index(.Margin) - 2
+
+/// The property a script names with `k`, as in `el.style.marginTop`.
+priv fn style_prop_of(mut p: page.Page, k: js.Key) -> Option<css.Prop> {
+    if k.is_index() { return .None }
+    if p.web.style_keys.get_cloned(k.bits) is .Some(i) { return .Some(css.Prop.at(i.to_u64())) }
+    if p.vm.is_symbol_key(k) || p.vm.is_private_key(k) { return .None }
+    let name = p.vm.key_text(k)
+    // `style.COLOR` is nothing, and `style.WebkitTransform` is old.
+    if name != "" && std.text.is_ascii_upper(name.byte(0)) && !name.starts_with("Webkit") { return .None }
+    let prop = p.css.script_prop(name) ?? return .None
+    if prop == .Custom { return .None }
+    p.web.style_keys.insert(k.bits, css.Prop.index(prop).to_u32())
+    .Some(prop)
+}
+
+/// The value of a property, and whether it is important.
+priv fn style_value(mut p: page.Page, x: Styled, prop: css.Prop) -> (str, bool) {
+    if x is .Computed { node, part } { return (computed_value(mut p, node, part, prop), false) }
+    let k = take_style(mut p, x)
+    // `@page` and `@font-face` have declarations of their own kind under names such as `margin`.
+    let found = declared_value(k.list, prop) ?? find_declared(k.list, prop.css_name()) ?? ("", false)
+    keep_style(mut p, x, move k)
+    found
+}
+
+/// `style.color` and `style[0]`.
+priv fn style_prop(mut p: page.Page, o: js.Object, k: js.Key) -> Option<js.Desc> {
+    let x = styled(p, o) ?? return .None
+    if k.is_index() {
+        let name = style_name_at(mut p, x, k.index()) ?? return .None
+        return .Some(js.Desc.data(text_value(mut p, move name), js.ENUMERABLE | js.CONFIGURABLE))
+    }
+    let prop = style_prop_of(mut p, k) ?? return .None
+    let text = style_value(mut p, x, prop).0.clone()
+    if prop is .BreakBefore | .BreakAfter { text = css.break_named(p.vm.key_text(k), text) }
+    if x is .Computed { .. } && came_too_early(mut p) {
+        // For now it has a getter, which can wait.
+        let ask = p.vm.new_native("getPropertyValue", 1, .Web(.Do(.Style(.GetPropertyValue)))).value()
+        let name = text_value(mut p, css.dashed(p.vm.key_text(k)))
+        let get = once_fonts_came(mut p, o.value(), [ask, name])
+        return .Some(js.Desc { get, flags: js.OPEN & ~js.WRITABLE | js.ACCESSOR, has: js.HAS_GET | js.ENUMERABLE | js.CONFIGURABLE })
+    }
+    .Some(js.Desc.data(text_value(mut p, move text), js.OPEN))
+}
+
+priv fn style_set(mut p: page.Page, o: js.Object, k: js.Key, v: js.Value) -> Option<bool> fails { js.Throw } {
+    let x = styled(p, o) ?? return .None
+    let prop = style_prop_of(mut p, k) ?? return .None
+    if x is .Computed { .. } { put_declarations(mut p, x, [], .None)? }
+    let text = text_or_empty(mut p, v)?
+    let old = if prop is .BreakBefore | .BreakAfter { css.old_break(p.vm.key_text(k)) } else { "" }
+    set_style(mut p, x, prop.css_name(), if old != "" && text == "always" { old } else { text }, false)?
+    .Some(true)
+}
+
+priv fn style_get(mut p: page.Page, f: StyleProp, this: js.Value) -> js.Value fails { js.Throw } {
+    let x = this_style(mut p, this)?
+    match f {
+        .ParentRule => if x is .Rule { .. } { p.vm.element(this.as_obj(), 0) } else { js.NULL }
+        .CssText => {
+            let all = declarations(mut p, x)
+            let _ = fold(mut p.css, mut all)
+            text_value(mut p, written(all))
+        }
+        .Length => js.Value.int(style_count(mut p, x))
+    }
+}
+
+/// `style.cssText = v`
+priv fn style_put(mut p: page.Page, this: js.Value, v: js.Value) fails { js.Throw } {
+    let x = this_style(mut p, this)?
+    let text = text_or_empty(mut p, v)?
+    let all = if is_descriptor(p, x, "size") {
+        let s = css.Sheet.new("")
+        let block = s.add(mut p.css, text)
+        paper_declared(mut p.css, s, 0, block)
+    } else { read_declared(mut p, text) }
+    let kind = rule_kind(p, x)
+    all.retain { d => takes(kind, d.prop) }
+    put_declarations(mut p, x, move all, .None)?
+}
+
+priv fn style_do(mut p: page.Page, f: StyleDo, this: js.Value, a: js.Args) -> js.Value fails { js.Throw } {
+    let x = this_style(mut p, this)?
+    need(mut p, a, StyleDo.length(StyleDo.index(f)))?
+    if f is .Item {
+        let i = js.to_uint32(mut p, p.vm.arg(a, 0))?
+        return text_value(mut p, style_name_at(mut p, x, i) ?? "")
+    }
+    let name = text_arg(mut p, a, 0)?
+    match f {
+        .GetPropertyValue | .GetPropertyPriority => {
+            let (value, important) = if p.css.find_prop(name) is .Some(prop) {
+                let (value, important) = style_value(mut p, x, prop)
+                (if prop is .BreakBefore | .BreakAfter { css.break_named(name, value) } else { value.clone() }, important)
+            } else if x is .Computed { node, part } {
+                (custom_value(mut p, node, part, name), false)
+            } else {
+                let k = take_style(mut p, x)
+                let found = find_declared(k.list, name) ?? ("", false)
+                keep_style(mut p, x, move k)
+                found
+            }
+            if x is .Computed { .. } { let _ = came_too_early(mut p) }
+            text_value(mut p, if f is .GetPropertyValue { value.clone() } else if important { "important" } else { "" })
+        }
+        .SetProperty => {
+            if x is .Computed { .. } { put_declarations(mut p, x, [], .None)? }
+            let value = text_or_empty(mut p, p.vm.arg(a, 1))?
+            let priority = maybe_text(mut p, a, 2)? ?? ""
+            let important = std.text.eq_ignore_ascii_case(priority, "important")
+            if priority == "" || important { set_style(mut p, x, name, value, important)? }
+            js.UNDEFINED
+        }
+        _ => {
+            if x is .Computed { .. } { put_declarations(mut p, x, [], .None)? }
+            text_value(mut p, remove_style(mut p, x, name)?)
+        }
+    }
+}
+
+// --- getComputedStyle ---------------------------------------------------------------------------
+
+/// `getComputedStyle(element, pseudo)`
+priv fn get_computed_style(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
+    need(mut p, a, 1)?
+    let n = node_of(p, p.vm.arg(a, 0))
+    if n.is_none() || !p.dom.is_element(n) { fail js.type_error(mut p, "parameter 1 is not of type 'Element'.") }
+    let text = maybe_text(mut p, a, 1)? ?? ""
+    let which = WHOLE
+    let more: Vec<js.Value> = []
+    if p.css.highlight_name(mut p.dom, text) is .Some(name) { which = Which { pseudo: .Highlight, name } } else if read_cast(mut p, text) is .Some((what, name)) {
+        if n == p.dom.html() { rehearse(mut p, what, name) }
+        for x in [what, name] { more.push(js.Value.int(x.id.to_u64())) }
+    } else if picker_named(mut p, n, text) is .Some(picker) {
+        n = picker
+    } else if text.ascii_lower_str() == "::column" {
+        // All of them look the same, and one stays there for this.
+        p.update_styles()
+        if p.css.has_columns() && p.dom.is_connected(n) && p.dom.columns_of(n).is_empty() { let _ = p.dom.count_columns(n, 1) }
+        n = p.dom.columns_of(n).get_cloned(0) ?? dom.NONE
+    } else if text.starts_with(":") {
+        let name = text.trim_matches(":").ascii_lower_str()
+        // A list has no picker, and none of what a select never has.
+        which.pseudo = if css.part_named(name) is .Some((part, _, _)) { part } else if name == dom.PICKER && p.dom.is_tag(n, .Select) { .DetailsContent } else if name.starts_with("scroll-") {
+            p.update_styles()
+            p.css.lead_named(n, name) ?? .None
+        } else { css.keyword<css.Pseudo>(name) ?? .None }
+        // Only those that are older than `::` go without it. An unknown one has no style.
+        let old = name is "before" | "after" | "first-line" | "first-letter"
+        let known = old || which.pseudo != .None && which.pseudo != .Highlight || name == "backdrop"
+        if !known || !old && !text.starts_with("::") { n = dom.NONE }
+    }
+    let o = p.vm.add_obj(p.web.proto(.CSSStyleDeclaration), .Host { class: COMPUTED, id: n.i }, js.EXTENSIBLE | js.EXOTIC)
+    p.vm.objs[o.id].items = [p.vm.arg(a, 0), js.Value.int(css.Pseudo.index(which.pseudo)), js.Value.int(which.name.id.to_u64())]
+    p.vm.objs[o.id].items.append_copy(more)
+    o.value()
+}
+
+/// The element that `::picker(select)` stands for in `n`, which may get one only now that somebody asks.
+fn picker_named(mut p: page.Page, n: dom.NodeId, text: str) -> Option<dom.NodeId> {
+    if !p.dom.is_tag(n, .Select) || p.dom.is_list(n) || text.replace(" ", "").ascii_lower_str() != "::picker(select)" { return .None }
+    if p.dom.picker_of(n).is_none() { p.dom.add_picker(n) }
+    .Some(p.dom.picker_of(n))
+}
+
+/// The style of an element or a pseudo-element, as far as scripts may know it.
+priv fn style_of(mut p: page.Page, n: dom.NodeId, which: Which) -> css.Style {
+    if which.pseudo == .Highlight { return p.css.highlight_as_read(p.dom, mut p.fonts, n, which.name) }
+    if p.css.style_as_new(p.dom, mut p.fonts, n, which.pseudo) is .Some(s) { return s }
+    if which.pseudo == .None { return p.css.style(n).to_owned() }
+    if p.css.pseudo(n, which.pseudo) is .Some(i) { return p.css.styles[i] }
+    p.css.style_unseen(p.dom, mut p.fonts, n, which.pseudo)
+}
+
+/// The attribute of a part of a drawing that says the same as a property, or nothing where that part has none.
+priv fn looks_by(d: dom.Dom, n: dom.NodeId, prop: css.Prop) -> str {
+    let tag = d.tag_name(n)
+    let has = match prop {
+        .Cx | .Cy => tag is "circle" | "ellipse"
+        .R => tag == "circle"
+        .Rx | .Ry => tag is "ellipse" | "rect"
+        .X | .Y => tag is "svg" | "symbol" | "use" | "mask" || paint.has_size(tag)
+        .Width | .Height => tag == "mask" || paint.has_size(tag)
+        .D => tag == "path"
+        _ => true
+    }
+    if has { prop.css_name() } else { "" }
+}
+
+/// The value of a property as `getComputedStyle` has it: with the sizes and places that layout found.
+priv fn computed_value(mut p: page.Page, n: dom.NodeId, which: Which, prop: css.Prop) -> str {
+    if !p.dom.is_connected(n) || !css.is_flat(p.dom, n) || !has_part(mut p, n, which.pseudo) { return "" }
+    p.update_styles()
+    let s = style_of(mut p, n, which)
+    let by = 1.0 / s.zoom
+    if prop == .Zoom {
+        // What it adds to the one around it.
+        let up = if which.pseudo == .None { css.flat_parent(p.dom, n) } else { n }
+        return p.css.value_text(p.fonts, css.Style { zoom: if is_drawn(p.dom, n) { 1.0 } else { s.zoom / zoom_of(p, up) }, ..s }, prop)
+    }
+    if prop == .Content && (which.pseudo is .Before | .After && s.content is .None || which.pseudo == .Marker && s.content == .Some(0)) { return "none" }
+    if prop == .Content && s.content is .Some(i) { s.content = .Some(p.css.quote_attributes(p.dom, n, i)) }
+    let is_size = prop is .Width | .Height
+    let is_drawing = which.pseudo == .None && p.dom.nodes[n.i].space == .Svg && !p.dom.is_tag(n, .Svg)
+    if is_size && is_drawing {
+        p.update_layout()
+        if svg_part_of(p, n) is .Some((part, _)) && part.size(p.dom, p.css, p.images.nodes) is .Some((width, height)) { return css.px_text(if prop == .Width { width } else { height }) }
+    }
+    if is_drawing && p.dom.shown(n, looks_by(p.dom, n, prop)) is .Some(text) {
+        let own = text.to_owned()
+        if p.css.attribute_text(mut p.fonts, s, p.viewport(), prop, own) is .Some(value) { return value }
+    }
+    let q = prop.physical(s.ways())
+    let is_box = q is .Width | .Height | .Top | .Right | .Bottom | .Left | .MarginTop | .MarginRight | .MarginBottom | .MarginLeft
+        | .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft | .Transform | .TransformOrigin | .PerspectiveOrigin | .Margin | .Padding | .Inset | .GridTemplateColumns | .GridTemplateRows
+    // Of a box beside an anchor the layout knows which fallback it took.
+    let by_anchor = s.anchoring != 0 && q.is_tried()
+    if is_box || by_anchor {
+        p.update_layout()
+        s = style_of(mut p, n, which)
+        let b = if which.pseudo == .None { box_of(p, n) } else { p.tree.box_of_pseudo(n, which.pseudo) }
+        if by_anchor && p.tree.anchored.get_view(b.i) is .Some(x) {
+            if q == .PositionArea && x.area is .Some(area) { return css.area_text(area, true) }
+            s = x.style
+        }
+        let hides = which.pseudo == .None && show_hidden(mut p, n)
+        if hides { b = box_of(p, n) }
+        let used: Option<str> = if is_box { used_value(mut p, n, b, s, q, by) } else { .None }
+        if hides { hide_again(mut p) }
+        if used is .Some(text) { return text }
+    }
+    // Only items and boxes with a ratio are as large as their content at least when nobody says so.
+    if q == .MinWidth && s.min_width == .Auto || q == .MinHeight && s.min_height == .Auto {
+        let up = css.flat_parent(p.dom, n)
+        while up.is_some() && p.dom.is_element(up) && p.css.style(up).display == .Contents { up = css.flat_parent(p.dom, up) }
+        if (s.aspect_ratio.is_some() || p.css.style(up).has_items() && !(s.position is .Absolute | .Fixed)) && is_shown(p, n) { return "auto" }
+    }
+    if by != 1.0 { s = p.css.zoomed(s, by) }
+    // Tracks that no template has are those of the layout, as in Chrome.
+    if prop == .GridTemplate && s.display is .Grid | .InlineGrid {
+        let all: Vec<str> = []
+        for part in prop.longhands() {
+            let tracks = if part == .GridTemplateRows { s.grid_rows } else if part == .GridTemplateColumns { s.grid_columns } else { 0 }
+            all.push(if part != .GridTemplateAreas && (tracks == 0 || p.css.tracks[tracks].subgrid) { computed_value(mut p, n, which, part) } else { p.css.value_text(p.fonts, s, part) })
+        }
+        return css.joined(prop, all) ?? ""
+    }
+    p.css.value_text(p.fonts, s, prop)
+}
+
+/// The value of a property that layout decided, if there is a box: `b`, for `n` or one of its pseudo-elements. `by` makes pixels of
+/// CSS of those that it has.
+priv fn used_value(mut p: page.Page, n: dom.NodeId, b: layout.BoxId, s: css.Style, prop: css.Prop, by: f32) -> Option<str> {
+    if prop is .Transform | .TransformOrigin | .PerspectiveOrigin {
+        if prop == .Transform && s.transform == 0 { return .None }
+        let r = if b.is_none() {
+            // A part of a drawing.
+            let (part, _) = svg_part_of(p, n) ?? return if prop == .Transform { .Some("none") } else { .None }
+            part.frame(p.dom, p.css)
+        } else if p.tree.boxes[b.i].kind == .Inline { paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { layout.turned_in(p.tree, p.css, s, b, 0.0, 0.0) }
+        let plain = if by == 1.0 { s } else { p.css.zoomed(s, by) }
+        let (width, height) = (r.w * by, r.h * by)
+        if prop == .Transform { return .Some(p.css.transform_text(plain, width, height)) }
+        plain.origin_x = css.px(p.css.px(plain.origin_x, width))
+        plain.origin_y = css.px(p.css.px(plain.origin_y, height))
+        plain.eye_x = css.px(p.css.px(plain.eye_x, width))
+        plain.eye_y = css.px(p.css.px(plain.eye_y, height))
+        return .Some(p.css.value_text(p.fonts, plain, prop))
+    }
+    if b.is_none() { return .None }
+    let one = p.tree.boxes[b.i]
+    // The small text over another one is no box here, as in Chrome, unless it draws itself or is a control.
+    if s.display == .RubyText && one.kind == .Block && !(p.dom.nodes[n.i].tag is .Button | .Input | .Fieldset) { return .None }
+    if prop is .GridTemplateColumns | .GridTemplateRows {
+        let template: view css.Tracks = p.css.tracks[if prop == .GridTemplateColumns { s.grid_columns } else { s.grid_rows }]
+        let used = p.tree.tracks(n, prop == .GridTemplateColumns) ?? return .None
+        if !(s.display is .Grid | .InlineGrid) { return .None }
+        if template.subgrid && !used.shared { return .Some("none") }
+        if used.sizes.is_empty() { return .None }
+        return .Some(p.css.used_tracks_text(template, [x * by for x in used.sizes], used.before.to_u64(), used.own.to_u64()))
+    }
+    if prop is .Margin | .Padding {
+        let e = if prop == .Margin { used_margins(p, n, b, s) } else { used_paddings(one, s) }
+        let all: Vec<str> = [css.px_text(x * by) for x in [e.top, e.right, e.bottom, e.left]]
+        return .Some(std.text.join(css.shortest_sides(move all), " "))
+    }
+    if prop == .Inset {
+        if s.position == .Static { return .None }
+        let all = [if used_inset(p, n, b, s, q) is .Some(x) { css.px_text(x * by) } else { "auto" } for q in prop.longhands()]
+        return .Some(std.text.join(css.shortest_sides(move all), " "))
+    }
+    let is_inline = one.kind == .Inline
+    let e = p.tree.captions_of(p.css, b)
+    let (width, height) = if s.box_sizing == .Border { (one.width, one.height) } else if one.pseudo == .None { content_size(p, n) } else {
+        (one.width - one.border.left - one.border.right - one.padding.left - one.padding.right, one.height - one.border.top - one.border.bottom - one.padding.top - one.padding.bottom)
+    }
+    let used: Option<f32> = match prop {
+        .Width if !is_inline => .Some(if width < 0.0001 { 0.0 } else { width } + e.left + e.right)
+        .Height if !is_inline => .Some(if height < 0.0001 { 0.0 } else { height } + e.top + e.bottom)
+        .MarginTop | .MarginRight | .MarginBottom | .MarginLeft if !is_inline => .Some(used_margins(p, n, b, s).at(prop.after(.MarginTop)))
+        .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft => .Some(used_paddings(one, s).at(prop.after(.PaddingTop)))
+        .Top | .Right | .Bottom | .Left => used_inset(p, n, b, s, prop)
+        _ => .None
+    }
+    if used is .Some(x) { .Some(css.px_text(x * by)) } else { .None }
+}
+
+/// What the layout made of a length on a side of a box. It cuts one in pixels to 64ths of them, which reads back as it was said. Of a stretch
+/// of text on several lines the first piece lacks the side where the last one ends.
+priv fn used_length(one: layout.Box, used: f32, l: css.Length) -> f32 { if !l.is_share() && (one.kind == .Inline || layout.in_64ths(l.px) == used) { l.px } else { used } }
+
+priv fn used_paddings(one: layout.Box, s: css.Style) -> css.Edges<f32> {
+    let out = one.padding
+    for i in 0..4u64 { out.put(i, used_length(one, out.at(i), s.padding.at(i))) }
+    out
+}
+
+/// Less than a 64th of a pixel is a rounding error.
+priv fn left_over(x: f32, least: f32) -> f32 { if x > -0.01 { x.max(0.0) } else { x.max(least) } }
+
+/// The margins of a box. Automatic ones have the room that was left over, or what is missing, but not in a flex box: there that is nothing.
+priv fn used_margins(p: page.Page, n: dom.NodeId, b: layout.BoxId, s: css.Style) -> css.Edges<f32> {
+    let one = p.tree.boxes[b.i]
+    let out = one.margin
+    for i in 0..4u64 { if s.margin.at(i) is .Length(l) { out.put(i, used_length(one, out.at(i), l)) } }
+    let auto = [s.margin.top is .Auto, s.margin.right is .Auto, s.margin.bottom is .Auto, s.margin.left is .Auto]
+    if !(auto[0] || auto[1] || auto[2] || auto[3]) || one.parent.is_none() || s.float != .None || s.display.is_inline() { return out }
+    let around = p.tree.boxes[one.parent.i]
+    let ground = css.Edges { top: around.border.top, right: around.width - around.border.right, bottom: around.height - around.border.bottom, left: around.border.left }
+    let (across, down, least) = (true, false, -1.0e9f32)
+    if s.position is .Absolute | .Fixed {
+        let r = placed_in(p, n, b)
+        ground = css.Edges { top: r.y, right: r.x + r.w, bottom: r.y + r.h, left: r.x }
+        let (width, height) = (r.w, r.h)
+        across = !(s.inset.left is .Auto || s.inset.right is .Auto)
+        down = !(s.inset.top is .Auto || s.inset.bottom is .Auto)
+        if s.inset.left is .Length(l) { ground.left += p.css.px(l, width) }
+        if s.inset.right is .Length(l) { ground.right -= p.css.px(l, width) }
+        if s.inset.top is .Length(l) { ground.top += p.css.px(l, height) }
+        if s.inset.bottom is .Length(l) { ground.bottom -= p.css.px(l, height) }
+    } else {
+        // A caption is outside of the border of its table.
+        ground = if s.display == .TableCaption { css.Edges { top: 0.0, right: around.width, bottom: around.height, left: 0.0 } } else { css.Edges {
+            top: ground.top + around.padding.top, right: ground.right - around.padding.right, bottom: ground.bottom - around.padding.bottom, left: ground.left + around.padding.left,
+        } }
+        let u: view css.Style = p.css.styles[around.style]
+        if u.writing_mode.is_vertical() {
+            across = false
+            down = true
+        }
+        if u.display is .Grid | .InlineGrid { return out }
+        if u.display is .Flex | .InlineFlex {
+            // shortcut: along the main axis they are only known where there is one line of items
+            if u.flex_wrap != .Nowrap { return out }
+            let row = u.flex_direction is .Row | .RowReverse
+            let (free, autos, count) = (if row { ground.right - ground.left } else { ground.bottom - ground.top }, 0.0f32, 0.0f32)
+            let c = around.first
+            while c.is_some() {
+                let x = p.tree.boxes[c.i]
+                let y: view css.Style = p.css.styles[x.style]
+                c = x.next
+                if y.position is .Absolute | .Fixed { continue }
+                count += 1.0
+                free -= if row { x.width + x.margin.left + x.margin.right } else { x.height + x.margin.top + x.margin.bottom }
+                for m in if row { [y.margin.left, y.margin.right] } else { [y.margin.top, y.margin.bottom] } { if m is .Auto { autos += 1.0 } }
+            }
+            if (if row { u.column_gap } else { u.row_gap }) is .Length(l) { free -= p.css.px(l, 0.0) * (count - 1.0) }
+            let share = (free / autos.max(1.0)).max(0.0)
+            for i in 0..4u64 { if auto[i] && (i % 2 == 1) == row { out.put(i, share) } }
+            across = !row
+            down = row
+            least = 0.0
+        }
+    }
+    let (dx, dy) = if s.position == .Relative { (used_inset(p, n, b, s, .Left) ?? 0.0, used_inset(p, n, b, s, .Top) ?? 0.0) } else { (0.0f32, 0.0f32) }
+    if across && auto[3] { out.left = left_over(one.x - dx - ground.left, least) }
+    if across && auto[1] { out.right = left_over(ground.right - one.x + dx - one.width, least) }
+    if down && auto[0] { out.top = left_over(one.y - dy - ground.top, least) }
+    if down && auto[2] { out.bottom = left_over(ground.bottom - one.y + dy - one.height, least) }
+    out
+}
+
+/// `top` and its kin in pixels, for a box whose place they decide.
+priv fn used_inset(p: page.Page, n: dom.NodeId, b: layout.BoxId, s: css.Style, prop: css.Prop) -> Option<f32> {
+    if s.position == .Static { return .None }
+    let one: view layout.Box = p.tree.boxes[b.i]
+    if one.parent.is_none() { return .None }
+    let is_placed = s.position is .Absolute | .Fixed
+    let holder = one.parent
+    // What is in a line counts from the block around that.
+    while !is_placed && p.tree.boxes[holder.i].kind == .Inline && p.tree.boxes[holder.i].parent.is_some() { holder = p.tree.boxes[holder.i].parent }
+    let around: view layout.Box = p.tree.boxes[holder.i]
+    let ground = placed_in(p, n, b)
+    let (width, height) = if is_placed { (ground.w, ground.h) } else { (around.width - around.border.left - around.border.right, around.height - around.border.top - around.border.bottom) }
+    if s.position == .Relative {
+        width -= around.padding.left + around.padding.right
+        height -= around.padding.top + around.padding.bottom
+    } else if s.position == .Sticky {
+        width = port_around(p, n, true).0
+        height = port_around(p, n, false).1
+    }
+    let (own, other, room) = match prop {
+        .Top => (s.inset.top, s.inset.bottom, height)
+        .Bottom => (s.inset.bottom, s.inset.top, height)
+        .Left => (s.inset.left, s.inset.right, width)
+        _ => (s.inset.right, s.inset.left, width)
+    }
+    if own is .Length(l) { return .Some(p.css.px(l, room)) }
+    if s.position == .Sticky { return .None }
+    if !is_placed { return .Some(if other is .Length(l) { -p.css.px(l, room) } else { 0.0 }) }
+    .Some(match prop {
+        .Top => one.y - one.margin.top - ground.y
+        .Left => one.x - one.margin.left - ground.x
+        .Bottom => ground.y + ground.h - one.y - one.height - one.margin.bottom
+        _ => ground.x + ground.w - one.x - one.width - one.margin.right
+    })
+}
+
+/// What an absolutely positioned box is placed in, from the corner of the box around it: the inside of its border, or the area of a grid.
+priv fn placed_in(p: page.Page, n: dom.NodeId, b: layout.BoxId) -> paint.Rect {
+    if p.tree.boxes[b.i].pseudo == .None && p.tree.areas.get_cloned(n.i) is .Some(area) { return area }
+    let x = p.tree.boxes[p.tree.boxes[b.i].parent.i]
+    paint.Rect { x: x.border.left, y: x.border.top, w: x.width - x.border.left - x.border.right, h: x.height - x.border.top - x.border.bottom }
+}
+
+/// The size of what scrolls around an element along one axis, which `position: sticky` keeps it inside of.
+priv fn port_around(p: page.Page, n: dom.NodeId, across: bool) -> (f32, f32) {
+    let at = css.flat_parent(p.dom, n)
+    while at.is_some() && p.dom.is_element(at) && at != p.dom.html() {
+        let b = box_of(p, at)
+        if b.is_some() && (if across { p.css.style(at).overflow_x } else { p.css.style(at).overflow_y }) is .Auto | .Scroll | .Hidden {
+            let x: view layout.Box = p.tree.boxes[b.i]
+            return (x.width - x.border.left - x.border.right - x.padding.left - x.padding.right, x.height - x.border.top - x.border.bottom - x.padding.top - x.padding.bottom)
+        }
+        at = css.flat_parent(p.dom, at)
+    }
+    (p.view.width, p.view.height)
+}
+
+/// The value of `--name` at an element.
+priv fn custom_value(mut p: page.Page, n: dom.NodeId, which: Which, name: str) -> str {
+    if !p.dom.is_connected(n) || !has_part(mut p, n, which.pseudo) { return "" }
+    p.update_styles()
+    p.css.variable(style_of(mut p, n, which).vars, name)
+}

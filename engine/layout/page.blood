@@ -1,0 +1,1162 @@
+/// Reading a finished layout: painting it, and finding things in it.
+namespace layout
+
+/// What is painted. Nothing in it changes while that happens.
+pub struct Scene {
+    pub s: Stack
+    pub images: view Images
+    pub state: view PaintState
+    /// By node: whether some of its text is selected. Empty without a selection.
+    pub selected: Vec<bool>
+    /// The selected part of the text field that has the focus, as bytes of the text it shows.
+    pub field: (u32, u32)
+    /// The box whose background covers the whole view.
+    pub ground: BoxId
+    /// It gets a dark look: `needs_dark`.
+    pub dark: bool = false
+}
+
+/// Where it is painted.
+pub struct Painter {
+    pub canvas: paint.Canvas
+    /// From the pixels of the view to those of the canvas.
+    pub device: paint.Matrix
+    /// The panes the canvas is in, the outermost first.
+    pub panes: Vec<u32>
+    /// How many there were when each open layer began, and `device` around it.
+    pub layers: Vec<(u64, paint.Matrix)>
+    /// The box that the last one of them was opened for.
+    pub aside: BoxId
+    /// The box whose layer has the ground of the page in it, if the outermost one has effects of its own.
+    pub outermost: BoxId
+    /// What all text is drawn in while it is a mask.
+    pub one_ink: Option<css.Color>
+    /// From the coordinates of the innermost pane to the pixels of the canvas, and what is seen of it.
+    pub m: paint.Matrix
+    pub seen: Area
+    /// The step that it is at.
+    pub at: u64 = 0
+    /// The panes that turn the pieces of a box one by one: how they do that for the one that is painted now, and where that is.
+    pub turned: Vec<(u32, paint.Matrix, Area)> = []
+    /// How opaque the picture is that is painted now: `Scene.only_fades`.
+    pub pale: f32 = 1.0
+    /// What the next canvas shows in place of its own pixels: `Scene.two_in_one`.
+    pub instead: Option<paint.Bitmap> = .None
+}
+
+/// What is behind every page.
+fn paper_color(d: dom.Dom, c: css.Css) -> css.Color {
+    let s = c.style(d.html())
+    if c.theme(s) is .Some(f) { css.opaque(f.canvas) } else if s.scheme.dark { css.opaque(0x121212) } else { css.WHITE }
+}
+
+/// Paints what the canvas can show of the page, in the order CSS stacks it. The canvas maps CSS
+/// pixels of the view to its own: its caller has set the scale, and `paint_page` does the scrolling. `on_belt`: only what scrolls in `PaintState.belt`, also beyond its window.
+pub fn paint_page(
+    mut t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, state: PaintState, mut canvas: paint.Canvas, on_belt: bool = false,
+) {
+    let stage = t.take_stage(d, c)
+    let after = paint_with(t, d, c, mut fonts, images, state, mut canvas, move stage, on_belt)
+    t.stage = .Some(move after)
+}
+
+/// Finds out where everything is, for `paint_part`.
+pub fn Tree.arrange(mut t: Tree, d: dom.Dom, c: css.Css) {
+    let stage = t.take_stage(d, c)
+    t.stage = .Some(move stage)
+}
+
+/// The same as `paint_page` for several that paint at once, each a part: nothing changes but what each of them has for itself. After `Tree.arrange`.
+pub fn paint_part(t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, state: PaintState, mut canvas: paint.Canvas, on_belt: bool = false) {
+    if t.stage is .Some(stage) { let _ = paint_with(t, d, c, mut fonts, images, state, mut canvas, stage.clone(), on_belt) }
+}
+
+priv fn paint_with(
+    t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, state: PaintState, mut canvas: paint.Canvas, move stage: Stage, on_belt: bool,
+) -> Stage {
+    let seen = canvas.clip_bounds()
+    canvas.grid = state.grid
+    let dark = needs_dark(t, d, c, state)
+    let below = if dark { canvas.turn_dark(state.clear) } else { state.ground ?? paper_color(d, c) }
+    let paper: Option<css.Color> = if state.clear { .None } else { .Some(below) }
+    if t.boxes.len() <= PAGE.i {
+        canvas.lay_paper(seen, paper)
+        return stage
+    }
+    // A drawing with HTML in it is a page of its own.
+    let way = std.mem.replace(mut canvas.way, .Keep)
+    // A script may have changed the boxes while it drew something for this picture.
+    let belt: Option<Belt> = if state.belt is .Some(x) && x.b.i < t.boxes.len().to_u32() { .Some(x.clone()) } else { .None }
+    let (scroll, closed): (u64, Option<Closed>) = (stage.scroll, if on_belt && belt is .Some(x) { .Some(stage.open(t, d, x.b)) } else { .None })
+    // What is thinner than a pixel may be painted as the one next to it.
+    let s = Stack.new(t, d, c, move stage, area_of(seen).grow(1.0 / canvas.now.matrix.scale().max(1.0e-6)), true)
+    if !state.without.is_empty() { s.steps.retain({ x => !state.without.any({ b => is_box_in(t, if x.does == .Text { t.runs[x.run].parent } else { x.b }, b) }) }) }
+    if belt is .Some(x) { s.only(x, on_belt) }
+    if canvas.grid.stripes != .None { s.note_grounds(state.clear) }
+    let w = Scene {
+        s: move s, images, state, selected: selected_nodes(d, state),
+        field: if canvas.on_paper() { (0, 0) } else { control_selection(d, c, d.focus) }, ground: ground_of(t, d, c), dark,
+    }
+    let p = Painter {
+        device: canvas.now.matrix, panes: [], layers: [], aside: NO_BOX, outermost: NO_BOX, one_ink: .None, m: canvas.now.matrix, seen: area_of(seen),
+        canvas: std.mem.replace(mut canvas, paint.Canvas.new(0, 0)),
+    }
+    let html = if d.html().i < w.s.t.of_node.len() { w.s.t.of_node[d.html().i] } else { NO_BOX }
+    for x in w.s.steps { if x.does == .Open && (x.b == html || x.b == PAGE) { p.outermost = x.b } }
+    let (stands, after): (BoxId, u64) = if state.stands is .Some((n, _)) { w.caret_step(n) } else { (NO_BOX, w.s.steps.len()) }
+    // The caret is with one of the two.
+    if stands.is_some() && belt is .Some(x) && x.goes(w.s.panes)[w.s.seats[stands.i].inner] != on_belt { stands = NO_BOX }
+    let (first, around) = if stands.is_some() || on_belt { (0u64, Vec<u64>.new()) } else { p.lowest(w) }
+    if on_belt { p.canvas.lay_paper(seen, if belt is .Some(x) { .Some(x.ground) } else { paper }) } else if first == 0 {
+        // A ground that nothing shows through covers all of it.
+        if p.outermost.is_some() || paper.is_none() || w.state.bare || p.canvas.on_paper() || !has_solid_ground(w.s.t, d, c) { p.canvas.lay_paper(seen, paper) }
+        if p.outermost.is_none() { p.paint_ground(w, mut fonts) }
+        if w.state.floor is .Some(k) { p.canvas.fill_rect(p.seen.rect(), .Color(k)) }
+    } else { p.outermost = NO_BOX }
+    for i in around { p.paint(w, mut fonts, w.s.steps[i]) }
+    p.paint_steps(w, mut fonts, first, after)
+    if stands.is_some() && state.stands is .Some((_, r)) { p.caret_apart(w, mut fonts, stands, r) }
+    p.paint_steps(w, mut fonts, p.at, w.s.steps.len())
+    p.enter(w, 0)
+    std.mem.swap(mut canvas, mut p.canvas)
+    canvas.forget_layers()
+    canvas.way = way
+    let Scene { s, .. } = move w
+    let out = s.leave_stage(scroll)
+    if closed is .Some(x) { out.shut(x) }
+    out
+}
+
+/// The box of `n`, and how many steps come before a caret in it: up to the last one for its line block, for what is in the lines
+/// of that, or for something around it.
+priv fn Scene.caret_step(w: Scene, n: dom.NodeId) -> (BoxId, u64) {
+    let t = w.s.t
+    let b = if n.i < t.of_node.len() { t.of_node[n.i] } else { NO_BOX }
+    if b.is_none() || w.style(b).visibility != .Visible { return (NO_BOX, 0) }
+    let near: Set<u32> = Set.new()
+    let block = b
+    while t.boxes[block.i].kind == .Inline && t.boxes[block.i].parent.is_some() { block = t.boxes[block.i].parent }
+    let todo: Vec<BoxId> = [block]
+    while todo.try_pop() is .Some(x) {
+        near.insert(x.i)
+        let child = t.boxes[x.i].first
+        while child.is_some() {
+            if !(w.style(child).position is .Absolute | .Fixed) { todo.push(child) }
+            child = t.boxes[child.i].next
+        }
+    }
+    let up = block
+    while up.is_some() {
+        near.insert(up.i)
+        up = t.boxes[up.i].parent
+    }
+    let steps = w.s.steps
+    let i = steps.len()
+    while i > 0 && (steps[i - 1].does == .Scrollbars || !near.contains(steps[i - 1].b.i)) { i -= 1 }
+    (b, i)
+}
+
+/// Paints from one step up to another.
+fn Painter.paint_steps(mut p: Painter, w: Scene, mut fonts: font.Fonts, from: u64, to: u64) {
+    p.at = from
+    while p.at < to {
+        let i = p.at
+        if w.only_fades(i) {
+            p.pale = w.style(w.s.steps[i].b).opacity.max(0.0)
+            p.paint(w, mut fonts, w.s.steps[i + 2])
+            p.pale = 1.0
+            p.at = i + 4
+            continue
+        }
+        if w.two_in_one(i) is .Some(both) {
+            p.instead = .Some(move both)
+            p.paint(w, mut fonts, w.s.steps[i])
+            p.at = i + 5
+            continue
+        }
+        p.paint(w, mut fonts, w.s.steps[i])
+        p.at = w.s.after(i)
+    }
+}
+
+/// Whether step `i` begins a layer with nothing in it but one picture, which it only makes paler. That needs none.
+fn Scene.only_fades(w: Scene, i: u64) -> bool {
+    let x = w.s.steps[i]
+    if x.does != .Open || x.run != 0 || i + 3 >= w.s.steps.len() || w.dark || !w.s.is_bare(x.b) || w.s.glides(x.b) { return false }
+    // There is one for its frame as well, which shows nothing here.
+    for (k, does) in [(1u64, StepKind.Frame), (2, .Content), (3, .Close)] { if w.s.steps[i + k].b != x.b || w.s.steps[i + k].does != does { return false } }
+    let (s, n) = (w.style(x.b), w.s.t.boxes[x.b.i].node)
+    let picture = w.images.of(n)
+    s.clip_path == 0 && s.backdrop_filter == 0 && !w.s.c.is_changed(s) && instead_of(w.s.d, w.s.c, n, s).is_none() && picture.pixels.is_some() && picture.shot.is_none() && picture.painting.is_none()
+}
+
+/// What step `i` and the next ones make of two canvases in one place, both a lot smaller than they show, of which the upper one fades in or out: mixed at their own
+/// size they are enlarged only once. The glow around the films of YouTube is two of 130 by 130 pixels, which fill the window.
+fn Scene.two_in_one(w: Scene, i: u64) -> Option<paint.Bitmap> {
+    if w.s.steps[i].does != .Content || i + 1 >= w.s.steps.len() || !w.only_fades(i + 1) { return .None }
+    let (a, b) = (w.s.steps[i].b, w.s.steps[i + 1].b)
+    let (x, y, at, to): (view Box, view Box, Seat, Seat) = (w.s.t.boxes[a.i], w.s.t.boxes[b.i], w.s.seats[a.i], w.s.seats[b.i])
+    if (at.x, at.y, at.pane) != (to.x, to.y, to.pane) || (x.width, x.height) != (y.width, y.height) || !w.s.is_bare(a) || kind_of(w.s.d, x.node) != .Canvas || kind_of(w.s.d, y.node) != .Canvas { return .None }
+    for (z, s) in [(x, w.style(a)), (y, w.style(b))] { if s.visibility != .Visible || s.object_fit != .Fill || s.view_box != 0 || s.image_rendering is .Pixelated | .CrispEdges || z.padding != css.all_edges(0.0) || !radii_of(w.s.c, s, z, z.width, z.height).is_square() { return .None } }
+    let (under, over) = (w.images.of(x.node).pixels?, w.images.of(y.node).pixels?)
+    if under.pixels.len().to_f32() * 4.0 > x.width * x.height { return .None }
+    under.fading(over, w.style(b).opacity.max(0.0).min(1.0))
+}
+
+/// Paints the HTML in the `foreignObject` that a drawing has come to, in the coordinates that the canvas has by then. Its steps are
+/// somewhere after `from`, which goes on to the end of them. The drawing has seen to its clip, its mask and its effects.
+pub fn draw_html(mut c: paint.Canvas, w: Scene, mut fonts: font.Fonts, n: dom.NodeId, mut from: u64) {
+    let b = if n.i < w.s.t.of_node.len() { w.s.t.of_node[n.i] } else { NO_BOX }
+    if b.is_none() || !w.s.in_view(b) { return }
+    let i = from
+    while i < w.s.steps.len() && !is_box_in(w.s.t, w.s.steps[i].b, b) {
+        if !is_box_in(w.s.t, w.s.steps[i].b, w.s.t.boxes[b.i].parent) { return }
+        i += 1
+    }
+    let to = i
+    while to < w.s.steps.len() && is_box_in(w.s.t, w.s.steps[to].b, b) { to += 1 }
+    from = to
+    let (m, pane, way) = (c.now.matrix, w.s.seats[b.i].pane, c.way)
+    let Some(back) = w.s.panes[pane].to_view.inverse() else { return }
+    let p = Painter { canvas: std.mem.replace(mut c, paint.Canvas.new(0, 0)), device: m.after(back), panes: [pane], layers: [(1u64, m.after(back))], aside: NO_BOX, outermost: NO_BOX, one_ink: .None, m, seen: w.s.panes[pane].seen }
+    // What mixes in there does so with nothing outside of it.
+    let is_apart = i < to && w.s.steps[i].does == .Open && w.s.steps[i].b == b
+    if is_apart { p.canvas.push_layer(1.0, []) }
+    p.paint_steps(w, mut fonts, if is_apart { i + 1 } else { i }, if is_apart { to - 1 } else { to })
+    p.enter(w, pane)
+    if is_apart { p.canvas.pop_layer() }
+    c = std.mem.replace(mut p.canvas, paint.Canvas.new(0, 0))
+    c.way = way
+}
+
+fn Painter.paint(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step) {
+    let b = step.b
+    let seat = w.s.seats[b.i]
+    p.draws(w, if step.does is .Text | .Outline { .Ink } else { .Keep })
+    match step.does {
+        .Open => {
+            p.enter(w, w.s.roof(b))
+            let s: view css.Style = w.style(b)
+            p.canvas.save()
+            if b != p.outermost { p.canvas.clip_rect(snapped(w.s.marks[b.i].reach.meet(p.seen).grow(1.0), p.m).rect()) }
+            if s.clip_path != 0 { p.clip_to(w, mut fonts, b, w.s.c.clips[s.clip_path]) }
+            if s.masked { p.mask(w, mut fonts, b, s) }
+            p.layers.push((p.panes.len(), p.device))
+            if step.run != 1 {
+                let glides = w.s.glides(b)
+                let place = if glides { p.glide(w.s.panes, seat.pane) } else { paint.IDENTITY }
+                // As in Chrome all letters are grey in what an animation moves, also by whole pixels, and in a page without a ground of its own if something mixes with all of it.
+                let is_page = b == PAGE || w.s.t.boxes[b.i].node == w.s.d.html()
+                let ground: paint.Ground = if glides || w.s.c.is_changed(s) || step.run == 2 && is_page { .Unknown } else if step.run == 2 { .Own } else { .Below }
+                p.canvas.push_effects(s.opacity.max(0.0).min(1.0), w.s.effects(mut fonts, w.images, b, s.filter, p.m.scale()), place, ground)
+                if place != paint.IDENTITY { p.canvas.transform(paint.Matrix { e: NUDGE / p.m.a, f: NUDGE / p.m.d, ..paint.IDENTITY }) }
+                p.aside = b
+            }
+            if b == p.outermost { p.paint_ground(w, mut fonts) }
+        }
+        .Close => {
+            // Whatever panes it is in end with the layer.
+            let (panes, device) = p.layers.try_pop() ?? (0u64, p.device)
+            if step.run != 1 { p.canvas.pop_mixed(w.mixing(w.style(b).blend)) } else { for _ in panes..p.panes.len() { p.canvas.restore() } }
+            p.panes.truncate(panes)
+            p.device = device
+            p.canvas.restore()
+        }
+        .Piece => {
+            p.enter(w, w.s.panes[seat.pane].up)
+            p.turned.retain { x => x.0 != seat.pane }
+            if step.run > 0 {
+                let (m, band) = w.s.piece(b, step.line)
+                p.turned.push((seat.pane, m, band))
+            }
+        }
+        .Frame => p.frame(w, mut fonts, b)
+        .Content => {
+            let bend = if w.s.t.boxes[b.i].kind == .Replaced { w.s.t.bend(w.s.c, b, seat.x, seat.y) } else { Option<Bend>.None }
+            if bend is .Some(k) {
+                p.enter(w, seat.pane)
+                p.canvas.save()
+                p.clip_edge(k.inner, 0.0, false)
+            }
+            p.content(w, mut fonts, b)
+            if bend.is_some() { p.canvas.restore() }
+            p.wash(w, b)
+        }
+        .Text => p.text(w, mut fonts, step)
+        .Break => p.break_mark(w, mut fonts, step)
+        .Outline => p.outline(w, b)
+        .Scrollbars => p.scrollbars(w, b)
+        .Hole => {
+            p.enter(w, w.s.window(b))
+            p.canvas.hollow(p.seen.rect(), if w.state.belt is .Some(x) { .Some(x.ground) } else { .None })
+        }
+    }
+}
+
+/// So little that nobody sees it, but more than rounding errors. Without it these would have sides that lie halfway between two pixels go to another one in each frame.
+priv const NUDGE: f32 = 1.0 / 1024.0
+
+/// Other browsers move one picture of all that an animation moves, on their graphics card. So what follows is painted on whole pixels in a size that stays,
+/// and answers the way from there to where it is right now. If everything went between pixels by itself, what is behind would shine through where two boxes meet.
+priv fn Painter.glide(mut p: Painter, panes: Vec<Pane>, pane: u32) -> paint.Matrix {
+    let (now, around) = (p.m, p.device.after(panes[panes[pane].up].to_view))
+    if !(now.is_upright() && around.is_upright() && now.a.min(now.d) > 0.0 && around.a.min(around.d) > 0.0) { return paint.IDENTITY }
+    let Some(back) = panes[pane].to_view.inverse() else { return paint.IDENTITY }
+    // Twice as large pictures of what gets a lot larger, and half as large ones of what is small.
+    let (size, k) = ((now.a / around.a).max(now.d / around.d), 1.0f32)
+    while k * 1.5 < size { k *= 2.0 }
+    while k * 0.5 >= size && k > 0.01 { k *= 0.5 }
+    let still = paint.Matrix { a: around.a * k, d: around.d * k, ..paint.IDENTITY }
+    let Some(from) = still.inverse() else { return paint.IDENTITY }
+    p.m = paint.Matrix { e: NUDGE, f: NUDGE, ..still }
+    p.device = p.m.after(back)
+    now.after(from)
+}
+
+/// The number of a `mix-blend-mode` in `paint.mix_pixel`.
+fn mix_of(x: css.Blend) -> u64 { match x { .Normal => 0, .PlusLighter => 8, _ => 10 + x.index() } }
+
+/// Brings the canvas into a pane: out of those it is in, up to one around it, and in again.
+pub fn Painter.enter(mut p: Painter, w: Scene, to: u32) {
+    let floor = if p.layers.is_empty() { 0 } else { p.layers[p.layers.len() - 1].0 }
+    let path: Vec<u32> = []
+    loop {
+        let last = if p.panes.is_empty() { 0 } else { p.panes[p.panes.len() - 1] }
+        path.clear()
+        let at = to
+        // A pane has a smaller number than those in it.
+        while at > last {
+            path.push(at)
+            at = w.s.panes[at].up
+        }
+        if at == last { break }
+        if p.panes.len() <= floor {
+            // What has a mask or a `clip-path` is cut off by the panes around it with all that is in it, as in Chrome.
+            p.canvas.save()
+            p.canvas.transform((p.pane_at(w, last).0.inverse() ?? paint.IDENTITY).after(p.pane_at(w, at).0))
+            p.panes.push(at)
+            break
+        }
+        p.canvas.restore()
+        p.panes.truncate(p.panes.len() - 1)
+    }
+    while path.try_pop() is .Some(i) {
+        let pane = w.s.panes[i]
+        let to_view = p.device.after(p.pane_at(w, i).0)
+        p.canvas.save()
+        if p.turned.find({ x => x.0 == i }) is .Some(x) {
+            p.canvas.transform(x.1)
+            p.canvas.clip_rect(x.2.rect())
+        } else if pane.moves is .Some(m) { p.canvas.transform(m) } else {
+            p.canvas.clip_rounded(snapped(pane.clip, to_view).rect(), if pane.pieces.is_some() { paint.SQUARE } else { pane.radii })
+            if pane.pieces is .Some((b, x, y)) {
+                let path = paint.Path.new()
+                for (a, radii) in w.s.t.insides(w.s.d, w.s.c, b, x, y) { path.add_rounded(snapped(a, to_view).rect(), radii) }
+                p.canvas.clip_path(path, .NonZero)
+            }
+            if pane.bent is .Some((b, x, y)) && w.s.t.bend(w.s.c, b, x, y) is .Some(bend) { p.clip_edge(bend.inner, 0.0, false) }
+        }
+        p.panes.push(i)
+    }
+    let (m, seen) = p.pane_at(w, to)
+    p.m = p.device.after(m)
+    // Nothing goes to whole pixels in a pane that turns, as little as this is.
+    if w.s.panes[to].slides is .Turn(b) && p.m.b == 0.0 && w.style(b).will & css.WILL_GLIDE != 0 && w.s.is_bare(b) { p.m.b = 1.0e-30 }
+    p.seen = seen
+}
+
+/// From the coordinates of pane `i` to the view, and what is seen of it, with the pieces of boxes as they are painted now.
+priv fn Painter.pane_at(p: Painter, w: Scene, i: u32) -> (paint.Matrix, Area) {
+    let x = w.s.panes[i]
+    if i == 0 || p.turned.is_empty() { return (x.to_view, x.seen) }
+    let (m, seen) = p.pane_at(w, x.up)
+    let turned = p.turned.find({ x => x.0 == i })
+    let moves: Option<paint.Matrix> = if turned is .Some(z) { .Some(z.1) } else { x.moves }
+    let .Some(own) = moves else { return (m, seen.meet(x.clip)) }
+    let inside = if own.inverse() is .Some(back) { seen.through(back) } else { NO_AREA }
+    (m.after(own), if turned is .Some(z) { inside.meet(z.2) } else { inside })
+}
+
+/// Moves the sides of an upright box, or one that lies on its side, to the nearest places between two pixels.
+fn snapped(a: Area, m: paint.Matrix) -> Area {
+    let turned = lies(m)
+    if !turned && (!m.is_upright() || m.a == 0.0 || m.d == 0.0) || a.right < a.left { return a }
+    let (left, right) = if turned { snap_side(a.left, a.right, m.b, m.f) } else { snap_side(a.left, a.right, m.a, m.e) }
+    let (top, bottom) = if turned { snap_side(a.top, a.bottom, m.c, m.e) } else { snap_side(a.top, a.bottom, m.d, m.f) }
+    Area { left, top, right, bottom }
+}
+
+/// Where a side begins and ends then. As in Chrome a box that is thinner than a pixel is one wide wherever it is, but for one of less than a 16th.
+@inline
+priv fn snap_side(from: f32, to: f32, scale: f32, by: f32) -> (f32, f32) {
+    let (a, b) = (snap(from, scale, by), snap(to, scale, by))
+    (a, if a == b && (to - from) * scale.abs() > 0.0625 { a + 1.0 / scale.abs() } else { b })
+}
+
+/// Whether a matrix turns by a quarter, as for lines that run down or up.
+priv fn lies(m: paint.Matrix) -> bool { m.a == 0.0 && m.d == 0.0 && m.b != 0.0 && m.c != 0.0 && !m.leans() }
+
+@inline
+priv fn snap(x: f32, scale: f32, by: f32) -> f32 { (paint.to_whole(x * scale + by) - by) / scale }
+
+pub fn Scene.style(w: Scene, b: BoxId) -> view css.Style from { w } { w.s.c.styles[w.s.t.boxes[b.i].style] }
+
+// --- Finding things -----------------------------------------------------------------------------
+
+/// The border box in page coordinates, with scrolling and transforms applied.
+pub fn Tree.rect_of(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> paint.Rect {
+    if b.is_none() || b.i >= t.boxes.len() { return paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, b)
+    t.rect_at(d, c, panes[seat.pane], seat, b)
+}
+
+priv fn Tree.rect_at(t: Tree, d: dom.Dom, c: css.Css, pane: Pane, seat: Seat, b: BoxId) -> paint.Rect {
+    let (x, e) = (t.boxes[b.i], t.captions_of(c, b))
+    on_page(t, d, pane, paint.Rect { x: seat.x - e.left, y: seat.y - e.top, w: e.left + x.width + e.right, h: e.top + x.height + e.bottom })
+}
+
+/// Where many boxes are, for as long as nothing moves: what is around one of them is found out once.
+pub struct Places {
+    panes: Vec<Pane>
+    seats: Vec<Seat> = []
+    /// For each box the number of its seat plus 1, or 0.
+    known: Vec<u32>
+    path: Vec<BoxId> = []
+}
+
+pub fn Tree.places(t: Tree) -> Places { Places { panes: [view_pane(t, NO_AREA)], known: Vec.filled(t.boxes.len(), 0) } }
+
+/// `Tree.rect_of` for a box that there is.
+pub fn Places.rect_of(mut x: Places, t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> paint.Rect {
+    let at = b
+    while at.is_some() && x.known[at.i] == 0 {
+        x.path.push(at)
+        at = t.boxes[at.i].parent
+    }
+    let seat = if at.is_none() { OUTSET } else { x.seats[x.known[at.i] - 1] }
+    while x.path.try_pop() is .Some(next) {
+        seat = seat_in(t, d, c, mut x.panes, seat, next, true)
+        x.seats.push(seat)
+        x.known[next.i] = x.seats.len().to_u32()
+    }
+    t.rect_at(d, c, x.panes[seat.pane], seat, b)
+}
+
+/// An image reports its position in the window with scrolling but without transforms.
+pub fn Tree.image_corner(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> (f32, f32) {
+    if b.is_none() || b.i >= t.boxes.len() { return (0.0, 0.0) }
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, b)
+    let origin = window_from(panes, seat.pane, 0, Area { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 })
+    (seat.x - origin.left, seat.y - origin.top)
+}
+
+/// From the coordinates of a pane to those of the page.
+priv fn on_page(t: Tree, d: dom.Dom, pane: Pane, r: paint.Rect) -> paint.Rect {
+    let (x, y) = page_scroll(t, d)
+    let out = pane.to_view.bounds(r)
+    paint.Rect { x: out.x + x, y: out.y + y, ..out }
+}
+
+/// A point of the view, counted from the corner of the border box `b` as that is before transforms.
+pub fn Tree.point_in(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, x: f32, y: f32) -> (f32, f32) {
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, b)
+    // Of a box that is flat to the eye no point can be seen.
+    let (px, py) = (panes[seat.pane].to_view.inverse() ?? return (0.0, 0.0)).apply(x, y)
+    (px - seat.x, py - seat.y)
+}
+
+/// The other way round: where points of the border box `b` are in the view.
+pub fn Tree.points_of(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, b)
+    [panes[seat.pane].to_view.apply(seat.x + x, seat.y + y) for (x, y) in points]
+}
+
+/// The border boxes of an element, one per line for an inline one, and one per column for others: `getClientRects`, in page
+/// coordinates. The options of a list have places, too.
+pub fn Tree.rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.Rect> {
+    let out: Vec<paint.Rect> = []
+    let b = if n.i < t.of_node.len() { t.of_node[n.i] } else { NO_BOX }
+    if b.is_none() && d.is_tag(n, .Option) { return t.row_rect(d, c, n) }
+    if b.is_none() && d.is_column(n) { return t.column_rect(d, c, n) }
+    let pieces: Vec<BoxId> = []
+    while b.is_some() {
+        pieces.push(b)
+        b = t.boxes[b.i].more
+    }
+    // As in Chrome, an element isn't on the line yet that ends with its first space. A box around a block in it has another style.
+    let first: u64 = if pieces.len() > 1 && t.boxes[pieces[1].i].style == t.boxes[pieces[0].i].style && t.is_ahead(c, pieces[0]) { 1 } else { 0 }
+    for b in pieces[first..] {
+        let cuts = t.boxes[b.i].cuts
+        if cuts.len == 0 { out.push(t.rect_of(d, c, b)) } else {
+            let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+            let seat = find_seat(t, d, c, mut panes, b)
+            for x in t.cuts.slice(cuts.from.to_u64(), (cuts.from + cuts.len).to_u64()) { if !x.hung { out.push(on_page(t, d, panes[seat.pane], x.area().moved(seat.x, seat.y).rect())) } }
+        }
+    }
+    out
+}
+
+/// The same as scripts hear it: an inline element with blocks in it has a line before them and one behind, even if nothing is on it.
+pub fn Tree.client_rects(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Vec<paint.Rect> {
+    let b = if n.i < t.of_node.len() { t.of_node[n.i] } else { NO_BOX }
+    if b.is_none() || t.boxes[b.i].kind != .Inline { return t.rects(d, c, n) }
+    let out: Vec<paint.Rect> = []
+    if t.beside_blocks(c, b, false) is .Some(at) { out.push(t.empty_at(d, c, b, at)) }
+    let hollow = t.is_hollow(c, b)
+    if !hollow { out.append_move(t.rects(d, c, n)) }
+    loop {
+        if hollow { t.inner_rects(d, c, b, mut out) }
+        if t.boxes[b.i].more.is_none() { break }
+        b = t.boxes[b.i].more
+    }
+    if t.beside_blocks(c, b, true) is .Some(at) { out.push(t.empty_at(d, c, b, at)) }
+    out
+}
+
+/// Whether scripts see what is in an inline element in place of the element, as in Chrome: it shows nothing itself, and only text is in it and elements without
+/// margins whose letters are as high as its own and on the same line. `b`: its first piece.
+priv fn Tree.is_hollow(t: Tree, c: css.Css, b: BoxId) -> bool {
+    let (at, holds) = (b, false)
+    let own: view css.Style = c.styles[t.boxes[b.i].style]
+    // shortcut: in text that runs down it has its own place, until somebody misses that
+    if !shows_nothing(c, own) || own.writing_mode.is_vertical() { return false }
+    while at.is_some() {
+        let i = t.boxes[at.i].first
+        while i.is_some() {
+            let x: view Box = t.boxes[i.i]
+            let s: view css.Style = c.styles[x.style]
+            let high = x.height - x.border.top - x.border.bottom - x.padding.top - x.padding.bottom
+            if x.kind != .Inline || s.vertical_align != .Baseline || x.margin != css.all_edges(0.0) || [0u64, 1, 2, 3].any({ k => s.margin.at(k) is .Auto }) || (high - t.boxes[at.i].height).abs() > SLACK { return false }
+            // Another font can be as high and stand higher.
+            if s.position != .Relative && (x.y + x.border.top + x.padding.top).abs() > SLACK { return false }
+            holds = true
+            i = x.next
+        }
+        at = t.boxes[at.i].more
+    }
+    holds
+}
+
+/// Adds the places of the text and of the elements in piece `b` of an inline element, from left to right.
+priv fn Tree.inner_rects(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, mut out: Vec<paint.Rect>) {
+    let (holds, row, last): (BoxId, Vec<paint.Rect>, Option<u32>) = (line_holder(t, b), [], .None)
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, holds)
+    let runs = t.boxes[b.i].runs
+    for i in runs.from..runs.from + runs.len {
+        if t.runs[i].parent != b || t.runs[i].dots { continue }
+        let Some(line) = line_near(t, holds, i) else { continue }
+        let r = on_page(t, d, panes[seat.inner], run_area(t, seat, line, i).rect())
+        if i > 0 && last == .Some(i - 1) { row[row.len() - 1] = area_of(row[row.len() - 1]).join(area_of(r)).rect() } else { row.push(r) }
+        last = .Some(i)
+    }
+    let at = t.boxes[b.i].first
+    while at.is_some() {
+        if t.is_hollow(c, at) { t.inner_rects(d, c, at, mut row) } else { row.push(t.rect_of(d, c, at)) }
+        at = t.boxes[at.i].next
+    }
+    row.sort_by_key { r => r.x }
+    out.append_move(move row)
+}
+
+/// An empty rectangle on the page at a point counted from the corner of `b`.
+priv fn Tree.empty_at(t: Tree, d: dom.Dom, c: css.Css, b: BoxId, at: (f32, f32)) -> paint.Rect {
+    let ((left, top), p) = (page_scroll(t, d), t.points_of(d, c, b, [at])[0])
+    paint.Rect { x: p.0 + left, y: p.1 + top, w: 0.0, h: 0.0 }
+}
+
+/// Whether the first box of an inline element has nothing in it but others that begin and that nobody sees, and doesn't show either.
+priv fn Tree.is_ahead(t: Tree, c: css.Css, b: BoxId) -> bool {
+    let at = b
+    while at.is_some() {
+        let x: view Box = t.boxes[at.i]
+        // What runs from the right ends at the left.
+        let ends = if c.styles[x.style].direction == .Rtl { x.begins } else { x.ends }
+        if x.kind != .Inline || ends || x.width > 0.0 || x.runs.len > 0 || x.next.is_some() && at != b || !(c.styles[x.style].white_space is .Normal) || !shows_nothing(c, c.styles[x.style]) { return false }
+        at = x.first
+    }
+    true
+}
+
+/// Where the option of a list box is, if it has a row there.
+priv fn Tree.row_rect(t: Tree, d: dom.Dom, c: css.Css, option: dom.NodeId) -> Vec<paint.Rect> {
+    let select = d.parent_element(option)
+    if d.is_tag(select, .Optgroup) { select = d.parent_element(select) }
+    if select.is_none() || select.i >= t.of_node.len() || t.of_node[select.i].is_none() || kind_of(d, select) != .List { return [] }
+    let b = t.of_node[select.i]
+    let x = t.boxes[b.i]
+    let row = list_rows(d, c, select).index_of(option) ?? return []
+    if row >= x.lines.len.to_u64() { return [] }
+    let line = t.lines[x.lines.from + row.to_u32()]
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, b)
+    let (left, right) = (x.border.left + x.padding.left, x.border.right + x.padding.right)
+    [on_page(t, d, panes[seat.inner], paint.Rect { x: seat.x + left, y: seat.top + line.y, w: x.width - left - right, h: line.height })]
+}
+
+/// Where one of the elements in `Dom.columns` stands.
+priv fn Tree.column_rect(t: Tree, d: dom.Dom, c: css.Css, column: dom.NodeId) -> Vec<paint.Rect> {
+    let n = d.outer_element(column)
+    let (all, i) = (t.columns_in(c, n), d.columns_of(n).index_of(column) ?? return [])
+    if i >= all.len() { return [] }
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, t.of_node[n.i])
+    [on_page(t, d, panes[seat.inner], paint.Rect { x: seat.left + all[i].x, y: seat.top + all[i].y, w: all[i].width, h: all[i].height })]
+}
+
+/// The columns of an element, from the corner of its box, where rules ask for them.
+pub fn Tree.columns_in(t: Tree, c: css.Css, n: dom.NodeId) -> Vec<Cut> {
+    if !c.has_columns() || n.i >= t.of_node.len() || t.of_node[n.i].is_none() || !has_columns(c.styles[t.boxes[t.of_node[n.i].i].style]) { return [] }
+    [x for x in t.gaps.get_cloned(n.i) ?? [] if x.line.is_none()]
+}
+
+/// The `<svg>` with a box around an element inside of a drawing, how large its content is, and the matrix from
+/// there to the view.
+pub fn Tree.drawing_of(t: Tree, d: dom.Dom, c: css.Css, n: dom.NodeId) -> Option<(dom.NodeId, f32, f32, paint.Matrix)> {
+    let root = n
+    while d.is_element(root) && d.nodes[root.i].space == .Svg && (root.i >= t.of_node.len() || t.of_node[root.i].is_none() || kind_of(d, root) != .Svg) { root = d.nodes[root.i].parent }
+    if !d.is_element(root) || root.i >= t.of_node.len() || t.of_node[root.i].is_none() || kind_of(d, root) != .Svg { return .None }
+    let x = t.boxes[t.of_node[root.i].i]
+    let panes: Vec<Pane> = [view_pane(t, NO_AREA)]
+    let seat = find_seat(t, d, c, mut panes, t.of_node[root.i])
+    let (left, top) = (x.border.left + x.padding.left, x.border.top + x.padding.top)
+    let place = panes[seat.pane].to_view.after(paint.Matrix { e: seat.x + left, f: seat.y + top, ..paint.IDENTITY })
+    .Some((root, x.width - left - x.border.right - x.padding.right, x.height - top - x.border.bottom - x.padding.bottom, place))
+}
+
+/// Whether nothing is between two pieces of a line, and both are as high. A first letter that is larger is a piece of its own.
+priv fn are_joined(a: paint.Rect, b: paint.Rect) -> bool {
+    let (beside, below) = (a.x <= b.x + b.w + SLACK && b.x <= a.x + a.w + SLACK, a.y <= b.y + b.h + SLACK && b.y <= a.y + a.h + SLACK)
+    beside && is_at(a.y, b.y) && is_at(a.h, b.h) || below && is_at(a.x, b.x) && is_at(a.w, b.w)
+}
+
+priv fn is_at(x: f32, y: f32) -> bool { (x - y).abs() <= SLACK }
+
+/// Where text between two byte offsets of a text node is drawn, in page coordinates: a rectangle per line, or one for each part of it that runs
+/// one way. Equal offsets give the place of a caret, which has no width. For more than a few texts there is `Texts`.
+pub fn Tree.text_rects(t: Tree, d: dom.Dom, c: css.Css, text: dom.NodeId, from: u32, to: u32) -> Vec<paint.Rect> {
+    [r for (_, r) in t.run_rects(d, c, [i for i in 0..t.runs.len().to_u32() if t.runs[i].node == text], from, to)]
+}
+
+/// The box that holds the line of a run, and that line.
+pub fn Tree.line_of(t: Tree, run: u32) -> Option<(BoxId, u32)> {
+    let b = line_holder(t, t.runs[run].parent)
+    .Some((b, line_near(t, b, run)?))
+}
+
+/// The byte of a text that is nearest to a place, `x` from the left of the piece between these two. That can be out of sight, where `hit` finds nothing.
+pub fn Tree.byte_along(t: Tree, text: dom.NodeId, from: u32, to: u32, x: f32) -> u32 {
+    let i = t.runs.find_index({ r => r.node == text && r.from == from && r.to == to }) ?? return from
+    source_at(t.runs[i], byte_at(t, t.runs[i], x))
+}
+
+/// What is at a point of the page: the innermost visible node, and for text the byte offset
+/// nearest to the point. In a text field `text` is the field itself, and the offset counts in its
+/// `control_text`.
+pub fn Tree.hit(mut t: Tree, d: dom.Dom, c: css.Css, x: f32, y: f32) -> Hit {
+    for h in t.hits(d, c, x, y, false) { if !h.parts_only { return h } }
+    Hit { node: dom.NONE, text: dom.NONE, offset: 0 }
+}
+
+/// The same for whatever lies there on top of each other, the topmost first, or only that and drawings above it that have
+/// `parts_only`.
+pub fn Tree.hits(mut t: Tree, d: dom.Dom, c: css.Css, x: f32, y: f32, all: bool) -> Vec<Hit> {
+    if t.boxes.len() <= PAGE.i || !x.is_finite() || !y.is_finite() { return [] }
+    let (left, top) = page_scroll(t, d)
+    let stage = t.take_stage(d, c)
+    let scroll = stage.scroll
+    let s = Stack.new(t, d, c, move stage, pixel_at(c, x - left, y - top))
+    let found = s.hits(x, y, all)
+    let after = s.leave_stage(scroll)
+    t.stage = .Some(move after)
+    found
+}
+
+/// The steps that paint something at the point that the steps were made for, `(x, y)` on the page: the topmost, or `all`.
+priv fn Stack.hits(s: Stack, x: f32, y: f32, all: bool) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    // What was found so far. What a style puts in an element counts apart from that, and so does its text.
+    let known: Vec<(dom.NodeId, css.Pseudo, bool)> = []
+    let is_found = false
+    let i = s.steps.len()
+    while i > 0 && (all || !is_found) {
+        i -= 1
+        let step = s.steps[i]
+        if step.does == .Close && s.cuts_off(step.b) {
+            while !(s.steps[i].does == .Open && s.steps[i].b == step.b) { i -= 1 }
+            continue
+        }
+        let found = s.beyond_curtain(s.hit_step(step) ?? continue) ?? continue
+        let key = if step.does == .Text { (found.node, part_around(s.t, s.t.runs[step.run].parent), true) } else { (found.node, s.t.boxes[step.b.i].pseudo, false) }
+        if !s.is_deaf(found, step) && !known.contains(key) {
+            known.push(key)
+            is_found = !found.parts_only
+            out.push(found)
+        }
+    }
+    let page = s.t.page_area()
+    if (all || !is_found) && x >= page.left && y >= page.top && x < page.right && y < page.bottom && !out.any({ h => h.node == s.d.html() }) { out.push(Hit { node: s.d.html(), text: dom.NONE, offset: 0 }) }
+    out
+}
+
+/// Whether nobody gets at what was found. A marker for scrolling goes by the group around it, and not by its element.
+priv fn Stack.is_deaf(s: Stack, found: Hit, step: Step) -> bool {
+    let b = if step.does == .Text { s.t.runs[step.run].parent } else { step.b }
+    if !part_around(s.t, b).is_lead() { return css.is_inert(s.c, s.d, found.node) }
+    while part_around(s.t, b) == .ScrollMarker { b = s.t.boxes[b.i].parent }
+    while s.t.boxes[b.i].node.is_none() { b = s.t.boxes[b.i].parent }
+    css.is_inert(s.c, s.d, s.t.boxes[b.i].node) || s.c.says(s.c.styles[s.t.boxes[b.i].style], .Interactivity, "inert")
+}
+
+/// Whether the point that the steps were made for is on what this one paints.
+fn Stack.hit_step(s: Stack, step: Step) -> Option<Hit> {
+    if step.does is .Open | .Close | .Break | .Outline | .Scrollbars | .Piece | .Hole { return .None }
+    let (t, d) = (s.t, s.d)
+    let x = t.boxes[step.b.i]
+    let seat = s.seats[step.b.i]
+    let on_text = step.does == .Text
+    let pane = if on_text { s.seats[t.runs[step.run].parent.i].inner } else { seat.pane }
+    let at = s.panes[pane].seen
+    let (px, py) = (at.left, at.top)
+    let style = s.c.styles[if on_text { t.runs[step.run].style } else { style_number(t, s.c, step.b) }]
+    let is_drawing = step.does == .Content && x.kind == .Replaced && d.is_tag(x.node, .Svg)
+    if style.visibility != .Visible || style.pointer_events == .None && !is_drawing || !s.lets_through(pane) { return .None }
+    // Between the cells of a table there is nothing but the table, as in Chrome.
+    if !on_text && (is_group(style.display) || style.display is .TableRow | .TableColumn | .TableColumnGroup) { return .None }
+    if on_text {
+        let run = t.runs[step.run]
+        let area = run_area(t, seat, step.line, step.run)
+        if !at.is_on(area) { return .None }
+        if !d.is_element(run.node) || d.is_text_field(run.node) {
+            let node = if d.is_element(run.node) { run.node } else { node_around(t, d, run) }
+            return .Some(Hit { node, text: run.node, offset: source_at(run, byte_at(t, run, area.along(t.lines[step.line].turn, px, py))) })
+        }
+        return .Some(Hit { node: run.node, text: dom.NONE, offset: 0, part: part_number(part_around(t, run.parent), false) })
+    }
+    let r = paint.Rect { x: seat.x, y: seat.y, w: x.width, h: x.height }
+    let is_in = if t.bend(s.c, step.b, seat.x, seat.y) is .Some(bend) { bend.outer.holds(px, py) } else if x.cuts.len > 0 { t.has_piece_at(s.c, x, at.moved(-seat.x, -seat.y)) } else { at.is_on(area_of(r)) && in_corners(on_pixels(s.c, r), radii_of(s.c, style, x, x.width, x.height), at) }
+    if is_drawing && (is_in && style.pointer_events == .None || !is_in && style.overflow_x == .Visible) { return .Some(Hit { node: x.node, text: dom.NONE, offset: 0, parts_only: true }) }
+    if x.node.is_none() || !is_in { return .None }
+    if step.does == .Content && d.is_text_field(x.node) {
+        return .Some(Hit { node: x.node, text: x.node, offset: field_offset(t, d, s.c, seat, x, px, py) })
+    }
+    .Some(Hit { node: x.node, text: dom.NONE, offset: 0, part: part_number(x.pseudo, x.pseudo == .Button && d.input_type(x.node) == .Number && py >= r.y + r.h / 2.0) })
+}
+
+/// Whether one of the pieces of a box in several columns is at this point, which counts from the corner of the box.
+priv fn Tree.has_piece_at(t: Tree, c: css.Css, x: Box, at: Area) -> bool {
+    for i in x.cuts.from..x.cuts.from + x.cuts.len {
+        let z = t.cuts[i]
+        let whole = paint.Rect { x: z.x, y: z.y, w: z.width, h: z.height }
+        if at.is_on(area_of(whole).meet(z.shown)) && in_corners(on_pixels(c, whole), radii_of(c, c.styles[x.style], x, z.width, z.height), at) { return true }
+    }
+    false
+}
+
+/// Which pseudo-element a box is in, if it is one that only the layout needed.
+priv fn part_around(t: Tree, b: BoxId) -> css.Pseudo {
+    let at = b
+    while at.is_some() && t.boxes[at.i].node.is_none() { at = t.boxes[at.i].parent }
+    if at.is_some() { t.boxes[at.i].pseudo } else { .None }
+}
+
+/// The element that the text of a run is in. A slot that shows it counts, too: `<my-button>text</my-button>` is a click on what is around
+/// the slot in there.
+priv fn node_around(t: Tree, d: dom.Dom, run: Run) -> dom.NodeId {
+    let slot = d.slot_of(run.node)
+    if slot.is_some() { return slot }
+    let n = d.parent_element(run.node)
+    let b = run.parent
+    while n.is_none() && b.is_some() {
+        n = t.boxes[b.i].node
+        b = t.boxes[b.i].parent
+    }
+    n
+}
+
+priv fn holds_point(a: Area, x: f32, y: f32) -> bool { x >= a.left && x < a.right && y >= a.top && y < a.bottom }
+
+/// The pixel of the screen that begins at a point of the view.
+priv fn pixel_at(c: css.Css, x: f32, y: f32) -> Area { Area { left: x, top: y, right: x + 1.0 / c.scale, bottom: y + 1.0 / c.scale } }
+
+/// Whether a pixel that somebody points at has something of an area. As in Chrome that is enough: things can begin and end within one.
+fn Area.is_on(at: Area, a: Area) -> bool { at.left < a.right && a.left < at.right && at.top < a.bottom && a.top < at.bottom && a.left < a.right && a.top < a.bottom }
+
+/// A box as it is painted. As in Chrome its round corners are there for the mouse, too.
+priv fn on_pixels(c: css.Css, r: paint.Rect) -> paint.Rect { snapped(area_of(r), paint.Matrix { a: c.scale, d: c.scale, ..paint.IDENTITY }).rect() }
+
+/// Whether a pixel on the box `r` isn't outside of its round corners. Some of it is enough, as in Chrome.
+priv fn in_corners(r: paint.Rect, radii: paint.Radii, at: Area) -> bool {
+    if radii.is_shaped() {
+        let path = paint.Path.new()
+        path.add_rounded(r, radii)
+        return path.holds((at.left + at.right) / 2.0, (at.top + at.bottom) / 2.0, .NonZero)
+    }
+    for i in 0..4u32 {
+        let (rx, ry) = (radii.x[i], radii.y[i])
+        if !(rx > 0.0 && ry > 0.0) { continue }
+        // How far it is into the corner, as shares of the radii.
+        let dx = 1.0 - (if i == 0 || i == 3 { at.right - r.x } else { r.x + r.w - at.left }) / rx
+        let dy = 1.0 - (if i < 2 { at.bottom - r.y } else { r.y + r.h - at.top }) / ry
+        if dx > 0.0 && dy > 0.0 && dx * dx + dy * dy > 1.0 { return false }
+    }
+    true
+}
+
+/// Whether no edge or round corner of a pane or those around it cuts off the point.
+fn Stack.lets_through(s: Stack, pane: u32) -> bool {
+    let at = pane
+    while at != 0 {
+        let x = s.panes[at]
+        if x.pieces is .Some((b, left, top)) && !s.t.insides(s.d, s.c, b, left, top).any({ a => x.seen.is_on(a.0) && in_corners(on_pixels(s.c, a.0.rect()), a.1, x.seen) }) { return false }
+        if x.bent is .Some((b, left, top)) && s.t.bend(s.c, b, left, top) is .Some(bend) && !bend.inner.holds(x.seen.left, x.seen.top) { return false }
+        if x.moves is .None && !(x.seen.is_on(x.clip) && in_corners(on_pixels(s.c, x.clip.rect()), x.radii, x.seen)) { return false }
+        at = x.up
+    }
+    true
+}
+
+/// The byte of what a text field shows that is nearest to a point in it.
+priv fn field_offset(t: Tree, d: dom.Dom, c: css.Css, seat: Seat, x: Box, px: f32, py: f32) -> u32 {
+    if x.lines.len == 0 || control_text(d, c, x.node).placeholder { return 0 }
+    let i = x.lines.from
+    if t.lines[i].turn != .None {
+        // The nearest, whichever side the first one is on.
+        for k in x.lines.from + 1..x.lines.from + x.lines.len { if off_line(t.lines[k], px - seat.left) < off_line(t.lines[i], px - seat.left) { i = k } }
+    }
+    while t.lines[i].turn == .None && i + 1 < x.lines.from + x.lines.len && py >= seat.top + t.lines[i].y + t.lines[i].height { i += 1 }
+    let runs = t.lines[i].runs
+    if runs.len == 0 {
+        // An empty line comes one line feed after the one before.
+        let k = i
+        while k > x.lines.from {
+            k -= 1
+            let before = t.lines[k].runs
+            if before.len > 0 { return t.runs[before.from + before.len - 1].to + (i - k) }
+        }
+        return i - x.lines.from
+    }
+    let r = runs.from
+    let l = t.lines[i]
+    let at = Area { left: l.x, top: l.y, right: l.x + l.width, bottom: l.y + l.height }.along(l.turn, px - seat.left, py - seat.top)
+    while r + 1 < runs.from + runs.len && at >= t.runs[r + 1].x { r += 1 }
+    let run = t.runs[r]
+    source_at(run, byte_at(t, run, at - run.x))
+}
+
+/// How far `x` is from a line that runs down or up.
+priv fn off_line(l: Line, x: f32) -> f32 { (l.x - x).max(x - l.x - l.width).max(0.0) }
+
+// --- New styles ---------------------------------------------------------------------------------
+
+priv struct Flicker { nodes: Vec<bool> = [], runs: Vec<u32> = [], boxes: Vec<u32> = [] }
+
+/// After a change of styles that moves nothing: takes over the number of the new style of every box
+/// and run. Answers which boxes look different now and, if anybody `sees` it, which parts of the page they had until
+/// then, and behind those the other parts that changed. `belt`: what scrolls in one box, for the boxes as they are.
+pub fn Tree.restyle(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bool, belt: Option<Belt> = .None) -> (Vec<BoxId>, Vec<Area>) {
+    // As it is, this has things where the last picture has them, wherever they are scrolled to and turned now.
+    let g = std.mem.replace(mut t.stage, .None)
+    if sees && g is .None { g = .Some(t.take_stage(d, c)) }
+    let (news, out, sees_other_ground) = (m.restyled(d, c), t.redrawn(m, d, c), m.sees_other_ground(d, c))
+    if news != t.flicker.nodes { t.flicker = Flicker {} }
+    let note = t.flicker.nodes.is_empty() && !c.rewritten.is_empty() && c.restyled.len() * 8 < news.len()
+    let (boxes, areas) = t.put_styles(mut m, d, c, sees, news, note, move g, move out, belt)
+    if note { t.flicker.nodes = move news }
+    m.note_styles(d, c)
+    if sees_other_ground { areas.push(EVERYWHERE) }
+    (move boxes, move areas)
+}
+
+/// The same before a layout, for what only looks different: with its new style there already the layout doesn't take it for a change, which
+/// would make all boxes around it anew. `touched`: something else is about those, too. `renamed`: `Dom.renamed`.
+fn Tree.restyle_some(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, touched: Vec<dom.NodeId>, move renamed: Vec<(str, bool)>, sees: bool) -> (Vec<BoxId>, Vec<Area>) {
+    if m.restarts != c.restarts || m.info.is_empty() { return ([], []) }
+    let (some, others) = (Vec.filled<bool>(d.nodes.len(), false), Vec.filled<bool>(d.nodes.len(), false))
+    let (asked, known): (Vec<u64>, Vec<u32>) = (m.suspects(c, !c.rewritten.is_empty()), [])
+    for i in asked {
+        let (a, b) = (m.of_node[i], c.of_node[i])
+        if a == b {
+            if c.rewritten.contains(b) { if c.resized.contains(b) { others[i] = true } else { some[i] = true } }
+            continue
+        }
+        // Nobody misses the box of what looks the same.
+        if i < t.of_node.len() && (!hands_on(d, c, i) && seems_same(c, mut known, a, b) || t.of_node[i].is_some() && looks_same_size(c, a, b, is_control(d, i))) { some[i] = true } else { others[i] = true }
+    }
+    let (keys, styles) = (c.of_pseudo.keys_view(), c.of_pseudo.values_view())
+    let has_parts = !c.rewritten.is_empty() || keys != m.of_pseudo.keys_view() || styles != m.of_pseudo.values_view()
+    if has_parts { for i in 0..keys.len() {
+        let a = m.of_pseudo.get_cloned(keys[i]) ?? 0
+        if a == styles[i] && !c.rewritten.contains(a) { continue }
+        let looks = if a == styles[i] { !c.resized.contains(a) } else { looks_same_size(c, a, styles[i], true) }
+        if looks {
+            some[keys[i].0] = true
+            asked.push(keys[i].0.to_u64())
+        } else { others[keys[i].0] = true }
+    } }
+    if has_parts { for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) && k.0 < others.len() { others[k.0] = true } } }
+    for n in touched { if n.i < others.len() { others[n.i] = true } }
+    let drawn = t.redrawn(m, d, c, touched, move renamed)
+    asked.retain { i => some[i] && !others[i] }
+    if asked.is_empty() && drawn.is_empty() { return ([], []) }
+    let news = Vec.filled<bool>(d.nodes.len(), false)
+    for i in asked { mark_text(mut news, d, dom.NodeId { i: i.to_u32() }) }
+    if has_parts { for i in 0..keys.len() { if some[keys[i].0] && !others[keys[i].0] { m.of_pseudo.insert(keys[i], styles[i]) } } }
+    let g = std.mem.replace(mut t.stage, .None)
+    let changes = t.put_styles(mut m, d, c, sees, news, false, move g, move drawn, .None)
+    for i in asked { m.of_node[i] = c.of_node[i] }
+    changes
+}
+
+/// Whether boxes with style `b` instead of `a` have the same size and place, in the order of painting as well. `strict`: it counts whether the
+/// page gives them a border or a background, since then they don't look as in the system.
+priv fn looks_same_size(c: css.Css, a: u32, b: u32, strict: bool) -> bool {
+    if a == 0 || b == 0 || c.rewritten.contains(a) || c.rewritten.contains(b) { return false }
+    let (x, y) = (c.styles[a], c.styles[b])
+    if !strict { x.dressed = y.dressed }
+    x.transform == 0 && y.transform == 0 && css.looks_only(x, y) && css.same_order(x, y)
+}
+
+/// Whether two styles look the same: they are the same one, or only variables and what the mouse does there differ. Variables themselves show where a script
+/// draws pictures by them, `paint()`, and in what a `use` puts into a drawing: `hands_on`. `known`: thousands of boxes share few styles, so this has for each of them
+/// which one it was found the same as.
+priv fn seems_same(c: css.Css, mut known: Vec<u32>, was: u32, now: u32) -> bool {
+    if is_same_style(c, was, now) { return true }
+    if was == now || was == 0 || now == 0 || c.has_painted || c.rewritten.contains(was) || c.rewritten.contains(now) { return false }
+    if known.is_empty() { known = Vec.filled<u32>(c.styles.len(), 0) }
+    if known[now] == was { return true }
+    let b: view css.Style = c.styles[now]
+    let out = css.Style { vars: b.vars, cursor: b.cursor, pointer_events: b.pointer_events, ..c.styles[was] } == b
+    if out { known[now] = was }
+    out
+}
+
+priv fn hands_on(d: dom.Dom, c: css.Css, i: u64) -> bool {
+    d.nodes[i].space == .Svg && d.words.text(d.nodes[i].name) == "use" && (c.fills_by_vars || !d.href_or_empty(dom.NodeId { i: i.to_u32() }).starts_with("#"))
+}
+
+priv fn is_control(d: dom.Dom, i: u64) -> bool { d.nodes[i].tag is .Input | .Button | .Select | .Textarea | .Progress | .Meter }
+
+/// Gives the boxes and runs of `news` their new styles, while `m` still knows the old ones. `note`: remember their numbers for the next frame.
+/// `g`: where things were in the last picture, and `out`: boxes that look different already.
+priv fn Tree.put_styles(
+    mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bool, news: Vec<bool>, note: bool, move g: Option<Stage>, move out: Vec<BoxId>, belt: Option<Belt>,
+) -> (Vec<BoxId>, Vec<Area>) {
+    // Whether everything keeps its place in the order of painting, whether a transform changed, whose text has got a line or lost it, and what may reach
+    // farther than before, or less far.
+    let (glowing, turned, lined, known): (Vec<BoxId>, bool, Vec<BoxId>, Vec<u32>) = ([], false, [], [])
+    let stays = t.draw_again(d, c, out, mut glowing)
+    // Keep ellipses and replaced boxes too: they may have the style of a block or an option, not their own.
+    let again = !t.flicker.nodes.is_empty()
+    for k in 0..if again { t.flicker.runs.len() } else { t.runs.len() } {
+        let i = if again { t.flicker.runs[k].to_u64() } else { k }
+        let run: view Run = t.runs[i]
+        if !news[run.node.i] && !run.dots { continue }
+        if note { t.flicker.runs.push(i.to_u32()) }
+        if is_list(d, run.node) { continue }
+        let b = run.parent
+        while b.is_some() && (t.boxes[b.i].node.is_none() || run.dots && t.boxes[b.i].kind == .Inline) { b = t.boxes[b.i].parent }
+        let x = t.boxes[b.i]
+        let own = if run.dots { x.node } else if d.kind(run.node) == .Text { css.flat_parent(d, run.node) } else { run.node }
+        // Of the text in a control, only a hint has another style than the box.
+        let pseudo: css.Pseudo = if x.kind == .Replaced { if run.style != x.style { .Placeholder } else { x.pseudo } } else if x.pseudo is .None | .FirstLine && own == run.node && !run.dots { m.said_by(run) ?? x.pseudo } else { x.pseudo }
+        // In a first line with a look of its own so has all that is in it, but for elements without a box: `Work.lead`.
+        let led: Option<u32> = if own != x.node { if pseudo == .FirstLine { .Some(own_style(c, own)) } else { .None } } else if pseudo == x.pseudo && pseudo is .None | .Before | .After && is_led(t.boxes, b) {
+            c.of_pseudo.get_cloned((own.i, if pseudo == .None { css.Pseudo.FirstLine.index().to_u32() } else { css.LED + pseudo.index().to_u32() }))
+        } else { .None }
+        // Elements with `display: contents` have no box, but their text has their style.
+        let style = led ?? (if pseudo == .FirstLetter { letter_style(c, d, run.node) } else { Option<u32>.None }) ?? (if pseudo == x.pseudo { style_of_pseudo(t.boxes, c, b) } else { pseudo_style(c, own, pseudo) }) ?? own_style(c, own)
+        if !seems_same(c, mut known, run.style, style) && !(out.len() > 0 && out[out.len() - 1] == b) { out.push(b) }
+        t.runs[i].style = style
+        if pseudo == .FirstLetter && x.style != style {
+            stays = stays && css.same_order(c.styles[x.style], c.styles[style])
+            t.boxes[b.i].style = style
+        }
+    }
+    let (moved, lights): (Vec<BoxId>, Vec<(BoxId, Area)>) = ([], [])
+    // Where the page is in the view, if anybody wants to know what was there.
+    let away = if sees && g is .Some(stage) && stage.panes.len() > 1 { stage.panes[1].moves } else { Option<paint.Matrix>.None }
+    for k in 0..if again { t.flicker.boxes.len() } else { t.boxes.len() } {
+        let i = if again { t.flicker.boxes[k].to_u64() } else { k }
+        let (node, old, pseudo) = (t.boxes[i].node, t.boxes[i].style, t.boxes[i].pseudo)
+        if node.is_none() || !news[node.i] && t.boxes[i].kind != .Replaced { continue }
+        if note { t.flicker.boxes.push(i.to_u32()) }
+        if pseudo == .None && is_list(d, node) && t.restyle_rows(d, c, BoxId { i: i.to_u32() }, news) { out.push(BoxId { i: i.to_u32() }) }
+        if !news[node.i] || pseudo == .FirstLetter { continue }
+        let b = BoxId { i: i.to_u32() }
+        let style = if pseudo == .None { own_style(c, node) } else { style_of_pseudo(t.boxes, c, b) ?? 0 }
+        // Boxes that only the layout needed have style 0 and keep it. Then that of the element still counts for the order.
+        let before = if old == 0 && pseudo == .None && node.i < m.of_node.len() { m.of_node[node.i] } else { old }
+        if seems_same(c, mut known, before, style) {
+            if old != 0 { t.boxes[i].style = style }
+            continue
+        }
+        stays = stays && if style == before { !c.reordered.contains(style) } else { css.same_order(c.styles[before], c.styles[style]) }
+        // Nobody knows any more how it was under the same number.
+        if lines_reach(c, before) != lines_reach(c, style) || style == before && c.styles[style].text_decoration != 0 { lined.push(b) }
+        if if style == before { c.glowing.contains(style) } else { c.styles[before].box_shadow != c.styles[style].box_shadow } { glowing.push(b) }
+        // Only its outline can look different.
+        if old == 0 {
+            out.push(b)
+            continue
+        }
+        if c.styles[style].transform != 0 || c.styles[old].transform != 0 {
+            moved.push(b)
+            turned = true
+            stays = stays && g is .Some(stage) && stage.turns(b)
+        }
+        t.boxes[i].style = style
+        // A light that follows the mouse changes the page where it was and where it is, however large its box.
+        if away.is_some() && g is .Some(stage) && (css.Style { background: c.styles[style].background, ..c.styles[old] }) == c.styles[style] {
+            if t.light_of(d, c, b, c.styles[old], stage.seats[b.i]) is .Some(was) && t.light_of(d, c, b, c.styles[style], stage.seats[b.i]) is .Some(now) && filter_around(t, c, b).is_none() {
+                for a in [was, now] { lights.push((b, a)) }
+                continue
+            }
+        }
+        out.push(b)
+    }
+    // They may come or go now.
+    let minding = t.with_their_anchor()
+    stays = stays && minding.is_empty()
+    out.append_copy(minding)
+    let (still, resized) = t.reach_again(mut m, d, c, moved)
+    stays = stays && still
+    t.stretched = t.stretched || !resized.is_empty()
+    out.append_copy(resized)
+    let parts: Vec<Area> = []
+    let .Some(stage) = move g else { return (out, parts) }
+    if lined.len() > MANY_LINED { stays = false } else { for b in lined { stage.line(t, c, b, mut glowing, mut out) } }
+    if away is .Some(m) { for a in stage.parts_ahead(t, d, c, out, lights, belt) { parts.push(a.moved(-m.e, -m.f)) } }
+    if stays {
+        if turned { stage.turn() }
+        let next: Option<Stage> = if glowing.is_empty() { .Some(move stage) } else { stage.reaching(t, d, c, glowing) }
+        t.stage = move next
+    }
+    (out, parts)
+}
+
+/// Whether an inline box is in a first line that `::first-line` says something about: `Work.line_style`.
+priv fn is_led(boxes: Vec<Box>, move b: BoxId) -> bool {
+    while b.is_some() && boxes[b.i].kind == .Inline && boxes[b.i].pseudo != .FirstLine { b = boxes[b.i].parent }
+    b.is_some() && boxes[b.i].pseudo == .FirstLine
+}
+
+/// Which pseudo-element an element's text without a box is from: `::before` and `::after` have none with `display: contents`.
+priv fn Memory.said_by(m: Memory, run: Run) -> Option<css.Pseudo> {
+    for p in [css.Pseudo.Before, .After] { if m.of_pseudo.get_cloned((run.node.i, p.index().to_u32())) == .Some(run.style) { return .Some(p) } }
+    .None
+}
+
+/// Each of so many boxes looks at all lines of its block again. Where more change at once, going over the page is less work.
+const MANY_LINED: u64 = 20
+
+/// How far the lines get that a style draws under text, or less than nothing if there are none.
+priv fn lines_reach(c: css.Css, style: u32) -> f32 { if c.styles[style].text_decoration == 0 { -1.0 } else { line_room(c, c.styles[style]) } }
+
+priv fn is_list(d: dom.Dom, n: dom.NodeId) -> bool { d.is_tag(n, .Select) && kind_of(d, n) == .List }
+
+/// Gives the rows of a list box the styles that their options have now: all their text belongs to the box. Answers whether one looks different.
+priv fn Tree.restyle_rows(mut t: Tree, d: dom.Dom, c: css.Css, b: BoxId, news: Vec<bool>) -> bool {
+    let n = t.boxes[b.i].node
+    let rows = list_rows(d, c, n)
+    if !news[n.i] && !rows.any({ r => news[r.i] }) { return false }
+    let (text, lines) = (control_text(d, c, n).text, t.boxes[b.i].lines)
+    let bytes: [u8] = text
+    let (row, at, differs) = (0u64, 0u64, false)
+    for i in lines.from..lines.from + lines.len {
+        let runs = t.lines[i].runs
+        for k in runs.from..runs.from + runs.len {
+            // Each row ends with a line feed.
+            while at < std.num.min(t.runs[k].from.to_u64(), bytes.len()) {
+                if bytes[at] == '\n' { row += 1 }
+                at += 1
+            }
+            let own = if row < rows.len() { own_style(c, rows[row]) } else { 0 }
+            if own == 0 { own = own_style(c, n) }
+            differs = differs || t.runs[k].style != own || c.rewritten.contains(own)
+            t.runs[k].style = own
+        }
+    }
+    differs
+}
+
+/// By node, whether its boxes or its text may have another style than `m` knows.
+priv fn Memory.restyled(m: Memory, d: dom.Dom, c: css.Css) -> Vec<bool> {
+    let out = Vec.filled<bool>(d.nodes.len(), false)
+    if c.restyled.len() <= c.of_node.len() {
+        for n in c.restyled { mark_text(mut out, d, n) }
+        return out
+    }
+    let all = [i.to_u32() for i in 0..c.of_node.len() if !is_same_style(c, m.of_node.get_cloned(i) ?? 0, c.of_node[i])]
+    if m.of_pseudo.keys_view() != c.of_pseudo.keys_view() || m.of_pseudo.values_view() != c.of_pseudo.values_view() || !c.rewritten.is_empty() {
+        for k in c.of_pseudo.keys_view() { if !is_same_style(c, m.of_pseudo.get_cloned(k) ?? 0, c.of_pseudo.get_cloned(k) ?? 0) { all.push(k.0) } }
+    }
+    for i in all { mark_text(mut out, d, dom.NodeId { i }) }
+    out
+}
+
+/// Marks an element and its text, which has the style of the element that shows it.
+priv fn mark_text(mut out: Vec<bool>, d: dom.Dom, n: dom.NodeId) {
+    out[n.i] = true
+    let inside = if d.nodes[n.i].shadow.is_some() { d.nodes[n.i].shadow } else { n }
+    let at = d.nodes[inside.i].first
+    while at.is_some() {
+        if d.kind(at) == .Text { out[at.i] = true }
+        at = d.nodes[at.i].next
+    }
+    if d.is_tag(n, .Slot) { for x in d.assigned(n) { out[x.i] = true } }
+}
+
+/// The boxes of drawings in which something has another style than `m` knows, and of all that shows this by a name. What is in a drawing has no box. Of what is `touched`, or
+/// `renamed`, only the latter: the layout looks at that itself.
+priv fn Tree.redrawn(t: Tree, m: Memory, d: dom.Dom, c: css.Css, touched: Vec<dom.NodeId> = [], move renamed: Vec<(str, bool)> = []) -> Vec<BoxId> {
+    let (out, known): (Vec<BoxId>, Vec<u32>) = ([], [])
+    let all = if c.restyled.len() <= c.of_node.len() { [n.i.to_u64() for n in c.restyled if n.i < m.of_node.len()] } else { [i for i in 0..std.num.min(m.of_node.len(), c.of_node.len())] }
+    let news = [dom.NodeId { i: i.to_u32() } for i in all if d.nodes[i].space == .Svg && (!seems_same(c, mut known, m.of_node[i], c.of_node[i]) || hands_on(d, c, i) && !is_same_style(c, m.of_node[i], c.of_node[i]))]
+    for n in c.cascade.redrawn.items_view() { news.push(n) }
+    let (names, met): (Vec<(str, bool)>, Set<dom.NodeId>) = (move renamed, Set.new())
+    for n in touched { if d.nodes[n.i].space == .Svg { names.append_move(d.names_around(n, mut met)) } }
+    loop {
+        for n in news {
+            // One that doesn't show has no box at all.
+            let at = n
+            while d.nodes[at.i].space == .Svg && at.i < t.of_node.len() && t.of_node[at.i].is_none() { at = d.nodes[at.i].parent }
+            if d.nodes[at.i].space == .Svg && at.i < t.of_node.len() && !out.contains(t.of_node[at.i]) { out.push(t.of_node[at.i]) }
+            names.append_move(d.names_around(n, mut met))
+        }
+        if names.is_empty() { return out }
+        // Who shows it can have a name itself.
+        let (called, for_styles): (Set<str>, bool) = (Set.new(), names.any({ x => x.1 }))
+        for (name, _) in std.mem.take(mut names) { let _ = called.insert(name.clone()) }
+        news = d.users_by(called)
+        if !for_styles { continue }
+        let says = c.styles_naming(called)
+        for k in 0..t.boxes.len() { if says[t.boxes[k].style] { out.push(BoxId { i: k.to_u32() }) } }
+        for i in 0..c.of_node.len() { if says[c.of_node[i]] && d.nodes[i].space == .Svg { news.push(dom.NodeId { i: i.to_u32() }) } }
+    }
+}
+
+priv fn own_style(c: css.Css, n: dom.NodeId) -> u32 { if n.i < c.of_node.len() { c.of_node[n.i] } else { 0 } }
+
+/// The style of a first letter in text `n`, where that isn't the one of the block with a rule for it.
+fn letter_style(c: css.Css, d: dom.Dom, n: dom.NodeId) -> Option<u32> {
+    if d.kind(n) == .Text { c.of_pseudo.get_cloned((css.flat_parent(d, n).i, css.LED + css.Pseudo.FirstLetter.index().to_u32())) } else { .None }
+}
+
+/// The style that box `b` of a pseudo-element has now. A marker can be that of another pseudo-element.
+priv fn style_of_pseudo(boxes: Vec<Box>, c: css.Css, b: BoxId) -> Option<u32> {
+    let (node, pseudo, up) = (boxes[b.i].node, boxes[b.i].pseudo, boxes[b.i].parent)
+    if pseudo == .Marker {
+        while up.is_some() && (boxes[up.i].node.is_none() || boxes[up.i].pseudo == .Marker) { up = boxes[up.i].parent }
+        if up.is_some() && boxes[up.i].node == node && boxes[up.i].pseudo != .None { return c.of_pseudo.get_cloned((node.i, css.MARKED + boxes[up.i].pseudo.index().to_u32())) }
+    }
+    pseudo_style(c, node, pseudo)
+}
+
+priv fn pseudo_style(c: css.Css, n: dom.NodeId, pseudo: css.Pseudo) -> Option<u32> {
+    if pseudo == .None { .None } else { c.pseudo(n, pseudo) }
+}

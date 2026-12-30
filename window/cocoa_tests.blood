@@ -1,0 +1,405 @@
+namespace hemo.window
+
+/// A display on macOS, sharp and with one window of 1000 by 600 points, and what it has said to its process so far.
+priv fn on_a_mac() -> (Display, Window) {
+    let (d, events) = (Display.new(-1), Vec.new<Event>())
+    d.desk.on_windows = false
+    hear_desk(mut d, mut events, .Ready(desk.About { scale: 2.0, rate: 120.0, screen_width: 1512.0, screen_height: 982.0 }))
+    let w = open_pane(mut d, "One", 2000, 1200, false, .None)
+    d.outbox.clear()
+    (d, w)
+}
+
+priv fn mac_says(mut d: Display, n: desk.News) -> Vec<Event> {
+    let events: Vec<Event> = []
+    hear_desk(mut d, mut events, n)
+    events
+}
+
+test "a link that started us waits until somebody reads" {
+    let (d, events) = (Display.new(-1), Vec.new<Event>())
+    for n in [desk.News.Speaks(["sv-SE", "en"]), .Ready(desk.About {}), .Opens(["https://a.example/", "file:///b.pdf"])] {
+        let body = std.buf.new<u8>()
+        n.pack(mut body)
+        d.inbox.push_u32_le(body.len().to_u32())
+        d.inbox.push_bytes(body.view_of())
+    }
+    digest_desk(mut d, mut events)
+    assert events.is_empty() && d.languages() == ["sv-SE", "en"]
+    for _ in 0..2 { take_opens(mut d, mut events) }
+    assert events.len() == 1 && events[0].window.id == 0 && events[0].kind is .Opens(all) && all == ["https://a.example/", "file:///b.pdf"]
+}
+
+test "the menu bar is for the window with the keyboard, or for the app" {
+    if std.os.target() is .Windows { return }
+    let (d, w) = on_a_mac()
+    let two = open_pane(mut d, "Two", 2000, 1200, false, .None)
+    for (gone, want) in [(0u32, w.id), (two.id, w.id), (w.id, 0u32)] {
+        d.desk.panes.retain({ p => p.id != gone })
+        for n in [desk.News.Pick("history"), .Quit] {
+            let events = mac_says(mut d, n)
+            assert events.len() == 1 && events[0].window.id == want && events[0].kind is .Picked("history" | "quit")
+        }
+        if gone == 0 {
+            let _ = mac_says(mut d, .Is { id: two.id, about: desk.About { focused: true } })
+            assert mac_says(mut d, .Quit)[0].window.id == two.id
+        }
+    }
+    // What a menu has in it is asked for when it opens.
+    let events = mac_says(mut d, .Lists { ask: 7, menu: "History" })
+    assert events.len() == 1 && events[0].window.id == 0 && events[0].kind is .Lists { ask: 7, menu: "History" }
+    d.outbox.clear()
+    d.list(7, [desk.Entry { name: "A", does: "visit https://a.example/" }])
+    let orders = mac_orders(mut d)?
+    assert orders.len() == 1 && orders[0] is .Entries { ask: 7, all } && all == [desk.Entry { name: "A", does: "visit https://a.example/" }]
+}
+
+fn mac_orders(mut d: Display) -> Vec<desk.Order> fails { std.Malformed } {
+    let (out, at) = (Vec.new<desk.Order>(), 0u64)
+    while at < d.outbox.len() {
+        let end = at + 4 + word_at(d.outbox, at).to_u64()
+        out.push(hemo.unpack(d.outbox.view_range(at + 4, end))?)
+        at = end
+    }
+    d.outbox.clear()
+    out
+}
+
+test "the desktop hears once for the first download and once for the last, without a window" {
+    let d = Display.new(-1)
+    for on in [false, true, true, false, false] { d.downloading(on) }
+    let orders = mac_orders(mut d)?
+    assert orders.len() == 2 && orders[0] is .Downloading(true) && orders[1] is .Downloading(false)
+}
+
+test "the Finder hears how far each file is, by hundredths, and once when that is over" {
+    let d = Display.new(-1)
+    let (a, b) = ("/d/a.zip.part", "/d/b.zip.part")
+    let steps: Vec<Vec<(str, u64, u64)>> = [[(a.clone(), 1, 1000)], [(a.clone(), 9, 1000)], [(a.clone(), 10, 1000), (b.clone(), 5, 5)], [(b.clone(), 5, 5)], []]
+    for all in steps { d.show_files(all.clone()) }
+    let told = ["${path[3..4]} $got of $of" for o in mac_orders(mut d)? if o is .Arrives { path, got, of }]
+    assert told == ["a 1 of 1000", "a 10 of 1000", "b 5 of 5", "a 0 of 0", "b 0 of 0"]
+}
+
+/// A key goes down, and an input method makes this of it.
+priv fn key_down(w: Window, code: u16, text: str, typed: str, draft: Option<(str, u32)>, taken: bool) -> desk.News {
+    .Key { id: w.id, key: desk.Key { down: true, code, flags: 0, text: text.clone(), plain: text.clone(), typed: typed.clone(), draft: if draft is .Some((words, at)) { .Some((words.clone(), at)) } else { .None }, taken } }
+}
+
+/// Keys and what an input method says, as one text.
+priv fn as_text(events: [Event]) -> str {
+    let out = ""
+    for e in events {
+        out.push(match e.kind {
+            .Key { press: k, .. } => "${if k.down { "+" } else { "-" }}${k.key}/${k.code}${if k.text != "" { "=${k.text}" } else { "" }} "
+            .Method(.Draft { text, at }) => "draft $text@$at "
+            .Method(.Text(text)) => "text $text "
+            _ => "? "
+        })
+    }
+    out.trim()
+}
+
+test "keys of a Mac are called as on the web" {
+    let (d, w) = on_a_mac()
+    for (code, flags, text, plain, want) in [
+        (0u16, 0u32, "a", "a", "a/KeyA"), (0, cocoa.SHIFT, "A", "A", "A/KeyA"), (0, cocoa.OPTION, "å", "å", "å/KeyA"), (0, cocoa.CONTROL, "\u{1}", "a", "a/KeyA"),
+        // With Command, Dvorak has the keys of QWERTY.
+        (7, cocoa.COMMAND, "x", "q", "x/KeyX"), (17, cocoa.COMMAND | cocoa.SHIFT, "t", "T", "t/KeyT"), (49, cocoa.COMMAND | cocoa.CONTROL, "\u{0}", " ", " /Space"),
+        (14, cocoa.OPTION, "", "´", "Dead/KeyE"), (33, cocoa.COMMAND, "", "^", "Dead/BracketLeft"), (36, 0, "\r", "\r", "Enter/Enter"), (76, 0, "\u{3}", "\u{3}", "Enter/NumpadEnter"), (51, 0, "\u{7F}", "\u{7F}", "Backspace/Backspace"), (117, 0, "\u{F728}", "\u{F728}", "Delete/Delete"),
+        (48, 0, "\t", "\t", "Tab/Tab"), (53, 0, "\u{1B}", "\u{1B}", "Escape/Escape"), (49, 0, " ", " ", " /Space"), (126, 0, "\u{F700}", "\u{F700}", "ArrowUp/ArrowUp"), (123, 0, "\u{F702}", "\u{F702}", "ArrowLeft/ArrowLeft"),
+        (122, 0, "\u{F704}", "\u{F704}", "F1/F1"), (111, 0, "\u{F70F}", "\u{F70F}", "F12/F12"), (83, 0, "1", "1", "1/Numpad1"), (55, 0, "", "", "Meta/MetaLeft"), (61, 0, "", "", "Alt/AltRight"), (57, 0, "", "", "CapsLock/CapsLock"),
+        (10, 0, "§", "§", "§/IntlBackslash"), (50, 0, "`", "`", "`/Backquote"), (44, cocoa.SHIFT, "?", "?", "?/Slash"), (29, 0, "0", "0", "0/Digit0"), (200, 0, "", "", "Unidentified/Unidentified"),
+    ] { assert as_text(mac_says(mut d, .Key { id: w.id, key: desk.Key { down: true, code, flags, text: text.clone(), plain: plain.clone() } })) == "+$want" }
+    // The numbers for old scripts go by the letter, here on German keyboards, on Dvorak with Command, and with Option.
+    for (code, flags, text, plain, bare, want) in [
+        (16u16, 0u32, "z", "z", "z", 90u8), (16, cocoa.COMMAND | cocoa.SHIFT, "z", "Z", "z", 90), (30, cocoa.SHIFT, "*", "*", "+", 187), (7, cocoa.COMMAND, "x", "q", "q", 88), (0, cocoa.OPTION, "å", "å", "a", 65), (123, 0, "\u{F702}", "\u{F702}", "\u{F702}", 0),
+    ] { assert press_on_mac(desk.Key { down: true, code, flags, text: text.clone(), plain: plain.clone(), bare: bare.clone() }).number == want }
+}
+
+test "the menu bar of a Mac hears which key nobody had a use for" {
+    let (d, w) = on_a_mac()
+    let keys: Vec<RawKey> = []
+    // Command+Ö is Back on a Swedish keyboard. Command+W comes while a page still thinks about that, and the browser hears of both before it says that nobody wanted the first.
+    for (code, text) in [(41u16, "ö"), (13, "w")] {
+        for e in mac_says(mut d, .Key { id: w.id, key: desk.Key { down: true, code, flags: cocoa.COMMAND, text: text.clone(), plain: text.clone() } }) { if e.kind is .Key { raw, .. } { keys.push(raw) } }
+    }
+    let _ = mac_orders(mut d)?
+    d.press_menu(keys[0])
+    let orders = mac_orders(mut d)?
+    assert orders.len() == 1 && orders[0] is .Unused { code: 41, flags } && flags == cocoa.COMMAND
+}
+
+test "two quick spaces make a full stop behind a word on a Mac, and not behind another pause" {
+    for (run, want) in [("one", true), ("né", true), ("4", true), ("one)", true), ("wait…", true), ("", false), ("one.", false), ("one,", false), ("one —", false)] { assert cocoa.ends_word(run) == want }
+}
+
+test "an input method of macOS writes drafts and texts" {
+    let (d, w) = on_a_mac()
+    assert as_text(mac_says(mut d, key_down(w, 0, "a", "a", .None, false))) == "+a/KeyA=a"
+    // Without it these come as they are.
+    assert as_text(mac_says(mut d, key_down(w, 36, "\r", "\r", .None, false))) == "+Enter/Enter" && as_text(mac_says(mut d, key_down(w, 126, "\u{F700}", "\u{F700}", .None, false))) == "+ArrowUp/ArrowUp"
+    // An accent waits for its letter, and Enter ends a draft without a new line.
+    assert as_text(mac_says(mut d, key_down(w, 14, "", "", .Some(("´", 1)), false))) == "+Process/KeyE draft ´@1"
+    assert as_text(mac_says(mut d, key_down(w, 14, "e", "é", .None, false))) == "+Process/KeyE text é"
+    assert as_text(mac_says(mut d, key_down(w, 45, "n", "", .Some(("𠮷に", 3)), false))) == "+Process/KeyN draft 𠮷に@2"
+    assert as_text(mac_says(mut d, key_down(w, 125, "\u{F701}", "", .None, true))) == "+Process/ArrowDown"
+    assert as_text(mac_says(mut d, key_down(w, 36, "\r", "𠮷に", .None, false))) == "+Process/Enter text 𠮷に"
+    assert as_text(mac_says(mut d, key_down(w, 36, "\r", "", .None, false))) == "+Enter/Enter"
+    // Who holds a key down picks an accent for the letter that is there already.
+    assert as_text(mac_says(mut d, .Text { id: w.id, text: "ë", back: 1 })) == "+Backspace/Backspace -Backspace/Backspace text ë"
+    // The user goes elsewhere, and only a window with a draft hears of that.
+    let _ = mac_says(mut d, .Draft { id: w.id, text: "に", at: 1 })
+    leave_drafts(mut d)
+    leave_drafts(mut d)
+    let all = mac_orders(mut d)?
+    assert all.len() == 1 && all[0] is .Leave(id) && id == w.id
+}
+
+test "a window on macOS says what is new about it, and nothing twice" {
+    let (d, w) = on_a_mac()
+    let a = desk.About { width: 1000.0, height: 600.0, scale: 2.0, rate: 120.0, screen_width: 1512.0, screen_height: 982.0, bar: 38.0, buttons: 68.0, seen: true, focused: true }
+    let first = mac_says(mut d, .Is { id: w.id, about: a })
+    assert first.len() == 3 && first[0].kind is .Framed && first[1].kind is .Seen(true) && first[2].kind is .Focused(true)
+    assert mac_says(mut d, .Is { id: w.id, about: a }).is_empty() && mac_says(mut d, .Is { id: 77, about: a }).is_empty()
+    let larger = mac_says(mut d, .Is { id: w.id, about: desk.About { height: 700.5, left: 10.0, ..a } })
+    assert larger.len() == 1 && larger[0].kind is .Resized { width: 2000, height: 1401 } && d.place_of(w).0 == 20
+    // It goes to a screen that isn't as sharp.
+    let there = mac_says(mut d, .Is { id: w.id, about: desk.About { height: 700.5, scale: 1.0, rate: 60.0, ..a } })
+    assert there.len() == 2 && there[0].kind is .Resized { width: 1000, height: 701 } && there[1].kind is .Rescaled && d.scale_of(w) == 1.0 && d.rate_of(w) == 60.0
+    // And to one that is only larger, and back.
+    let on_a_large_one = mac_says(mut d, .Is { id: w.id, about: desk.About { height: 700.5, scale: 1.0, rate: 60.0, screen_width: 2560.0, screen_height: 1440.0, ..a } })
+    assert on_a_large_one.len() == 1 && on_a_large_one[0].kind is .Rescaled && known(d, w).screen_width == 2560.0
+    let _ = mac_says(mut d, .Is { id: w.id, about: desk.About { height: 700.5, scale: 1.0, rate: 60.0, ..a } })
+    let full = mac_says(mut d, .Is { id: w.id, about: desk.About { height: 700.5, scale: 1.0, rate: 60.0, full: true, dark: true, buttons: 0.0, ..a } })
+    assert full.len() == 3 && full[0].kind is .Framed && full[1].kind is .Filled(true) && full[2].kind is .Looks && d.look() == (true, false)
+    let other = mac_says(mut d, .Is { id: w.id, about: desk.About { height: 700.5, scale: 1.0, rate: 60.0, full: true, dark: true, buttons: 0.0, contrast: true, accent: 0xFF9500, ..a } })
+    assert other.len() == 1 && other[0].kind is .Looks && d.colours() == (true, 0xFF9500)
+    // The computer arrived in another time zone: `Shell.look_again` asks which.
+    let away = mac_says(mut d, .Is { id: w.id, about: desk.About { height: 700.5, scale: 1.0, rate: 60.0, full: true, dark: true, buttons: 0.0, contrast: true, accent: 0xFF9500, zones: 1, ..a } })
+    assert away.len() == 1 && away[0].kind is .Looks
+    // How large it was before the user made it as large as the screen is for the next one.
+    let _ = mac_says(mut d, .Is { id: w.id, about: desk.About { width: 1512.0, height: 900.0, large: true, ..a } })
+    assert d.desk.panes[0].shape == (1000.0, 700.5, true)
+}
+
+test "the next window on a Mac begins where the last one was, in points, and the small one says what it is before it is there" {
+    let (d, w) = on_a_mac()
+    let _ = mac_says(mut d, .Is { id: w.id, about: desk.About { left: -900.4, top: 38.0, width: 800.0, height: 600.0, scale: 2.0 } })
+    // As large as the screen it has no place of its own.
+    let _ = mac_says(mut d, .Is { id: w.id, about: desk.About { width: 1512.0, height: 900.0, scale: 2.0, large: true } })
+    assert d.desk.panes[0].corner == .Some((-900, 38))
+    d.begin_at(d.desk.panes[0].corner)
+    d.outbox.clear()
+    for above in [Option<Above>.None, .Some(Above { at: .Some((1100, 700)), is_bare: true }), .Some(Above { at: .None, is_bare: false })] { let _ = open_pane(mut d, "Next", 800, 450, false, above) }
+    let all = [o.clone() for o in mac_orders(mut d)? if o is .Open { .. }]
+    assert all.len() == 3 && all[0] is .Open { at: .Some((-900, 38)), floats: .No, .. } && all[1] is .Open { at: .Some((1100, 700)), floats: .Bare, .. } && all[2] is .Open { at: .None, floats: .Framed, .. }
+}
+
+test "the socket of a guest stays open here until the other process has it" {
+    let (d, _) = on_a_mac()
+    d.desk.passed = [11, 12, 13, 14]
+    let _ = mac_says(mut d, .Guest)
+    assert d.way.seat.spent == [11, 12] && d.desk.passed == [13, 14]
+}
+
+test "files come from the panel of macOS, and it says whether links open here and how to get to the network" {
+    let (d, w) = on_a_mac()
+    assert mac_says(mut d, .Ways(["", "http://a.example:80", "", ""]))[0].kind is .Ways && d.ways()[1] == "http://a.example:80"
+    // What the user looked for in another program is what ours looks for next.
+    assert mac_says(mut d, .Sought("tea")).is_empty() && d.sought() == "tea"
+    assert mac_says(mut d, .Trusts([[1, 2]]))[0].kind is .Ways && d.trusts() == [[1, 2]] && mac_says(mut d, .Trusts([[1, 2]])).is_empty()
+    assert mac_says(mut d, .Usual(true))[0].kind is .Usual(true)
+    d.ask_usual(true)
+    assert mac_orders(mut d)?[0] is .Usual { take: true }
+    let events = mac_says(mut d, .Chosen { id: w.id, paths: ["/tmp/a b.txt"] })
+    assert events.len() == 1 && events[0].window.id == w.id && events[0].kind is .Chose(paths) && paths == ["/tmp/a b.txt"]
+}
+
+test "pictures for a window on macOS" {
+    let (d, w) = on_a_mac()
+    // Nothing was drawn, so nothing shows.
+    show_panes(mut d)
+    assert mac_orders(mut d)?.is_empty()
+    begin_pane(mut d, w.id)
+    begin_pane(mut d, w.id)
+    let all = hemo.ui.Part.of(0, 100, 2000, 1100)
+    assert slide_pane(mut d, w.id, 0, -30, [all]) == [hemo.ui.Part.of(0, 1170, 2000, 30)]
+    show_panes(mut d)
+    show_panes(mut d)
+    let said = mac_orders(mut d)?
+    assert said.len() == 3 && said[0] is .Begin { width: 2000, height: 1200, .. } && said[1] is .Slide { down: -30, .. } && said[2] is .Show(_)
+    assert d.shared.waiting == 1
+    let _ = mac_says(mut d, .Shown(w.id))
+    assert d.shared.waiting == 0
+}
+
+test "pictures of a film go to a window of macOS once each, and with the first one the memory where they are" {
+    if std.os.target() is .Windows { return }
+    provide { hemo.Paper, std.os.Libc, hemo.Win32 } {
+        let ((d, w), sheet) = (on_a_mac(), hemo.Sheet.new())
+        let x = hemo.FilmPicture { page: 5, tray: 2, serial: 9, fd: sheet.fd, from: 1024, width: 4, height: 2, planes: true }
+        place_there(mut d, w, .Some(FilmSpot { left: 10.0, top: -20.0, width: 640.0, height: 360.0, seen: hemo.ui.Part.of(10, 0, 640, 340) }))
+        for _ in 0..2 { show_there(mut d, w, x) }
+        assert d.film_takes(w, 5, 2) && !d.film_takes(w, 5, 3) && !d.film_takes(w, 4, 2)
+        // It takes two descriptors along.
+        let (at, one, other) = d.desk.goes[0]
+        let trays: desk.Order = hemo.unpack(d.outbox.view_range(at + 4, at + 4 + word_at(d.outbox, at).to_u64()))?
+        assert trays is .Trays { size, .. } && size == hemo.TRAYS_ROOM * 4 && d.desk.goes.len() == 1 && one != other && one > sheet.fd
+        let said = mac_orders(mut d)?
+        assert said.len() == 3 && said[0] is .Hole { at: .Some((all, seen)), .. } && (all.x, all.y, all.width, all.height) == (10.0, -20.0, 640.0, 360.0) && seen == desk.Area { x: 10, y: 0, width: 640, height: 340 }
+        assert said[2] is .Film { from: 4096, width: 4, height: 2, planes: true, .. }
+        show_there(mut d, w, hemo.FilmPicture { tray: 3, serial: 10, ..x })
+        let _ = mac_says(mut d, .Copied(w.id))
+        assert !d.film_takes(w, 5, 2) && d.film_takes(w, 5, 3) && mac_orders(mut d)?.len() == 1
+        // The same tray has another picture by now.
+        for serial in [11u32, 12] { show_there(mut d, w, hemo.FilmPicture { serial, ..x }) }
+        assert mac_orders(mut d)?.len() == 2 && d.desk.goes.len() == 1
+        // After another page, or none, the memory goes along again.
+        show_there(mut d, w, hemo.FilmPicture { page: 6, ..x })
+        place_there(mut d, w, .None)
+        show_there(mut d, w, hemo.FilmPicture { page: 6, ..x })
+        assert d.desk.goes.len() == 3
+        for (_, one, other) in d.desk.goes { for fd in [one, other] { std.sys.close_raw(fd) } }
+        sheet.close()
+    }
+}
+
+test "the mouse of a Mac has one button, or more" {
+    let (d, w) = on_a_mac()
+    for (kind, button, held, flags, want) in [
+        (desk.Click.Down, 0u8, 1u8, 0u32, (0u8, 1u8)), (.Move, 0, 1, 0, (0, 1)), (.Up, 0, 0, 0, (0, 0)),
+        // Control was let go before the button.
+        (.Down, 0, 1, cocoa.CONTROL, (2, 2)), (.Up, 0, 0, 0, (2, 0)), (.Down, 1, 2, 0, (2, 2)), (.Up, 1, 0, 0, (2, 0)), (.Down, 2, 4, 0, (1, 4)), (.Up, 2, 0, 0, (1, 0)),
+        // The system had the button when it went up.
+        (.Down, 0, 1, 0, (0, 1)), (.Move, 0, 0, 0, (0, 0)),
+    ] {
+        let events = mac_says(mut d, .Mouse { id: w.id, kind, x: 5.0, y: 6.0, button, clicks: 1, held, flags })
+        assert events.len() == 1 && events[0].kind is .Mouse(m) && (m.button, m.buttons) == want
+    }
+    // A page has the mouse alone. The pointer stands still, and only how far the mouse goes counts.
+    d.desk.at = .Some((500.0, 300.0))
+    for (kind, x, y) in [(desk.Click.Go, 3.0f32, -4.0f32), (.Down, 5.0, 6.0)] {
+        let events = mac_says(mut d, .Mouse { id: w.id, kind, x, y, button: 0, clicks: 0, held: 0, flags: 0 })
+        assert events.len() == 1 && events[0].kind is .Mouse(m) && (m.x, m.y) == (503.0, 296.0) && m.kind == if kind == .Go { page.MouseKind.Move } else { page.MouseKind.Down }
+    }
+    d.desk.at = .None
+    let wheel = mac_says(mut d, .Wheel { id: w.id, x: 5.0, y: 6.0, dx: 0.0, dy: 2.5, exact: true, flags: 0, fingers: .None, leads: true })
+    assert wheel[0].kind is .Wheel { dy, mods, .. } && dy == -2.5 && mods == 0
+    let click = mac_says(mut d, .Wheel { id: w.id, x: 5.0, y: 6.0, dx: 0.0, dy: -1.0, exact: false, flags: 0, fingers: .None, leads: true })
+    assert click[0].kind is .Wheel { dy, mods, .. } && dy == 40.0 && mods == page.NOTCH
+    // Two fingers go sideways, though not straight, and then down.
+    for (dx, dy, fingers, leads, want) in [(0.0f32, 0.0f32, desk.Fingers.Come, true, 0u8), (6.0, 1.0, .Move, true, page.SWIPE), (6.0, 4.0, .Move, true, page.SWIPE), (0.0, 9.0, .Move, true, 0), (9.0, 0.0, .None, true, 0), (0.0, 0.0, .Off, true, 0), (0.0, 0.0, .Come, false, 0), (9.0, 0.0, .Move, false, 0)] {
+        let events = mac_says(mut d, .Wheel { id: w.id, x: 5.0, y: 6.0, dx, dy, exact: true, flags: 0, fingers, leads })
+        if dx == 0.0 && dy == 0.0 { assert events.len() == if fingers == .Off { 1 } else { 0 } && events.all({ e => e.kind is .Lifted }) } else { assert events.len() == 1 && events[0].kind is .Wheel { mods, .. } && mods == want | if fingers == .Move { page.PULL } else { 0 } }
+    }
+    let pinch = mac_says(mut d, .Pinch { id: w.id, x: 5.0, y: 6.0, by: 0.1, flags: 0 })
+    assert pinch[0].kind is .Wheel { dy, mods, .. } && dy < -9.0 && dy > -10.0 && mods == page.CONTROL | page.PINCH
+}
+
+test "a pen on a Mac says how hard it is pressed, how it leans, and which end of it that is" {
+    let ((d, w), all) = (on_a_mac(), Vec.new<Event>())
+    for (kind, held, pressure, rubs) in [(desk.Click.Move, 0u8, 0.0f32, false), (.Down, 1, 0.25, false), (.Move, 1, 0.5, false), (.Up, 0, 0.0, false), (.Down, 1, 0.25, true), (.Move, 1, 0.5, true), (.Up, 0, 0.0, true)] {
+        all.append_move(mac_says(mut d, .Mouse { id: w.id, kind, x: 5.0, y: 6.0, button: 0, clicks: 1, held, flags: 0, pen: .Some(desk.Pen { pressure, right: 9.0, down: -18.0, rubs }) }))
+    }
+    assert by_pen(all) == "move 5.0 0 0 pen 0.0 9.0 -18.0, down 5.0 0 1 pen 0.25 9.0 -18.0, move 5.0 0 1 pen 0.5 9.0 -18.0, up 5.0 0 0 pen 0.0 9.0 -18.0, down 5.0 5 32 pen 0.25 9.0 -18.0, move 5.0 0 32 pen 0.5 9.0 -18.0, up 5.0 5 0 pen 0.0 9.0 -18.0"
+}
+
+test "every mouse pointer has one on macOS" {
+    for i in 0..css.Cursor.count() { let (name, edge) = mac_cursor(css.Cursor.at(i)); assert name.contains("Cursor") || name == "" && css.Cursor.at(i) == .None || edge > 0 }
+    // Those that are drawn here point at their middle and look the same from all sides.
+    for (c, scale, middle) in [(css.Cursor.Move, 1.0f32, 0xFF00_0000u32), (.AllScroll, 2.0, 0xFF00_0000), (.Cell, 2.0, 0xFFFF_FFFF)] {
+        let .Some(p) = mac_drawn(c, scale) else { assert false; continue }
+        let side = p.width.to_u64()
+        assert side == (24.0 * scale).to_u64() && p.pixels.len() == side * side && (p.x, p.y) == (p.width / 2, p.width / 2) && p.pixels[p.y.to_u64() * side + p.x.to_u64()] == middle && p.pixels[0] == 0
+        for y in 0..side { for x in 0..side { assert ((p.pixels[y * side + x] >> 24).to_i32() - (p.pixels[x * side + side - 1 - y] >> 24).to_i32()).abs() < 3 } }
+    }
+}
+
+test "a notification goes to the process with the windows, and what becomes of it comes back" {
+    let (d, _) = on_a_mac()
+    for (of, key) in [((5u32, 1u32), "a"), ((5, 2), ""), ((6, 1), "a")] { d.notify(of, key, "Hi", "a.example\nYou & me", ["Yes"], page.Small {}, false) }
+    let ids = [id for o in mac_orders(mut d)? if o is .Notify { id, title, .. } && title == "Hi"]
+    // The third takes the place of the first.
+    assert ids.len() == 3 && ids[0] == ids[2] && ids[1] != ids[0]
+    for (id, what, of) in [(ids[2], "show", 6u32), (ids[1], "click 0", 5), (ids[1], "close", 5)] {
+        let events = mac_says(mut d, .Noticed { id, what: what.clone() })
+        assert events.len() == 1 && events[0].kind is .Noticed { page, what: said, .. } && page == of && said == what
+    }
+    assert mac_says(mut d, .Noticed { id: ids[1], what: "click" }).is_empty()
+    d.end_notice((6, 1))
+    assert mac_orders(mut d)?.len() == 1 && mac_says(mut d, .Noticed { id: ids[0], what: "click" }).is_empty()
+}
+
+test "the key for passwords comes from the Keychain" {
+    let (d, _) = on_a_mac()
+    d.ask_secret([7u8; 32])
+    let orders = mac_orders(mut d)?
+    assert orders.len() == 1 && orders[0] is .WantSecret(new) && new == [7u8; 32]
+    let events = mac_says(mut d, .Secret([1, 2]))
+    assert events.len() == 1 && events[0].kind is .Secret(key) && key == [1u8, 2]
+}
+
+/// What a window process may say, including numbers that aren't numbers.
+priv fn wild_news(mut r: std.rand.Rng, id: u32) -> desk.News {
+    let bad: [f32; 9] = [0.0, -0.0, 1.0, -1.0, 1.0e30, -1.0e30, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0]
+    let text = ["", "a", "ü", "漢", "\u{1F600}", "\u{0}", "x".repeat(r.below(40)), "\n\t", "'\"\\"][r.below(9)].clone()
+    let num = r.below(4).to_u32()
+    let f = bad[r.below(9)]
+    let about = desk.About { left: f, top: f, width: bad[r.below(9)], height: bad[r.below(9)], scale: bad[r.below(9)], rate: bad[r.below(9)], screen_width: f, screen_height: f, free_width: f, free_height: f, bar: f, buttons: f, focused: r.below(2) == 0, seen: r.below(2) == 0, full: r.below(2) == 0, large: r.below(2) == 0, dark: r.below(2) == 0, still: r.below(2) == 0 }
+    let key = desk.Key { down: r.below(2) == 0, repeat: r.below(2) == 0, code: r.below(65536).to_u16(), flags: r.below(1 << 32).to_u32(), text: text.clone(), plain: text.clone(), typed: text.clone(), draft: if r.below(3) == 0 { .Some((text.clone(), r.below(1 << 32).to_u32())) } else { .None }, taken: r.below(2) == 0 }
+    let click: desk.Click = [desk.Click.Move, .Down, .Up, .Go][r.below(4)]
+    let fingers: desk.Fingers = [desk.Fingers.None, .Come, .Move, .Off][r.below(4)]
+    let of = desk.Place { page: num, item: r.next(), piece: num }
+    match r.below(24) {
+        0 => .Ready(about)
+        1 => .Is { id: [id, 0, 77, 0xFFFF_FFFF][r.below(4)], about }
+        2 => .Close([id, 0, 77, 0xFFFF_FFFF][r.below(4)])
+        3 => .Quit
+        4 => .Shown([id, 0, 77, 0xFFFF_FFFF][r.below(4)])
+        5 => .Beat { id, at: r.next() }
+        6 => .Mouse { id, kind: click, x: f, y: f, button: r.below(256).to_u8(), clicks: r.below(256).to_u8(), held: r.below(256).to_u8(), flags: r.below(1 << 32).to_u32(), pen: if r.below(2) == 0 { .None } else { .Some(desk.Pen { pressure: f, right: f, down: f, rubs: r.below(2) == 0 }) } }
+        7 => .MouseLeft([id, 0, 77, 0xFFFF_FFFF][r.below(4)])
+        8 => .Wheel { id, x: f, y: f, dx: f, dy: f, exact: r.below(2) == 0, flags: r.below(1 << 32).to_u32(), fingers, leads: r.below(2) == 0 }
+        9 => .Pinch { id, x: f, y: f, by: f, flags: r.below(1 << 32).to_u32() }
+        10 => .Key { id, key }
+        11 => .Draft { id, text: text.clone(), at: num }
+        12 => .Text { id, text: text.clone(), back: r.below(1 << 32).to_u32() }
+        13 => .Pick(text.clone())
+        14 => .Opens([text.clone(), text.clone()])
+        15 => .Noticed { id: [id, 0, 77, 0xFFFF_FFFF][r.below(4)], what: text.clone() }
+        16 => .Secret([0u8, 1, 2])
+        17 => .Chosen { id, paths: [text.clone()] }
+        18 => .Guest
+        22 => .Taps { id: [id, 0, 77][r.below(3)], x: f, y: f }
+        19 => .Asks { id: [id, 0, 77][r.below(3)], ask: num, of, name: text.clone(), with: [.Text(text.clone()), .Int(-1), .Thing(of), .Real(f.to_f64())] }
+        20 => .Does { id, of, name: text.clone(), with: .Span { at: std.u32.MAX, length: std.u32.MAX } }
+        21 => if r.below(2) == 0 { .Gave { id, taken: r.below(2) == 0, x: f, y: f } } else { .Carried { id, x: f, y: f, dropped: r.below(2) == 0 } }
+        _ => if r.below(2) == 0 { .Pasted { id, text: text.clone(), html: text.clone(), rtf: text.clone(), image: [0u8, 1, 2, 3], paths: [text.clone()] } } else { .Files { id, x: f, y: f, paths: [text.clone()], text: text.clone(), dropped: r.below(2) == 0 } }
+    }
+}
+
+test "whatever the window process says, nothing traps" (seed: u64) {
+    let (d, w) = on_a_mac()
+    let r = std.rand.seeded(seed)
+    let events: Vec<Event> = []
+    for _ in 0..80 {
+        let n = wild_news(mut r, w.id)
+        let pick = r.below(4)
+        if pick == 0 {
+            let junk: Vec<u8> = [r.below(256).to_u8() for _ in 0..r.below(60)]
+            d.inbox.push_u32_le(junk.len().to_u32())
+            d.inbox.push_bytes(junk)
+            digest_desk(mut d, mut events)
+        } else if pick <= 2 {
+            hear_desk(mut d, mut events, n)
+        } else {
+            let body = std.buf.new<u8>()
+            n.pack(mut body)
+            d.inbox.push_u32_le(body.len().to_u32())
+            d.inbox.push_bytes(body.view_of())
+            digest_desk(mut d, mut events)
+        }
+        events.clear()
+    }
+}

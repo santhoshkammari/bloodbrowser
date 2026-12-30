@@ -1,0 +1,185 @@
+namespace hemo.net
+
+/// The answer for an address that needs no server.
+fn read_local(q: Quest) -> Reply from {} needs { std.sys.Fs } fails { Error } {
+    let space: Space = if q.from is .Some(d) { d.space } else { .Local }
+    match q.to.scheme {
+        "data" => {
+            let (kind, bytes) = url.data(q.to) catch { url.BadUrl { .. } => fail .Failed("This data: address is broken") }
+            let shows = url.media_type(kind) is .Some(m) && hemo.can_show(m.essence)
+            // A page may not lead a tab to a document that its address has in it, if pages show it. A frame, a file, or what a person opens is different.
+            if q.mode is .Navigate && q.from_live && q.frame.is_none() && shows { fail .Failed("Websites can't open data: addresses") }
+            // Such an address says all of what is there, and somebody else may have written it. At the top of a person's tab it reaches nothing at home, even when a page
+            // at home led there or the menu opened its link. In a frame, or what a test wrote, it has the reach of that page.
+            Reply.made(kind, move bytes, if q.mode is .Navigate && q.frame.is_none() && q.who.is_users { .Public } else { space })
+        }
+        "about" => {
+            if q.to.path != "blank" || !(q.mode is .Navigate) { fail .Failed("There is no about:${short(q.to.path)}") }
+            Reply.made("text/html;charset=utf-8", [], space)
+        }
+        "file" => read_file(q)?
+        _ => fail .Failed("This browser can't load ${q.to.scheme}: addresses")
+    }
+}
+
+/// Tells a page what stands in the body of its request, or the part that `Range` names: it can't read the files of the user in there by itself.
+fn Net.read_blob(n: Net, mut h: Hand, q: Quest) needs { Outside } fails { Error } {
+    let size = q.body.len()
+    let (asked, headers): (Option<str>, Vec<(str, str)>) = (header(q.headers, "range"), [("content-type", header(q.headers, "content-type") ?? "")])
+    let (from, to) = if asked is .Some(range) { web.range_in(range, size) ?? fail .Failed("There is no such part of it") } else { (0u64, size) }
+    headers.push(("content-length", "${to - from}"))
+    if asked.is_some() { headers.push(("content-range", "bytes $from-${to - 1}/$size")) }
+    n.tell(mut h, .Head(page.Head {
+        id: h.id, url: q.to.text(), redirected: false, status: if asked.is_some() { 206 } else { 200 }, status_text: if asked.is_some() { "Partial Content" } else { "OK" }, headers,
+        visibility: .Basic, part: if asked.is_some() { .Some((from, size)) } else { .None },
+    }))?
+    while from < to {
+        let data = q.body.piece(from, std.num.min(to - from, STEP))?
+        from += data.len()
+        n.tell(mut h, .Body { id: h.id, data: move data, done: false })?
+    }
+    n.tell(mut h, .Body { id: h.id, data: [], done: true })?
+}
+
+const MAX_FILE: u64 = 256 * 1024 * 1024
+priv const MAX_PART: u64 = 16 * 1024 * 1024
+
+priv fn read_file(q: Quest) -> Reply from {} needs { std.sys.Fs } fails { Error } {
+    if q.from is .Some(d) && keeps_out(d.url, q.to) is .Some(why) { fail .Failed(why) }
+    let path = std.bytes.to_str(url.percent_decode(q.to.path)) catch { std.Malformed { .. } => fail .Failed("This path is not UTF-8") }
+    let host = q.to.host ?? ""
+    if std.os.windows() { path = if host == "" { drive_path(path) } else { shared_path(host, path) } } else if host != "" { path = "" }
+    if path == "" || path.contains("\0") { fail .Failed("There is no such file: ${q.to.path}") }
+    try {
+        // The name of the file itself counts. A link called `x.css` could lead to your keys.
+        let real = std.sys.Fs.resolve(path)?
+        let kind = if q.purpose is .Document { file_type(real) } else { std.mime.from_path(real) ?? "" }
+        // A page saved from the internet is a file too. It gets what belongs to a page, never your notes.
+        let fits = match q.purpose {
+            .Document => true
+            .Script => is_script(kind)
+            .Style => kind == "text/css"
+            .Image => kind.starts_with("image/")
+            .Font => kind.starts_with("font/") || kind == "application/vnd.ms-fontobject"
+            .Media => kind.starts_with("audio/") || kind.starts_with("video/")
+            .Track => kind == "text/vtt" || real.ends_with(".vtt")
+            .Fetch | .Json | .Text | .Other => false
+        }
+        if !fits { fail .Failed("Pages opened from disk can't read this file: $path") }
+        let about = std.sys.Fs.stat(real)?
+        match about.kind {
+            .Dir if q.purpose is .Document => return Reply.made("text/html;charset=utf-8", std.bytes.of_str(list_folder(path)?), .Local)
+            .File => {}
+            _ => fail .Failed("This is not a file: $path")
+        }
+        // The player asks for parts itself, but a download needs the whole file.
+        if q.purpose is .Document && !q.is_download && (kind.starts_with("video/") || kind.starts_with("audio/")) && hemo.can_show(kind) { return Reply.made(kind, [], .Local) }
+        if q.purpose is .Media && q.headers.find({ h => h.0.eq_ignore_ascii_case("range") }) is .Some(range) {
+            let (from, to) = web.range_in(range.1, about.len) ?? fail .Failed("There is no such part of $path")
+            // A server may give less than somebody asked for, too.
+            to = std.num.min(to, from + MAX_PART)
+            let bytes = FilePart { path: real, from, to, size: about.len, changed: about.modified.ns }.read(from, to - from)?
+            let headers: Vec<(str, str)> = [("content-type", kind.clone()), ("content-length", "${to - from}"), ("content-range", "bytes $from-${to - 1}/${about.len}")]
+            return Reply.memory(Answer { status: 206, reason: "Partial Content", headers: move headers, keeps: false }, move bytes, .Local)
+        }
+        if about.len > MAX_FILE { fail .Failed("This file is too large: $path") }
+        Reply.made(kind, std.sys.Fs.read_regular_bounded(real, MAX_FILE)?.into_vec(), .Local)
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Failed("Could not open $path: ${lower_first(kind.message())}")
+        Error.Failed(why) => fail .Failed(move why)
+        Error.Aborted => fail .Aborted
+    }
+}
+
+/// Why a page may not open an address, if that is a file. Another computer gets to know who the user is, so only they go there, and what comes from there.
+pub fn keeps_out(from: url.Url, to: url.Url) -> Option<str> {
+    if to.scheme != "file" { return .None }
+    if from.scheme != "file" { return .Some("Websites can't open files") }
+    if (to.host ?? "") == "" || to.host == from.host { .None } else { .Some("Pages can't open files of other computers") }
+}
+
+/// The type of a file by its name. If that is nothing that pages show, its beginning says whether it is text, as text has all sorts of names:
+/// https://mimesniff.spec.whatwg.org/#binary-data-byte
+pub fn file_type(path: str) -> str needs { std.sys.Fs } {
+    let (named, head) = (std.mime.from_path(path) ?? "application/octet-stream", std.bytes.Bytes.new())
+    if hemo.can_show(named) { return named }
+    try {
+        // Others can make somebody wait forever.
+        if !(std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .File) { return named }
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try std.sys.Fs.read_at(fd, 0, 1445, mut head)
+        std.sys.Fs.close(move fd)?
+        let _ = r?
+    } catch { std.sys.IoError { .. } => return named }
+    let b: [u8] = head
+    let is_wide = b.starts_with(b"\xFE\xFF") || b.starts_with(b"\xFF\xFE")
+    if is_wide || b.all({ x => x >= 0x20 || x is '\t' | '\n' | 0x0C | '\r' | 0x1B }) { "text/plain" } else { named }
+}
+
+/// A folder as a page.
+priv fn list_folder(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    js.sort_by(mut entries, { a, b => if (a.kind is .Dir) != (b.kind is .Dir) { if a.kind is .Dir { .Less } else { .Greater } } else { a.name.cmp(b.name) } })
+    let base = if path.ends_with("/") { path.clone() } else { "$path/" }
+    let out = "<!doctype html><meta charset=utf-8><meta name=\"color-scheme\" content=\"light dark\"><title>${page.escaped(path)}</title><h1>${page.escaped(path)}</h1><ul>"
+    if base != "/" { out.push("<li><a href=\"${file_address("$base..")}\">..</a>") }
+    for e in entries {
+        let slash = if e.kind is .Dir { "/" } else { "" }
+        out.push("<li><a href=\"${file_address("$base${e.name}$slash")}\">${page.escaped(e.name)}$slash</a>")
+    }
+    out
+}
+
+/// `file:///a%20b` for `/a b`, and on Windows `file:///C:/a%20b` for `C:/a b` and `file://name/a%20b` for `//name/a b`.
+pub fn file_address(path: str) -> str {
+    let out = "file://"
+    let path = slashed(path)
+    if is_on_drive(path) { path = "/$path" } else if is_shared(path) { path = path[2..].clone() }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        if i == 1 && is_on_drive("${parts[1]}/") { out.push(parts[1]) } else { std.url.encode_component(mut out, parts[i]) }
+    }
+    out
+}
+
+/// A path with the slashes that addresses have, and without the mark that Windows puts in front of a full one.
+pub fn slashed(path: str) -> str {
+    if !std.os.windows() { return path.clone() }
+    let out = path.replace("\\", "/")
+    if out.starts_with("//?/") { out[4..].clone() } else { out }
+}
+
+/// Whether it is a path such as `C:/a`.
+pub fn is_on_drive(path: str) -> bool { std.os.windows() && path.len() > 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && path.byte(2) == '/' }
+
+/// Whether it is a path in a folder of another computer, such as `//name/folder/a`, or could be one: `/??/UNC/name/folder/a`.
+pub fn is_shared(path: str) -> bool { std.os.windows() && (path.starts_with("//") || path.starts_with("/??/")) }
+
+/// The file on a drive of this computer that `/C:/a` means, or nothing. Another computer (`//name/a`) would get to know who the user is, and what
+/// has a colon further on is no file of its own.
+priv fn drive_path(path: str) -> str {
+    let out = slashed(path)
+    if out.starts_with("/") { out = out[1..].clone() }
+    if is_on_drive(out) && !out[2..].contains(":") { out } else { "" }
+}
+
+/// The same for `/folder/a` on another computer. `.` would be this one, with all of its devices.
+// shortcut: a computer with a letter such as ü in its name isn't found, decode `xn--` here when somebody has one
+priv fn shared_path(host: str, path: str) -> str { if host.starts_with(".") || path.contains(":") { "" } else { "//$host${path.replace("\\", "/")}" } }
+
+test "what pages may open" {
+    for (from, to, may) in [("https://a.example/", "file:///a", false), ("file:///a", "file:///b", true), ("file:///a", "file://server/a", false), ("file://server/a", "file://server/b", true), ("file://server/a", "file:///a", true), ("https://a.example/", "http://b.example/", true)] {
+        assert keeps_out(url.parse(from, .None)?, url.parse(to, .None)?).is_none() == may
+    }
+}
+
+test "files on Windows have addresses" {
+    if !std.os.windows() { return }
+    assert file_address("C:\\a b\\c.html") == "file:///C:/a%20b/c.html" && file_address("\\\\?\\D:\\x") == "file:///D:/x"
+    assert drive_path("/C:/a b/c.html") == "C:/a b/c.html" && drive_path("/c:/") == "c:/"
+    for x in ["//server/share/a", "/a", "/C:", "/C:/a.txt:b", "\\\\server\\share", "//./C:/a", "/NUL", ""] { assert drive_path(x) == "" }
+    assert file_address("\\\\server\\share\\a b.html") == "file://server/share/a%20b.html" && shared_path("server", "/share/a b.html") == "//server/share/a b.html"
+    assert shared_path(".", "/C:/a") == "" && shared_path(".", "/pipe/a") == "" && shared_path("server", "/share/a.txt:b") == ""
+}
+

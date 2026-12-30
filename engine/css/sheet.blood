@@ -1,0 +1,839 @@
+namespace css
+
+/// A stylesheet, read into rules. The declarations of `style` attributes live in one too, without
+/// rules around them.
+pub struct Sheet {
+    /// The source, and then what scripts inserted.
+    pub texts: Vec<str>
+    pub tokens: Vec<Token>
+    pub decls: Vec<Decl>
+    /// Every rule, also the ones inside others.
+    pub rules: Vec<Rule>
+    /// The rules that aren't inside another, in order.
+    pub top: Vec<u32>
+    /// The address that relative ones start from.
+    pub base: str
+    /// `@namespace`: prefixes, empty for selectors without one, and the namespaces they stand for in `Dom.words`.
+    pub spaces: Vec<(str, dom.Word)>
+    /// Some length in it is a part of the view.
+    pub uses_view: bool
+    /// Some length in it is a part of a letter: `1ch`.
+    pub uses_font: bool
+    /// It has rules that no `@import` may come after.
+    priv started: bool
+    /// A script turned it off.
+    pub off: bool
+    /// It came with a file of subtitles, and is only for these.
+    pub for_cues: bool
+    /// How many nodes and imports it belongs to.
+    pub users: u32
+    /// No other sheet that was read has the same.
+    pub serial: u32
+    /// The rules that a script gave other declarations.
+    priv given: Map<u32, Given>
+}
+
+/// What a script gave a rule: tokens and declarations. Nothing else is in their text.
+@derive(Copy)
+priv struct Given {
+    tokens: Span
+    decls: Span
+    /// So many of the tokens are of the text that it has now. The others are from a longer one.
+    used: u32
+}
+
+pub struct Rule {
+    pub kind: RuleKind
+    /// The rule around it, or `NO_RULE`.
+    pub parent: u32
+    /// Where it is written: which of `Sheet.texts`, and the bytes there.
+    pub text: u32
+    pub at: Span
+    /// What stands before the block, in `Sheet.tokens`: a condition, names, selectors. And which of
+    /// `Sheet.texts` that is from, since scripts can replace it.
+    pub head: Span
+    pub head_text: u32
+    /// What is between its braces, in `Sheet.tokens`.
+    pub block: Span
+    /// The selectors that its declarations are for, in `Selectors.lists`, or `NO_LIST`.
+    pub list: u32
+    /// Where an `@scope` starts and ends, in the same table.
+    pub start: u32
+    pub end: u32
+    /// Its own declarations, in `Sheet.decls`.
+    pub decls: Span
+    /// The rules inside.
+    pub rules: Vec<u32>
+    /// Its condition holds, as far as it has one.
+    pub on: bool
+    /// For an `@import`, its number in `Cascade.imports`.
+    pub import: u32
+    /// Changes with its declarations, like `Sheet.serial` with all of a sheet.
+    pub serial: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum RuleKind {
+    Style
+    /// Declarations that come after a rule inside the same block.
+    Nested
+    Media, Supports, Container, Scope, StartingStyle,
+    /// `@layer a { }`, and `@layer a, b;`
+    Layer, LayerNames, Import, FontFace, Property,
+    Keyframes, Keyframe, PositionTry,
+    /// `@font-feature-values`
+    FeatureValues,
+    /// `@font-palette-values`
+    PaletteValues,
+    CounterStyle, Namespace, ViewTransition,
+    Page,
+    /// A box in the margins of the paper, such as `@top-left` in `@page`. Its head is that word.
+    Margin,
+}
+
+pub const NO_RULE: u32 = 0xFFFF_FFFF
+
+/// A declaration that was valid when it was read.
+@derive(Copy)
+pub struct Decl {
+    pub prop: Prop
+    pub important: bool
+    pub value: Value
+    /// The name of a `.Custom` property, in `Css.words`.
+    pub name: dom.Word
+    /// Where the value is in `Sheet.tokens`, without `!important`.
+    pub tokens: Span
+}
+
+@derive(Copy)
+pub enum Value {
+    /// `apply` takes it as it is.
+    Plain
+    /// It has `var()` or `env()` in it.
+    Open
+    Common(Common)
+}
+
+/// The keywords that every property takes.
+@derive(Copy, Eq, js.Builtins)
+pub enum Common { Inherit, Initial, Unset, Revert, RevertLayer, RevertRule }
+
+pub fn Sheet.new(base: str) -> Sheet { Sheet { texts: [], tokens: [], decls: [], rules: [], top: [], base: base.clone(), spaces: [], uses_view: false, uses_font: false, started: false, off: false, for_cues: base == FOR_CUES, users: 0, serial: 0, given: Map.new() } }
+
+/// The `base` of stylesheets that come with subtitles. They can't load anything.
+pub const FOR_CUES: str = "cues:"
+
+/// Splits another piece of source and answers which tokens it gave.
+pub fn Sheet.add(mut s: Sheet, mut c: Css, source: str) -> Span {
+    let from = s.tokens.len()
+    let source = if source.contains("\0") { source.replace("\0", "\u{FFFD}") } else { source.clone() }
+    let v = tokenize(mut c.words, source)
+    // A backslash at the very end is an unknown character, or nothing in a string, which it ends as it would an address.
+    let tail = source.len()
+    while tail > 0 && source.byte(tail - 1) == '\\' { tail -= 1 }
+    if (source.len() - tail) % 2 == 1 && !v.is_empty() {
+        let last = v[v.len() - 1]
+        let end = match last.kind { .String => source[last.at.to_u64()..last.at.to_u64() + 1].clone(), .Url => "\u{FFFD})", _ => "\u{FFFD}" }
+        source = "${source[..source.len() - 1]}$end"
+    }
+    note_sets(c.words, mut v)
+    s.resolve_addresses(mut c, mut v)
+    s.uses_view = s.uses_view || v.any({ t => t.kind == .Dimension && t.unit.is_of_view() })
+    s.uses_font = s.uses_font || by_letters(v)
+    if !c.shapes_move {
+        let names = [c.words.word(x) for x in ["r", "cx", "cy", "rx", "ry"]]
+        c.shapes_move = v.any({ t => t.kind == .Name && names.contains(t.word) })
+    }
+    // The tokenizer guesses how many there will be, and a sheet stays for as long as the page.
+    if s.tokens.is_empty() && v.cap() > v.len() + 1000 { s.tokens = Vec.with_capacity(v.len()) }
+    s.tokens.append_copy(v)
+    s.texts.push(move source)
+    span(from, s.tokens.len())
+}
+
+/// An address in an untyped custom property is relative to the sheet that uses it, not the one that declares it.
+fn Sheet.resolve_addresses(s: Sheet, mut c: Css, mut v: Vec<Token>) {
+    if v.any({ t => t.kind == .Url }) {
+        let (base, by) = ((try url.parse(s.base, .None)).ok(), c.outside_at(s.base))
+        for t in mut v {
+            if t.kind != .Url { continue }
+            t.word = if s.for_cues && !c.words.text(t.word).starts_with("data:") { c.words.word("data:,") } else { c.named(t.word, base, by) }
+        }
+    }
+}
+
+/// A text in `image-set()` is an address, too.
+priv fn note_sets(words: dom.Words, mut v: Vec<Token>) {
+    for i in 0..v.len() {
+        if v[i].kind != .Function || !(words.text(v[i].word) is "image-set" | "-webkit-image-set") { continue }
+        let (at, end) = (i + 1, std.num.min(i + v[i].n.to_u64(), v.len()))
+        while at < end {
+            if v[at].kind == .String { v[at].kind = .Url }
+            // That of `type("image/png")` isn't.
+            at += if v[at].kind == .Function { v[at].n.to_u64() + 1 } else { 1 }
+        }
+    }
+}
+
+/// Whether this is a share of the font size of an element.
+pub fn Unit.is_of_font(u: Unit) -> bool { Unit.index(u) >= Unit.index(.Em) && Unit.index(u) <= Unit.index(.Rlh) }
+/// And whether it is that of the root.
+fn Unit.is_of_root(u: Unit) -> bool { u is .Rem | .Rex | .Rch | .Rcap | .Ric | .Rlh }
+
+/// Whether a length in this unit is as long as something in the font, or as high as its lines are.
+pub fn Unit.is_of_letters(u: Unit) -> bool { Unit.index(u) >= Unit.index(.Ex) && Unit.index(u) <= Unit.index(.Rlh) }
+fn by_letters(v: [Token]) -> bool { v.any({ t => t.kind == .Dimension && t.unit.is_of_letters() }) }
+
+/// Whether a length in this unit is a share of the nearest container.
+pub fn Unit.is_of_container(u: Unit) -> bool { Unit.index(u) >= Unit.index(.Cqw) && Unit.index(u) <= Unit.index(.Cqmax) }
+
+/// Whether a length in this unit changes with the size of the view.
+fn Unit.is_of_view(u: Unit) -> bool { Unit.index(u) >= Unit.index(.Vw) && Unit.index(u) <= Unit.index(.Cqmax) }
+
+pub fn span(from: u64, to: u64) -> Span { Span { from: from.to_u32(), to: to.to_u32() } }
+
+/// The address that a word means in a sheet at `base`. What isn't one stays as it is.
+pub fn Css.absolute(mut c: Css, word: dom.Word, base: Option<url.Url>) -> dom.Word {
+    let all = c.words.text(word).to_owned()
+    let text = address_of(all).to_owned()
+    // An address that is only a fragment means something in the document.
+    if text.is_empty() || text.starts_with("#") || text.starts_with("data:") { return word }
+    let found = if base is .Some(b) { (try url.parse(text, .Some(b))).ok() } else { (try url.parse(text, .None)).ok() }
+    let .Some(u) = found else { return word }
+    c.words.word("${u.text()}${all[text.len()..]}")
+}
+
+// --- Rules --------------------------------------------------------------------------------------
+
+/// Gives a sheet another number, since its rules fit other elements than before.
+pub fn Cascade.renew(mut k: Cascade, mut s: Sheet) {
+    k.read += 1
+    s.serial = k.read
+}
+
+/// Reads a whole stylesheet.
+pub fn Cascade.read_sheet(mut k: Cascade, mut c: Css, mut d: dom.Dom, source: str, base: str) -> Sheet {
+    let s = Sheet.new(base)
+    k.renew(mut s)
+    let all = s.add(mut c, source)
+    k.scratch.quirks = d.quirks
+    let top = k.read_rules(mut c, mut d, mut s, all.from.to_u64(), all.to.to_u64(), NO_RULE, 0)
+    s.top = move top
+    s
+}
+
+/// Reads the rules in `tokens[from..to]`, where only rules can be.
+pub fn Cascade.read_rules(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut s: Sheet, from: u64, to: u64, parent: u32, depth: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = from
+    while i < to {
+        let kind = s.tokens[i].kind
+        if kind == .Space || kind == .Html {
+            i += 1
+        } else if kind == .At {
+            i = k.read_at(mut c, mut d, mut s, i, to, parent, NO_LIST, depth, mut out)
+        } else {
+            let open = find_kind(s.tokens, i, to, .OpenCurly)
+            if open == to { break }
+            k.read_style(mut c, mut d, mut s, i, open, to, parent, NO_LIST, depth, mut out)
+            i = after(s.tokens, open)
+        }
+    }
+    out
+}
+
+/// Reads a rule with selectors in `tokens[from..open]` and a block at `open`. `list` has the
+/// selectors of the style rule around it, if any.
+priv fn Cascade.read_style(
+    mut k: Cascade, mut c: Css, mut d: dom.Dom, mut s: Sheet, from: u64, open: u64, to: u64, parent: u32, list: u32, depth: u32, mut out: Vec<u32>,
+) {
+    if depth > NESTING || parent != NO_RULE && s.rules[parent].kind == .Page { return }
+    let how = Reading { parent: list, start: if list == NO_LIST { .Free } else { .Parent }, in_cue: s.for_cues }
+    let q = Source { words: c.words, text: s.texts[s.texts.len() - 1], v: s.tokens, spaces: s.spaces }
+    let .Some(own) = k.sel.read_list(mut d, q, from, open, how) else { return }
+    let close = std.num.min(open + s.tokens[open].n.to_u64(), to)
+    let r = s.push_rule(.Style, parent, from, close, span(from, open))
+    s.rules[r].list = own
+    s.rules[r].block = span(open + 1, close)
+    out.push(r)
+    let inside = k.read_block(mut c, mut d, mut s, open + 1, close, r, own, depth + 1)
+    s.rules[r].rules = move inside
+}
+
+/// How much of the selectors is for sheets that are still there.
+fn Cascade.selectors_in_use(k: Cascade) -> u64 {
+    let out: u64 = 0
+    for s in k.sheets { for r in s.rules { if r.list != NO_LIST && r.kind != .Nested { out += k.sel.lists[r.list].size.to_u64() } } }
+    out
+}
+
+/// Reads all selectors again. The ones of sheets that are gone take up room, and count for what fits. And those of a rule in another one
+/// go by what that says.
+pub fn Cascade.read_selectors(mut k: Cascade, c: Css, mut d: dom.Dom) {
+    k.sel = Selectors.new()
+    k.sel.sync(mut d)
+    for i in 0..k.sheets.len() {
+        let s = std.mem.replace(mut k.sheets[i], Sheet.new(""))
+        for r in 0..s.rules.len() {
+            if s.rules[r].list == NO_LIST { continue }
+            // Rules come after the ones around them.
+            let around = s.rules[r].parent
+            while around != NO_RULE && s.rules[around].list == NO_LIST { around = s.rules[around].parent }
+            let parent = if around == NO_RULE { NO_LIST } else { s.rules[around].list }
+            if s.rules[r].kind == .Nested {
+                s.rules[r].list = parent
+                continue
+            }
+            if s.rules[r].kind == .Scope {
+                let _ = k.read_scope(c, mut d, mut s, r.to_u32(), parent)
+                continue
+            }
+            let q = Source { words: c.words, text: s.texts[s.rules[r].head_text], v: s.tokens, spaces: s.spaces }
+            let head = s.rules[r].head
+            let how = Reading { parent, start: if parent == NO_LIST { .Free } else { .Parent }, in_cue: s.for_cues }
+            s.rules[r].list = k.sel.read_list(mut d, q, head.from.to_u64(), head.to.to_u64(), how) ?? NO_LIST
+        }
+        k.sheets[i] = move s
+    }
+    k.fresh_selectors = k.sel.size
+    // The numbers of selectors mean others now.
+    k.basis = 0
+}
+
+/// Where a value ends in its text.
+pub fn Sheet.end_of(s: Sheet, text: u32, t: Span) -> u64 {
+    if t.from == t.to { return 0 }
+    // The tokens of the next text start over.
+    if t.to < s.tokens.len() && s.tokens[t.to].at > s.tokens[t.to - 1].at { s.tokens[t.to].at.to_u64() } else { s.texts[text].len() }
+}
+
+/// Some tokens as they are written.
+pub fn Sheet.text_of(s: Sheet, text: u32, t: Span) -> str {
+    if t.from == t.to { "" } else { s.texts[text][s.tokens[t.from].at..s.end_of(text, t)].clone() }
+}
+
+/// Some tokens with the addresses as they are written. Scripts read those, and styles go by whole ones.
+pub fn Sheet.with_own_addresses(s: Sheet, mut c: Css, text: u32, t: Span) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for i in t.from..t.to {
+        let x = s.tokens[i]
+        let word = c.words.text(x.word).to_owned()
+        if x.kind == .Url && !word.starts_with(PAINT) { x.word = c.words.word("${address_in(s.text_of(text, Span { from: i, to: i + 1 }))}${word[address_of(word).len()..]}") }
+        out.push(x)
+    }
+    out
+}
+
+/// Adds a rule that is written from token `from` to token `end`, which closes it.
+priv fn Sheet.push_rule(mut s: Sheet, kind: RuleKind, parent: u32, from: u64, end: u64, head: Span) -> u32 {
+    let text = s.texts.len() - 1
+    let stop = if end < s.tokens.len() {
+        s.tokens[end].at + (if s.tokens[end].kind is .CloseCurly | .Semicolon { 1 } else { 0 })
+    } else {
+        s.texts[text].len().to_u32()
+    }
+    let at = Span { from: if from < s.tokens.len() { s.tokens[from].at } else { stop }, to: stop }
+    s.started = s.started || !(kind is .Import | .LayerNames)
+    s.rules.push(Rule { kind, parent, text: text.to_u32(), at, head, head_text: text.to_u32(), block: span(0, 0), list: NO_LIST, start: NO_LIST, end: NO_LIST, decls: span(0, 0), rules: [], on: true, import: 0 })
+    (s.rules.len() - 1).to_u32()
+}
+
+/// Reads what is between the braces of rule `r`: declarations for the selectors in `list`, and rules.
+pub fn Cascade.read_block(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut s: Sheet, from: u64, to: u64, r: u32, list: u32, depth: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = from
+    // The declarations since the last rule.
+    let run = s.decls.len()
+    let start = i
+    while i < to {
+        let t = s.tokens[i]
+        if t.kind is .Space | .Semicolon {
+            i += 1
+            continue
+        }
+        if s.is_decl(c, i, to) {
+            i = k.scratch.read_decl(mut c, mut s, i, to)
+            continue
+        }
+        let rules = out.len()
+        let stop = s.decls.len()
+        let at = i
+        if t.kind == .At {
+            i = k.read_at(mut c, mut d, mut s, i, to, r, list, depth, mut out)
+        } else {
+            let open = s.end_of_head(i, to)
+            if open == to { break }
+            i = after(s.tokens, open)
+            if s.tokens[open].kind == .Semicolon { continue }
+            k.read_style(mut c, mut d, mut s, at, open, to, r, list, depth, mut out)
+        }
+        if out.len() > rules {
+            s.end_run(span(run, stop), start, at, r, list, mut out, rules)
+            run = s.decls.len()
+            start = i
+        }
+    }
+    let end = out.len()
+    s.end_run(span(run, s.decls.len()), start, to, r, list, mut out, end)
+    out
+}
+
+/// Gives declarations to the rule `r`, or to a rule of their own at `place` when others came before
+/// them. They are written in the tokens `from..to`.
+priv fn Sheet.end_run(mut s: Sheet, decls: Span, from: u64, to: u64, r: u32, list: u32, mut out: Vec<u32>, place: u64) {
+    if decls.from == decls.to { return }
+    if place == 0 && s.rules[r].kind is .Style | .Keyframe | .PositionTry {
+        s.rules[r].decls = decls
+        return
+    }
+    let made = s.push_rule(.Nested, r, from, to, span(from, from))
+    s.rules[made].list = list
+    s.rules[made].decls = decls
+    out.insert(place, made) catch { NotFound {} => out.push(made) }
+}
+
+/// The rule that an at-word begins, if the engine knows it.
+fn at_rule(name: str, has_block: bool) -> Option<RuleKind> {
+    .Some(match name {
+        "media" if has_block => .Media
+        "supports" if has_block => .Supports
+        "container" if has_block => .Container
+        "scope" if has_block => .Scope
+        "starting-style" if has_block => .StartingStyle
+        "layer" => if has_block { .Layer } else { .LayerNames }
+        "import" if !has_block => .Import
+        "font-face" if has_block => .FontFace
+        "font-feature-values" if has_block => .FeatureValues
+        "font-palette-values" if has_block => .PaletteValues
+        "property" if has_block => .Property
+        "keyframes" | "-webkit-keyframes" if has_block => .Keyframes
+        "position-try" if has_block => .PositionTry
+        "page" if has_block => .Page
+        "counter-style" if has_block => .CounterStyle
+        "view-transition" if has_block => .ViewTransition
+        "namespace" if !has_block => .Namespace
+        _ if has_block && MARGINS.split(" ").contains(name) => .Margin
+        _ => return .None
+    })
+}
+
+/// Reads the at-rule at `i` and answers where it ends.
+priv fn Cascade.read_at(
+    mut k: Cascade, mut c: Css, mut d: dom.Dom, mut s: Sheet, i: u64, to: u64, parent: u32, list: u32, depth: u32, mut out: Vec<u32>,
+) -> u64 {
+    let open = s.end_of_head(i + 1, to)
+    let has_block = open < to && s.tokens[open].kind == .OpenCurly
+    // The closing brace or the semicolon.
+    let close = if has_block { std.num.min(open + s.tokens[open].n.to_u64(), to) } else { open }
+    let next = std.num.min(close + 1, to)
+    let (a, b) = trim(s.tokens, i + 1, open)
+    // What nobody knows is skipped, with everything in it.
+    let .Some(kind) = at_rule(lower(c, s.tokens[i].word), has_block) else { return next }
+    if depth > NESTING { return next }
+    let names = s.layer_names(c, a, b)
+    let ok = match kind {
+        .Layer => a == b || names.len() == 1
+        .LayerNames => !names.is_empty()
+        .Import => parent == NO_RULE && !s.started && a < b && s.tokens[a].kind is .Url | .String
+        .FontFace | .StartingStyle | .ViewTransition => a == b
+        .Property | .PositionTry | .PaletteValues => b == a + 1 && s.tokens[a].kind == .Name && c.words.text(s.tokens[a].word).starts_with("--")
+        .Keyframes => b == a + 1 && (s.tokens[a].kind == .String || s.tokens[a].kind == .Name && !is_taken(lower(c, s.tokens[a].word)) && lower(c, s.tokens[a].word) != "none")
+        .CounterStyle => b == a + 1 && names_style(c, s.tokens[a])
+        .Media | .Scope => true
+        .Page => is_sheet_list(c, s.tokens.view_of()[a..b])
+        .Margin => a == b && parent != NO_RULE && s.rules[parent].kind == .Page
+        .Container => is_container_list(c, s.tokens, a, b)
+        .Namespace => parent == NO_RULE && a < b && s.tokens[b - 1].kind is .Url | .String
+            && (a + 1 == b || s.tokens[a].kind == .Name && skip_space(s.tokens, a + 1, b) == b - 1) && !s.rules.any({ r => !(r.kind is .Import | .LayerNames | .Namespace) })
+        _ => a < b
+    }
+    // Inside a style rule only rules that group others make sense.
+    if !ok || kind != .Margin && parent != NO_RULE && s.rules[parent].kind == .Page || list != NO_LIST && !k.sel.is_scope_list(list) && !(kind is .Media | .Supports | .Container | .Layer | .Scope | .StartingStyle) { return next }
+    let r = s.push_rule(kind, parent, i, close, span(a, b))
+    if kind == .Scope && !k.read_scope(c, mut d, mut s, r, list) {
+        s.rules.truncate(r.to_u64())
+        return next
+    }
+    // What is in a scope belongs to its root.
+    let around = if kind == .Scope { s.rules[r].list } else { list }
+    out.push(r)
+    match kind {
+        .Supports => {
+            let x = Cx.new(Style.initial(), k.scratch.view)
+            s.rules[r].on = k.condition(mut c, s, a, b, .Support, x, 0) == .Some(true)
+        }
+        // Frames have to know before anybody needs a style.
+        .Container => { k.containers.scrolls = k.containers.scrolls || s.tokens.view_of()[a..b].any({ t => t.kind == .Function && lower(c, t.word) == "scroll-state" }) }
+        .Import => {
+            s.rules[r].import = k.imports.len().to_u32()
+            k.want_import(mut c, mut s, r)
+        }
+        .Namespace => {
+            let prefix = if a + 1 < b { c.words.text(s.tokens[a].word).to_owned() } else { "" }
+            // It is only a name, so it stays as it is written.
+            s.spaces.push((prefix, d.words.word(address_in(s.text_of(s.rules[r].text, span(b - 1, b))))))
+        }
+        _ => {}
+    }
+    if !has_block { return next }
+    s.rules[r].block = span(open + 1, close)
+    if kind is .FontFace | .FeatureValues | .PaletteValues | .Property | .CounterStyle | .ViewTransition { return next }
+    if kind == .Margin {
+        s.rules[r].head = span(i, i + 1)
+        return next
+    }
+    if kind == .Page {
+        // What it says about the paper itself is read when somebody prints or asks.
+        let (at, boxes) = (open + 1, Vec<u32>.new())
+        while at < close { at = if s.tokens[at].kind == .At { k.read_at(mut c, mut d, mut s, at, close, r, NO_LIST, depth + 1, mut boxes) } else { after(s.tokens, at) } }
+        s.rules[r].rules = move boxes
+        return next
+    }
+    if kind == .PositionTry {
+        let first = s.decls.len()
+        let _ = k.read_block(mut c, mut d, mut s, open + 1, close, r, NO_LIST, NESTING + 1)
+        // Only what places a box, and nothing in there is important.
+        let all = s.decls[first..].to_vec()
+        s.decls.truncate(first)
+        for x in all { if x.prop.is_tried() && !x.important { s.decls.push(x) } }
+        s.rules[r].decls = span(first, s.decls.len())
+        return next
+    }
+    let inside = if kind == .Keyframes {
+        k.read_frames(mut c, mut d, mut s, open + 1, close, r)
+    } else if around == NO_LIST {
+        k.read_rules(mut c, mut d, mut s, open + 1, close, r, depth + 1)
+    } else {
+        k.read_block(mut c, mut d, mut s, open + 1, close, r, around, depth + 1)
+    }
+    s.rules[r].rules = move inside
+    next
+}
+
+/// Reads what is inside of `@keyframes`.
+pub fn Cascade.read_frames(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut s: Sheet, from: u64, to: u64, parent: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = skip_space(s.tokens, from, to)
+    while i < to {
+        let open = find_kind(s.tokens, i, to, .OpenCurly)
+        if open == to { break }
+        let close = std.num.min(open + s.tokens[open].n.to_u64(), to)
+        let r = s.push_rule(.Keyframe, parent, i, close, span(i, open))
+        s.rules[r].block = span(open + 1, close)
+        // No rules inside.
+        let first = s.decls.len()
+        let _ = k.read_block(mut c, mut d, mut s, open + 1, close, r, NO_LIST, NESTING + 1)
+        // Animations can't change what they are themselves.
+        let all = s.decls[first..].to_vec()
+        s.decls.truncate(first)
+        for x in all { if x.prop.is_framed() { s.decls.push(x) } }
+        s.rules[r].decls = span(first, s.decls.len())
+        out.push(r)
+        i = skip_space(s.tokens, close + 1, to)
+    }
+    out
+}
+
+/// The names in `a.b, c` as lists of their parts. Empty when it isn't valid.
+pub fn Sheet.layer_names(s: Sheet, c: Css, from: u64, to: u64) -> Vec<Vec<dom.Word>> {
+    let out: Vec<Vec<dom.Word>> = []
+    let i = from
+    while i < to {
+        let end = find_kind(s.tokens, i, to, .Comma)
+        let (a, b) = trim(s.tokens, i, end)
+        let parts: Vec<dom.Word> = []
+        for j in a..b {
+            let t = s.tokens[j]
+            if (j - a) % 2 == 0 {
+                if t.kind != .Name || keyword<Common>(c.words.text(t.word)).is_some() { return [] }
+                parts.push(t.word)
+            } else if !t.is_delim('.') {
+                return []
+            }
+        }
+        if (b - a) % 2 == 0 { return [] }
+        out.push(move parts)
+        i = end + 1
+    }
+    out
+}
+
+/// The descriptors of `@font-face` or `@property`: names, and where the values are.
+pub fn Sheet.descriptors(s: Sheet, c: Css, block: Span, as_written: bool = false) -> Vec<(str, Span)> {
+    let out: Vec<(str, Span)> = []
+    let to = block.to.to_u64()
+    let i = skip_space(s.tokens, block.from.to_u64(), to)
+    while i < to {
+        let end = find_kind(s.tokens, i, to, .Semicolon)
+        // A rule in there, such as `@top-left` in `@page`, ends with its block.
+        if s.tokens[i].kind == .At && find_kind(s.tokens, i, to, .OpenCurly) < end {
+            i = skip_space(s.tokens, after(s.tokens, find_kind(s.tokens, i, to, .OpenCurly)), to)
+            continue
+        }
+        let colon = skip_space(s.tokens, i + 1, end)
+        if s.tokens[i].kind == .Name && colon < end && s.tokens[colon].kind == .Colon {
+            let (a, b) = trim(s.tokens, colon + 1, end)
+            out.push((if as_written { c.words.text(s.tokens[i].word).to_owned() } else { lower(c, s.tokens[i].word) }, span(a, b)))
+        }
+        i = skip_space(s.tokens, end + 1, to)
+    }
+    out
+}
+
+// --- Declarations -------------------------------------------------------------------------------
+
+/// Reads the declarations of a `style` attribute and answers which they are.
+pub fn Cx.read_decls(mut x: Cx, mut c: Css, mut s: Sheet, source: str) -> Span {
+    let all = s.add(mut c, source)
+    let first = s.decls.len()
+    let i = all.from.to_u64()
+    let to = all.to.to_u64()
+    while i < to {
+        if s.tokens[i].kind == .Space { i += 1 } else if s.is_decl(c, i, to) { i = x.read_decl(mut c, mut s, i, to) } else if s.tokens[i].kind == .At {
+            // A rule ends with its block.
+            let open = s.end_of_head(i + 1, to)
+            i = if open < to { after(s.tokens, open) } else { to }
+        } else { i = find_kind(s.tokens, i, to, .Semicolon) + 1 }
+    }
+    span(first, s.decls.len())
+}
+
+/// Gives a style rule the declarations in `source` instead of its own. Scripts do that for every frame of an animation, or add hundreds one
+/// after the other. So the next ones have the room of the last ones, and where the text only got longer the rest of it is all there is to read.
+pub fn Cascade.change_decls(mut k: Cascade, mut c: Css, mut s: Sheet, r: u32, source: str) {
+    k.read += 1
+    s.rules[r].serial = k.read
+    let text = s.rules[r].text.to_u64()
+    let old = s.given.get_cloned(r)
+    if old is .Some(g) && text + 1 == s.texts.len() && g.tokens.to.to_u64() == s.tokens.len() && g.decls.to.to_u64() == s.decls.len() {
+        let so_far = s.texts[text].len()
+        if s.rules[r].decls.to == g.decls.to && g.tokens.from + g.used == g.tokens.to && s.texts[text].ends_with(";") && source.starts_with(s.texts[text]) {
+            let more = k.scratch.read_decls(mut c, mut s, source[so_far..].clone())
+            for i in g.tokens.to.to_u64()..s.tokens.len() { s.tokens[i].at += so_far.to_u32() }
+            s.texts.truncate(text)
+            s.texts.push(source.clone())
+            s.rules[r].decls.to = more.to
+            s.given.insert(r, Given { tokens: span(g.tokens.from.to_u64(), s.tokens.len()), decls: span(g.decls.from.to_u64(), s.decls.len()), used: s.tokens.len().to_u32() - g.tokens.from })
+            return
+        }
+        s.texts.truncate(text)
+        s.tokens.truncate(g.tokens.from.to_u64())
+        s.decls.truncate(g.decls.from.to_u64())
+        old = .None
+    }
+    let from = s.tokens.len()
+    let decls = k.scratch.read_decls(mut c, mut s, source)
+    let new = Given { tokens: span(from, s.tokens.len()), decls, used: (s.tokens.len() - from).to_u32() }
+    if old is .Some(g) && new.tokens.to - new.tokens.from <= g.tokens.to - g.tokens.from && decls.to - decls.from <= g.decls.to - g.decls.from {
+        for i in 0..(new.tokens.to - new.tokens.from).to_u64() { s.tokens[g.tokens.from.to_u64() + i] = s.tokens[from + i] }
+        let by = new.tokens.from - g.tokens.from
+        for i in 0..decls.to - decls.from {
+            let d = s.decls[decls.from + i]
+            s.decls[g.decls.from + i] = Decl { tokens: Span { from: d.tokens.from - by, to: d.tokens.to - by }, ..d }
+        }
+        s.tokens.truncate(from)
+        s.decls.truncate(decls.from.to_u64())
+        if s.texts.try_pop() is .Some(t) { s.texts[text] = move t }
+        s.rules[r].decls = Span { from: g.decls.from, to: g.decls.from + (decls.to - decls.from) }
+        s.given.insert(r, Given { used: new.used, ..g })
+        return
+    }
+    s.rules[r].text = (s.texts.len() - 1).to_u32()
+    s.rules[r].decls = decls
+    s.given.insert(r, new)
+}
+
+/// Where the declarations of rule `r` are written, up to the first rule inside of it.
+pub fn Sheet.written_in(s: Sheet, r: u32) -> Span {
+    if s.given.get_cloned(r) is .Some(g) { return Span { from: g.tokens.from, to: g.tokens.from + g.used } }
+    let rule: view Rule = s.rules[r]
+    let (from, to, end) = if rule.kind == .Nested { (rule.head.from, s.rules[rule.parent].block.to, rule.at.to) } else { (rule.block.from, rule.block.to, std.u32.MAX) }
+    if rule.rules.find({ x => s.rules[x].text == rule.text }) is .Some(x) { end = s.rules[x].at.from }
+    let i = from
+    while i < to && s.tokens[i].at < end { i += 1 }
+    Span { from, to: i }
+}
+
+/// From where to where that is in the text of the rule, in bytes and with the comments there.
+pub fn Sheet.bytes_of(s: Sheet, r: u32) -> (u64, u64) {
+    let (at, all) = (s.written_in(r), s.texts[s.rules[r].text].len())
+    if s.is_given(r) || at.from.to_u64() >= s.tokens.len() { return (0, all) }
+    // What is around a rule ends with its brace.
+    let from = if s.rules[r].kind == .Nested || at.from == 0 { s.tokens[at.from].at.to_u64() } else { s.tokens[at.from - 1].at.to_u64() + 1 }
+    // The tokens of the next text start over.
+    let end = if at.to.to_u64() < s.tokens.len() { s.tokens[at.to].at.to_u64() } else { 0 }
+    (from, if end < from { all } else { end })
+}
+
+/// Whether somebody gave a rule its declarations later.
+fn Sheet.is_given(s: Sheet, r: u32) -> bool { s.given.contains(r) }
+
+/// The declarations that some tokens of a text have in them, also those that nobody understands and those in comments. `own`: what is valid of
+/// them. `bytes`: where all of that is.
+pub fn Sheet.claims_in(s: Sheet, mut c: Css, mut x: Cx, text: u32, at: Span, own: Span, bytes: (u64, u64)) -> (Vec<Option<Decl>>, Vec<Claim>) {
+    let (decls, out): (Vec<Option<Decl>>, Vec<Claim>) = ([], [])
+    let (i, to, done) = (at.from.to_u64(), at.to.to_u64(), bytes.0)
+    loop {
+        while i < to && s.tokens[i].kind is .Space | .Semicolon { i += 1 }
+        let start = if i < to { s.tokens[i].at.to_u64() } else { bytes.1 }
+        for y in x.claims_off(mut c, s.texts[text], done, start) {
+            out.push(y.clone())
+            decls.push(.None)
+        }
+        if i >= to { return (decls, out) }
+        if !s.is_decl(c, i, to) {
+            // A rule that isn't one, or a declaration without a colon.
+            let end = s.end_of_head(i + 1, to)
+            i = if end < to { after(s.tokens, end) } else { to }
+            done = if i < to { s.tokens[i].at.to_u64() } else { bytes.1 }
+            continue
+        }
+        let from = skip_space(s.tokens, i + 1, to) + 1
+        let end = find_kind(s.tokens, from, to, .Semicolon)
+        let (a, b) = trim(s.tokens, from, end)
+        let name = c.words.text(s.tokens[i].word).to_owned()
+        done = std.num.min(if end < to { s.tokens[end].at.to_u64() + 1 } else if a < b { s.end_of(text, span(a, b)) } else { bytes.1 }, bytes.1)
+        i = end + 1
+        let known: Option<Decl> = .None
+        for j in own.from..own.to { if s.decls[j].tokens.from == a { known = .Some(s.decls[j]) } }
+        let (first, last) = (start.to_u32(), done.to_u32())
+        out.push(if known is .Some(x) { Claim { name, value: s.text_of(text, x.tokens), important: x.important, from: first, to: last } } else {
+            Claim { value: s.text_of(text, span(a, b)), fate: if name.starts_with("--") || c.find_prop(name).is_some() { .NoSuchValue } else { .NoSuchProperty }, name, from: first, to: last }
+        })
+        decls.push(known)
+    }
+}
+
+/// All that a block of declarations says.
+pub fn Cx.claims_of(mut x: Cx, mut c: Css, text: str) -> Vec<Claim> {
+    let s = Sheet.new("")
+    let own = x.read_decls(mut c, mut s, text)
+    s.claims_in(mut c, mut x, 0, span(0, s.tokens.len()), own, (0, text.len())).1
+}
+
+/// The declarations in comments from one byte to another, one in each: whoever wrote the text switched them off, or somebody else did.
+priv fn Cx.claims_off(mut x: Cx, mut c: Css, text: str, from: u64, to: u64) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    if from >= to { return out }
+    let (gap, i) = (text[from..to].clone(), 0u64)
+    loop {
+        let a = gap.find_from("/*", i) ?? break
+        let b = gap.find_from("*/", a + 2) ?? break
+        let all = x.claims_of(mut c, gap[a + 2..b].clone())
+        // Most comments are about something else.
+        if all.len() == 1 && all[0].fate != .NoSuchProperty { out.push(Claim { fate: .Off, from: (from + a).to_u32(), to: (from + b + 2).to_u32(), ..all[0].clone() }) }
+        i = b + 2
+    }
+    out
+}
+
+/// Whether a declaration starts at token `i`. `a:hover {` only looks like one.
+pub fn Sheet.is_decl(s: Sheet, c: Css, i: u64, to: u64) -> bool {
+    let v: [Token] = s.tokens
+    let colon = skip_space(v, i + 1, to)
+    if v[i].kind != .Name || colon >= to || v[colon].kind != .Colon { return false }
+    if c.words.text(v[i].word).starts_with("--") { return true }
+    let end = s.end_of_head(colon + 1, to)
+    end == to || v[end].kind == .Semicolon
+}
+
+/// Where a block or a semicolon ends what starts at token `i`.
+priv fn Sheet.end_of_head(s: Sheet, i: u64, to: u64) -> u64 {
+    let at = i
+    while at < to && !(s.tokens[at].kind is .OpenCurly | .Semicolon) { at = after(s.tokens, at) }
+    std.num.min(at, to)
+}
+
+/// Reads the declaration at token `i`, keeps it if it is valid, and answers where the next one starts.
+priv fn Cx.read_decl(mut x: Cx, mut c: Css, mut s: Sheet, i: u64, to: u64) -> u64 {
+    let from = skip_space(s.tokens, i + 1, to) + 1
+    let end = find_kind(s.tokens, from, to, .Semicolon)
+    if x.check_decl(mut c, s, s.tokens[i].word, from, end) is .Some(decl) { s.decls.push(decl) }
+    end + 1
+}
+
+/// What `always` stands for in the old names of `break-before` and `break-after`: a page or a column. Nothing for others.
+pub fn old_break(name: str) -> str { if name.starts_with("page-break-") || name.starts_with("pageBreak") { "page" } else if name.contains("ebkit-column-break-") || name.contains("ebkitColumnBreak") { "column" } else { "" } }
+
+/// What the property `name`, which may be an old one, says where `break-before` or its kin has this value: nothing if it has no word for it.
+pub fn break_named(name: str, value: str) -> str {
+    let old = old_break(name)
+    let word = if old != "" && value == old { "always" } else { value.clone() }
+    // What stands for any value goes by every name.
+    if is_break_word(old, word) || word.contains("(") || keyword<Common>(word).is_some() { word } else { "" }
+}
+
+/// Whether such a property may have this value. The old names, which `old_break` tells apart, know fewer, and only they have `always`.
+priv fn is_break_word(old: str, word: str) -> bool {
+    match old {
+        "page" => word is "auto" | "always" | "avoid" | "left" | "right"
+        "column" => word is "auto" | "always" | "avoid"
+        _ => word != "always"
+    }
+}
+
+priv fn Cx.note_revert(mut x: Cx, word: Common) { x.reverts = std.num.max(x.reverts, match word { .Revert | .RevertLayer => 1u8, .RevertRule => 2, _ => 0 }) }
+
+/// The declaration of `name` with its value in `tokens[from..to]`, or `None` if it isn't valid.
+pub fn Cx.check_decl(mut x: Cx, mut c: Css, s: Sheet, name: dom.Word, from: u64, to: u64) -> Option<Decl> {
+    let v: [Token] = s.tokens
+    let (a, b) = trim(v, from, to)
+    let important = false
+    if b > a && v[b - 1].kind == .Name && std.text.eq_ignore_ascii_case(c.words.text(v[b - 1].word), "important") {
+        let mark = trim(v, a, b - 1).1
+        if mark > a && v[mark - 1].is_delim('!') {
+            important = true
+            b = trim(v, a, mark - 1).1
+        }
+    }
+    // Where the brackets that are open now close, whether they are those of a function that stands for something else, and whether
+    // that is `if()`, which has semicolons in it.
+    let ends: Vec<(u64, bool, bool)> = []
+    for i in a..b {
+        let kind = v[i].kind
+        let (_, bare, is_if) = if ends.is_empty() { (0u64, true, false) } else { ends[ends.len() - 1] }
+        if kind is .BadString | .BadUrl || bare && (v[i].is_delim('!') || kind == .Semicolon && !is_if) { return .None }
+        if kind is .CloseRound | .CloseSquare | .CloseCurly && !(ends.try_pop() is .Some((end, _, _)) && end == i) { return .None }
+        if kind == .Function && is_counting(c.words.text(v[i].word)) { x.counts = true }
+        if kind is .Function | .OpenRound | .OpenSquare | .OpenCurly { ends.push((i + v[i].n.to_u64(), kind == .Function && is_open(c.words.text(v[i].word)), kind == .Function && is_choice(c.words.text(v[i].word)))) }
+    }
+    let text = c.words.text(name).to_owned()
+    let custom = text.starts_with("--")
+    if custom && text.len() < 3 { return .None }
+    let .Some(prop) = (if custom { Option<Prop>.Some(.Custom) } else { c.find_prop(text) }) else { return .None }
+    if a == b && !custom { return .None }
+    let decl = Decl { prop, important, value: .Plain, name, tokens: span(a, b) }
+    if b == a + 1 && v[a].kind == .Name && keyword<Common>(c.words.text(v[a].word)) is .Some(word) {
+        decl.value = .Common(word)
+        x.note_revert(word)
+        return .Some(decl)
+    }
+    for j in a..b {
+        if v[j].kind != .Function || !is_open(c.words.text(v[j].word)) || prop == .Content && is_plain_quote(c, v, j) { continue }
+        let name = lower(c, v[j].word)
+        let first = skip_space(v, j + 1, b)
+        if name is "attr" | "if" {
+            let close = std.num.min(j + v[j].n.to_u64(), b)
+            if first >= close || (if name == "if" { find_kind(v, j + 1, close, .Colon) >= close } else { v[first].kind == .Comma }) { return .None }
+            decl.value = .Open
+            continue
+        }
+        // `var()` needs a name, and `env()` too.
+        let is_var = name == "var"
+        if first >= b || v[first].kind != .Name || is_var && !c.words.text(v[first].word).starts_with("--") { return .None }
+        let next = skip_space(v, first + 1, b)
+        if is_var && next < b && !(v[next].kind is .Comma | .CloseRound) { return .None }
+        decl.value = .Open
+    }
+    if decl.value is .Open { for t in v[a..b] {
+        if t.kind == .Name && keyword<Common>(c.words.text(t.word)) is .Some(word) { x.note_revert(word) }
+        // An attribute with a type can say such a word, too.
+        if t.kind == .Function && std.text.eq_ignore_ascii_case(c.words.text(t.word), "type") { x.note_revert(.RevertRule) }
+        x.quotes = x.quotes || t.kind == .Function && std.text.eq_ignore_ascii_case(c.words.text(t.word), "attr")
+    } }
+    if decl.value is .Open || custom { return .Some(decl) }
+    if prop is .BreakBefore | .BreakAfter && !is_break_word(old_break(text.ascii_lower_str()), if b == a + 1 { lower(c, v[a].word) } else { "" }) { return .None }
+    if prop == .Perspective && v[a].kind == .Number && v[a].num != 0.0 && !text.starts_with("-") { return .None }
+    if !try_apply(mut c, mut x, prop, v[a..b]) { return .None }
+    .Some(decl)
+}

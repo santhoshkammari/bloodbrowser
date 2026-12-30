@@ -1,0 +1,633 @@
+/// Grid containers: CSS Grid Layout. `grid_place.blood` finds the cells of the items and
+/// `grid_tracks.blood` sizes the tracks; here both meet the boxes. `subgrid.blood` lets grids in grids share them.
+namespace layout
+
+/// A grid with its items on their cells and its tracks sized and in place.
+priv struct Grid {
+    priv placed: Placed
+    priv columns: Vec<GridTrack>
+    priv rows: Vec<GridTrack>
+    /// The explicit grid, by whose names absolutely positioned children find their lines.
+    priv column_lines: GridLines
+    priv row_lines: GridLines
+    /// The height that the rows need.
+    priv height: f32
+    /// The style of the container, and the gaps between its tracks.
+    priv style: u32
+    priv column_gap: f32
+    priv row_gap: f32
+    /// Whether the columns, and the rows, are those of the grid around and have their sizes.
+    priv settled: (bool, bool)
+    /// How far the baselines of what lines up in columns, and in rows, are from their edges: `Based.group`.
+    priv feet: [Map<u64, f32>; 2]
+}
+
+/// What the template of a grid counts from in one direction.
+@derive(Copy)
+priv struct GridBasis {
+    /// The size of the content box, for `repeat(auto-fill, ...)`; with `at_least`, the tracks have to fill it and may
+    /// go beyond.
+    priv room: Option<f32>
+    priv at_least: bool
+    /// The same for percentages.
+    priv size: Option<f32>
+}
+
+/// An item that lines up with others by its baseline.
+@derive(Copy)
+priv struct Based {
+    /// The edge of a track by which all of these stand: twice its number, and one more for the edge at its end.
+    priv group: u64
+    /// How far the baseline is from there, and which share of the item's own size that is a part of.
+    priv reach: f32
+    priv share: f32
+}
+
+/// Places the items of the grid container `b` in its content box, and answers the height that the rows
+/// need, or how far down they reach in the height that is settled.
+pub fn Work.place_grid(mut w: Work, b: BoxId, room: Inner) -> f32 {
+    let s = w.style(b)
+    let inner = settled_inner(mut w, b, s, room)
+    let g = grid_run(mut w, b, s, inner)
+    let n = w.t.boxes[b.i].node
+    if n.is_some() && w.t.boxes[b.i].pseudo == .None { w.t.grids.insert(n.i, (used_tracks(g.placed.columns, g.columns, g.column_lines, is_subgrid(w, b, true)), used_tracks(g.placed.rows, g.rows, g.row_lines, is_subgrid(w, b, false)))) }
+    let (_, down) = w.around(b)
+    let height = inner.height ?? filled_height(w, b, inner, held_height(w, s, inner, g.height, down))
+    let (left, top) = w.corner(b)
+    let rtl = s.direction == .Rtl
+    w.info[b.i].wide = last_edge(g.columns, g.columns.len().to_i32())
+    // Those that line up in columns and in rows: how much room each has there, and where it is without the others.
+    let based: [Vec<(BoxId, Based, f32, f32)>; 2] = [[], []]
+    for i in g.placed.items {
+        let (x, width) = grid_area_of(g.columns, i.column)
+        let (y, high) = grid_area_of(g.rows, i.row)
+        let own = w.style(i.b)
+        if w.is_crossed(i.b) { w.hold_height(i.b, .Some(high)) }
+        let wish = item_wish(mut w, i.b, own, .Some(width), .Some(high), fills_across(own, s))
+        let (wide, tall) = grid_item_size(mut w, i.b, own, s, wish, width, .Some(high))
+        let relative = has_percent(own.min_height) || has_percent(own.max_height)
+        let loose = wish.ratio > 0.0 && wish.height is .None && grid_tall(w, i.b, own, s, wish, .Some(high), false) is .None
+        w.place(i.b, Space { width, height: if relative { .Some(high) } else { .None }, fixed_width: .Some(wide), fixed_height: tall, loose, tracks: tracks_key(w, i.b) })
+        let (m, back) = (wish.margin, w.starts_back(i.b, w.info[i.b.i].now))
+        let free = (width - wide - m.left - m.right, high - w.t.boxes[i.b.i].height - m.top - m.bottom)
+        let across = grid_align(self_align(own.justify_self, s.justify_items), free.0, own.margin.left is .Auto, own.margin.right is .Auto, rtl, back.0)
+        let down_by = grid_align(self_align(own.align_self, s.align_items), free.1, own.margin.top is .Auto, own.margin.bottom is .Auto, false, back.1)
+        // A subgrid stands where its tracks are.
+        if !takes_over(w, i.b, true) && grid_base(mut w, i.b, own, s, true, g.columns, i.column, false, wide, m) is .Some(x) { based[0].push((i.b, x, free.0, across)) }
+        if !takes_over(w, i.b, false) && grid_base(mut w, i.b, own, s, false, g.rows, i.row, false, w.t.boxes[i.b.i].height, m) is .Some(x) { based[1].push((i.b, x, free.1, down_by)) }
+        // Columns run from right to left in `rtl`.
+        w.t.boxes[i.b.i].x = left + (if rtl { inner.width - x - width } else { x }) + m.left + across
+        w.t.boxes[i.b.i].y = top + y + m.top + down_by
+        w.info[i.b.i].row = i.row.from
+        shift_relative(mut w, i.b, Inner { width, height: .Some(high) }, rtl)
+    }
+    for k in 0..2u32 {
+        let most = furthest([x.1 for x in based[k]])
+        // They stand with what is in subgrids, or is in one themselves.
+        if !w.given.is_empty() { for x in g.feet[k].keys() { most.insert(x, (g.feet[k].get_cloned(x) ?? 0.0).max(most.get_cloned(x) ?? -NO_LIMIT)) } }
+        for (b, x, free, was) in based[k] {
+            let shim = (most.get_cloned(x.group) ?? x.reach) - x.reach
+            let at = if (x.group % 2 == 1) != (k == 0 && rtl) { free - shim } else { shim }
+            if k == 0 { w.t.boxes[b.i].x += at - was } else { w.t.boxes[b.i].y += at - was }
+        }
+    }
+
+    if s.gap_rules != 0 {
+        // Tracks of `auto-fit` without items are gone, and with them the gaps between them.
+        let (columns, rows) = (kept_tracks(g.columns), kept_tracks(g.rows))
+        let items = [[columns.1[i.column.from], columns.1[i.column.from + i.column.len], rows.1[i.row.from], rows.1[i.row.from + i.row.len]] for i in g.placed.items]
+        w.rule_grid(b, s, columns.0, rows.0, items, inner.width)
+    }
+
+    // 10: the lines between which absolutely positioned boxes have their containing block, and where
+    // such a child sits as the only item.
+    let a = w.t.boxes[b.i].first
+    while a.is_some() {
+        if w.c.styles[w.t.boxes[a.i].style].position is .Absolute | .Fixed { note_area(mut w, a, g, inner.width, left, top, rtl) }
+        a = w.t.boxes[a.i].next
+    }
+    a = w.info[b.i].found
+    while a.is_some() {
+        let own = w.style(a)
+        let area = if w.t.boxes[a.i].parent == b {
+            area_between(w, b, a, height + down)
+        } else {
+            paint.Rect { x: left, y: top, w: inner.width, h: height }
+        }
+        // As a box without a size, and as one of a pixel.
+        let (at, back) = ([(0.0f32, 0.0f32); 2], w.starts_back(a, w.info[b.i].mode))
+        for k in 0..2u64 {
+            let size = k.to_f32()
+            at[k] = (
+                area.x + grid_align(self_align(own.justify_self, s.justify_items), area.w - size, false, false, rtl, back.0),
+                area.y + grid_align(self_align(own.align_self, s.align_items), area.h - size, false, false, false, back.1),
+            )
+        }
+        w.stand(a, at[0], at[1])
+        a = w.info[a.i].after
+    }
+    // Where its size hides what is in it, the rows have no say either.
+    if room.height is .None || hides_height(s) { inner.height ?? g.height } else { last_edge(g.rows, g.rows.len().to_i32()) }
+}
+
+/// Where the tracks that are left begin and end, and for each line how many of these come before it.
+priv fn kept_tracks(tracks: Vec<GridTrack>) -> (Vec<(f32, f32)>, Vec<u32>) {
+    let (out, before): (Vec<(f32, f32)>, Vec<u32>) = ([], [0])
+    for t in tracks {
+        if !t.gone { out.push((t.at, t.at + t.base)) }
+        before.push(out.len().to_u32())
+    }
+    (move out, move before)
+}
+
+/// The min-content and max-content widths of the inside of `b`.
+pub fn Work.grid_widths(mut w: Work, b: BoxId) -> Widths { grid_widths_at(mut w, b, .None) }
+
+/// How high the rows of a grid are in a content box, as if nothing were in it.
+fn Work.bare_rows(mut w: Work, b: BoxId, s: css.Style, inner: Inner) -> f32 { grid_run(mut w, b, s, inner, true).height }
+
+/// Finds the cells of the items and sizes the tracks for a content box.
+priv fn grid_run(mut w: Work, b: BoxId, s: css.Style, inner: Inner, bare: bool = false) -> Grid {
+    let (_, down) = w.around(b)
+    let bounds = Bounds { least: filled_height(w, b, inner, held_height(w, s, inner, 0.0, down)), most: held_height(w, s, inner, NO_LIMIT, down) }
+    let at_least = inner.height is .None && bounds.most == NO_LIMIT
+    let high: Option<f32> = if !at_least { .Some(inner.height ?? bounds.most) } else if bounds.least > 0.0 { .Some(bounds.least) } else { .None }
+    let across = GridBasis { room: .Some(inner.width), at_least: false, size: .Some(inner.width) }
+    let g = grid_start(mut w, b, s, across, GridBasis { room: high, at_least, size: inner.height }, bare)
+    let held = w.turns && g.placed.items.any({ i => w.is_crossed(i.b) })
+    let along = GridRoom { aim: .Place, size: inner.height, bounds, stretch: s.align_content is .Normal | .Stretch, held }
+    grid_size(mut w, mut g, s, GridRoom { aim: .Place, size: .Some(inner.width), bounds, stretch: s.justify_content is .Normal | .Stretch }, along)
+    if g.settled.1 {
+        give_tracks(mut w, g, false)
+        return g
+    }
+    if inner.height is .None && (has_percent(s.row_gap) || rows_have_percent(w.c, s) || g.rows.any({ t => t.max is .Fr(f) && f < 1.0 })) {
+        // Percentages of rows, and what factors below 1 leave, count from the height that the grid
+        // gets without them.
+        along.size = .Some(hold(bounds, g.height))
+        g.rows = grid_tracks(w.c, s, false, g.row_lines, g.placed.rows, g.placed, along.size, gap_size(w.c, s.row_gap, hold(bounds, g.height)))
+        let needs = grid_needs(mut w, mut g, s, false, false)
+        size_tracks(mut g.rows, mut needs, along)
+    }
+    align_tracks(mut g.rows, s.align_content, inner.height ?? hold(bounds, g.height))
+    give_tracks(mut w, g, false)
+    g
+}
+
+/// The grid `b` with its items on their cells and tracks without sizes. A `bare` one has no items.
+priv fn grid_start(mut w: Work, b: BoxId, s: css.Style, across: GridBasis, along: GridBasis, bare: bool = false) -> Grid {
+    let column_gap = gap_of(w, b, true, s.column_gap, across.size)
+    let row_gap = gap_of(w, b, false, s.row_gap, along.size)
+    let column_lines = lines_of(w, b, s, true, across, column_gap)
+    let row_lines = lines_of(w, b, s, false, along, row_gap)
+    let g = Grid {
+        placed: if bare { grid_place(w, [], s, column_lines, row_lines) } else { placed_items(w, b, s, column_lines, row_lines) }, columns: [], rows: [], column_lines, row_lines, height: 0.0,
+        style: w.t.boxes[b.i].style, column_gap, row_gap, settled: (has_tracks(w, b, true), has_tracks(w, b, false)), feet: [feet_of(w, b, true), feet_of(w, b, false)],
+    }
+    g.columns = tracks_of(w, b, s, true, g, across.size, column_gap)
+    g.rows = tracks_of(w, b, s, false, g, along.size, row_gap)
+    note_subgrids(mut w, b, g)
+    g
+}
+
+/// Sizes the columns and gives them their places. Answers what the items asked of them.
+priv fn size_columns(mut w: Work, mut g: Grid, s: css.Style, across: GridRoom) -> Vec<GridNeed> {
+    let needs = grid_needs(mut w, mut g, s, true, false, across.aim == .Place && across.size.is_some())
+    let out = needs.clone()
+    if !g.settled.0 {
+        size_tracks(mut g.columns, mut needs, across)
+        align_tracks(mut g.columns, by_side(s.justify_content, s.direction == .Rtl), across.size ?? tracks_size(g.columns, 0, g.columns.len()))
+    }
+    give_tracks(mut w, g, true)
+    out
+}
+
+/// 12.1: sizes the columns, then the rows. Where that changes the width of an item, because its width
+/// follows from its height, both get sized once more, but the grid keeps its height.
+priv fn grid_size(mut w: Work, mut g: Grid, s: css.Style, across: GridRoom, along: GridRoom) {
+    let turns = grid_turns(w, g)
+    let (columns, rows): (Vec<GridTrack>, Vec<GridTrack>) = if turns { (g.columns.clone(), g.rows.clone()) } else { ([], []) }
+    let first = size_columns(mut w, mut g, s, across)
+    let needs = grid_needs(mut w, mut g, s, false, false)
+    // As in Chrome a limit of the height counts only once the columns are settled.
+    let free = if turns && along.size is .None && !g.settled.0 { GridRoom { bounds: Bounds { most: NO_LIMIT, ..along.bounds }, ..along } } else { along }
+    if !g.settled.1 { size_tracks(mut g.rows, mut needs, free) }
+    g.height = tracks_size(g.rows, 0, g.rows.len())
+    if !turns || g.settled.0 || g.settled.1 { return }
+
+    align_tracks(mut g.rows, s.align_content, along.size ?? hold(free.bounds, g.height))
+    needs = grid_needs(mut w, mut g, s, true, true, across.aim == .Place && across.size.is_some())
+    let same = needs.len() == first.len()
+    for n in 0..std.num.min(needs.len(), first.len()) { same = same && (needs[n].min - first[n].min).abs() < 0.01 && (needs[n].max - first[n].max).abs() < 0.01 }
+    if same && (along.size is .Some(_) || g.height <= along.bounds.most) { return }
+    if !same {
+        g.columns = move columns
+        size_tracks(mut g.columns, mut needs, across)
+        if across.aim != .Place { return }
+        align_tracks(mut g.columns, by_side(s.justify_content, s.direction == .Rtl), across.size ?? 0.0)
+        give_tracks(mut w, g, true)
+    }
+    g.rows = move rows
+    needs = grid_needs(mut w, mut g, s, false, false)
+    // A limit of the height is no height yet: rows that follow their content may outgrow it.
+    size_tracks(mut g.rows, mut needs, if same { along } else { GridRoom { size: .Some(along.size ?? hold(along.bounds, g.height)), ..along } })
+}
+
+/// Whether the width of an item can follow from the height of its rows, if only by a picture in it that is as high as that, or since its lines run
+/// down.
+priv fn grid_turns(w: Work, g: Grid) -> bool {
+    g.placed.items.any({ i => w.is_crossed(i.b) || w.c.styles[w.t.boxes[i.b.i].style].aspect_ratio is .Some(_) || w.t.boxes[i.b.i].kind == .Replaced || w.info[i.b.i].fills })
+}
+
+/// Whether a row is sized in percent.
+priv fn rows_have_percent(c: css.Css, s: css.Style) -> bool {
+    c.tracks[s.grid_rows].sizes.any({ t => track_has_percent(t) }) || c.tracks[s.grid_auto_rows].sizes.any({ t => track_has_percent(t) })
+}
+
+priv fn track_has_percent(t: css.Track) -> bool { (t is .Length(l) && has_percent(.Length(l))) || (t is .FitContent(l) && has_percent(.Length(l))) }
+
+/// The same as `Work.grid_widths` when the height of the content box is settled by something else than
+/// the style.
+priv fn grid_widths_at(mut w: Work, b: BoxId, settled: Option<f32>) -> Widths {
+    let s = w.style(b)
+    w.frame(b, s, 0.0)
+    let (across, down) = w.around(b)
+    let height = settled
+    if height is .None { height = w.own_height(b) }
+    // For `repeat(auto-fill, ...)`, in which its own width has no say. Where the lines around it cross those of the grid, they say how
+    // wide it can get.
+    let of: Option<f32> = if w.is_crossed(b) { w.info[b.i].held } else { w.info[b.i].room }
+    let bound: Option<f32> = if s.max_width is .Stretch && of is .Some(room) { .Some(room - w.t.boxes[b.i].margin.left - w.t.boxes[b.i].margin.right) } else { w.sized(s, s.max_width, of, across) }
+    let most = w.hold_by_ratio(b, s, bound ?? NO_LIMIT, w.info[b.i].held)
+    let least = w.hold_by_ratio(b, s, w.sized(s, s.min_width, of, across) ?? 0.0, w.info[b.i].held)
+    let basis = GridBasis { room: if most < NO_LIMIT { .Some(most - across) } else if least > across { .Some(least - across) } else { .None }, at_least: most >= NO_LIMIT, size: .None }
+    let g = grid_start(mut w, b, s, basis, GridBasis { room: height, at_least: false, size: height }, hides_width(s))
+    let open = Bounds { least: 0.0, most: NO_LIMIT }
+    let along = GridRoom { aim: .Place, size: height, bounds: open, stretch: s.align_content is .Normal | .Stretch }
+    let narrow = GridRoom { aim: .Narrow, size: .None, bounds: open, stretch: false }
+    let wide = GridRoom { aim: .Wide, ..narrow }
+    let columns = g.columns.clone()
+    if !grid_turns(w, g) {
+        // The items ask for the same both times.
+        let needs = grid_needs(mut w, mut g, s, true, false)
+        let again = needs.clone()
+        size_tracks(mut columns, mut needs, narrow)
+        size_tracks(mut g.columns, mut again, wide)
+        return Widths { min: tracks_size(columns, 0, columns.len()), max: tracks_size(g.columns, 0, g.columns.len()) }
+    }
+    let rows = g.rows.clone()
+    grid_size(mut w, mut g, s, narrow, along)
+    let min = tracks_size(g.columns, 0, g.columns.len())
+    g.columns = move columns
+    g.rows = move rows
+    grid_size(mut w, mut g, s, wide, along)
+    Widths { min, max: tracks_size(g.columns, 0, g.columns.len()) }
+}
+
+// --- Items --------------------------------------------------------------------------------------
+
+/// Where an area starts in the content box and how large it is, in one direction.
+priv fn grid_area_of(tracks: Vec<GridTrack>, r: Range) -> (f32, f32) {
+    let last = tracks[r.from + r.len - 1]
+    (tracks[r.from].at, (last.at + last.base - tracks[r.from].at).max(0.0))
+}
+
+priv fn self_align(own: css.Align, items: css.Align) -> css.Align { if own == .Auto { items } else { own } }
+
+/// Whether an item takes the width of its area.
+priv fn fills_across(own: css.Style, s: css.Style) -> bool {
+    self_align(own.justify_self, s.justify_items) is .Normal | .Stretch && own.width is .Auto && !(own.margin.left is .Auto || own.margin.right is .Auto)
+}
+
+/// The height of an item, where it is settled before the width: `height` is that of its area. By
+/// default an item with a ratio takes the width of its area, and its height only when it doesn't, or
+/// while its column looks for a width. A picture only does so when it is told.
+priv fn grid_tall(w: Work, b: BoxId, own: css.Style, s: css.Style, x: Wish, height: Option<f32>, for_column: bool) -> Option<f32> {
+    if x.height is .Some(h) { return .Some(hold(x.high, h)) }
+    let .Some(room) = height else { return .None }
+    let align = self_align(own.align_self, s.align_items)
+    let fills = align == .Stretch || (align == .Normal && !w.is_picture(b) && (x.ratio == 0.0 || for_column || !(own.width is .Length(_) | .Stretch || fills_across(own, s))))
+    if !fills || !(own.height is .Auto) || own.margin.top is .Auto || own.margin.bottom is .Auto { return .None }
+    let out = room - x.margin.top - x.margin.bottom
+    // By default, the bounds of the width count for the height too.
+    if x.ratio > 0.0 && align == .Normal { out = out.min(ratio_height(x, x.wide.most)).max(ratio_height(x, x.wide.least)) }
+    .Some(hold(x.high, w.calced(b, .Height, out, height, x.down)))
+}
+
+/// 6.2: how large an item gets in an area. The height is `None` when its content decides it.
+priv fn grid_item_size(mut w: Work, b: BoxId, own: css.Style, s: css.Style, wish: Wish, width: f32, height: Option<f32>) -> (f32, Option<f32>) {
+    let x = wish
+    let tall = grid_tall(w, b, own, s, x, height, false)
+    if tall is .Some(h) { x.inside = .Some(h - x.down) }
+    let room = width - x.margin.left - x.margin.right
+    let fills = fills_across(own, s)
+    let replaced = w.is_picture(b)
+    if replaced && x.ratio > 0.0 && own.width is .Auto && x.height is .None && tall is .None && !(fills && self_align(own.justify_self, s.justify_items) == .Stretch) {
+        // Nothing but itself says how large it is.
+        let (wide, high) = w.replaced_size(b, own, .None, .None, .Some(width), height)
+        return (wide, .Some(high))
+    }
+    let wide = if x.width is .Some(v) && !is_fit_table(w, b, own) {
+        v
+    } else if fills && self_align(own.justify_self, s.justify_items) == .Stretch {
+        room
+    } else if x.ratio > 0.0 && tall is .Some(h) {
+        if x.height is .Some(_) || self_align(own.align_self, s.align_items) == .Stretch { width_by_height(mut w, b, own, x, h) } else { ratio_width(x, h) }
+    } else if fills && x.ratio > 0.0 && !replaced {
+        // The bounds of the height count for the width too.
+        room.min(ratio_width(x, x.high.most)).max(ratio_width(x, x.high.least))
+    } else if fills && !replaced {
+        room
+    } else if shape_width(mut w, b, x, room) is .Some(all) {
+        all
+    } else {
+        let content = asked_widths(mut w, b, own, x)
+        widest_fit(w, b, content, x.across, room)
+    }
+    if x.width is .None { wide = w.calced(b, .Width, wide, .Some(width), x.across) }
+    wide = hold(x.wide, wide)
+    bound_by_content(mut w, mut x, b, own, wide, width)
+    if tall is .Some(h) { tall = .Some(hold(x.high, h)) }
+    if x.ratio > 0.0 && (own.height is .Auto || is_by_content(own.height)) && (tall is .None || self_align(own.align_self, s.align_items) != .Stretch) {
+        let least: f32 = if clips_down(own) || replaced || !(own.min_height is .Auto) { 0.0 } else { auto_height(mut w, b, own, wide, width) }
+        tall = .Some(hold(x.high, if tall is .Some(h) { h.max(least) } else { w.calced(b, .Height, ratio_height(x, wide).max(least), height, x.down) }))
+    } else if x.ratio > 0.0 && tall is .None {
+        tall = .Some(hold(x.high, w.calced(b, .Height, ratio_height(x, wide), height, x.down)))
+    }
+    // A subgrid fills its area, whatever its style says.
+    if takes_over(w, b, true) { wide = room.max(x.across) }
+    if height is .Some(high) && takes_over(w, b, false) { tall = .Some((high - x.margin.top - x.margin.bottom).max(x.down)) }
+    (wide, tall)
+}
+
+/// Where in `free` a box goes, from the left or from the top. `before` and `after` tell of `auto`
+/// margins, `rtl` and `own_rtl` of the directions of the grid and the item.
+priv fn grid_align(align: css.Align, free: f32, before: bool, after: bool, rtl: bool, own_rtl: bool) -> f32 {
+    if before || after {
+        // What sticks out begins where lines do.
+        if free <= 0.0 { return if rtl { free } else { 0.0 } }
+        return if !before { 0.0 } else if after { in_64ths(free / 2.0) } else { free }
+    }
+    // Too large, it sticks out at the end.
+    if before || after { return if rtl { free } else { 0.0 } }
+    let at = match align.with(free) {
+        .Center | .AnchorCenter => in_64ths(free / 2.0)
+        .Left => if rtl { free } else { 0.0 }
+        .Right => if rtl { 0.0 } else { free }
+        .End | .FlexEnd => free
+        .LastBaseline => free.max(0.0)
+        .SelfStart if rtl != own_rtl => free
+        .SelfEnd if rtl == own_rtl => free
+        _ => 0.0
+    }
+    if rtl { free - at } else { at }
+}
+
+/// The baseline by which the placed item `b` lines up in the tracks that it lies on, which can run the other way than those of the grid that it
+/// is an item of (`back`). `size` is its own there, and `s` the style of that grid.
+priv fn grid_base(mut w: Work, b: BoxId, own: css.Style, s: css.Style, column: bool, tracks: Vec<GridTrack>, r: Range, back: bool, size: f32, margin: css.Edges<f32>) -> Option<Based> {
+    let align = if column { self_align(own.justify_self, s.justify_items) } else { self_align(own.align_self, s.align_items) }
+    let (before, after) = if column { (own.margin.left, own.margin.right) } else { (own.margin.top, own.margin.bottom) }
+    if !(align is .Baseline | .LastBaseline) || before is .Auto || after is .Auto { return .None }
+    let base = foot(mut w, b, s, align == .LastBaseline, column)
+    // One that has only an edge there takes no part if its size depends on tracks that depend on it.
+    let sizes = if column { [own.width, own.min_width, own.max_width] } else { [own.height, own.min_height, own.max_height] }
+    if !base.own && sizes.any({ x => has_percent(x) }) && !is_fixed_span(tracks, r) { return .None }
+    let far = (align == .LastBaseline) != base.other
+    let by_end = far != (column && s.direction == .Rtl)
+    let reach = if by_end { size - base.at } else { base.at }
+    .Some(Based {
+        group: if far != back { (r.from + r.len).to_u64() * 2 - 1 } else { r.from.to_u64() * 2 },
+        reach: reach + if !by_end { if column { margin.left } else { margin.top } } else if column { margin.right } else { margin.bottom },
+        share: if base.own || size == 0.0 { 0.0 } else { reach / size },
+    })
+}
+
+/// The furthest that the baseline of each group is from its line.
+priv fn furthest(all: Vec<Based>) -> Map<u64, f32> {
+    let out: Map<u64, f32> = Map.new()
+    for x in all { out.insert(x.group, x.reach.max(out.get_cloned(x.group) ?? -NO_LIMIT)) }
+    out
+}
+
+/// Whether nothing in the tracks says how large they get.
+priv fn is_fixed_span(tracks: Vec<GridTrack>, r: Range) -> bool {
+    for k in r.from..r.from + r.len { if !(tracks[k].min is .Length(_) && tracks[k].max is .Length(_)) { return false } }
+    true
+}
+
+/// 12.5: what the items ask of the columns or rows that depend on them. `sized` tells that the rows have
+/// their sizes when it is about columns, and `filled` that there is a settled room for these.
+priv fn grid_needs(mut w: Work, mut g: Grid, s: css.Style, column: bool, sized: bool, filled: bool = false) -> Vec<GridNeed> {
+    let out: Vec<GridNeed> = Vec.with_capacity(g.placed.items.len())
+    // Those with a baseline: its place in `out`, if it has one, how much closer the baseline is when the item is narrow, and up to where the tracks let
+    // an automatic minimum grow.
+    let based: Vec<(u64, Based, f32, f32)> = []
+    let work: u64 = 0
+    for i in grid_askers(mut w, g, column, sized) {
+        let (from, to) = (i.on.from.to_u64(), i.on.from.to_u64() + i.on.len.to_u64())
+        work += to - from
+        if work > MAX_WORK { break }
+        // Tracks that share what is left don't go by how wide something would like to be.
+        let (all, auto, flexible, shares) = (tracks_most(if column { g.columns } else { g.rows }, from, to), false, false, filled)
+        let fixed = is_fixed_span(if column { g.columns } else { g.rows }, i.on)
+        for k in from..to {
+            let t = if column { g.columns[k] } else { g.rows[k] }
+            auto = auto || t.min is .Auto
+            flexible = flexible || t.max is .Fr(_)
+            shares = shares && !(t.min is .MaxContent) && t.max is .Length(_) | .Fr(_) | .MinContent
+        }
+        if i.b.is_none() {
+            let edges = i.before + i.after
+            if !fixed { out.push(GridNeed { from, to, least: edges, min: edges, max: edges, flexible }) }
+            continue
+        }
+        let own = w.style(i.b)
+        let s = w.c.styles[i.style]
+        let align = if i.column { self_align(own.justify_self, s.justify_items) } else { self_align(own.align_self, s.align_items) }
+        let on_baseline = align is .Baseline | .LastBaseline
+        if fixed && !on_baseline { continue }
+
+        // 6.6: the automatic minimum size counts on `auto` tracks only.
+        let counts = auto && (to - from == 1 || !flexible) && !(if i.column { clips(own) } else { clips_down(own) })
+        let need = GridNeed { from, to, least: 0.0, min: 0.0, max: 0.0, flexible }
+        let (size, margins, margin) = (0.0f32, 0.0f32, css.all_edges(0.0f32))
+        if i.column {
+            let high = i.beside
+            // Lines that run down rows have no end before anybody knows how high those are, as in Chrome.
+            let is_open = high.is_none() && !(needs_room(own.height) || needs_room(own.min_height) || needs_room(own.max_height))
+            if w.is_crossed(i.b) { w.hold_height(i.b, if is_open { .Some(LARGEST) } else { high }) }
+            let x = item_wish(mut w, i.b, own, .None, high)
+            let tall = grid_tall(w, i.b, own, s, x, high, true)
+            if tall is .Some(h) { x.inside = .Some(h - x.down) }
+            let least = std.mem.replace(mut w.least, w.least || shares && !on_baseline)
+            let wants = wished_widths(mut w, i.b, own, x, tall)
+            w.least = least
+            w.unsettle(i.b)
+            margin = x.margin
+            margins = margin.left + margin.right
+            let both = bound_widths(mut w, i.b, own, x, wants)
+            need.min = both.min
+            need.max = both.max
+            if gives_way(w, i.b, own) { need.min = x.wide.least }
+            let most = (all ?? NO_LIMIT) - margins - i.before - i.after
+            need.least = if x.width is .Some(_) || own.width is .MinContent | .MaxContent || own.min_width is .FitContent { need.min } else if !(own.min_width is .Auto) { if is_table(w.info[i.b.i].role) { (item_width(mut w, i.b, own, .MinWidth, .None, x) ?? 0.0).max(x.across) } else { x.wide.least } } else if counts { need.min.min(most.max(x.across)) } else { x.across }
+            if on_baseline {
+                let width = if fixed { all } else { Option<f32>.None }
+                size = if width is .Some(room) { grid_item_size(mut w, i.b, own, s, x, room - i.before - i.after, high).0 } else { need.max }
+                if w.turns { w.place(i.b, Space { width: width ?? size, height: high, fixed_width: .Some(size), fixed_height: tall, tracks: tracks_key(w, i.b) }) }
+            }
+        } else {
+            let width = i.beside ?? 0.0
+            let high: Option<f32> = if fixed { all } else { .None }
+            if high is .Some(h) { high = .Some((h - i.before - i.after).max(0.0)) }
+            if w.is_crossed(i.b) { w.hold_height(i.b, high) }
+            let x = item_wish(mut w, i.b, own, .Some(width), high, fills_across(own, s))
+            let (wide, tall) = grid_item_size(mut w, i.b, own, s, x, width, high)
+            bound_by_content(mut w, mut x, i.b, own, wide, width)
+            margin = x.margin
+            margins = margin.top + margin.bottom
+            let height = tall ?? auto_height(mut w, i.b, own, wide, width)
+            if tall is .None { height = hold(x.high, w.calced(i.b, .Height, height, high, x.down)) }
+            need.min = height
+            need.max = height
+            if tall is .None && !fixed && w.is_crossed(i.b) {
+                // Its lines run along the rows, and can break to make them lower.
+                let heights = w.heights_crossed(i.b)
+                need.min = hold(x.high, heights.min)
+                // As in Chrome, one that stands by its first baseline asks for no more than it needs.
+                need.max = if align == .Baseline { need.min } else { hold(x.high, heights.max) }
+                height = need.max
+                tall = .Some(height)
+            }
+            let most = (all ?? NO_LIMIT) - margins - i.before - i.after
+            // Heights by content count for nothing here, as in Chrome.
+            need.least = if x.height is .Some(_) || own.height is .MinContent | .MaxContent { height } else if is_by_content(own.min_height) { x.down } else if !(own.min_height is .Auto) { x.high.least } else if counts { need.min.min(most.max(x.down)) } else { x.down }
+            if on_baseline {
+                w.place(i.b, Space { width, fixed_width: .Some(wide), fixed_height: tall, tracks: tracks_key(w, i.b) })
+                size = height
+            }
+        }
+        margins += i.before + i.after
+        need.least += margins
+        need.min += margins
+        need.max += margins
+        if on_baseline && grid_base(mut w, i.b, own, s, i.column, if column { g.columns } else { g.rows }, i.on, i.back, size, margin) is .Some(own) {
+            let x = Based { reach: own.reach + if own.group % 2 == 1 { i.after } else { i.before }, ..own }
+            based.push((if fixed { std.u64.MAX } else { out.len() }, x, if fixed { 0.0 } else { x.share * (need.max - need.min) }, if counts { all ?? NO_LIMIT } else { NO_LIMIT }))
+        }
+        if !fixed { out.push(need) }
+    }
+
+    // Items of a group line up with the one whose baseline is the furthest from the line, which can be another one when all are narrow.
+    let (narrow, wide) = (furthest([Based { reach: x.1.reach - x.2, ..x.1 } for x in based]), furthest([x.1 for x in based]))
+    for (at, x, spare, most) in based {
+        if at >= out.len() { continue }
+        let least = (narrow.get_cloned(x.group) ?? 0.0) - x.reach + spare
+        out[at].least = (out[at].least + least).min(most.max(out[at].least))
+        out[at].min += least
+        out[at].max += (wide.get_cloned(x.group) ?? 0.0) - x.reach
+    }
+    if column && !g.settled.0 { g.feet[0] = move wide } else if !column && !g.settled.1 { g.feet[1] = move wide }
+    out
+}
+
+// --- What others ask ----------------------------------------------------------------------------
+
+/// 10.1: the containing block of `child`, an absolutely positioned box whose containing block is the
+/// placed grid container `b`, from the corner of the border box of `b`: the area between its lines,
+/// or up to the padding edge on sides with `auto`.
+pub fn Work.grid_area(mut w: Work, b: BoxId, child: BoxId) -> paint.Rect {
+    // The lines are where they were for what is in the grid.
+    let (seen, mode) = (w.info[b.i].now, w.info[b.i].mode)
+    w.face(b, mode)
+    let (r, width, height) = (area_between(w, b, child, w.t.boxes[b.i].height), w.t.boxes[b.i].width, w.t.boxes[b.i].height)
+    w.face(b, seen)
+    to_page(r, axes_of(mode), width, height)
+}
+
+/// `height` is that of the border box of `b`.
+priv fn area_between(w: Work, b: BoxId, child: BoxId, height: f32) -> paint.Rect {
+    let box = w.t.boxes[b.i]
+    let (left, right) = (box.border.left, box.width - box.border.right)
+    let (top, bottom) = (box.border.top, height - box.border.bottom)
+    if w.recall(child, AREA_ACROSS) is .Some(k) {
+        if k.width > -NO_LIMIT { left = k.width }
+        if k.height < NO_LIMIT { right = k.height }
+    }
+    if w.recall(child, AREA_DOWN) is .Some(k) {
+        if k.width > -NO_LIMIT { top = k.width }
+        if k.height < NO_LIMIT { bottom = k.height }
+    }
+    paint.Rect { x: left, y: top, w: (right - left).max(0.0), h: (bottom - top).max(0.0) }
+}
+
+/// Keys in `Info.known` for the two edges of an area. They are endlessly far away where the padding
+/// edge counts.
+priv const AREA_ACROSS: Space = Space { width: -2.0 }
+priv const AREA_DOWN: Space = Space { width: -3.0 }
+
+/// Remembers between which lines of the grid `g` the absolutely positioned box `a` belongs. `left` and
+/// `top` are the corner of a content box `width` wide.
+priv fn note_area(mut w: Work, a: BoxId, g: Grid, width: f32, left: f32, top: f32, rtl: bool) {
+    let s = w.t.boxes[a.i].style
+    let (x0, x1) = area_edges(w.c, g.column_lines, g.placed.columns, g.columns, w.c.styles[s].grid_column_start, w.c.styles[s].grid_column_end)
+    let (y0, y1) = area_edges(w.c, g.row_lines, g.placed.rows, g.rows, w.c.styles[s].grid_row_start, w.c.styles[s].grid_row_end)
+    // Columns run from right to left in `rtl`.
+    let (from, to) = if rtl { (width - (x1 ?? NO_LIMIT), width - (x0 ?? -NO_LIMIT)) } else { (x0 ?? -NO_LIMIT, x1 ?? NO_LIMIT) }
+    w.remember(a, AREA_ACROSS, left + from, left + to)
+    w.remember(a, AREA_DOWN, top + (y0 ?? -NO_LIMIT), top + (y1 ?? NO_LIMIT))
+}
+
+/// The two edges of an area in the content box, or `None` where the padding edge counts.
+priv fn area_edges(c: css.Css, g: GridLines, count: GridCount, tracks: Vec<GridTrack>, start: css.GridLine, end: css.GridLine) -> (Option<f32>, Option<f32>) {
+    let from = named_line(c, g, start, AREA_START)
+    let to = named_line(c, g, end, AREA_END)
+    if from is .Some(a) && end is .Span { n, name } { to = .Some(line_after(g, a, std.num.min(n, MAX_LINE.to_u32()).to_i32(), name)) }
+    if from is .None && to is .Some(b) && start is .Span { n, name } { from = .Some(line_before(g, b, std.num.min(n, MAX_LINE.to_u32()).to_i32(), name)) }
+    if from is .Some(a) && to is .Some(b) {
+        from = .Some(std.num.min(a, b))
+        to = .Some(if a == b { a + 1 } else { std.num.max(a, b) })
+    }
+    let all = tracks.len().to_i32()
+    let first = if from is .Some(a) { a + count.before.to_i32() } else { -1 }
+    let last = if to is .Some(b) { b + count.before.to_i32() } else { -1 }
+    let x: Option<f32> = if first < 0 || first > all { .None } else if first < all { .Some(tracks[first.to_u32()].at) } else { .Some(last_edge(tracks, first)) }
+    let y: Option<f32> = if last < 0 || last > all { .None } else { .Some(last_edge(tracks, last)) }
+    (x, y)
+}
+
+/// Where the track before line `n` ends.
+priv fn last_edge(tracks: Vec<GridTrack>, n: i32) -> f32 {
+    if n > 0 { tracks[(n - 1).to_u32()].at + tracks[(n - 1).to_u32()].base } else if tracks.len() > 0 { tracks[0].at } else { 0.0 }
+}
+
+/// 11.6: the baseline of a placed grid is that of the items with one in its first (or last) row that has
+/// items, or else of the first (or last) item there.
+priv fn grid_baseline(mut w: Work, b: BoxId, s: css.Style, last: bool) -> Option<f32> {
+    let (across, down) = w.around(b)
+    let width = w.t.boxes[b.i].width - across
+    let height = w.t.boxes[b.i].height - down
+    let columns = lines_of(w, b, s, true, GridBasis { room: .Some(width), at_least: false, size: .Some(width) }, gap_of(w, b, true, s.column_gap, .Some(width)))
+    let rows = lines_of(w, b, s, false, GridBasis { room: .Some(height), at_least: false, size: .Some(height) }, gap_of(w, b, false, s.row_gap, .Some(height)))
+    let placed = placed_items(w, b, s, columns, rows)
+    if placed.items.is_empty() { return .None }
+    let row = if last { 0u32 } else { std.u32.MAX }
+    for i in placed.items { row = if last { std.num.max(row, i.row.from + i.row.len - 1) } else { std.num.min(row, i.row.from) } }
+    let there = [i for i in placed.items if row == (if last { i.row.from + i.row.len - 1 } else { i.row.from })]
+    // Those at the start of the row come first for the first one, and those at its end for the last.
+    for far in [last, !last] {
+        for i in there {
+            let own = w.style(i.b)
+            let align = self_align(own.align_self, s.align_items)
+            if !(align is .Baseline | .LastBaseline) || own.margin.top is .Auto || own.margin.bottom is .Auto { continue }
+            // Its last baseline belongs to the last row that it is in, and its first to the first.
+            if row != (if align == .LastBaseline { i.row.from + i.row.len - 1 } else { i.row.from }) { continue }
+            let base = foot(mut w, i.b, s, align == .LastBaseline, false)
+            if ((align == .LastBaseline) != base.other) == far { return .Some(top_of(w, i.b) + base.at) }
+        }
+    }
+    let found = there[0]
+    for i in there { if last == (i.column.from >= found.column.from) { found = i } }
+    .Some(top_of(w, found.b) + item_baseline(mut w, found.b, goes_by_middle(s), last))
+}

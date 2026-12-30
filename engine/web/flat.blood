@@ -1,0 +1,1626 @@
+/// Editing what `contenteditable` opens. The caret sees one text there: `flatten` makes it out of the
+/// nodes, and says where each piece of it is in the tree.
+namespace web
+
+priv struct Flat {
+    /// Blocks are separated by a line end, `<br>` is one too, and a picture is one character. Spaces that the page
+    /// doesn't show aren't here.
+    text: str
+    pieces: Vec<Piece>
+    /// A space comes next, which belongs to the last piece, unless the line ends here.
+    has_gap: bool
+}
+
+@derive(Copy)
+priv struct Piece {
+    kind: PieceKind
+    /// The text node, the element that counts as a character, or the empty block.
+    node: dom.NodeId
+    /// Its bytes in the text.
+    from: u64
+    len: u64
+    /// Where it begins in the text node, which can have several pieces, with white space in between.
+    skip: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum PieceKind {
+    Text
+    Break
+    Object
+    /// The line end between two blocks.
+    Edge
+    /// A block or a line without anything on it, where the caret can still stand. No bytes.
+    Empty
+}
+
+/// The character that stands for a picture.
+const OBJECT_CHAR: str = "\u{FFFC}"
+
+// --- Between the text and the tree --------------------------------------------------------------
+
+/// The text inside `root` as the caret goes through it.
+priv fn flatten(p: page.Page, root: dom.NodeId) -> Flat {
+    let f = Flat { text: "", pieces: [], has_gap: false }
+    let browsing = browses(p) && root == p.dom.body()
+    // Something is on the line already; and a new line begins with whatever comes next.
+    let has_line = false
+    let edge = false
+    // Blocks we are in, with the number of pieces when they began.
+    let blocks: Vec<(dom.NodeId, u64)> = [(root, 0)]
+    let at = p.dom.nodes[root.i].first
+    while at.is_some() {
+        let into = false
+        if p.dom.kind(at) == .Text && (!browsing || is_selectable(p, p.dom.parent_element(at))) {
+            let text = p.dom.nodes[at.i].text.clone()
+            if collapses(p, p.dom.parent_element(at)) {
+                f.add_loose(at, text, keeps_feeds(p, p.dom.parent_element(at)), mut edge, mut has_line)
+            } else if text != "" {
+                f.add(.Text, at, text, mut edge)
+                has_line = true
+            }
+        } else if p.dom.is_element(at) && !(has_style(p, at) && p.css.style(at).display == .None) {
+            if p.dom.is_tag(at, .Br) {
+                f.end_line()
+                if !ends_block(p, at, root) {
+                    f.add(.Break, at, "\n", mut edge)
+                    has_line = false
+                } else if !has_line || edge {
+                    f.add(.Empty, at, "", mut edge)
+                    has_line = true
+                }
+            } else if is_object(p, at) {
+                let alone = is_block(p, at)
+                if alone { f.end_line() }
+                edge = edge || alone && has_line
+                f.add(.Object, at, OBJECT_CHAR, mut edge)
+                has_line = true
+                edge = alone
+            } else {
+                into = true
+                if is_block(p, at) {
+                    f.end_line()
+                    edge = edge || has_line
+                    has_line = false
+                    blocks.push((at, f.pieces.len()))
+                }
+            }
+        }
+        if into && p.dom.nodes[at.i].first.is_some() {
+            at = p.dom.nodes[at.i].first
+            continue
+        }
+        // Leave everything that ends here.
+        loop {
+            let (block, count) = blocks[blocks.len() - 1]
+            if at == block {
+                f.end_line()
+                let _ = blocks.try_pop()
+                if f.pieces.len() == count && !is_flat(p, at) { f.add(.Empty, at, "", mut edge) }
+                edge = true
+                has_line = true
+            }
+            if at == root || p.dom.nodes[at.i].next.is_some() { break }
+            at = p.dom.nodes[at.i].parent
+            if at == root { break }
+        }
+        if at == root { break }
+        at = p.dom.nodes[at.i].next
+    }
+    f.end_line()
+    if f.pieces.is_empty() { f.pieces.push(Piece { kind: .Empty, node: root, from: 0, len: 0 }) }
+    f
+}
+
+/// Whether an empty block has no height. The caret passes it then, unless a script has put it there.
+priv fn is_flat(p: page.Page, n: dom.NodeId) -> bool {
+    let b = p.tree.of_node.get_cloned(n.i.to_u64()) ?? return false
+    b.is_some() && p.tree.boxes[b.i].height == 0.0 && !(selected(p) is .Some(s) && (p.dom.is_inside(s.from.node, n) || p.dom.is_inside(s.to.node, n)))
+}
+
+priv fn Flat.add(mut f: Flat, kind: PieceKind, node: dom.NodeId, text: str, mut edge: bool) {
+    if f.has_gap {
+        f.pieces[f.pieces.len() - 1].len += 1
+        f.text.push(" ")
+        f.has_gap = false
+    }
+    if edge && !f.pieces.is_empty() {
+        f.pieces.push(Piece { kind: .Edge, node, from: f.text.len(), len: 1 })
+        f.text.push("\n")
+    }
+    edge = false
+    f.pieces.push(Piece { kind, node, from: f.text.len(), len: text.len() })
+    f.text.push(text)
+}
+
+/// Adds a text in which only the first of several spaces shows, and none at the start of a line. With `feeds`, line feeds end one.
+priv fn Flat.add_loose(mut f: Flat, node: dom.NodeId, text: str, feeds: bool, mut edge: bool, mut has_line: bool) {
+    let b: [u8] = text
+    let i: u64 = 0
+    loop {
+        if !has_line || edge || f.has_gap || f.text.ends_with("\n") { while i < b.len() && is_gap(b[i], feeds) { i += 1 } }
+        if i == b.len() { return }
+        if feeds && b[i] == '\n' { f.end_line() }
+        let from = i
+        let part = ""
+        loop {
+            let word = i
+            while i < b.len() && !is_gap(b[i], feeds) { i += 1 }
+            part.push(text[word..i])
+            if i + 1 >= b.len() || is_white(b[i + 1]) || part.ends_with("\n") { break }
+            part.push(" ")
+            i += 1
+        }
+        f.add(.Text, node, part, mut edge)
+        f.pieces[f.pieces.len() - 1].skip = from
+        f.has_gap = i < b.len() && !part.ends_with("\n")
+        has_line = true
+    }
+}
+
+/// Whether a text has nothing but white space that runs together.
+priv fn is_blank(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if !is_white(c) { return false } }
+    true
+}
+
+/// Whether a text is only white space, where that shows nothing.
+priv fn shows_nothing(p: page.Page, n: dom.NodeId) -> bool { p.dom.nodes[n.i].text == "" || is_blank(p.dom.nodes[n.i].text) && collapses(p, p.dom.parent_element(n)) }
+
+priv fn is_white(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+/// The same without line feeds where these end a line.
+priv fn is_gap(c: u8, feeds: bool) -> bool { is_white(c) && !(feeds && c == '\n') }
+
+/// A line ends, and a space there doesn't show.
+priv fn Flat.end_line(mut f: Flat) {
+    if f.has_gap && f.pieces[f.pieces.len() - 1].len == 0 { let _ = f.pieces.try_pop() }
+    f.has_gap = false
+}
+
+/// Whether nothing shows behind a `<br>` in its block: it only keeps the line open.
+priv fn ends_block(p: page.Page, br: dom.NodeId, root: dom.NodeId) -> bool {
+    let at = p.dom.after(br, root)
+    while at.is_some() {
+        if has_style(p, at) && p.css.style(at).display == .None { at = p.dom.after(at, root); continue }
+        if p.dom.is_element(at) && is_block(p, at) { return true }
+        // A line feed that counts shows the line behind the `<br>`.
+        if p.dom.is_tag(at, .Br) || is_object(p, at) || p.dom.kind(at) == .Text && !shows_nothing(p, at) {
+            return block_of(p, at, root) != block_of(p, br, root)
+        }
+        at = p.dom.following(at, root)
+    }
+    true
+}
+
+/// Whether the caret passes `n` as a whole. What nobody can edit is only so inside of an editor: one that can only be read is a text like any other.
+priv fn is_object(p: page.Page, n: dom.NodeId) -> bool {
+    if !p.dom.is_element(n) { return false }
+    p.dom.nodes[n.i].tag is .Img | .Video | .Audio | .Canvas | .Iframe | .Frame | .Input | .Select | .Textarea | .Button | .Embed | .Svg | .Hr | .Meter | .Progress
+        || p.dom.is_tag(n, .Object) && p.dom.embedded(n) != .Nothing || is_fence(p, n) && !is_editable(p, n)
+}
+
+/// Whether the style of an element is known. One made since the last look at styles has none, even if another one had its number.
+priv fn has_style(p: page.Page, n: dom.NodeId) -> bool { n.i < p.css.of_node.len() && p.css.of_node[n.i] != 0 && p.dom.nodes[n.i].dirty != .All }
+
+/// Whether several spaces inside `n` become one.
+priv fn collapses(p: page.Page, n: dom.NodeId) -> bool { spaces_in(p, n) is .Normal | .Nowrap | .PreLine }
+
+/// Whether line feeds inside `n` end a line.
+priv fn keeps_feeds(p: page.Page, n: dom.NodeId) -> bool { !(spaces_in(p, n) is .Normal | .Nowrap) }
+
+priv fn spaces_in(p: page.Page, n: dom.NodeId) -> css.WhiteSpace {
+    let at = n
+    while at.is_some() && !has_style(p, at) { at = p.dom.parent_element(at) }
+    if at.is_none() { .Normal } else { p.css.style(at).white_space }
+}
+
+priv fn is_block(p: page.Page, n: dom.NodeId) -> bool {
+    if !has_style(p, n) {
+        return p.dom.nodes[n.i].tag is .P | .Div | .Li | .Ul | .Ol | .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Blockquote | .Pre | .Hr | .Section | .Article | .Table | .Tr | .Td | .Dl | .Dt | .Dd
+    }
+    let display = p.css.style(n).display
+    !(display is .None | .Contents || display.is_inline())
+}
+
+/// The innermost block around `n` inside `root`, or `root`.
+priv fn block_of(p: page.Page, n: dom.NodeId, root: dom.NodeId) -> dom.NodeId {
+    let at = n
+    while at != root && at.is_some() && !(p.dom.is_element(at) && is_block(p, at)) { at = p.dom.nodes[at.i].parent }
+    if at.is_none() { root } else { at }
+}
+
+/// Where in the tree a piece begins.
+priv fn Piece.start(x: Piece, d: dom.Dom) -> dom.Point {
+    if x.kind == .Empty && !d.is_tag(x.node, .Br) { return dom.Point { node: x.node, at: 0 } }
+    dom.Point { node: d.nodes[x.node.i].parent, at: d.index_of(x.node) }
+}
+
+/// Where the caret goes in an editor that gets the focus: in front of the first thing that shows, or of the table that is in.
+priv fn first_place(p: page.Page, n: dom.NodeId) -> dom.Point {
+    for x in flatten(p, n).pieces {
+        if x.kind == .Edge || x.kind == .Empty && !p.dom.is_tag(x.node, .Br) || x.kind == .Object && !is_whole(p.dom, x.node) && !is_fence(p, x.node) { continue }
+        let table = table_without(p, x.node, n, n)
+        if table.is_some() { return dom.Point { node: p.dom.nodes[table.i].parent, at: p.dom.index_of(table) } }
+        return if x.kind == .Text { dom.Point { node: x.node, at: dom.unit_of(p.dom.nodes[x.node.i].text, x.skip) } } else { x.start(p.dom) }
+    }
+    dom.Point { node: n, at: 0 }
+}
+
+/// The byte of the text that a place in the tree is at.
+priv fn offset_in(f: Flat, d: dom.Dom, at: dom.Point) -> u64 {
+    // Most places are in a text that shows. Comparing places takes far longer.
+    for i in 0..f.pieces.len() {
+        let x = f.pieces[i]
+        if x.kind != .Text || x.node != at.node { continue }
+        let b = dom.byte_of(d.nodes[x.node.i].text, at.at)
+        // In white space between two pieces, the first one ends here.
+        if b > x.skip + x.len && i + 1 < f.pieces.len() && f.pieces[i + 1].node == x.node && f.pieces[i + 1].skip <= b { continue }
+        return x.from + std.num.min(b.saturating_sub(x.skip), x.len)
+    }
+    let before: Option<Piece> = .None
+    for i in 0..f.pieces.len() {
+        let x = f.pieces[i]
+        if x.kind == .Edge { continue }
+        if x.kind == .Empty && x.node == at.node || x.kind == .Object && d.is_inside(at.node, x.node) { return x.from }
+        if d.cmp_points(x.start(d), at) != .Less {
+            // Between two pieces, the one that is right in the same element counts, and not a block that can't be edited.
+            if before is .Some(b) && b.kind == .Text && x.kind == .Object && f.pieces[i - 1].kind == .Edge && d.nodes[b.node.i].parent == at.node && d.editable(x.node) == .Some(false) { return b.from + b.len }
+            if before is .Some(b) && d.is_inside(b.node, at.node) && (d.nodes[b.node.i].parent == at.node && d.nodes[x.node.i].parent != at.node || !d.is_inside(x.node, at.node)) { return b.from + b.len }
+            return x.from
+        }
+        before = .Some(x)
+    }
+    if before is .Some(b) { b.from + b.len } else { 0 }
+}
+
+/// The place in the tree for a byte of the text.
+priv fn point_in(f: Flat, d: dom.Dom, at: u64) -> dom.Point {
+    let out: Option<dom.Point> = .None
+    for x in f.pieces {
+        if at < x.from { break }
+        if at > x.from + x.len || x.kind == .Edge { continue }
+        match x.kind {
+            .Text => { return dom.Point { node: x.node, at: dom.unit_of(d.nodes[x.node.i].text, x.skip + at - x.from) } }
+            .Empty => { return x.start(d) }
+            _ => {
+                let start = x.start(d)
+                out = .Some(if at == x.from { start } else { dom.Point { node: start.node, at: start.at + 1 } })
+                if at == x.from { break }
+            }
+        }
+    }
+    out ?? (if f.pieces.is_empty() { dom.Point { node: dom.DOCUMENT, at: 0 } } else { f.pieces[f.pieces.len() - 1].start(d) })
+}
+
+/// The last place in the tree for a byte of the text: in front of the next letter, and behind all that nobody sees.
+priv fn last_point_in(f: Flat, d: dom.Dom, at: u64) -> dom.Point {
+    let out = point_in(f, d, at)
+    for x in f.pieces { if x.kind == .Text && x.from == at { out = dom.Point { node: x.node, at: dom.unit_of(d.nodes[x.node.i].text, x.skip) } } }
+    out
+}
+
+/// The block right inside an editor that has all of what is selected, or the editor itself. The text of the others is nothing to a letter that comes there.
+priv fn own_block(p: page.Page, n: dom.NodeId) -> dom.NodeId {
+    let s = selected(p) ?? return n
+    let (a, b) = (child_with(p.dom, n, s.from.node), child_with(p.dom, n, s.to.node))
+    if a == b && a.is_some() && p.dom.is_element(a) && is_block(p, a) && !is_object(p, a) { a } else { n }
+}
+
+/// The node right inside `n` that is or holds `x`, or `NONE`.
+priv fn child_with(d: dom.Dom, n: dom.NodeId, x: dom.NodeId) -> dom.NodeId {
+    let at = x
+    while at.is_some() && d.nodes[at.i].parent != n { at = d.nodes[at.i].parent }
+    at
+}
+
+/// The bytes of an editing host that are selected. Without a selection in it, its start.
+priv fn host_range(p: page.Page, n: dom.NodeId, f: Flat) -> (u64, u64) {
+    let s = selected(p) ?? return (0, 0)
+    if !p.dom.is_inside(s.from.node, n) || !p.dom.is_inside(s.to.node, n) { return (0, 0) }
+    let (from, to) = (offset_in(f, p.dom, s.from), offset_in(f, p.dom, s.to))
+    if from == to && from > 0 && is_past_feed(p, s.from) { return (from - 1, from - 1) }
+    (from, std.num.max(from, to))
+}
+
+// --- The caret ----------------------------------------------------------------------------------
+
+/// When browsing, the frame to enter or `document` for the way out.
+priv fn move_in_host(mut p: page.Page, host: dom.NodeId, by: str, back: bool, extend: bool) -> dom.NodeId {
+    let n = if by == "frame" { p.dom.body() } else { host }
+    p.update_styles()
+    let f = flatten(p, n)
+    if by == "frame" {
+        for x in f.pieces {
+            if x.node != host || x.kind != .Object { continue }
+            let at = point_in(f, p.dom, if back { x.from } else { x.from + x.len })
+            select_span(mut p, at, at)
+            reveal_caret(mut p, n, "nearest", "nearest")
+            break
+        }
+        return dom.NONE
+    }
+    let (from, to) = host_range(p, n, f)
+    let (anchor, focus) = ends(p) ?? (point_in(f, p.dom, from), point_in(f, p.dom, to))
+    if by == "character" && !extend && from != to {
+        // As in a field.
+        stop_typing(mut p, n)
+        let place = point_in(f, p.dom, if back != run_against_line(p, anchor, focus).is_some() { from } else { to })
+        select_span(mut p, place, place)
+        follow_caret(mut p, n, false)
+        return dom.NONE
+    }
+    if !extend && by == "character" && browses(p) && n == p.dom.body() {
+        if (if back { from == 0 } else { to == f.text.len() }) && p.opening.kind is .Frame { return dom.DOCUMENT }
+        for x in f.pieces {
+            if x.kind == .Object && (if back { x.from + x.len == from } else { x.from == to }) && p.frame_in(x.node).is_some() && can_focus(p, x.node) { return x.node }
+        }
+    }
+    // In a block that can't be edited the caret is on no line of the editor.
+    let fence = if by == "lineboundary" { fence_without(p, focus.node, n) } else { dom.NONE }
+    let to = if fence.is_some() && is_block(p, fence) { focus } else { step_from(mut p, n, f, offset_in(f, p.dom, focus), by, back) }
+    let place = step_beside(mut p, n, f, focus, to, by, back)
+    if !extend { place = across_fence(mut p, n, f, focus, place, by, back) } else if by is "line" | "page" && is_editable(p, n) && editing_host(p, place.node) != n {
+        // A selection doesn't end in the caption of a picture, which is an editor of its own.
+        place = focus
+    }
+    if extend { place = held_by_tree(p.dom, anchor, place) }
+    if by != "character" || place != focus { stop_typing(mut p, n) }
+    let goal: Option<f32> = if by is "line" | "page" | "paragraph" { p.web.input.goal } else { .None }
+    select_tight(mut p, if extend { anchor } else { place }, place)
+    p.web.input.goal = goal
+    follow_caret(mut p, n, by == "page" && !extend)
+    dom.NONE
+}
+
+/// Where the caret goes from byte `at` of the text in `root`.
+priv fn step_from(mut p: page.Page, root: dom.NodeId, f: Flat, at: u64, by: str, back: bool) -> dom.Point {
+    let .Some(next) = step_in_text(f.text, if by == "word" { words_from(p, f, at, back) } else { at }, by, back, p.view.windows) else { return host_line(mut p, root, f, at, by, back) }
+    p.web.input.wrapped = dom.Point { node: dom.NONE, at: 0 }
+    point_in(f, p.dom, if by is "character" | "word" { past_fences(p, f, next, back, by == "word") } else { next })
+}
+
+/// Where the caret goes in an editing host when that depends on how lines are laid out.
+priv fn host_line(mut p: page.Page, n: dom.NodeId, f: Flat, at: u64, by: str, back: bool) -> dom.Point {
+    let here = point_in(f, p.dom, at)
+    if by == "lineboundary" {
+        let end = line_end(mut p, n, here, back) ?? point_in(f, p.dom, line_edge(f.text, at, back))
+        // Characters that nobody sees belong to the line that they end, such as the space where it is broken. Editors mark places
+        // with others.
+        let i = offset_in(f, p.dom, end)
+        let more = i
+        while !back && (f.text[more..].starts_with("\u{FEFF}") || f.text[more..].starts_with("\u{200B}")) { more += 3 }
+        while !back && more < f.text.len() && f.text.byte(more) == ' ' {
+            if next_in_line(p, point_in(f, p.dom, more), false) is .Letter(q, k, _) && is_white(p.dom.nodes[q.i].text.byte(k.to_u64())) { break }
+            more += 1
+        }
+        if more == i { return end }
+        let place = point_in(f, p.dom, more)
+        if p.web.input.wrapped == end { p.web.input.wrapped = place }
+        return place
+    }
+    if by == "paragraph" {
+        let edge = point_in(f, p.dom, line_edge(f.text, at, back))
+        p.update_layout()
+        leave_paragraph(mut p, here, edge)
+        here = edge
+    }
+    let to = if line_beside(mut p, n, here, by == "page", back) is .Some(q) {
+        // The text of that line, and not the end of the one in front of it.
+        if p.dom.kind(q.node) == .Text { return q }
+        offset_in(f, p.dom, q)
+    } else {
+        // Without a layout: the start of the line before or after.
+        let edge = line_edge(f.text, at, back)
+        if back { if edge == 0 { 0 } else { line_edge(f.text, edge - 1, true) } } else { std.num.min(edge + 1, f.text.len()) }
+    }
+    point_in(f, p.dom, to)
+}
+
+// --- Changing it --------------------------------------------------------------------------------
+
+/// Whether an editing host takes text without any formatting.
+priv fn is_plain_only(d: dom.Dom, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        let word = editable_word(d, at)
+        if word != "inherit" { return word == "plaintext-only" }
+        at = d.parent_element(at)
+    }
+    false
+}
+
+/// The bytes of an editing host that a step changes: what is selected or, for a deletion at the caret,
+/// what that takes away.
+priv fn affected(mut p: page.Page, n: dom.NodeId, f: Flat, type: str) -> (u64, u64) {
+    let (from, to) = host_range(p, n, f)
+    if from != to || !type.starts_with("delete") { return (from, to) }
+    // Only a look: the caret stays at its end of the line.
+    let was = p.web.input.wrapped
+    let end = if line_of(type) is .Some(back) { past(f.text, from, offset_in(f, p.dom, host_line(mut p, n, f, from, "lineboundary", back)), back) } else { reach(f.text, from, type, p.view.windows) }
+    p.web.input.wrapped = was
+    (std.num.min(from, end), std.num.max(to, end))
+}
+
+/// Something that has lines to itself, such as `<hr>`, right before or behind the line of byte `at`: a deletion there takes it
+/// as a whole.
+priv fn alone_beside(p: page.Page, f: Flat, at: u64, back: bool) -> dom.NodeId {
+    for i in 0..f.pieces.len() {
+        let x = f.pieces[i]
+        if x.kind == .Object && is_block(p, x.node) && (if back { x.from + x.len + 1 == at } else { x.from == at + 1 }) { return x.node }
+    }
+    dom.NONE
+}
+
+/// Where the next line that can be edited ends, or begins, beyond blocks that can't be, of which `n` is the first.
+priv fn beyond_fixed(p: page.Page, f: Flat, n: dom.NodeId, back: bool) -> Option<u64> {
+    let i = f.pieces.find_index({ x => x.kind != .Edge && x.node == n })?
+    loop {
+        let x = f.pieces[i]
+        if x.kind != .Edge && !(x.kind == .Object && is_block(p, x.node) && !is_editable(p, x.node)) { return if x.node == n { .None } else { .Some(if back { x.from + x.len } else { x.from }) } }
+        if i == (if back { 0 } else { f.pieces.len() - 1 }) { return .None }
+        if back { i -= 1 } else { i += 1 }
+    }
+}
+
+/// The outermost table around a place, or `NONE`.
+priv fn table_around(d: dom.Dom, n: dom.NodeId, root: dom.NodeId) -> dom.NodeId {
+    let (at, out) = (n, dom.NONE)
+    while at != root && at.is_some() {
+        if d.is_tag(at, .Table) { out = at }
+        at = d.nodes[at.i].parent
+    }
+    out
+}
+
+/// The table around a node, if all of that and not just one cell is selected in the bytes from `from` to `to`, or `NONE`.
+priv fn whole_table(p: page.Page, root: dom.NodeId, f: Flat, from: u64, to: u64, n: dom.NodeId) -> dom.NodeId {
+    let t = table_around(p.dom, n, root)
+    if t.is_none() || cell_of(p.dom, point_in(f, p.dom, from).node, root) == cell_of(p.dom, point_in(f, p.dom, to).node, root) || !f.pieces.all({ x => x.kind == .Edge || x.from >= from && x.from + x.len <= to || !p.dom.is_inside(x.node, t) }) { return dom.NONE }
+    t
+}
+
+/// An end of what is selected: outside of a table, when all of that is.
+priv fn out_of_table(p: page.Page, root: dom.NodeId, f: Flat, from: u64, to: u64, at: dom.Point, first: bool) -> dom.Point {
+    let t = whole_table(p, root, f, from, to, at.node)
+    if t.is_none() { return at }
+    dom.Point { node: p.dom.nodes[t.i].parent, at: p.dom.index_of(t) + (if first { 0 } else { 1 }) }
+}
+
+/// A place between two blocks gets an empty line, for the caret to stand in.
+priv fn open_gap(mut p: page.Page, root: dom.NodeId, at: dom.Point) {
+    if !p.dom.is_element(at.node) || at.node == root && is_inline(p, root) || next_in_line(p, at, true) != .Edge || next_in_line(p, at, false) != .Edge { return }
+    if at.node != root && is_open_line(p, at.node) { return }
+    p.dom.insert(at.node, p.dom.new_element("br"), p.dom.child_at(at.node, at.at))
+}
+
+/// Whether an editor stands in a line of text.
+priv fn is_inline(p: page.Page, root: dom.NodeId) -> bool { has_style(p, root) && p.css.style(root).display == .Inline }
+
+/// The cell of a table around a place, or `NONE`.
+priv fn cell_of(d: dom.Dom, n: dom.NodeId, root: dom.NodeId) -> dom.NodeId {
+    let at = n
+    while at != root && at.is_some() && !(d.nodes[at.i].tag is .Td | .Th | .Caption) { at = d.nodes[at.i].parent }
+    if at == root { dom.NONE } else { at }
+}
+
+/// Whether an editing host is something that belongs into a line, however it looks. Enter makes no blocks in there.
+priv fn is_phrase(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.nodes[n.i].tag is .Span | .A | .B | .Strong | .I | .Em | .U | .S | .Code | .Kbd | .Samp | .Mark | .Small | .Big | .Sub | .Sup | .Q | .Cite | .Font | .Label | .Button
+}
+
+/// The text for a step of editing, the bytes of it that change, and the node that it is in: for a letter that comes or goes inside of a block that alone.
+priv fn scene(mut p: page.Page, n: dom.NodeId, type: str) -> (Flat, u64, u64, dom.NodeId) {
+    let is_delete = type is "deleteContentBackward" | "deleteContentForward"
+    let block = if is_delete || type == "insertText" { own_block(p, n) } else { n }
+    if block != n {
+        let (f, from, to) = scene_in(mut p, block, type)
+        // At its ends the blocks beside it matter, too.
+        if !is_delete && from == to || from > 0 && to < f.text.len() { return (f, from, to, block) }
+    }
+    let (f, from, to) = scene_in(mut p, n, type)
+    (f, from, to, n)
+}
+
+priv fn scene_in(mut p: page.Page, root: dom.NodeId, type: str) -> (Flat, u64, u64) {
+    let f = flatten(p, root)
+    if f.pieces.any({ x => x.kind == .Empty && x.node != root && !p.dom.is_tag(x.node, .Br) }) {
+        // Whether empty blocks have a height is for the layout to say.
+        p.update_layout()
+        f = flatten(p, root)
+    }
+    let (from, to) = affected(mut p, root, f, type)
+    (f, from, to)
+}
+
+/// Does one step of editing in an editing host. Answers whether that changed anything.
+priv fn edit_host(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> bool {
+    if !can_type(p, n) { return false }
+    if type == "insertHTML" && is_plain_only(p.dom, n) { return edit_host(mut p, n, "insertFromPaste", text_of_html(mut p, n, data)) }
+    p.update_styles()
+    if type == "historyUndo" || type == "historyRedo" { return go_back(mut p, n, type == "historyRedo") }
+    if ends(p) is .Some(s) && s.0 == s.1 && table_beside(p, s.1) is .Some((_, behind)) {
+        if type.starts_with("delete") {
+            // The table is selected first, and goes with the next key. The other way the caret goes on to what is there.
+            let from = dom.Point { at: if behind { s.1.at - 1 } else { s.1.at }, ..s.1 }
+            if behind == type.ends_with("Backward") {
+                select_span(mut p, from, dom.Point { at: from.at + 1, ..from })
+                return true
+            }
+            let f = flatten(p, n)
+            let place = step_beside(mut p, n, f, s.1, s.1, "character", !behind)
+            select_span(mut p, place, place)
+            return place != s.1
+        } else if (type.starts_with("insert") || type is "pasteHTML" | "dropHTML") && !(type is "insertLink" | "insertOrderedList" | "insertUnorderedList") && (data != "" || type is "insertParagraph" | "insertLineBreak" | "insertHorizontalRule") {
+            return insert_beside(mut p, n, s.1, type, data)
+        }
+    }
+    let (f, from, to, root) = scene(mut p, n, type)
+    let is_delete = type.starts_with("delete")
+    if is_delete && from == to {
+        // There is nothing before the first item of a list. An empty one leaves it then.
+        let item = block_of(p, point_in(f, p.dom, from).node, n)
+        if !type.ends_with("Backward") || item == n || !is_open_line(p, item) { return false }
+        if !p.dom.is_tag(item, .Li) || !is_list(p.dom, p.dom.parent_element(item)) {
+            // An editor that has only that is empty then.
+            if !is_open_line(p, n) || p.dom.nodes[item.i].first.is_none() || p.dom.nodes[item.i].tag is .Td | .Th || p.dom.nodes[n.i].tag is .Ul | .Ol | .Dl { return false }
+            remember(mut p, n, .Alone)
+            while p.dom.nodes[n.i].first.is_some() { p.dom.remove(p.dom.nodes[n.i].first) }
+            select_span(mut p, dom.Point { node: n, at: 0 }, dom.Point { node: n, at: 0 })
+            keep(mut p, n)
+            return true
+        }
+        remember(mut p, n, .Alone)
+        let line = lift(mut p, n, item)
+        keep_open(mut p, line, n)
+        select_span(mut p, dom.Point { node: line, at: 0 }, dom.Point { node: line, at: 0 })
+        keep(mut p, n)
+        return true
+    }
+    let (caret, end) = host_range(p, root, f)
+    if is_delete && caret == end {
+        // The caret stays in its cell. A table beside it is selected first, and goes with the next key.
+        let back = from < caret
+        let (here, there) = (point_in(f, p.dom, caret).node, point_in(f, p.dom, if back { from } else { to }).node)
+        if cell_of(p.dom, here, n) != cell_of(p.dom, there, n) {
+            let t = table_around(p.dom, there, n)
+            if t.is_some() && !p.dom.is_inside(here, t) {
+                let k = p.dom.index_of(t)
+                select_span(mut p, dom.Point { node: p.dom.nodes[t.i].parent, at: k }, dom.Point { node: p.dom.nodes[t.i].parent, at: k + 1 })
+            }
+            return false
+        }
+        // As in Chrome Backspace in front of a rule takes that, and the caret goes to the end of what is before it.
+        if back && to - from == 1 && f.pieces.find({ x => x.from == caret && x.kind == .Object && p.dom.is_tag(x.node, .Hr) }) is .Some(x) {
+            remember(mut p, n, .Alone)
+            let at = point_in(f, p.dom, from)
+            p.dom.remove(x.node)
+            select_span(mut p, at, at)
+            keep(mut p, n)
+            return true
+        }
+        let alone = alone_beside(p, f, caret, back)
+        // As in Chrome what others can still write in stays, but for Delete in front of it: then the caret goes on to what follows.
+        if holds_editor(p, alone) {
+            if back { return false }
+            remember(mut p, n, .Alone)
+            p.dom.remove(alone)
+            let g = flatten(p, n)
+            let at = point_in(g, p.dom, std.num.min(caret + 1, g.text.len()))
+            select_span(mut p, at, at)
+            keep(mut p, n)
+            return true
+        }
+        if alone.is_some() && to - from == 1 {
+            // Two lines with only such between them that can't be edited become one.
+            if beyond_fixed(p, f, alone, back) is .Some(x) { if back { from = x } else { to = x } } else {
+                remember(mut p, n, .Alone)
+                p.dom.remove(alone)
+                keep(mut p, n)
+                return true
+            }
+        }
+    }
+    let is_format = type.starts_with("format") || type is "insertLink" | "insertOrderedList" | "insertUnorderedList"
+    if is_format {
+        if is_plain_only(p.dom, n) { return false }
+        let t = trait_of(type)
+        // At the caret, nothing changes until text is typed.
+        let is_change = from != to || t is .None | .Some(.Link)
+        if is_change { remember(mut p, n, .Alone) } else { stop_typing(mut p, n) }
+        let typing = p.web.input.typing.clone()
+        let done = if t is .Some(t) { format_text(mut p, n, f, from, to, t, type, data) } else { format_lines(mut p, n, f, from, to, type, data) }
+        // A list that begins there takes nothing away from what was chosen for the next letter.
+        if t is .None && from == to { set_typing(mut p, move typing) }
+        if done && is_change { keep(mut p, n) }
+        return done
+    }
+    if type.starts_with("insert") && data == "" && from == to && !(type is "insertParagraph" | "insertLineBreak" | "insertHorizontalRule") { return false }
+    remember(mut p, n, run_of(type, data.len()), type is "insertParagraph" | "insertLineBreak" || is_delete && f.text[from..to].contains("\n"))
+    // The end of a line goes, and with an empty one all of that.
+    let was_feed = is_delete && to - from == 1 && f.text.byte(from) == '\n'
+    let first = f.pieces.find({ x => x.kind == .Text && x.from <= from && x.from + x.len > from })
+    if first is .Some(x) && (x.from == from || link_at(p.dom, x.node).is_some()) && from < to && to <= x.from + x.len && type is "insertText" | "insertFromPaste" && data != "" && !data.contains("\n") {
+        // What is typed over a text or its first letters, or over any in a link, stays in the same elements, with its look and its link. White space in
+        // front of them shows nothing.
+        let (text, skip) = (p.dom.nodes[x.node.i].text.clone(), x.skip + from - x.from)
+        while data.starts_with(" ") && skip > 0 && x.from == from && collapses(p, p.dom.parent_element(x.node)) && is_gap(text.byte(skip - 1), keeps_feeds(p, p.dom.parent_element(x.node))) { skip -= 1 }
+        let (a, b) = (dom.unit_of(text, skip), dom.unit_of(text, x.skip + to - x.from))
+        let end = put_over(mut p, dom.Point { node: x.node, at: a }, b, data)
+        select_span(mut p, end, end)
+        p.web.input.goal = .None
+        keep(mut p, n)
+        return true
+    }
+    // Who deletes something goes on writing in the look of where that began, whatever was chosen before.
+    let deletes = from != to
+    let typing: Option<Typing> = if deletes { .None } else { p.web.input.typing.clone() }
+    let looks: Vec<(Trait, str)> = []
+    if deletes && first is .Some(x) {
+        let start = if type.ends_with("Forward") && ends(p) is .Some(s) && s.0 == s.1 && p.dom.kind(s.0.node) == .Text { s.0.node } else { x.node }
+        looks = looks_at(mut p, start)
+    }
+    let at = point_in(f, p.dom, from)
+    // Behind a picture, text goes on in the same formatting.
+    if from == to && ends(p) is .Some(s) && p.dom.is_element(s.1.node) && s.1.at > 0 && is_object(p, p.dom.child_at(s.1.node, s.1.at - 1)) { at = s.1 }
+    if from != to {
+        // A link goes with its text, unless other text takes that place and only that.
+        let before = if first is .Some(x) { look_around(mut p, n, x.node, !is_delete && !(type is "insertParagraph" | "insertLineBreak")) } else { [] }
+        let there = point_in(f, p.dom, to).node
+        before.retain { y => !p.dom.is_tag(y, .A) || p.dom.is_inside(there, y) }
+        let (left, right) = (from > 0 && f.text.byte(from - 1) == ' ', to < f.text.len() && f.text.byte(to) == ' ')
+        at = delete_between(mut p, n, out_of_table(p, n, f, from, to, at, true), out_of_table(p, n, f, from, to, if is_delete { last_point_in(f, p.dom, to) } else { point_in(f, p.dom, to) }, false), left, right, is_delete)
+        if kept_look(mut p, before) is .Some(x) { typing = .Some(x) } else if !is_delete { typing = changed_look(mut p, at.node, looks) }
+        // Where a rule was, nothing is missing.
+        let is_rule = is_delete && f.pieces.any({ x => x.kind == .Object && x.from == from && x.from + x.len == to && is_block(p, x.node) })
+        // An empty line that the caret was on is gone in front of a block, and the caret goes on into that.
+        let is_line = caret == end && caret == from && was_feed && (from == 0 || f.text.byte(from - 1) == '\n') && f.pieces.any({ x => x.kind == .Edge && x.from == to })
+        if is_line && f.pieces.find({ x => x.from == to + 1 }) is .Some(x) { at = if x.kind == .Text { dom.Point { node: x.node, at: dom.unit_of(p.dom.nodes[x.node.i].text, x.skip) } } else { x.start(p.dom) } } else if is_rule {
+            let g = flatten(p, n)
+            at = point_in(g, p.dom, std.num.min(from, g.text.len()))
+        } else if is_delete {
+            if was_feed { drop_feed(mut p, n, at, false) }
+            keep_feed(mut p, at)
+            if !was_feed { open_gap(mut p, n, at) }
+        }
+    }
+    let is_drop = type is "insertFromDrop" | "dropHTML"
+    if is_drop {
+        // The caret stays in front of what comes in, and not in something that begins here.
+        let start = at
+        while start.at == 0 && start.node != n && !(p.dom.is_element(start.node) && is_block(p, start.node)) { start = dom.Point { node: p.dom.nodes[start.node.i].parent, at: p.dom.index_of(start.node) } }
+        select_span(mut p, start, start)
+    }
+    if !is_delete {
+        at = match type {
+            "insertParagraph" => if block_of(p, at.node, n) == n && (is_inline(p, n) || is_phrase(p.dom, n)) || p.dom.nodes[block_of(p, at.node, n).i].tag is .Pre | .Td | .Th | .Caption { break_line(mut p, n, at) } else { split_block(mut p, n, at) }
+            "insertLineBreak" => break_line(mut p, n, at)
+            "insertHTML" | "pasteHTML" | "dropHTML" | "insertImage" | "insertHorizontalRule" => insert_html(mut p, n, at, type, data, from != to)
+            _ => insert_lines(mut p, n, at, data, type != "insertText")
+        }
+        if type.starts_with("insertText") && typing is .Some(x) && !data.contains("\n") { at = dress(mut p, n, at, dom.units(data), x) }
+        if !(type is "insertParagraph" | "insertLineBreak") { typing = .None }
+    }
+    // Pages look for the caret in text.
+    if p.dom.is_element(at.node) && (is_delete || type is "insertParagraph" | "insertLineBreak") {
+        let next = p.dom.child_at(at.node, at.at)
+        while next.is_some() && p.dom.is_element(next) && !is_object(p, next) && (was_feed || !is_block(p, next)) && p.dom.nodes[next.i].first.is_some() { next = p.dom.nodes[next.i].first }
+        if next.is_some() && p.dom.kind(next) == .Text && p.dom.nodes[next.i].text != "" { at = dom.Point { node: next, at: 0 } }
+    }
+    // What was dropped stays selected, without the end of the text in front of it.
+    let start = if is_drop && ends(p) is .Some(s) { s.0 } else { at }
+    if start.node != at.node && p.dom.kind(start.node) == .Text && start.at == p.dom.length(start.node) { start = dom.Point { node: p.dom.nodes[start.node.i].parent, at: p.dom.index_of(start.node) + 1 } }
+    select_span(mut p, start, at)
+    if deletes && is_delete && typing.is_none() { typing = changed_look(mut p, at.node, looks) }
+    set_typing(mut p, move typing)
+    p.web.input.goal = .None
+    keep(mut p, n)
+    true
+}
+
+/// Deletes from one place to another. `left` and `right`: whether a space shows before and behind that. `only`: nothing else comes
+/// there.
+priv fn delete_between(mut p: page.Page, root: dom.NodeId, from: dom.Point, to: dom.Point, left: bool, right: bool, only: bool) -> dom.Point {
+    let first = block_of(p, from.node, root)
+    let last = block_of(p, to.node, root)
+    let around = p.dom.common(dom.Span { from, to })
+    if p.dom.nodes[around.i].tag is .Table | .Thead | .Tbody | .Tfoot | .Tr {
+        // Cells stay, and only what is in them goes.
+        let cell = cell_of(p.dom, from.node, root)
+        let n = p.dom.following(around, around)
+        while n.is_some() {
+            if p.dom.nodes[n.i].tag is .Td | .Th {
+                let (start, end) = (dom.Point { node: n, at: 0 }, dom.Point { node: n, at: p.dom.length(n) })
+                let (a, b) = (if p.dom.cmp_points(start, from) == .Less { from } else { start }, if p.dom.cmp_points(end, to) == .Greater { to } else { end })
+                if p.dom.cmp_points(a, b) == .Less {
+                    let _ = p.dom.cut(dom.Span { from: a, to: b }, .Delete)
+                    keep_open(mut p, n, root)
+                }
+            }
+            n = p.dom.following(n, around)
+        }
+        let at = if p.dom.is_inside(from.node, root) { join_spaces(mut p, from, left, right, only) } else { dom.Point { node: cell, at: 0 } }
+        return clean_up(mut p, root, at)
+    }
+    // Only an empty line in front of a block that is in the same one goes, and that stays a block. So does an item of a list.
+    let before = next_in_line(p, from, true)
+    let is_item = first != root && list_item_of(p.dom, first, root).is_none() && list_item_of(p.dom, last, root).is_some() && !p.dom.is_inside(last, first)
+    let was_empty = first != last && (p.dom.is_inside(last, first) && before is .Edge | .End(_, _) || is_item && before == .Edge)
+    if was_empty && before is .End(n, k) && p.dom.kind(n) == .Text && p.dom.texts_in(dom.Span { from, to }).is_empty() {
+        // That line was nothing but a line feed, or this one ends the line before.
+        let at = dom.unit_of(p.dom.nodes[n.i].text, k.to_u64())
+        was_empty = next_in_line(p, dom.Point { node: n, at }, true) is .Edge | .End(_, _)
+        p.dom.replace_text(n, at, 1, "")
+    }
+    let (_, rest) = p.dom.cut(dom.Span { from, to }, .Delete)
+    if was_empty && p.dom.is_connected(last) && !is_open_line(p, last) {
+        let empty = if is_item { first } else { drop_hollow(mut p, root, from.node).node }
+        while is_item && empty != root {
+            let outer = p.dom.nodes[empty.i].parent
+            p.dom.remove(empty)
+            if p.dom.nodes[outer.i].first.is_some() { break }
+            empty = outer
+        }
+        let place = if p.dom.kind(to.node) == .Text && p.dom.is_inside(to.node, last) { dom.Point { node: to.node, at: 0 } } else { dom.Point { node: last, at: 0 } }
+        return clean_up(mut p, root, join_spaces(mut p, place, left, right, only))
+    }
+    if first != last && cell_of(p.dom, first, root) == cell_of(p.dom, last, root) {
+        // What is left of the last line goes on in the first one.
+        let c = if to.node == last { p.dom.child_at(last, if rest.node == last { rest.at } else { 0 }) } else if last == root || p.dom.is_inside(first, last) { p.dom.child_towards(last, to.node) } else { p.dom.nodes[last.i].first }
+        if c.is_some() { join_line(mut p, first, last, c) }
+        // Editors for Markdown have hidden line feeds there, for scripts to read.
+        if !p.dom.is_inside(first, last) && flatten(p, last).pieces.all({ x => x.kind == .Empty && x.node == last }) { for x in p.dom.children(last) { p.dom.remove(x) } }
+        let empty = last
+        while empty != root && empty.is_some() && p.dom.nodes[empty.i].first.is_none() {
+            let (outer, next) = (p.dom.nodes[empty.i].parent, p.dom.nodes[empty.i].next)
+            p.dom.remove(empty)
+            // Text that stood behind a block still has a line of its own.
+            if outer == first && !is_open_line(p, first) && goes_on_with(p, next) { p.dom.insert(outer, p.dom.new_element("br"), next) }
+            empty = outer
+        }
+    }
+    let at = if p.dom.is_inside(from.node, root) { from } else { rest }
+    // Formatting that began in what is gone and has nothing left goes, too.
+    let end = if p.dom.is_inside(to.node, root) && to.node != at.node { drop_hollow(mut p, root, to.node) } else { dom.Point { node: root, at: 0 } }
+    if !p.dom.is_inside(at.node, root) { at = end }
+    let place = clean_up(mut p, root, join_spaces(mut p, at, left, right, only))
+    // A space that showed behind the first word of a line still does without that, also in another element.
+    if only && right && p.dom.is_element(place.node) && !(next_in_line(p, place, true) is .Letter(_, _, _) | .Thing(_)) {
+        let before = if place.at == 0 { place.node } else { p.dom.deepest_last(p.dom.child_at(place.node, place.at - 1)) }
+        hold_next(mut p, before, block_of(p, place.node, root))
+    }
+    place
+}
+
+/// Takes out `n` and the formatting around it as long as nothing is in there. Answers with the place where that was.
+priv fn drop_hollow(mut p: page.Page, root: dom.NodeId, n: dom.NodeId) -> dom.Point {
+    let place = dom.Point { node: n, at: 0 }
+    while place.node != root && place.node.is_some() && is_hollow(p, place.node) && !(p.dom.is_element(place.node) && is_block(p, place.node)) {
+        let around = p.dom.nodes[place.node.i].parent
+        let next = dom.Point { node: around, at: p.dom.index_of(place.node) }
+        p.dom.remove(place.node)
+        place = next
+    }
+    place
+}
+
+priv fn is_hollow(p: page.Page, n: dom.NodeId) -> bool { p.dom.length(n) == 0 && !is_object(p, n) && !p.dom.is_tag(n, .Br) }
+
+/// Whether something shows from `n` on that would go on with the line in front of it.
+priv fn goes_on_with(p: page.Page, n: dom.NodeId) -> bool {
+    let at = n
+    while is_loose(p, at) {
+        if p.dom.is_tag(at, .Br) || is_object(p, at) || !is_blank(p.dom.text_content(at)) { return true }
+        at = p.dom.nodes[at.i].next
+    }
+    false
+}
+
+/// Puts the line of the block `last` that begins with its child `c` at the end of the last line in `first`. Text stays as it looks, as
+/// far as the page says how, and not only the browser.
+priv fn join_line(mut p: page.Page, first: dom.NodeId, last: dom.NodeId, c: dom.NodeId) {
+    let from = dom.Point { node: last, at: p.dom.index_of(c) }
+    let (to, end, n) = (dom.Point { node: last, at: p.dom.length(last) }, dom.NONE, c)
+    // The texts at its end.
+    let tail: Vec<dom.NodeId> = []
+    while n.is_some() {
+        let is_br = p.dom.is_tag(n, .Br)
+        if is_br || p.dom.is_element(n) && is_block(p, n) {
+            to = dom.Point { node: p.dom.nodes[n.i].parent, at: p.dom.index_of(n) }
+            if is_br { end = n }
+            break
+        }
+        // Line feeds that count end it, too.
+        if p.dom.kind(n) == .Text && keeps_feeds(p, p.dom.parent_element(n)) && (try p.dom.nodes[n.i].text.find("\n")).ok() is .Some(at) {
+            end = p.dom.split_text(n, dom.unit_of(p.dom.nodes[n.i].text, at))
+            to = dom.Point { node: p.dom.nodes[end.i].parent, at: p.dom.index_of(end) }
+            break
+        }
+        if is_object(p, n) { tail.clear() } else if p.dom.kind(n) == .Text && p.dom.nodes[n.i].text != "" { tail.push(n) }
+        n = p.dom.following(n, last)
+    }
+    // White space there showed nothing, and doesn't come along.
+    while tail.try_pop() is .Some(x) && collapses(p, p.dom.parent_element(x)) {
+        let text = p.dom.nodes[x.i].text.clone()
+        let kept = text.len()
+        while kept > 0 && is_gap(text.byte(kept - 1), keeps_feeds(p, p.dom.parent_element(x))) { kept -= 1 }
+        if kept == 0 && p.dom.nodes[x.i].parent != last { break }
+        let at = dom.unit_of(text, kept)
+        if kept < text.len() { p.dom.replace_text(x, at, p.dom.length(x) - at, "") }
+        if kept > 0 { break }
+    }
+    let is_line = is_editable(p, p.dom.parent_element(last))
+    let looks: Vec<Vec<(css.Prop, str, str)>> = []
+    let x = c
+    while x.is_some() && x != end {
+        // What stands right in the editor takes its own look along.
+        let look = look_to_keep(p, first, if is_line || !p.dom.is_element(x) { last } else { x }, is_line)
+        if is_line && p.dom.is_element(x) { look = look.filter({ y => p.css.cascade.who_says(x, y.0).is_none() }) }
+        looks.push(look)
+        x = p.dom.nodes[x.i].next
+    }
+    let (line, _) = p.dom.cut(dom.Span { from, to }, .Move)
+    // What ended the line goes.
+    if end.is_some() {
+        if p.dom.kind(end) == .Text { p.dom.replace_text(end, 0, 1, "") }
+        let around = p.dom.nodes[end.i].parent
+        if p.dom.kind(end) != .Text || p.dom.length(end) == 0 { p.dom.remove(end) }
+        if around != last { let _ = drop_hollow(mut p, last, around) }
+    }
+    let into = if p.dom.is_inside(last, first) { p.dom.child_towards(first, last) } else { dom.NONE }
+    let children = p.dom.children(line)
+    for i in 0..children.len() {
+        let (x, look) = (children[i], looks.get_cloned(i) ?? [])
+        let is_text = p.dom.kind(x) == .Text
+        if is_hollow(p, x) { continue }
+        if is_text && look.is_empty() {
+            let before = if into.is_some() { p.dom.nodes[into.i].prev } else { p.dom.nodes[first.i].last }
+            if before.is_some() && p.dom.kind(before) == .Text && p.dom.nodes[before.i].text != "" {
+                p.dom.replace_text(before, p.dom.length(before), 0, p.dom.nodes[x.i].text.clone())
+                continue
+            }
+        }
+        let made = x
+        if is_text && !look.is_empty() {
+            made = p.dom.new_element("span")
+            p.dom.append(made, x)
+        }
+        p.dom.insert(first, made, into)
+        if !p.dom.is_element(made) { continue }
+        for (_, name, value) in look {
+            if is_text || !is_object(p, made) && own_css(mut p, made, name) == "" { put_css(mut p, made, name, value) }
+        }
+    }
+}
+
+/// How text looks, for `join_line`.
+priv const LOOKS: [str; 12] = ["background-color", "color", "font-family", "font-size", "font-style", "font-variant-caps", "font-weight", "letter-spacing", "text-decoration-line", "text-transform", "white-space", "word-spacing"]
+
+/// What the page says about the look of text in the block `from` that would be something else in the block `to`. Unless `from` is
+/// only a line, what is behind all of it doesn't count.
+priv fn look_to_keep(p: page.Page, to: dom.NodeId, from: dom.NodeId, is_line: bool) -> Vec<(css.Prop, str, str)> {
+    let out: Vec<(css.Prop, str, str)> = []
+    // Items of a list look like that list, and code like code.
+    if p.dom.nodes[to.i].tag is .Li | .Pre { return out }
+    for name in LOOKS {
+        let prop = p.css.find_prop(name) ?? continue
+        if !is_line && !prop.is_inherited() { continue }
+        let value = p.css.value_text(p.fonts, p.css.style(from), prop)
+        if value == p.css.value_text(p.fonts, p.css.style(to), prop) { continue }
+        // What comes into a `<pre>` has its letters, as in Chrome.
+        if prop == .FontFamily && p.dom.is_tag(to, .Pre) { continue }
+        // Next to what keeps line ends and spaces, text goes on as it was.
+        if page_says(p, from, prop) || name == "white-space" && page_says(p, to, prop) { out.push((prop, name.clone(), value)) }
+    }
+    out
+}
+
+/// Whether the look of something comes from the page, and not only from the browser.
+priv fn page_says(p: page.Page, n: dom.NodeId, prop: css.Prop) -> bool {
+    let n = n
+    while n.is_some() {
+        if p.css.cascade.who_says(n, prop) is .Some(is_page) { return is_page }
+        n = if prop.is_inherited() { p.dom.parent_element(n) } else { dom.NONE }
+    }
+    false
+}
+
+/// Something between two spaces is gone, or beside one. Those that showed still do, and no others.
+priv fn join_spaces(mut p: page.Page, at: dom.Point, left: bool, right: bool, only: bool) -> dom.Point {
+    let at = at
+    if p.dom.is_element(at.node) && right && !(next_in_line(p, at, true) is .Letter(_, _, _) | .Thing(_)) {
+        // The line begins with that space now.
+        let next = p.dom.child_at(at.node, at.at)
+        if next.is_some() && p.dom.kind(next) == .Text { at = dom.Point { node: next, at: 0 } }
+    }
+    if p.dom.kind(at.node) != .Text || !collapses(p, p.dom.parent_element(at.node)) { return at }
+    let text = p.dom.nodes[at.node.i].text.clone()
+    let b: [u8] = text
+    let here = dom.byte_of(text, at.at)
+    let (from, to) = gap_around(p, at.node, b, here)
+    let (before, after) = (if left && from < here { " " } else { "" }, if right && to > here { " " } else { "" })
+    p.dom.replace_text(at.node, dom.unit_of(text, from), (to - from).to_u32(), "$before$after")
+    let place = dom.Point { node: at.node, at: dom.unit_of(text, from) + before.len().to_u32() }
+    let next = p.dom.nodes[at.node.i].next
+    let goes_on = to == b.len() && next.is_some() && (p.dom.kind(next) == .Text && p.dom.nodes[next.i].text != "" || p.dom.is_element(next) && !is_block(p, next) && !p.dom.is_tag(next, .Br))
+    hold_spaces(mut p, place, goes_on)
+    // A space that showed in front of the next text still does at the start of a line, or behind another one.
+    let is_behind = if place.at > 0 { p.dom.text_between(at.node, place.at - 1, place.at) == " " } else { !(next_in_line(p, place, true) is .Letter(_, _, _) | .Thing(_)) }
+    if only && right && goes_on && is_behind { hold_next(mut p, at.node, p.dom.nodes[at.node.i].parent) }
+    place
+}
+
+/// Takes out text nodes and formatting that hold nothing any more, and keeps an empty block open.
+priv fn clean_up(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point {
+    let place = at
+    if p.dom.kind(place.node) == .Text && collapses(p, p.dom.parent_element(place.node)) && is_open_line(p, block_of(p, place.node, root)) {
+        // White space alone shows nothing.
+        p.dom.replace_text(place.node, 0, p.dom.length(place.node), "")
+        place.at = 0
+    }
+    if is_hollow(p, place.node) { place = drop_hollow(mut p, root, place.node) }
+    keep_open(mut p, block_of(p, place.node, root), root)
+    // The line behind a line break needs another one to show when it is empty.
+    let last = if place.at > 0 && p.dom.is_element(place.node) { p.dom.child_at(place.node, place.at - 1) } else { dom.NONE }
+    while last.is_some() && p.dom.is_element(last) && !is_block(p, last) && !is_object(p, last) && p.dom.nodes[last.i].last.is_some() { last = p.dom.nodes[last.i].last }
+    if last.is_some() && p.dom.is_tag(last, .Br) && ends_block(p, last, root) {
+        let br = p.dom.new_element("br")
+        p.dom.insert(p.dom.nodes[last.i].parent, br, p.dom.nodes[last.i].next)
+        place = dom.Point { node: p.dom.nodes[br.i].parent, at: p.dom.index_of(br) }
+    }
+    place
+}
+
+/// Puts a `<br>` into a block that has nothing else, so that it has a line.
+priv fn keep_open(mut p: page.Page, block: dom.NodeId, root: dom.NodeId) {
+    if block == root && is_inline(p, root) { return }
+    let n = p.dom.following(block, block)
+    while n.is_some() {
+        if p.dom.kind(n) == .Text && !shows_nothing(p, n) || p.dom.is_tag(n, .Br) || is_object(p, n) || p.dom.is_element(n) && is_block(p, n) { return }
+        n = p.dom.following(n, block)
+    }
+    for c in p.dom.children(block) { if p.dom.kind(c) == .Text { p.dom.remove(c) } }
+    let br = p.dom.new_element("br")
+    p.dom.append(block, br)
+}
+
+/// Puts text at a place, whose lines get blocks of their own, unless it is `pasted` where line feeds make lines.
+priv fn insert_lines(mut p: page.Page, root: dom.NodeId, at: dom.Point, data: str, pasted: bool) -> dom.Point {
+    let place = at
+    let plain = is_plain_only(p.dom, root)
+    let is_first = true
+    if pasted && !plain && data.contains("\n") {
+        if keeps_feeds(p, if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) }) && !p.dom.is_tag(block_of(p, at.node, root), .Pre) {
+            return insert_text(mut p, root, at, data.replace("\r\n", "\n").replace("\r", "\n"))
+        }
+        // In an empty editor, or an empty `<div>` in one, each line gets a block.
+        let box = block_of(p, at.node, root)
+        if (box == root || p.dom.is_tag(box, .Div)) && is_open_line(p, box) && !is_phrase(p.dom, box) {
+            while p.dom.nodes[box.i].first.is_some() { p.dom.remove(p.dom.nodes[box.i].first) }
+            let made = p.dom.new_element(p.web.input.separator)
+            p.dom.append(box, made)
+            p.dom.append(made, p.dom.new_element("br"))
+            place = dom.Point { node: made, at: 0 }
+        }
+    }
+    for line in data.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if !is_first { place = if plain || is_phrase(p.dom, root) && block_of(p, place.node, root) == root { break_line(mut p, root, place) } else { split_block(mut p, root, place) } }
+        is_first = false
+        if line != "" { place = insert_text(mut p, root, place, line) }
+    }
+    place
+}
+
+/// The last line feed of a block shows nothing but an empty line in front of it. It goes when the caret at `at` types there or,
+/// without `typed`, when the line in front of that is gone.
+priv fn drop_feed(mut p: page.Page, root: dom.NodeId, at: dom.Point, typed: bool) {
+    if p.dom.kind(at.node) != .Text || !keeps_feeds(p, p.dom.parent_element(at.node)) { return }
+    let text = p.dom.nodes[at.node.i].text.clone()
+    let b = dom.byte_of(text, at.at)
+    let makes_line = b == 0 && p.dom.nodes[at.node.i].prev.is_none() || b > 0 && text.byte(b - 1) == '\n'
+    if makes_line == typed && is_text_end(p, at) { p.dom.replace_text(at.node, at.at, p.dom.length(at.node) - at.at, "") }
+}
+
+/// An empty last line behind a line feed shows only with another one.
+priv fn keep_feed(mut p: page.Page, at: dom.Point) {
+    if is_past_feed(p, at) { p.dom.replace_text(at.node, at.at, 0, "\n") }
+}
+
+/// Whether a place is behind the last line feed of its block. That doesn't show, and the caret stands in front of it.
+priv fn is_past_feed(p: page.Page, at: dom.Point) -> bool {
+    p.dom.kind(at.node) == .Text && at.at > 0 && keeps_feeds(p, p.dom.parent_element(at.node)) && p.dom.text_between(at.node, at.at - 1, at.at) == "\n" && next_in_line(p, at, false) == .Edge
+}
+
+/// Puts text without line ends over other text of the same node, up to `to`. Answers with the place behind it.
+priv fn put_over(mut p: page.Page, at: dom.Point, to: u32, text: str) -> dom.Point {
+    p.dom.replace_text(at.node, at.at, to - at.at, text)
+    let end = dom.Point { node: at.node, at: at.at + dom.units(text) }
+    if collapses(p, p.dom.parent_element(at.node)) {
+        hold_spaces(mut p, at)
+        hold_spaces(mut p, end)
+    }
+    end
+}
+
+/// Puts text without line ends at a place. Answers with the place behind it.
+priv fn insert_text(mut p: page.Page, root: dom.NodeId, at: dom.Point, text: str) -> dom.Point {
+    let at = beside_link(p, root, at)
+    if text != "" && !text.starts_with("\n") { drop_feed(mut p, root, at, true) }
+    let place = tidy_spaces(mut p, root, at)
+    if p.dom.kind(at.node) != .Text {
+        drop_filler(mut p, root, at)
+        let next = p.dom.child_at(at.node, at.at)
+        let prev = if at.at == 0 { dom.NONE } else { p.dom.child_at(at.node, at.at - 1) }
+        if prev.is_some() && p.dom.kind(prev) == .Text {
+            place = dom.Point { node: prev, at: p.dom.length(prev) }
+        } else if next.is_some() && p.dom.kind(next) == .Text && !(prev.is_some() && is_object(p, prev) && p.dom.nodes[next.i].text != "" && is_white(p.dom.nodes[next.i].text.byte(0))) {
+            place = dom.Point { node: next, at: 0 }
+        } else {
+            // Between a picture and a space, too: that stays as it is.
+            let made = p.dom.new_text("")
+            p.dom.insert(at.node, made, next)
+            place = dom.Point { node: made, at: 0 }
+        }
+    }
+    p.dom.replace_text(place.node, place.at, 0, text)
+    let end = dom.Point { node: place.node, at: place.at + dom.units(text) }
+    if collapses(p, p.dom.parent_element(place.node)) {
+        // A text that comes right behind this one goes on with the line.
+        let more = p.dom.nodes[place.node.i].next
+        let goes_on = more.is_some() && p.dom.kind(more) == .Text && p.dom.nodes[more.i].text != "" && !is_white(p.dom.nodes[more.i].text.byte(0))
+        hold_spaces(mut p, place, goes_on)
+        hold_spaces(mut p, end, goes_on)
+    }
+    end
+}
+
+/// Makes one space of the white space around a place in a text, or none where nothing of it shows. What comes in there
+/// would show it otherwise.
+priv fn tidy_spaces(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point {
+    if p.dom.is_element(at.node) {
+        let next = p.dom.child_at(at.node, at.at)
+        let is_space = next.is_some() && p.dom.kind(next) == .Text && is_blank(p.dom.nodes[next.i].text) && collapses(p, at.node)
+        // One that nobody sees would show now.
+        if is_space && !flatten(p, root).pieces.any({ x => x.node == next && x.len > 0 }) { p.dom.remove(next) }
+        return at
+    }
+    if p.dom.kind(at.node) != .Text || !collapses(p, p.dom.parent_element(at.node)) { return at }
+    let text = p.dom.nodes[at.node.i].text.clone()
+    let b: [u8] = text
+    let (from, to) = gap_around(p, at.node, b, dom.byte_of(text, at.at))
+    let is_edge = from == 0 || to == b.len() || keeps_feeds(p, p.dom.parent_element(at.node)) && (b[from - 1] == '\n' || b[to] == '\n')
+    if from == to || to - from == 1 && !is_edge { return at }
+    let f = flatten(p, root)
+    let (start, end) = (dom.Point { node: at.node, at: dom.unit_of(text, from) }, dom.Point { node: at.node, at: dom.unit_of(text, to) })
+    let a = offset_in(f, p.dom, start)
+    let shows = offset_in(f, p.dom, end) > a
+    let is_behind = offset_in(f, p.dom, at) > a
+    p.dom.replace_text(at.node, start.at, end.at - start.at, if shows { " " } else { "" })
+    dom.Point { node: at.node, at: start.at + (if shows && is_behind { 1 } else { 0 }) }
+}
+
+/// The white space around a byte of a text, up to line feeds that count.
+priv fn gap_around(p: page.Page, n: dom.NodeId, b: [u8], at: u64) -> (u64, u64) {
+    let feeds = keeps_feeds(p, p.dom.parent_element(n))
+    let (from, to) = (at, at)
+    while from > 0 && is_gap(b[from - 1], feeds) { from -= 1 }
+    while to < b.len() && is_gap(b[to], feeds) { to += 1 }
+    (from, to)
+}
+
+/// Links don't grow at their ends: a place there becomes one beside the link.
+priv fn beside_link(p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point {
+    let n = at.node
+    let (is_start, is_end) = (at.at == 0, at.at == p.dom.length(n))
+    while n != root && n.is_some() && (is_start || is_end) {
+        let around = p.dom.nodes[n.i].parent
+        if p.dom.is_tag(n, .A) && p.dom.has_attr(n, "href") { return dom.Point { node: around, at: p.dom.index_of(n) + (if is_end { 1 } else { 0 }) } }
+        is_start = is_start && p.dom.nodes[n.i].prev.is_none()
+        is_end = is_end && p.dom.nodes[n.i].next.is_none()
+        n = around
+    }
+    at
+}
+
+/// Makes the spaces around a place show: where the page would drop one, it becomes a no-break space. `goes_on`: more of the line
+/// comes behind that text.
+priv fn hold_spaces(mut p: page.Page, at: dom.Point, goes_on: bool = false) {
+    let text = p.dom.nodes[at.node.i].text.clone()
+    let units = js.to_utf16(text)
+    let from = at.at.to_u64()
+    let to = from
+    while from > 0 && units[from - 1] is 0x20 | 0x09 | 0xA0 { from -= 1 }
+    while to < units.len() && units[to] is 0x20 | 0x09 | 0xA0 { to += 1 }
+    if from == to { return }
+    // One between two words is a plain one. Of several every second one is, but never the last on a line.
+    let (count, is_end) = (to - from, to == units.len() && !goes_on || to < units.len() && units[to] == 0x0A)
+    let with = ""
+    for i in 0..count { with.push(if if count == 1 { from > 0 && units[from - 1] != 0x0A && !is_end } else { i % 2 == 1 && !(is_end && i + 1 == count) } { " " } else { "\u{A0}" }) }
+    if with != p.dom.text_between(at.node, from.to_u32(), to.to_u32()) { p.dom.replace_text(at.node, from.to_u32(), (to - from).to_u32(), with) }
+}
+
+/// `insertLineBreak`
+priv fn break_line(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point {
+    let at = beside_link(p, root, at)
+    let around = if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) }
+    let block = block_of(p, at.node, root)
+    if keeps_feeds(p, around) && (!p.dom.is_tag(block, .Pre) || is_plain_only(p.dom, root)) {
+        // The last line end of a block doesn't show, so there has to be another one.
+        let ends = next_in_line(p, at, false) == .Edge
+        let end = insert_text(mut p, root, at, if ends { "\n\n" } else { "\n" })
+        return if ends { dom.Point { node: end.node, at: end.at - 1 } } else { end }
+    }
+    let f = flatten(p, root)
+    let i = offset_in(f, p.dom, at)
+    let br = p.dom.new_element("br")
+    let place = put_node(mut p, at, br)
+    if ends_block(p, br, root) {
+        let more = p.dom.new_element("br")
+        p.dom.insert(place.node, more, p.dom.child_at(place.node, place.at))
+    } else if i < f.text.len() && f.text.byte(i) == ' ' { hold_next(mut p, br, block) }
+    place
+}
+
+/// Makes the space show that the text right behind `n` begins with, now that a line begins there.
+priv fn hold_next(mut p: page.Page, n: dom.NodeId, block: dom.NodeId) {
+    let next = p.dom.following(n, block)
+    while next.is_some() && !is_object(p, next) && !p.dom.is_tag(next, .Br) && (p.dom.kind(next) != .Text || p.dom.length(next) == 0) { next = p.dom.following(next, block) }
+    if next.is_some() && p.dom.kind(next) == .Text && collapses(p, p.dom.parent_element(next)) { hold_spaces(mut p, dom.Point { node: next, at: 0 }) }
+}
+
+/// Puts a node, or what a fragment holds, at a place. Answers with the place behind it.
+priv fn put_node(mut p: page.Page, at: dom.Point, n: dom.NodeId) -> dom.Point {
+    let count = if p.dom.kind(n) == .Fragment { p.dom.length(n) } else { 1 }
+    if p.dom.kind(at.node) != .Text {
+        p.dom.insert(at.node, n, p.dom.child_at(at.node, at.at))
+        return dom.Point { node: at.node, at: at.at + count }
+    }
+    let parent = p.dom.nodes[at.node.i].parent
+    let next = if at.at == 0 { at.node } else if at.at == p.dom.length(at.node) { p.dom.nodes[at.node.i].next } else { p.dom.split_text(at.node, at.at) }
+    p.dom.insert(parent, n, next)
+    dom.Point { node: parent, at: if next.is_some() { p.dom.index_of(next) } else { p.dom.length(parent) } }
+}
+
+/// Whether nothing but the last line feed of its block is behind a place.
+priv fn is_text_end(p: page.Page, at: dom.Point) -> bool {
+    if p.dom.kind(at.node) != .Text || !keeps_feeds(p, p.dom.parent_element(at.node)) { return false }
+    let rest = p.dom.text_between(at.node, at.at, p.dom.length(at.node))
+    // Spaces in front of it that run together show nothing.
+    let is_last = if collapses(p, p.dom.parent_element(at.node)) { is_blank(rest) && rest.ends_with("\n") && !rest[..rest.len() - 1].contains("\n") } else { rest == "\n" }
+    is_last && next_in_line(p, dom.Point { node: at.node, at: p.dom.length(at.node) }, false) == .Edge
+}
+
+/// `insertParagraph`: what is behind the place goes to a new block.
+priv fn split_block(mut p: page.Page, root: dom.NodeId, at: dom.Point) -> dom.Point {
+    let at = at
+    // What only keeps the line open stays behind, and links end here.
+    if next_in_line(p, at, true) is .Letter(_, _, _) | .Thing(_) && next_in_line(p, at, false) is .End(br, _) && p.dom.is_tag(br, .Br) && ends_block(p, br, root) { p.dom.remove(br) }
+    let at = beside_link(p, root, tidy_spaces(mut p, root, at))
+    let block = block_of(p, at.node, root)
+    if block == root && is_open_line(p, root) {
+        // An empty field shows one line already, and gets another. A `<br>` that isn't in there directly has formatting to go on with.
+        let br = p.dom.following(root, root)
+        while br.is_some() && !p.dom.is_tag(br, .Br) { br = p.dom.following(br, root) }
+        if br.is_none() || p.dom.nodes[br.i].parent == root {
+            let (line, lines) = (br, if br.is_none() { 2u32 } else { 1 })
+            for _ in 0..lines {
+                line = p.dom.new_element(p.web.input.separator)
+                p.dom.append(line, p.dom.new_element("br"))
+                p.dom.append(root, line)
+            }
+            return dom.Point { node: line, at: 0 }
+        }
+    }
+    // An item can have a block of its own for its text.
+    let item = p.dom.nodes[block.i].parent
+    if block != root && item != root && p.dom.is_tag(item, .Li) && !p.dom.is_tag(block, .Li) && is_open_line(p, item) {
+        pour(mut p, block, item)
+        p.dom.remove(block)
+        at = dom.Point { node: item, at: 0 }
+        block = item
+    }
+    let list = p.dom.nodes[block.i].parent
+    if p.dom.is_tag(block, .Li) && list != root && is_list(p.dom, list) && p.dom.is_inside(list, root) && is_open_line(p, block) {
+        // Enter on an empty item leaves the list.
+        let line = lift(mut p, root, block)
+        keep_open(mut p, line, root)
+        return dom.Point { node: line, at: 0 }
+    }
+    if block != root && is_open_line(p, block) && !(p.dom.nodes[block.i].tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6) && p.dom.nodes[block.i].first.is_some() && !p.dom.is_tag(item, .Li) {
+        // An empty line with its formatting is there twice then.
+        let made = p.dom.clone_node(block, true, dom.DOCUMENT)
+        p.dom.remove_attr(made, "id")
+        p.dom.insert(list, made, p.dom.nodes[block.i].next)
+        let first = p.dom.nodes[made.i].first
+        while p.dom.is_element(first) && p.dom.nodes[first.i].first.is_some() { first = p.dom.nodes[first.i].first }
+        if p.dom.nodes[first.i].text == "\n" && keeps_feeds(p, block) {
+            // The line feed was that of the first line.
+            let br = p.dom.new_element("br")
+            p.dom.replace(p.dom.nodes[first.i].parent, first, br)
+            first = br
+        }
+        return if p.dom.kind(first) == .Text { dom.Point { node: first, at: 0 } } else { dom.Point { node: p.dom.nodes[first.i].parent, at: 0 } }
+    }
+    if block == root && !is_open_line(p, root) && next_in_line(p, at, true) == .Edge {
+        // In front of text without a block of its own comes an empty line.
+        let made = p.dom.new_element(p.web.input.separator)
+        p.dom.append(made, p.dom.new_element("br"))
+        let _ = put_node(mut p, at, made)
+        return if p.dom.kind(at.node) == .Text { at } else { dom.Point { node: at.node, at: at.at + 1 } }
+    }
+    // Text right inside of the host only goes on up to the next block.
+    let end = dom.Point { node: block, at: p.dom.length(block) }
+    if block == root {
+        let c = if at.node == root { p.dom.child_at(root, at.at) } else { p.dom.child_towards(root, at.node) }
+        while c.is_some() && !(p.dom.is_element(c) && is_block(p, c)) { c = p.dom.nodes[c.i].next }
+        if c.is_some() { end = dom.Point { node: root, at: p.dom.index_of(c) } }
+    }
+    let next = if block == root { p.dom.child_at(root, end.at) } else { p.dom.nodes[block.i].next }
+    // The last line feed of a block shows no line of its own, and stays with the one that it ends.
+    let has_feed = is_text_end(p, at)
+    if has_feed { at.at = p.dom.length(at.node) }
+    let (rest, _) = p.dom.cut(dom.Span { from: at, to: end }, .Move)
+    let is_heading = p.dom.nodes[block.i].tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6
+    let made = if block == root || is_heading && p.dom.text_content(rest) == "" { p.dom.new_element(p.web.input.separator) } else { shell_of(mut p, block) }
+    p.dom.append(made, rest)
+    p.dom.insert(if block == root { root } else { list }, made, next)
+    // Formatting that goes on is a copy, and an id has only one owner.
+    let copy = p.dom.nodes[made.i].first
+    while copy.is_some() && p.dom.is_element(copy) && !is_object(p, copy) {
+        let id = p.dom.attr_or_empty(copy, "id")
+        if id != "" && p.dom.is_inside(p.dom.by_id(id, dom.DOCUMENT), block) { p.dom.remove_attr(copy, "id") }
+        copy = p.dom.nodes[copy.i].first
+    }
+    if block != root && list != root && p.dom.nodes[list.i].tag is .Li | .Dt | .Dd {
+        // A paragraph in an item: the next one gets an item, too.
+        let item = shell_of(mut p, list)
+        p.dom.insert(p.dom.nodes[list.i].parent, item, p.dom.nodes[list.i].next)
+        while p.dom.nodes[block.i].next.is_some() { p.dom.append(item, p.dom.nodes[block.i].next) }
+    }
+    let end = if p.dom.is_inside(at.node, root) { at } else { dom.Point { node: block, at: p.dom.length(block) } }
+    if p.dom.is_inside(end.node, block) && p.dom.length(end.node) == 0 && is_open_line(p, block) {
+        // An empty line keeps its formatting.
+        let br = p.dom.new_element("br")
+        if p.dom.kind(end.node) == .Text { p.dom.replace(p.dom.nodes[end.node.i].parent, end.node, br) } else { p.dom.append(end.node, br) }
+    } else { let _ = clean_up(mut p, root, end) }
+    // One in front of the caret is the last one now, but the empty line behind it still has to show.
+    if !has_feed && p.dom.is_inside(at.node, root) && is_past_feed(p, at) {
+        let (br, up, after) = (p.dom.new_element("br"), p.dom.nodes[at.node.i].parent, p.dom.nodes[at.node.i].next)
+        p.dom.insert(up, br, after)
+    }
+    // A list in an item doesn't begin its line.
+    let head = p.dom.nodes[made.i].first
+    while head.is_some() && p.dom.kind(head) == .Text && shows_nothing(p, head) { head = p.dom.nodes[head.i].next }
+    if head.is_some() && p.dom.is_element(head) && is_block(p, head) {
+        while p.dom.nodes[made.i].first != head { p.dom.remove(p.dom.nodes[made.i].first) }
+        p.dom.insert(made, p.dom.new_element("br"), head)
+        return dom.Point { node: made, at: p.dom.index_of(head) - 1 }
+    }
+    // The caret goes to the first text of the new block, inside of the formatting that went along.
+    let first = made
+    while p.dom.nodes[first.i].first.is_some() && !(is_object(p, first)) { first = p.dom.nodes[first.i].first }
+    let more = p.dom.following(first, made)
+    while more.is_some() && !(p.dom.is_tag(more, .Br) || is_object(p, more) || p.dom.kind(more) == .Text && !shows_nothing(p, more)) { more = p.dom.following(more, made) }
+    if p.dom.kind(first) == .Text && p.dom.nodes[first.i].text == "" && more.is_some() {
+        // Nothing of the text went along, but something behind it.
+        while first != made && p.dom.nodes[first.i].first.is_none() {
+            let around = p.dom.nodes[first.i].parent
+            p.dom.remove(first)
+            first = around
+        }
+        first = more
+    }
+    if p.dom.kind(at.node) == .Text && p.dom.is_connected(at.node) && collapses(p, p.dom.parent_element(at.node)) { hold_spaces(mut p, at) }
+    if p.dom.kind(first) == .Text && p.dom.nodes[first.i].text != "" {
+        if collapses(p, p.dom.parent_element(first)) { hold_spaces(mut p, dom.Point { node: first, at: 0 }) }
+        return dom.Point { node: first, at: 0 }
+    }
+    if p.dom.is_tag(first, .Br) || is_object(p, first) { return dom.Point { node: p.dom.nodes[first.i].parent, at: p.dom.index_of(first) } }
+    if !is_open_line(p, made) { return clean_up(mut p, root, dom.Point { node: first, at: 0 }) }
+    // Without any text the formatting stays for what comes next.
+    let place = first
+    if p.dom.kind(first) == .Text {
+        place = p.dom.nodes[first.i].parent
+        p.dom.remove(first)
+    }
+    p.dom.append(place, p.dom.new_element("br"))
+    dom.Point { node: place, at: 0 }
+}
+
+/// `insertHTML` and its kin. In a line of text, the first and the last block that come in become one with what is there. `replaces`:
+/// something else was there.
+priv fn insert_html(mut p: page.Page, root: dom.NodeId, at: dom.Point, type: str, text: str, replaces: bool) -> dom.Point {
+    let around = if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) }
+    let comes_in = type is "pasteHTML" | "dropHTML"
+    let is_html = comes_in || type == "insertHTML"
+    let made = if is_html { parse_html(mut p, around, text, Reading {}) catch { js.Throw { .. } => return at } } else { p.dom.add(.Fragment) }
+    if comes_in {
+        keep_harmless(mut p.dom, made)
+        // Between the tags of other programs are ends of lines. In front of the first block and behind the last one they are no text.
+        for back in [false, true] {
+            let all = p.dom.children(made)
+            if back { all.reverse() }
+            let k = all.find_index({ c => p.dom.kind(c) != .Text || !is_blank(p.dom.nodes[c.i].text) }) ?? continue
+            if !is_loose(p, all[k]) { for c in all[..k] { p.dom.remove(c) } }
+        }
+        // What only says that line ends count: they do here.
+        for c in p.dom.children(made) {
+            let is_said = p.dom.is_tag(c, .Span) && p.dom.nodes[c.i].attrs.len() == 1 && p.dom.attr_or_empty(c, "style") is "white-space: pre-wrap;" | "white-space: break-spaces;" | "white-space: pre;"
+            if is_said && !collapses(p, around) { unwrap(mut p, c) }
+        }
+    }
+    if !is_html {
+        let is_image = type == "insertImage"
+        let one = p.dom.new_element(if is_image { "img" } else { "hr" })
+        if text != "" { p.dom.set_attr(one, if is_image { "src" } else { "id" }, text.clone()) }
+        p.dom.append(made, one)
+    }
+    let first = p.dom.nodes[made.i].first
+    let block = block_of(p, at.node, root)
+    if replaces && first.is_some() && p.dom.is_tag(first, .Hr) && p.dom.nodes[first.i].next.is_none() && (!is_paragraph(p.dom, block) || p.dom.is_tag(block, .Div)) {
+        // In place of something, a rule stays in its block if that can have one.
+        let place = split_inline(mut p, block, at)
+        drop_filler(mut p, root, place)
+        return put_node(mut p, place, made)
+    }
+    let dressed: Vec<dom.NodeId> = []
+    let n = if comes_in { p.dom.following(made, made) } else { dom.NONE }
+    while n.is_some() {
+        if p.dom.is_element(n) && p.dom.has_attr(n, "style") { dressed.push(n) }
+        n = p.dom.following(n, made)
+    }
+    let place = bring_in(mut p, root, at, around, made)
+    drop_looks(mut p, dressed)
+    place
+}
+
+/// What is dropped into an editor from the text of the page, with the spaces that words have around them.
+priv fn spaced(mut p: page.Page, n: dom.NodeId, data: str) -> str {
+    p.update_styles()
+    let f = flatten(p, n)
+    let at = host_range(p, n, f).0
+    let (before, after): (Option<std.text.Char>, Option<std.text.Char>) = (.None, .None)
+    for c in f.text[..at].chars() { before = .Some(c) }
+    for c in f.text[at..].chars() {
+        after = .Some(c)
+        break
+    }
+    // These characters are the ones that count in Chrome.
+    let is_open = if before is .Some(c) { c is '\'' | '"' | '(' | '[' | '{' | '/' | '-' | '$' | '#' | '`' | 0xFFFC || std.text.is_whitespace(c) || layout.is_eastern(c) } else { true }
+    let is_closed = if after is .Some(c) { c is '-' | 0xFFFC || c >= 0x2010 && c <= 0x2015 || std.text.is_whitespace(c) || layout.is_punctuation(c) || layout.is_eastern(c) } else { true }
+    "${if is_open { "" } else { " " }}$data${if is_closed { "" } else { " " }}"
+}
+
+/// The text that HTML shows, for an editor that takes nothing else.
+priv fn text_of_html(mut p: page.Page, around: dom.NodeId, html: str) -> str {
+    let made = parse_html(mut p, around, html, Reading {}) catch { js.Throw { .. } => return "" }
+    keep_harmless(mut p.dom, made)
+    flatten(p, made).text.replace(OBJECT_CHAR, "")
+}
+
+/// Puts what a fragment holds at a place, whose element is `around`.
+priv fn bring_in(mut p: page.Page, root: dom.NodeId, at: dom.Point, around: dom.NodeId, made: dom.NodeId) -> dom.Point {
+    if p.dom.nodes[made.i].first.is_none() { return at }
+    let block = block_of(p, at.node, root)
+    let has_blocks = p.dom.children(made).any({ c => !is_loose(p, c) })
+    let last = p.dom.deepest_last(made)
+    if !has_blocks && around == block {
+        drop_filler(mut p, root, at)
+        let first = p.dom.nodes[made.i].first
+        let _ = put_node(mut p, at, made)
+        if p.dom.kind(at.node) == .Text && at.at > 0 && collapses(p, around) { hold_spaces(mut p, at, true) }
+        // Text goes into the one in front of it.
+        let (end, before) = (end_of(p, last), p.dom.nodes[last.i].prev)
+        if p.dom.kind(last) == .Text && before.is_some() && p.dom.kind(before) == .Text && before == at.node {
+            end = dom.Point { node: before, at: p.dom.length(before) + p.dom.length(last) }
+            p.dom.replace_text(before, p.dom.length(before), 0, p.dom.nodes[last.i].text.clone())
+            p.dom.remove(last)
+        }
+        // A space that came along shows at the start of a line and at its end, too.
+        let start = dom.Point { node: first, at: 0 }
+        if p.dom.kind(first) == .Text && p.dom.is_connected(first) && collapses(p, around) && !(next_in_line(p, start, true) is .Letter(_, _, _) | .Thing(_)) { hold_spaces(mut p, start, true) }
+        if p.dom.kind(end.node) == .Text && collapses(p, p.dom.parent_element(end.node)) && !(next_in_line(p, end, false) is .Letter(_, _, _) | .Thing(_)) { hold_spaces(mut p, end) }
+        return end
+    }
+    // Blocks on a blank line replace its break, not the div that holds it.
+    if has_blocks && p.dom.is_tag(block, .Div) && p.dom.is_element(at.node) {
+        let br = p.dom.child_at(at.node, at.at)
+        if br.is_some() && p.dom.is_tag(br, .Br) && next_in_line(p, at, true) is .Edge | .End(_, _) {
+            // Go outside the line's formatting. Only wrappers that held the break alone go with it.
+            let (filler, into) = (br, at.node)
+            let (alone, n) = (br, at.node)
+            while n != block && n.is_some() && is_phrase(p.dom, n) {
+                if p.dom.nodes[n.i].first == alone && p.dom.nodes[n.i].last == alone { alone = n }
+                let font = p.dom.is_tag(n, .Font)
+                if p.dom.nodes[n.i].attrs.all({ a => a.is_plain() && (a.name == "style" || font && a.name is "color" | "face" | "size") }) {
+                    filler = alone
+                    into = p.dom.nodes[n.i].parent
+                }
+                n = p.dom.nodes[n.i].parent
+            }
+            let parent = p.dom.nodes[filler.i].parent
+            if parent == into { p.dom.replace(parent, filler, made) } else {
+                // Shift+Enter can leave the same bold or italic on the lines before and after this one.
+                let gap = dom.Point { node: parent, at: p.dom.index_of(filler) }
+                p.dom.remove(filler)
+                let place = split_inline(mut p, into, gap)
+                let _ = put_node(mut p, place, made)
+            }
+            return behind_last(mut p, root, last, at)
+        }
+    }
+    let is_whole = p.dom.first_element(made) == p.dom.nodes[made.i].first && p.dom.nodes[p.dom.nodes[made.i].first.i].next.is_none()
+    if p.dom.is_tag(block, .Li) && (is_whole && is_list(p.dom, p.dom.first_element(made)) || p.dom.children(made).all({ c => p.dom.is_tag(c, .Li) })) {
+        // The items of a list go between those that are there.
+        if is_list(p.dom, p.dom.first_element(made)) { unwrap(mut p, p.dom.nodes[made.i].first) }
+        if is_open_line(p, block) {
+            p.dom.insert(p.dom.nodes[block.i].parent, made, block)
+            p.dom.remove(block)
+            return end_of(p, last)
+        }
+    } else if block == root || !is_text_line(p, block) {
+        // Lines of a place without blocks of its own are only lines, unless nothing is there yet.
+        for c in p.dom.children(made) {
+            if !is_text_line(p, c) || is_open_line(p, block) || is_code(p, c, block) { continue }
+            if p.dom.nodes[c.i].next.is_some() { p.dom.insert(made, p.dom.new_element("br"), p.dom.nodes[c.i].next) }
+            unwrap(mut p, c)
+        }
+        let place = split_inline(mut p, block, at)
+        drop_filler(mut p, root, place)
+        let behind = put_node(mut p, place, made)
+        return behind_last(mut p, root, last, behind)
+    }
+    let after = split_block(mut p, root, at)
+    let rest = block_of(p, after.node, root)
+    for b in [block, rest] { if is_open_line(p, b) { while p.dom.nodes[b.i].first.is_some() { p.dom.remove(p.dom.nodes[b.i].first) } } }
+    // What comes in takes the place of an empty line.
+    if next_in_line(p, dom.Point { node: block, at: p.dom.length(block) }, true) is .End(br, _) && p.dom.is_tag(br, .Br) && next_in_line(p, dom.Point { node: p.dom.nodes[br.i].parent, at: p.dom.index_of(br) }, true) is .End(_, _) { p.dom.remove(br) }
+    let head = p.dom.nodes[made.i].first
+    if fits(p, head, block) {
+        let before = p.dom.deepest_last(block)
+        pour(mut p, head, block)
+        p.dom.remove(head)
+        // The space there ended a line for a moment, and was held.
+        if p.dom.kind(before) == .Text && collapses(p, block) { hold_spaces(mut p, dom.Point { node: before, at: p.dom.length(before) }, true) }
+    } else { while is_loose(p, p.dom.nodes[made.i].first) { p.dom.append(block, p.dom.nodes[made.i].first) } }
+    if p.dom.nodes[made.i].first.is_none() {
+        pour(mut p, rest, block)
+    } else {
+        // The last line goes on with what is behind.
+        let tail = p.dom.nodes[made.i].last
+        if p.dom.nodes[rest.i].first.is_some() && fits(p, tail, rest) {
+            while p.dom.nodes[tail.i].last.is_some() { p.dom.insert(rest, p.dom.nodes[tail.i].last, p.dom.nodes[rest.i].first) }
+            p.dom.remove(tail)
+        } else {
+            while is_loose(p, p.dom.nodes[made.i].last) { p.dom.insert(rest, p.dom.nodes[made.i].last, p.dom.nodes[rest.i].first) }
+            // A block ends the line in front of it as well as a line break.
+            if p.dom.nodes[made.i].last == tail && next_in_line(p, dom.Point { node: rest, at: 0 }, false) is .End(br, _) && p.dom.is_tag(br, .Br) { p.dom.remove(br) }
+        }
+        p.dom.insert(p.dom.nodes[block.i].parent, made, p.dom.nodes[block.i].next)
+        if p.dom.nodes[block.i].first.is_none() { p.dom.remove(block) }
+    }
+    if p.dom.nodes[rest.i].first.is_none() { p.dom.remove(rest) }
+    behind_last(mut p, root, last, after)
+}
+
+/// The place behind what came in, whose end was `last`. If that was only the end of a line, as when somebody copies one with it, nothing is left of that, and what
+/// is `behind` goes on there. An empty line that came last stays open.
+priv fn behind_last(mut p: page.Page, root: dom.NodeId, last: dom.NodeId, behind: dom.Point) -> dom.Point {
+    if !p.dom.is_connected(last) { return clean_up(mut p, root, behind) }
+    if !p.dom.is_element(last) || is_object(p, last) || !is_block(p, last) { return end_of(p, last) }
+    keep_open(mut p, last, root)
+    dom.Point { node: last, at: 0 }
+}
+
+/// Other programs hand over a whole document, with `<!--StartFragment-->` and `<!--EndFragment-->` around what was copied. Nothing else stays, but the table
+/// around cells, which Excel leaves outside, and a list around items.
+priv fn keep_copied(mut d: dom.Dom, root: dom.NodeId) {
+    let (from, to, n) = (dom.NONE, dom.NONE, d.following(root, root))
+    while n.is_some() {
+        if d.kind(n) == .Comment && from.is_none() && d.nodes[n.i].text == "StartFragment" { from = n }
+        if d.kind(n) == .Comment && from.is_some() && d.nodes[n.i].text == "EndFragment" { to = n }
+        n = d.following(n, root)
+    }
+    if to.is_none() { return }
+    let s = dom.Span { from: dom.Point { node: d.nodes[from.i].parent, at: d.index_of(from) + 1 }, to: dom.Point { node: d.nodes[to.i].parent, at: d.index_of(to) } }
+    let at = d.common(s)
+    let (made, _) = d.cut(s, .Move)
+    while d.nodes[at.i].tag is .Table | .Thead | .Tbody | .Tfoot | .Tr | .Colgroup | .Ul | .Ol | .Dl {
+        while d.nodes[at.i].first.is_some() { d.remove(d.nodes[at.i].first) }
+        d.append(at, made)
+        made = at
+        if d.nodes[at.i].tag is .Table | .Ul | .Ol | .Dl { break }
+        at = d.nodes[at.i].parent
+    }
+    while d.nodes[root.i].first.is_some() { d.remove(d.nodes[root.i].first) }
+    d.append(root, made)
+}
+
+/// Takes out of HTML that comes from the clipboard what wasn't copied, and what could run or change more of the page than its place.
+priv fn keep_harmless(mut d: dom.Dom, root: dom.NodeId) {
+    keep_copied(mut d, root)
+    let n = d.following(root, root)
+    while n.is_some() {
+        if d.kind(n) == .Comment || d.nodes[n.i].tag is .Script | .Style | .Meta | .Link | .Title | .Base | .Noscript | .Template | .Object | .Embed {
+            let gone = n
+            n = d.after(n, root)
+            d.remove(gone)
+            continue
+        }
+        let i = d.nodes[n.i].attrs.len()
+        while i > 0 {
+            i -= 1
+            let a: view dom.Attr = d.nodes[n.i].attrs[i]
+            // Animations have a list of values.
+            let runs = a.name.starts_with("on") || a.name == "srcdoc" || a.value.split(";").any({ x => parse_url(x) is .Some(u) && u.scheme == "javascript" })
+            if runs { d.remove_attr_at(n, i) }
+        }
+        n = d.following(n, root)
+    }
+}
+
+/// The same for a page that wants to read it. Nothing in it loads meanwhile.
+priv fn harmless(mut p: page.Page, html: str) -> str {
+    let template = p.dom.new_element("template")
+    let into = p.dom.nodes[template.i].content
+    let made = parse_html(mut p, into, html, Reading {}) catch { js.Throw { .. } => return "" }
+    keep_harmless(mut p.dom, made)
+    htm.serialize(p.dom, made, false)
+}
+
+/// Whether `n` is a block that has text but no other blocks in it.
+priv fn is_text_line(p: page.Page, n: dom.NodeId) -> bool {
+    if p.dom.is_tag(n, .Div) { return !p.dom.children(n).any({ c => !is_loose(p, c) }) }
+    p.dom.nodes[n.i].tag is .P | .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Pre
+}
+
+/// Whether a line that comes in can go on in the line `block`. Headings stay by themselves, and so does code.
+priv fn fits(p: page.Page, n: dom.NodeId, block: dom.NodeId) -> bool {
+    is_text_line(p, n) && !is_code(p, n, block) && (p.dom.nodes[n.i].tag is .P | .Div | .Pre || p.dom.nodes[n.i].tag == p.dom.nodes[block.i].tag)
+}
+
+/// Whether `n` has several lines that would run into one in `block`.
+priv fn is_code(p: page.Page, n: dom.NodeId, block: dom.NodeId) -> bool {
+    p.dom.is_tag(n, .Pre) && !keeps_feeds(p, block) && p.dom.text_content(n).trim().contains("\n")
+}
+
+/// Splits the formatting around a place, so that it is right in `block`.
+priv fn split_inline(mut p: page.Page, block: dom.NodeId, at: dom.Point) -> dom.Point {
+    let place = at
+    while place.node != block {
+        let n = place.node
+        let around = p.dom.nodes[n.i].parent
+        if place.at > 0 && place.at < p.dom.length(n) {
+            if p.dom.kind(n) == .Text { let _ = p.dom.split_text(n, place.at) } else {
+                let made = shell_of(mut p, n)
+                p.dom.insert(around, made, p.dom.nodes[n.i].next)
+                while p.dom.child_at(n, place.at).is_some() { p.dom.append(made, p.dom.child_at(n, place.at)) }
+            }
+        }
+        place = dom.Point { node: around, at: p.dom.index_of(n) + (if place.at == 0 { 0 } else { 1 }) }
+    }
+    place
+}
+
+/// Whether nothing shows in a block, or only a `<br>` that keeps it open.
+priv fn is_open_line(p: page.Page, block: dom.NodeId) -> bool {
+    let n = p.dom.following(block, block)
+    while n.is_some() {
+        if p.dom.kind(n) == .Text && !shows_nothing(p, n) || is_object(p, n) { return false }
+        n = p.dom.following(n, block)
+    }
+    true
+}
+
+/// Takes out a `<br>` behind a place that only kept the line open.
+priv fn drop_filler(mut p: page.Page, root: dom.NodeId, at: dom.Point) {
+    let next = if p.dom.is_element(at.node) { p.dom.child_at(at.node, at.at) } else { dom.NONE }
+    if next.is_some() && p.dom.is_tag(next, .Br) && ends_block(p, next, root) { p.dom.remove(next) }
+}
+
+/// The place behind all that is in `n` or, if nothing can be in it, behind `n`.
+priv fn end_of(p: page.Page, n: dom.NodeId) -> dom.Point {
+    if p.dom.kind(n) == .Text || !is_object(p, n) && !(p.dom.nodes[n.i].tag is .Br | .Hr) { return dom.Point { node: n, at: p.dom.length(n) } }
+    dom.Point { node: p.dom.nodes[n.i].parent, at: p.dom.index_of(n) + 1 }
+}

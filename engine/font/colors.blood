@@ -1,0 +1,405 @@
+/// Glyphs in colour. A font can have pictures of them, in `CBDT` or `sbix`, or outlines that lie on top of each other in
+/// several colours, in `COLR`. The newer kind of that is in `graph.blood`.
+namespace font
+
+/// How a font has colours, if it does.
+@derive(Copy, Eq)
+priv enum Colors { None, Strikes, Pictures, Layers }
+
+/// A picture of a glyph, and where it goes at size 1: to the right of the pen and down.
+pub struct Stamp {
+    pub picture: paint.Bitmap
+    pub place: paint.Rect
+}
+
+/// Pictures that were decoded before, by font and glyph, or drawn, by all that they depend on.
+pub struct Stamps {
+    priv index: Map<StampKey, ()>
+    /// In the order of `index`.
+    priv list: Vec<Stamp>
+    priv pixels: u64
+}
+
+/// `size` has the bits of the font size in pixels, and is 0 for a picture of the font, where `face` is the font. `ink` is the
+/// colour of the text, and `phase` how many quarters of a pixel it is on the right of a whole one.
+@derive(Copy, Eq, Hash)
+pub struct StampKey {
+    pub face: u32
+    pub glyph: u32
+    pub size: u32 = 0
+    pub ink: u32 = 0
+    pub phase: u8 = 0
+}
+
+/// When there are more pixels than this, all are forgotten.
+priv const MAX_STAMPS: u64 = 8_000_000
+
+pub fn Stamps.new() -> Stamps { Stamps { index: Map.new(), list: [], pixels: 0 } }
+
+priv fn colors_of(data: [u8], tables: [(u64, u64); 38]) -> Colors {
+    if !span(data, tables, CBDT).is_empty() && !span(data, tables, CBLC).is_empty() { .Strikes }
+    else if !span(data, tables, SBIX).is_empty() { .Pictures }
+    else if !span(data, tables, COLR).is_empty() && !span(data, tables, CPAL).is_empty() { .Layers } else { .None }
+}
+
+/// Whether some glyphs of a face are in colour.
+@inline
+pub fn Fonts.has_colors(f: Fonts, face: u32) -> bool { face < f.faces.len() && f.fonts[f.faces[face].look.font].colors != .None }
+
+/// How large a face is drawn, as a share of the size of its text.
+pub fn Fonts.scale(f: Fonts, face: u32) -> f32 { f.faces[face].look.scale }
+
+/// How large the emoji of macOS are in text of this size, and how far they reach below its baseline, both in pixels of the screen. Small ones are larger than
+/// letters. Their font says nothing of that: these are the numbers of CoreText on macOS 15, 26 and 27, and what Chrome shows there.
+priv fn swollen(size: f32) -> (f32, f32) { if size <= 16.0 { (size * 1.25, size / 4.0) } else if size < 24.0 { (size / 2.0 + 12.0, 6.0 - size / 8.0) } else { (size, size / 8.0) } }
+
+/// For a face with those: the one that draws them in text of this size, what their widths go by, and how far down they are.
+fn Fonts.swell(mut f: Fonts, face: u32, size: f32) -> Option<(u32, f64, f32)> {
+    let look = f.faces[face].look
+    if f.fonts[look.font].custom != .Swells { return .None }
+    // Text that grows doesn't get a face for each of its sizes.
+    let own = (size * look.adjust * f.grid * 4.0).round().max(1.0) / 4.0
+    let (large, low) = swollen(own)
+    let by = large / own
+    .Some((f.face_number(Look { scale: look.scale * by, adjust: look.adjust * by, ..look }), (round(large) / look.adjust * look.scale / f.grid / f.fonts[look.font].units).to_f64(), low / f.grid))
+}
+
+/// The picture of a glyph, 0 wide if it has none.
+pub fn Fonts.stamp(mut f: Fonts, face: u32, glyph: u32) -> view Stamp from { f } {
+    let n = if face < f.faces.len() { f.faces[face].look.font } else { 0 }
+    let key = StampKey { face: n, glyph }
+    if !f.has_stamp(key) {
+        let s = f.fonts[n].read_stamp(glyph) ?? Stamp { picture: paint.Bitmap { width: 0, height: 0, pixels: [], opaque: false }, place: paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+        f.masks.lacks = f.masks.lacks || s.picture.width == 0 && f.fonts[n].colors is .Strikes | .Pictures && f.fonts[n].letters.is_out
+        f.keep_stamp(key, move s)
+    }
+    f.stamp_of(key)
+}
+
+pub fn Fonts.has_stamp(f: Fonts, key: StampKey) -> bool { f.stamps.index.contains(key) }
+
+/// Keeps a picture that isn't kept yet.
+pub fn Fonts.keep_stamp(mut f: Fonts, key: StampKey, move s: Stamp) {
+    if f.stamps.pixels > MAX_STAMPS { f.stamps = Stamps.new() }
+    f.stamps.pixels += s.picture.pixels.len() + 1
+    let _ = f.stamps.index.ensure(key, ())
+    f.stamps.list.push(move s)
+}
+
+/// A picture that is kept.
+pub fn Fonts.stamp_of(mut f: Fonts, key: StampKey) -> view Stamp from { f } { f.stamps.list[f.stamps.index.ensure(key, ())] }
+
+/// The outlines that make up a glyph, the lowest first: their glyphs and colours. `None` is the colour of the text.
+pub fn Fonts.layers(f: Fonts, face: u32, glyph: u32) -> Vec<(u32, Option<css.Color>)> {
+    if face >= f.faces.len() { return [] }
+    let font = f.fonts[f.faces[face].look.font]
+    let paints: view Vec<u32> = f.paints.keys_view()[f.faces[face].look.paints]
+    [(g, paint_at(font.table(CPAL), paints, entry)) for (g, entry) in font.layers(glyph)]
+}
+
+/// The same with their numbers in the palette.
+fn Font.layers(f: Font, glyph: u32) -> Vec<(u32, u64)> {
+    if f.colors != .Layers { return [] }
+    let d = f.table(COLR)
+    let (count, records, layers) = (u16_at(d, 2), u32_at(d, 4), u32_at(d, 8))
+    let i = first_where(count, { i => u16_at(d, records + 6 * i) >= glyph.to_u64() })
+    if i == count || u16_at(d, records + 6 * i) != glyph.to_u64() { return [] }
+    let (first, much) = (u16_at(d, records + 6 * i + 2), u16_at(d, records + 6 * i + 4))
+    [(u16_at(d, layers + 4 * k).to_u32(), u16_at(d, layers + 4 * k + 2)) for k in first..std.num.min(first + much, u16_at(d, 12))]
+}
+
+/// An entry of the palette that starts at `palette`. `None` stands for the colour of the text.
+priv fn palette_color(colors: [u8], palette: u64, entry: u64) -> Option<css.Color> {
+    if entry == 0xFFFF { return .None }
+    // Blue, green, red and alpha.
+    let x = u32_at(colors, palette + 4 * entry).to_u32()
+    .Some(css.Color { rgba: (x >> 8 & 255) << 24 | (x >> 16 & 255) << 16 | (x >> 24) << 8 | x & 255 })
+}
+
+/// Finds and decodes the picture of a glyph.
+priv fn Font.read_stamp(f: Font, glyph: u32) -> Option<Stamp> {
+    let turns = false
+    let found = match f.colors { .Strikes => f.find_strike(glyph), .Pictures => f.find_picture(glyph, 0, mut turns), _ => return .None }
+    let .Some((file, size, left, top)) = found else { return .None }
+    if size == 0.0 { return .None }
+    let .Some(picture) = paint.Bitmap.decode(file) else { return .None }
+    let across = picture.width.to_u64()
+    if turns { for y in 0..picture.height.to_u64() { for x in 0..across / 2 { picture.pixels.swap(y * across + x, (y + 1) * across - 1 - x) } } }
+    let (w, h) = (picture.width.to_f32() / size, picture.height.to_f32() / size)
+    // `sbix` says where the lower edge is.
+    let y = if f.colors == .Strikes { -top / size } else { -top / size - h }
+    .Some(Stamp { place: paint.Rect { x: left / size, y, w, h }, picture: move picture })
+}
+
+/// The file with the picture of a glyph from `CBDT`, how many pixels it has to the em, and how far its upper left corner is
+/// to the right of the pen and above it.
+fn Font.find_strike(f: Font, glyph: u32) -> Option<([u8], f32, f32, f32)> from { f } {
+    let ((from, to), size, image, shared) = f.strike(glyph)?
+    let x = f.bytes(f.letters, CBDT, from, to)
+    if x.is_empty() { return .None }
+    // Height, width, and then the two that matter: with 5 or 8 numbers in all, or in the other table.
+    let (sizes, at) = match image { 17 => (part(x, 0, 5), 5u64), 18 => (part(x, 0, 8), 8u64), 19 => (part(f.table(CBLC), shared, 8), 0u64), _ => return .None }
+    let (left, top) = (u8_at(sizes, 2).to_u8().to_i8(), u8_at(sizes, 3).to_u8().to_i8())
+    .Some((part(x, at + 4, u32_at(x, at)), size.to_f32(), left.to_f32(), top.to_f32()))
+}
+
+/// Where that lies in `CBDT`, how many pixels it has to the em, how it begins, and for pictures that are all alike, where in `CBLC` it says how large.
+// shortcut: always from the largest set of pictures, until a font has one that is drawn for small sizes
+fn Font.strike(f: Font, glyph: u32) -> Option<((u64, u64), u64, u64, u64)> {
+    let (places, glyph) = (f.table(CBLC), glyph.to_u64())
+    let (best, size) = (0u64, 0u64)
+    for i in 0..std.num.min(u32_at(places, 4), 64) {
+        let at = 8 + 48 * i
+        if glyph >= u16_at(places, at + 40) && glyph <= u16_at(places, at + 42) && u8_at(places, at + 45) > size {
+            best = at
+            size = u8_at(places, at + 45)
+        }
+    }
+    if size == 0 { return .None }
+    let list = u32_at(places, best)
+    for i in 0..std.num.min(u32_at(places, best + 8), 65536) {
+        let (first, last) = (u16_at(places, list + 8 * i), u16_at(places, list + 8 * i + 2))
+        if glyph < first || glyph > last { continue }
+        let part_ = list + u32_at(places, list + 8 * i + 4)
+        let (kind, image, data) = (u16_at(places, part_), u16_at(places, part_ + 2), u32_at(places, part_ + 4))
+        let (n, own) = (glyph - first, part_ + 8)
+        let (from, to, shared) = match kind {
+            1 => (u32_at(places, own + 4 * n), u32_at(places, own + 4 * n + 4), 0u64)
+            2 => (u32_at(places, own) * n, u32_at(places, own) * (n + 1), own + 4)
+            3 => (u16_at(places, own + 2 * n), u16_at(places, own + 2 * n + 2), 0u64)
+            4 => {
+                let count = u32_at(places, own)
+                let k = first_where(count, { k => u16_at(places, own + 4 + 4 * k) >= glyph })
+                if k == count || u16_at(places, own + 4 + 4 * k) != glyph { return .None }
+                (u16_at(places, own + 6 + 4 * k), u16_at(places, own + 10 + 4 * k), 0u64)
+            }
+            5 => {
+                let count = u32_at(places, own + 12)
+                let k = first_where(count, { k => u16_at(places, own + 16 + 2 * k) >= glyph })
+                if k == count || u16_at(places, own + 16 + 2 * k) != glyph { return .None }
+                (u32_at(places, own) * k, u32_at(places, own) * (k + 1), own + 4)
+            }
+            _ => return .None
+        }
+        return if to <= from { .None } else { .Some(((data + from, data + to), size, image, shared)) }
+    }
+    .None
+}
+
+/// The same from `sbix`, with the lower left corner. `turns`: left and right have to change places.
+priv fn Font.find_picture(f: Font, glyph: u32, depth: u32, mut turns: bool) -> Option<([u8], f32, f32, f32)> from { f } {
+    let (from, to) = f.picture_at(glyph)
+    let x = f.bytes(f.letters, SBIX, from, to)
+    if x.is_empty() { return .None }
+    if other_picture(x) is .Some((other, is_seen_back)) {
+        if is_seen_back { turns = !turns }
+        return if depth > 4 { .None } else { f.find_picture(other, depth + 1, mut turns) }
+    }
+    .Some((part(x, 8, x.len()), u16_at(f.table(SBIX), f.best_size(glyph)).to_f32(), i16_at(x, 0).to_f32(), i16_at(x, 2).to_f32()))
+}
+
+/// Where that lies in `sbix`.
+fn Font.picture_at(f: Font, glyph: u32) -> (u64, u64) {
+    let (d, best) = (f.table(SBIX), f.best_size(glyph))
+    if best == 0 || glyph >= f.glyphs { return (0, 0) }
+    (best + u32_at(d, best + 4 + 4 * glyph.to_u64()), best + u32_at(d, best + 8 + 4 * glyph.to_u64()))
+}
+
+/// The largest size that has a picture of it: where that begins in there, or 0.
+priv fn Font.best_size(f: Font, glyph: u32) -> u64 {
+    let (d, best, size) = (f.table(SBIX), 0u64, 0u64)
+    for i in 0..std.num.min(u32_at(d, 4), 64) {
+        let at = u32_at(d, 8 + 4 * i)
+        if u16_at(d, at) > size && u32_at(d, at + 8 + 4 * glyph.to_u64()) > u32_at(d, at + 4 + 4 * glyph.to_u64()) {
+            best = at
+            size = u16_at(d, at)
+        }
+    }
+    best
+}
+
+/// `dupe`: the picture of another glyph, which this one names. `flip`: the same seen in a mirror.
+priv fn other_picture(x: [u8]) -> Option<(u32, bool)> { if u32_at(x, 4) is 0x6475_7065 | 0x666C_6970 { .Some((u16_at(x, 8).to_u32(), u32_at(x, 4) == 0x666C_6970)) } else { .None } }
+
+/// So many pixels to the em are enough for text on any screen.
+priv const ENOUGH: u64 = 96
+
+/// `sbix` in one size only, without its pictures: the least with `size` pixels to the em, or the largest there is. And where it would have to begin in the whole one for each picture to lie
+/// where it does. macOS has emoji in nine sizes, which take 190 MB.
+priv fn in_one_size(d: [u8], glyphs: u64, size: u64) -> Option<(Vec<u8>, u64)> {
+    let (best, at): (u64, u64) = (0, 0)
+    for i in 0..std.num.min(u32_at(d, 4), 64) {
+        let x = u32_at(d, 8 + 4 * i)
+        let has = u16_at(d, x)
+        if if best < size { has > best } else { has >= size && has < best } {
+            best = has
+            at = x
+        }
+    }
+    if best == 0 || at < 12 { return .None }
+    let one: Vec<u8> = part(d, 0, 4).to_vec()
+    one.push_u32_be(1)
+    one.push_u32_be(12)
+    one.push_bytes(part(d, at, 8 + 4 * glyphs))
+    .Some((one, at - 12))
+}
+
+// --- Which text is pictures ---------------------------------------------------------------------
+
+/// Characters that are pictures in colour unless the text says otherwise.
+pub fn is_picture(c: u32) -> bool {
+    if c < 0x231A { return false }
+    let signs: [u32] = [
+        0x231A, 0x231B, 0x23E9, 0x23EA, 0x23EB, 0x23EC, 0x23F0, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615, 0x267F, 0x2693, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4, 0x26C5, 0x26CE, 0x26D4,
+        0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26FA, 0x26FD, 0x2705, 0x270A, 0x270B, 0x2728, 0x274C, 0x274E, 0x2753, 0x2754, 0x2755, 0x2757, 0x2795, 0x2796, 0x2797, 0x27B0, 0x27BF, 0x2B1B, 0x2B1C,
+        0x2B50, 0x2B55,
+        0x261D, 0x26F9, 0x270C, 0x270D,
+    ]
+    c >= 0x1F000 && c < 0x20000 && !is_among(c, SELDOM_IN_COLOR) || c >= 0x2648 && c <= 0x2653 || signs.any({ s => s == c })
+}
+
+/// Smaller signs that can be pictures as well, with a `-` between the ends of a run. And those among the pictures that usually
+/// aren't in colour. Both from Unicode's emoji-data.txt.
+priv const CAN_BE_PICTURES: str = "#*0-9©®‼⁉™ℹ↔-↙↩↪⌚⌛⌨⏏⏩-⏳⏸-⏺Ⓜ▪▫▶◀◻-◾☀-☄☎☑☔☕☘☝☠☢☣☦☪☮☯☸-☺♀♂♈-♓♟♠♣♥♦♨♻♾♿⚒-⚗⚙⚛⚜⚠⚡⚧⚪⚫⚰⚱⚽⚾⛄⛅⛈⛎⛏⛑⛓⛔⛩⛪⛰-⛵⛷-⛺⛽✂✅✈-✍✏✒✔✖✝✡✨✳✴❄❇❌❎❓-❕❗❣❤➕-➗➡➰➿⤴⤵⬅-⬇⬛⬜⭐⭕〰〽㊗㊙"
+priv const SELDOM_IN_COLOR: str = "🅰🅱🅾🅿🈂🈷🌡🌤-🌬🌶🍽🎖🎗🎙-🎛🎞🎟🏍🏎🏔-🏟🏳🏵🏷🐿👁📽🕉🕊🕯🕰🕳🕶-🕹🖇🖊-🖍🖥🖨🖱🖲🖼🗂-🗄🗑-🗓🗜-🗞🗡🗣🗨🗯🗳🗺🛋🛍-🛏🛠-🛥🛩🛰🛳"
+
+/// Hands and people, which are pictures as in Chrome, though Unicode has them plain, and so has a page that asks for `font-variant-emoji: unicode`.
+priv const PLAIN_IN_UNICODE: str = "☝⛹✌✍🏋🏌🕴🕵🖐"
+
+/// Whether a character is in such a list.
+priv fn is_among(c: u32, list: str) -> bool {
+    let (last, run) = (0u32, false)
+    for x: u32 in list.chars() {
+        if x == '-' {
+            run = true
+            continue
+        }
+        if x == c || run && c > last && c < x { return true }
+        run = false
+        last = x
+    }
+    false
+}
+
+/// How a cluster is to look: a picture in colour or a plain sign, by the two selectors for that, a picture where the page brings no
+/// font for it, or however the first font has it.
+priv const PICTURE: u32 = 0xFE0F
+priv const PLAIN: u32 = 0xFE0E
+priv const COLORED: u32 = 1
+priv const AS_FOUND: u32 = 0
+
+/// The same for one that starts with `c` and goes on with `rest`. Flags are two letters.
+priv fn look_of(c: u32, rest: [u32], how: css.Emoji) -> u32 {
+    let next = if rest.len > 0 { rest[0] } else { 0 }
+    // The frame of a key around a digit.
+    let key = rest.any({ x => x == 0x20E3 })
+    if next == PLAIN || next == PICTURE && (c >= 0xA9 || key) { return next }
+    if next >= 0x1F3FB && next <= 0x1F3FF { return COLORED }
+    if how == .Normal { return if key || is_picture(c) { COLORED } else { AS_FOUND } }
+    if !(c >= 0x1F000 && c < 0x20000 || is_among(c, CAN_BE_PICTURES)) { return AS_FOUND }
+    if how == .Emoji || how == .Unicode && is_picture(c) && !is_among(c, PLAIN_IN_UNICODE) { PICTURE } else { PLAIN }
+}
+
+/// The face that has all characters of a cluster in the look that it wants. First come the page's fonts that know the first one with
+/// that selector. Of the fonts that a page brings along the first counts as one with colours, unless the text or the style asks for
+/// these. Asks for fonts on the way. `None` where `find` decides.
+fn Fonts.find_look(mut f: Fonts, stack: u64, all: [u32], wanted: u32) -> Option<u32> {
+    let c = all[0]
+    // A font behind the others may have it in a better look.
+    f.strayed = true
+    let waits = false
+    for exact in [true, false] {
+        for i in 0..f.stacks[stack].picks.len() {
+            let p = f.stacks[stack].picks[i]
+            let own = f.sources[p.source].declared
+            if !within(f.sources[p.source].ranges, c) { continue }
+            if p.face != NO_FACE {
+                let font = f.fonts[f.faces[p.face].look.font]
+                let fits = if exact { font.variant(c, wanted).is_some() } else if wanted == PLAIN { font.colors == .None } else { font.colors != .None || own && wanted == COLORED }
+                if fits && font.has_all(all) { return .Some(p.face) }
+            } else if own && !waits && !f.sources[p.source].is_late {
+                // One by one, as in `find`.
+                waits = true
+                f.ask_source(p.source)
+                f.wait(stack, p.source, c)
+            }
+        }
+    }
+    if wanted == PLAIN { return .None }
+    let q = f.stacks[stack].query
+    let there = false
+    for i in 0..f.sources.len() {
+        if f.sources[i].declared { continue }
+        let .Here(n) = f.sources[i].state else { continue }
+        if f.fonts[n].colors == .None { continue }
+        there = true
+        if f.fonts[n].has_all(all) { return .Some(f.face_for(n, i, q, f.look_size(stack))) }
+    }
+    // Whoever has this one has them all.
+    if !there { f.want_character(0x1F600, q) }
+    .None
+}
+
+/// Whether a font has a letter and what goes on it, in one glyph or in several.
+fn Font.has_all(f: Font, all: [u32]) -> bool {
+    let c = all[0]
+    for next in all[1..] {
+        if is_hidden(next) { continue }
+        let both = composed(c, next)
+        if both != 0 && f.glyph(both) != 0 {
+            c = both
+            continue
+        }
+        if !f.has(c) { return false }
+        c = next
+    }
+    f.has(c)
+}
+
+priv fn Font.has(f: Font, c: u32) -> bool {
+    if f.glyph(c) != 0 { return true }
+    let .Some(parts) = parts_of(c) else { return false }
+    parts.all({ x => x == 0 || f.glyph(x) != 0 })
+}
+
+priv fn Font.has_cluster(f: Font, all: [u32], selector: u32) -> bool { (selector == 0 || f.variant(all[0], selector).is_some()) && f.has_all(all) }
+
+/// The face for a character, and its glyph there: that of its whole cluster, or the one that `find` has for it. When `more` follows,
+/// the font of the cluster may only have the two in one glyph.
+fn Fonts.find_in(mut f: Fonts, whole: Option<u32>, stack: u64, c: u32, more: bool) -> (u32, u32) {
+    if whole is .Some(one) {
+        let g = f.fonts[f.faces[one].look.font].glyph(c)
+        if g != 0 || more { return (one, g) }
+    }
+    f.find(stack, c)
+}
+
+/// The first face that has all of a letter with accents, or that knows a letter with a selector for one of its looks: one of the page's
+/// fonts, or of the system. `None` when each goes its own way.
+fn Fonts.find_cluster(mut f: Fonts, stack: u64, all: [u32]) -> Option<u32> {
+    let selector = if is_selector(all[1]) { all[1] } else { 0 }
+    if selector == 0 && all[1..].all({ x => is_hidden(x) }) { return .None }
+    let (first, _) = f.find(stack, all[0])
+    for i in 0..f.stacks[stack].picks.len() {
+        let p = f.stacks[stack].picks[i]
+        if p.face == NO_FACE || p.stand_in && p.face != first || !all.all({ c => is_hidden(c) || within(f.sources[p.source].ranges, c) }) { continue }
+        if f.fonts[f.faces[p.face].look.font].has_cluster(all, selector) {
+            f.stacks[stack].needs(i)
+            return .Some(p.face)
+        }
+    }
+    f.strayed = true
+    // That of the letter comes before those that are here for other text, but not the built-in one.
+    let own = f.faces[first].look.font
+    if own != 0 && f.fonts[own].has_cluster(all, selector) { return .Some(first) }
+    let q = f.stacks[stack].query
+    // Pictures come last.
+    for colored in [false, true] {
+        for i in 0..f.sources.len() {
+            if f.sources[i].declared { continue }
+            let .Here(n) = f.sources[i].state else { continue }
+            if (f.fonts[n].colors != .None) == colored && f.fonts[n].has_cluster(all, selector) { return .Some(f.face_for(n, i, q, f.look_size(stack))) }
+        }
+    }
+    .None
+}

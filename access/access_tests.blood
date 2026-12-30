@@ -1,0 +1,299 @@
+namespace hemo.access
+
+/// An item with a text and others in it.
+priv fn item(id: u64, role: str, text: str, move inside: Vec<u64>) -> page.Item { page.Item { id, role: role.clone(), text: text.clone(), inside, states: page.SHOWS | page.ENABLED } }
+
+/// A page: a heading, a paragraph "One link here", and a table of two rows.
+priv fn some_page() -> Tree {
+    let t = Tree.new(7, 0)
+    let _ = t.take([
+        item(1, "page", "\u{FFFC}\u{FFFC}\u{FFFC}", [2, 3, 5]), item(2, "heading", "News", []), item(3, "paragraph", "One \u{FFFC} here", [4]), item(4, "link", "link", []),
+        item(5, "table", "\u{FFFC}\u{FFFC}", [6, 7]), item(6, "row", "\u{FFFC}\u{FFFC}", [8, 9]), item(7, "row", "\u{FFFC}\u{FFFC}", [10, 11]),
+        page.Item { cell: .Some(page.ItemCell { row: 0, column: 0, high: 1, wide: 1 }), ..item(8, "columnheader", "Name", []) }, page.Item { cell: .Some(page.ItemCell { row: 0, column: 1, high: 1, wide: 1 }), ..item(9, "columnheader", "Price", []) },
+        page.Item { cell: .Some(page.ItemCell { row: 1, column: 0, high: 1, wide: 1 }), ..item(10, "cell", "Tea", []) }, page.Item { cell: .Some(page.ItemCell { row: 1, column: 1, high: 1, wide: 1 }), ..item(11, "cell", "3", []) },
+    ])
+    t.is_there = true
+    t
+}
+
+test "assistive programs: a tree knows what is where" {
+    let t = some_page()
+    assert t.inside(1) == [2, 3, 5] && t.up.get_cloned(4) == .Some((3, 0)) && t.hole_of(4) == .Some(4) && t.is_in(4, 1) && !t.is_in(4, 5)
+    assert t.around(10, ["table"]) == 5 && [c.0 for c in t.cells(5)] == [8, 9, 10, 11]
+    // The caret in the link is behind its hole in what is around it, too.
+    t.caret = .Some((4, 2))
+    assert t.caret_in(4) == 2 && t.caret_in(3) == 4 && t.caret_in(1) == 1 && t.caret_in(2) == -1
+    // From the second letter of the heading to the link.
+    t.from = .Some((2, 1))
+    assert t.selected_in(2) == .Some((1, 4)) && t.selected_in(3) == .Some((0, 5)) && t.selected_in(4) == .Some((0, 2)) && t.selected_in(5).is_none() && t.selected_in(1) == .Some((0, 2))
+    // The other way around it is the same.
+    t.caret = .Some((2, 1))
+    t.from = .Some((4, 2))
+    assert t.selected_in(2) == .Some((1, 4)) && t.selected_in(3) == .Some((0, 5))
+    // What changes, and what goes with it.
+    let old = t.take([item(3, "paragraph", "One", [])])
+    assert old.len() == 2 && old[0].0.id == 3 && old[1].0.id == 4 && !t.items.contains(4)
+}
+
+@target(os: "linux")
+test "the magnifier listens for the caret and focus without asking about a window" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, hemo.Sockets, hemo.Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let (ours, theirs) = std.os.unix_pair_nonblocking() ?? { assert false; return }
+        let a = Access.new(hemo.window.Bus.new(-1))
+        a.bus = hemo.window.Bus.new(std.os.into_raw(move ours))
+        a.bus.is_open = true
+        a.is_known = true
+        let registry = hemo.window.Bus.new(std.os.into_raw(move theirs))
+        registry.is_open = true
+        let followed: Vec<str> = []
+        hemo.with_lab(true) { mut b =>
+            for event in ["Object:StateChanged:Selected", "Object:StateChanged:Focused", "Object:TextCaretMoved"] {
+                a.is_seen = false
+                let v = hemo.window.Values.new()
+                v.text(":1.6")
+                v.text(event)
+                registry.signal("/org/a11y/atspi/registry", "org.a11y.atspi.Registry", "EventListenerRegistered", "ss", v.bytes)
+                assert !registry.flush()
+                a.is_ready = true
+                a.work(mut b, Sight {})
+                if a.is_seen { followed.push(event.clone()) }
+            }
+        }
+        std.sys.close_raw(registry.fd)
+        a.close()
+        assert followed == ["Object:StateChanged:Focused", "Object:TextCaretMoved"]
+    } }
+}
+
+@target(os: "linux")
+test "the magnifier asks for the caret at the end of the field" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, hemo.Sockets, hemo.Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let wanted: Vec<page.In> = []
+        hemo.with_lab(true) { mut b =>
+            let (_, shown) = b.pretend_tab("https://a.example/")
+            let a = Access.new(hemo.window.Bus.new(-1))
+            let t = Tree.new(shown, 0)
+            let _ = t.take([item(1, "page", "\u{FFFC}", [2]), item(2, "textbox", "four", [])])
+            a.trees.push(move t)
+            let v = hemo.window.Values.new()
+            v.int(4)
+            v.word(1)
+            let m = hemo.window.Letter { kind: hemo.window.CALLED, answers: 0, name: "GetCharacterExtents", interface: "org.a11y.atspi.Text", body: v.bytes.into_vec() }
+            let out = hemo.window.Values.new()
+            assert a.answer(mut b, .Item(shown, 2), m, mut out) is .Later
+            wanted = b.sent(shown)
+        }
+        assert wanted.any({ x => x is .Access(.Where { parts, .. }) && parts == [(2, .Some((4, 4)))] })
+    } }
+}
+
+@target(os: "linux")
+test "the paragraph Orca was reading has no children after a reload" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, hemo.Sockets, hemo.Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let a = Access.new(hemo.window.Bus.new(-1))
+        a.is_known = true
+        a.bus = hemo.window.Bus.new(1000)
+        a.bus.is_open = true
+        a.trees.push(some_page())
+        let v = hemo.window.Values.new()
+        v.text("org.a11y.atspi.Accessible")
+        v.text("ChildCount")
+        let count = hemo.window.Letter { kind: hemo.window.CALLED, answers: 0, serial: 1, path: Thing.Item(7, 3).path(), interface: "org.freedesktop.DBus.Properties", name: "Get", body: v.bytes.into_vec() }
+        hemo.with_lab(true) { mut b =>
+            a.calls.push_back(count.clone())
+            a.work(mut b, Sight { shown: 7 })
+            a.calls.push_back(hemo.window.Letter { serial: 2, ..count.clone() })
+            a.calls.push_back(hemo.window.Letter { serial: 3, name: "GetIndexInParent", interface: "org.a11y.atspi.Accessible", body: [], ..count.clone() })
+            a.calls.push_back(hemo.window.Letter { serial: 4, path: "/org/a11y/atspi/accessible/unknown", ..count.clone() })
+            a.work(mut b, Sight {})
+        }
+        a.bus.inbox.push_bytes(a.bus.outbox)
+        let replies = a.bus.digest() ?? []
+        for (n, children) in [(1u32, 1i32), (2, 0)] {
+            let i = replies.find_index({ m => m.answers == n }) ?? { assert false; return }
+            let data = replies[i].given()
+            assert data.type() == "i" && data.int() == children
+        }
+        assert replies.any({ m => m.answers == 3 && m.name == "org.freedesktop.DBus.Error.UnknownObject" })
+        assert replies.any({ m => m.answers == 4 && m.name == "org.freedesktop.DBus.Error.UnknownObject" })
+    } }
+}
+
+test "Orca can ask for text in a live region even before its first announcement" {
+    let a = Access.new(hemo.window.Bus.new(-1))
+    let t = Tree.new(7, 0)
+    let _ = t.take([item(1, "page", "\u{FFFC}", [3]), log("\u{FFFC}", [4]), said_there(4, "")])
+    a.trees.push(move t)
+    assert a.interfaces(.Item(7, 4)).contains("Text")
+}
+
+test "Orca knows when a question stops being an alert before focus moves into it" {
+    provide { std.sys.Host } {
+        let a = Access.new(hemo.window.Bus.new(-1))
+        a.is_known = true
+        a.bus = hemo.window.Bus.new(1000)
+        a.bus.is_open = true
+        let t = Tree.new(7, 0)
+        let _ = t.take([item(1, "page", "\u{FFFC}", [2]), item(2, "alert", "May it?", [])])
+        a.trees.push(move t)
+        let old = a.trees[0].take([item(2, "group", "May it?", [])])
+        a.tell_changes(0, old)
+        a.bus.inbox.push_bytes(a.bus.outbox)
+        let signals = a.bus.digest() ?? []
+        assert signals.len() == 1 && signals[0].name == "PropertyChange" && signals[0].path == Thing.Item(7, 2).path()
+        let data = signals[0].given()
+        assert data.text() == "accessible-role" && data.int() == 0 && data.int() == 0 && data.type() == "i" && data.int() == 39
+    }
+}
+
+test "Orca gets the current name when a dialog comes back with a different purpose" {
+    provide { std.sys.Host } {
+        let a = Access.new(hemo.window.Bus.new(-1))
+        a.is_known = true
+        a.bus = hemo.window.Bus.new(1000)
+        a.bus.is_open = true
+        let t = Tree.new(7, 0)
+        let _ = t.take([item(1, "page", "\u{FFFC}", [2]), page.Item { name: "History", ..item(2, "dialog", "", []) }])
+        let _ = t.take([item(1, "page", "", [])])
+        a.trees.push(move t)
+        a.trees[0].focus = 3
+        let old = a.trees[0].take([item(1, "page", "\u{FFFC}", [2]), page.Item { name: "Bookmarks", ..item(2, "dialog", "\u{FFFC}", [3]) }, item(3, "textbox", "", [])])
+        a.tell_changes(0, old)
+        a.bus.inbox.push_bytes(a.bus.outbox)
+        let signals = a.bus.digest() ?? []
+        let i = signals.find_index({ m => m.name == "PropertyChange" && m.path == Thing.Item(7, 2).path() }) ?? { assert false; return }
+        let data = signals[i].given()
+        assert data.text() == "accessible-name" && data.int() == 0 && data.int() == 0 && data.type() == "s" && data.text() == "Bookmarks"
+        // The empty Downloads dialog gets focus itself. Orca already reads its name.
+        a.bus.outbox.clear()
+        let _ = a.trees[0].take([item(1, "page", "", [])])
+        a.trees[0].focus = 4
+        let old = a.trees[0].take([item(1, "page", "\u{FFFC}", [4]), page.Item { name: "Downloads", ..item(4, "dialog", "", []) }])
+        a.tell_changes(0, old)
+        a.bus.inbox.push_bytes(a.bus.outbox)
+        let next = a.bus.digest() ?? []
+        assert !next.any({ m => m.name == "PropertyChange" })
+    }
+}
+
+test "Orca gets the words of new and replaced live content once" {
+    provide { std.sys.Host } {
+        let a = Access.new(hemo.window.Bus.new(-1))
+        a.is_known = true
+        a.bus = hemo.window.Bus.new(1000)
+        a.bus.is_open = true
+        let t = Tree.new(7, 0)
+        t.is_loaded = true
+        let _ = t.take([item(1, "page", "", [])])
+        a.trees.push(move t)
+        // A newly visible alert, a replacement with the same placeholder, then an ordinary addition.
+        let changes: Vec<(Vec<page.Item>, Vec<u64>)> = [
+            ([item(1, "page", "\u{FFFC}", [3]), log("\u{FFFC}", [4]), said_there(4, "First")], [3u64, 1]),
+            ([log("\u{FFFC}", [5]), said_there(5, "Second")], [3u64]),
+            ([log("\u{FFFC}\u{FFFC}", [5, 6]), said_there(6, "Last")], [3u64]),
+            ([log("\u{FFFC}\u{FFFC}", [7, 8]), said_there(7, "Changed one"), said_there(8, "Changed two")], [3u64]),
+        ]
+        for (items, want) in move changes {
+            let old = a.trees[0].take(move items)
+            a.tell_changes(0, old)
+            a.bus.inbox.push_bytes(a.bus.outbox)
+            a.bus.outbox.clear()
+            let signals = a.bus.digest() ?? []
+            assert [m.path.clone() for m in signals if m.name == "TextChanged"] == [Thing.Item(7, id).path() for id in want]
+        }
+    }
+}
+
+test "what is called by something in it says that once" {
+    let t = Tree.new(7, 0)
+    let _ = t.take([item(1, "page", "\u{FFFC}\u{FFFC}", [2, 5]), page.Item { name: "a.example", ..item(2, "alert", "\u{FFFC}\u{FFFC}", [3, 4]) }, item(3, "paragraph", "a.example", []), item(4, "paragraph", "May it?", []), page.Item { name: "Close", ..item(5, "button", "\u{FFFC}", [6]) }, item(6, "image", "", [])])
+    assert t.words(2).split_whitespace() == ["a.example", "May", "it?"] && t.words(5).trim() == "Close"
+}
+
+test "status changes as a modal closes are news, but its hidden background is not accessible" {
+    let t = Tree.new(7, 0)
+    let _ = t.take([item(1, "page", "\u{FFFC}", [3]), log("\u{FFFC}", [4]), said_there(4, "Ready")])
+    let size = t.size
+    let _ = t.take([item(1, "page", "\u{FFFC}", [5]), page.Item { states: page.MODAL, ..item(5, "dialog", "Send?", []) }])
+    assert t.at(3).is_none() && t.at(4).is_none()
+    let old = t.take([item(1, "page", "\u{FFFC}", [3]), log("\u{FFFC}", [4]), said_there(4, "Sent!")])
+    assert old.any({ o => o.0.id == 4 && o.0.text == "Ready" }) && t.words(4) == "Sent!" && t.size == size
+}
+
+test "assistive programs: a page that names its items twice or in circles does no harm" {
+    let t = some_page()
+    let _ = t.take([item(3, "paragraph", "\u{FFFC}\u{FFFC}\u{FFFC}\u{FFFC}", [3, 1, 2, 99]), item(5, "table", "", [5, 6, 6])])
+    // The way that comes first counts, from the last to the first.
+    assert t.inside(1) == [2, 3, 5] && t.inside(3) == [0, 0, 0, 0] && t.inside(5) == [0, 6, 0]
+    for id in [1u64, 2, 3, 5, 6, 99] {
+        let _ = t.inside(id)
+        let _ = t.cells(id)
+        let _ = t.choices(id)
+        let _ = t.words(id)
+        let _ = t.caret_in(id)
+        let _ = t.selected_in(id)
+    }
+    let _ = t.take([item(1, "page", "", [])])
+    assert t.items.len() == 1 && t.up.is_empty()
+    // What it takes is counted, whatever changes.
+    let size = t.size
+    let _ = t.take([item(1, "page", "x".repeat(1000), [2]), item(2, "heading", "y", [])])
+    let _ = t.take([item(2, "heading", "y".repeat(1000), [])])
+    assert t.size > size + 2000
+    let _ = t.take([item(1, "page", "", [])])
+    assert t.size == size
+    // Nor is a text endless.
+    let _ = t.take([page.Item { name: "n".repeat(2_000_000), ..item(1, "page", "é".repeat(2_000_000), []) }])
+    assert t.at(1) is .Some(x) && x.text.len() == 1_048_576 && x.name.len() == 1_048_576
+}
+
+test "assistive programs: only the page that was asked answers, and only once" {
+    let q = Question { ask: 3, page: 7, is_asked: true }
+    assert q.is_open(7, 3) && !q.is_open(8, 3) && !q.is_open(7, 2)
+    q.is_answered = true
+    assert !q.is_open(7, 3) && !Question { ask: 3, page: 7 }.is_open(7, 3)
+}
+
+test "whatever a page says of itself, nothing traps" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..60 {
+        let t = some_page()
+        for _ in 0..4 {
+            let news: Vec<page.Item> = []
+            for _ in 0..r.below(5) {
+                let x = item(r.below(13), ["page", "table", "cell", "listbox", "?"][r.below(5)], "a\u{FFFC}é\u{FFFC}\n".repeat(r.below(3)), [r.below(13) for _ in 0..r.below(5)])
+                if r.below(2) == 0 { x.cell = .Some(page.ItemCell { row: std.u32.MAX, column: r.below(3).to_u32(), high: 0, wide: std.u32.MAX }) }
+                x.lines = [r.below(9).to_u32() for _ in 0..r.below(3)]
+                news.push(x)
+            }
+            let _ = t.take(news)
+            t.caret = .Some((r.below(13), r.below(30).to_u32()))
+            t.from = .Some((r.below(13), std.u32.MAX - r.below(3).to_u32()))
+            for id in 0u64..13 {
+                let _ = t.inside(id)
+                let _ = t.cells(id)
+                let _ = t.choices(id)
+                let _ = t.words(id)
+                let _ = t.caret_in(id)
+                let _ = t.selected_in(id)
+                if t.at(id) is .Some(x) { for k in 0u32..5 { for at in [0u32, 1, 7, std.u32.MAX] { let _ = part_at(x.text, x.lines, at, Grain.at(k)) } } }
+            }
+        }
+    }
+}
+
+test "AT-SPI distinguishes a form landmark, time in a sentence and a date editor" {
+    let x = item(1, "form", "", [])
+    assert role_number(x) == 87
+    x.name = "Registration"
+    assert role_number(x) == 110 && role_number(item(2, "sectionheader", "", [])) == 71 && role_number(item(3, "sectionfooter", "", [])) == 72
+    assert role_number(page.Item { id: 4, role: "time", traits: [("tag", "time")] }) == 116
+    assert role_number(page.Item { id: 5, role: "textbox", traits: [("text-input-type", "datetime-local")] }) == 12
+}
+
+test "AT-SPI recognizes embedded content unless the author gives it another role" {
+    let x = page.Item { id: 1, role: "image", traits: [("tag", "embed")] }
+    assert role_number(x) == 78
+    x.traits.push(("xml-roles", "image"))
+    assert role_number(x) == 27
+}

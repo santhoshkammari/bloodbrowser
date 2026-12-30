@@ -1,0 +1,414 @@
+/// Pages that hear the user, see them, or know where they are (`locating.blood`). Only this process has the devices, only a page gets something of them whose website the user let, and they are
+/// open for as long as one wants them and no longer. A sign in the tab and in the bar shows that.
+namespace hemo
+
+struct Captures {
+    /// The devices that are open, by the names that the system has for them.
+    ears: Vec<(str, sound.Microphone)> = []
+    eyes: Vec<(str, Camera)> = []
+    takers: Vec<Taker> = []
+    /// Pages that wait for the user's word.
+    asks: Vec<(u32, page.Capture)> = []
+    opens: Vec<Opening> = []
+    /// Websites to which the user said "not now", how often, and when they did last: `put_off_by`.
+    later: Vec<(str, u32, u64)> = []
+    place: Locating = Locating {}
+    /// Only the sound server knows which microphones there are, and what waits for its answer: pages with what they want, or with the number of their
+    /// question which ones there are.
+    list: Option<sound.Sources> = .None
+    waits: Vec<(u32, Option<page.Capture>, u32)> = []
+    /// On a Mac which cameras there are, which comes with that, too.
+    cameras: Vec<Eye> = []
+    /// Screens and windows that pages see: `screens.blood`.
+    shares: Vec<ScreenShare> = []
+}
+
+/// Who gets what a device brings: a page, and the number that it has for that.
+priv struct Taker { page: u32, id: u32, is_ear: bool, device: str, without: page.Without = page.Without {} }
+
+/// What a page gets once all of it works. That takes a moment, or longer where the system asks the user as well.
+priv struct Opening { page: u32, id: u32, takers: Vec<Taker>, ear: page.Device, eye: page.Device }
+
+/// The page in the settings of Windows or macOS where the user can let programs have such a device.
+pub fn privacy_settings(what: str) -> Start {
+    if std.os.windows() { outside("ms-settings:privacy-${if what == MICROPHONE { MICROPHONE } else { "webcam" }}") } else { outside("x-apple.systempreferences:com.apple.preference.security?Privacy_${if what == MICROPHONE { "Microphone" } else { "Camera" }}") }
+}
+
+const CAMERA: str = "camera"
+const MICROPHONE: str = "microphone"
+
+/// After so many times the user can say "never" instead of "not now".
+priv const MOST_LATER: u32 = 2
+
+/// Whether a wish is about one of these, and not something that pages hear of as `In.Allows`.
+fn is_capture(what: str) -> bool { what.contains(CAMERA) || what.contains(MICROPHONE) }
+
+// --- Who may ------------------------------------------------------------------------------------
+
+/// `Out.Capture`
+fn Browser.hear_capture(mut b: Browser, number: u32, move c: page.Capture) needs { Machine } { if c.is_screen { b.ask_screen(number, c) } else if b.lets_capture(number, c) { b.find_devices(number, move c) } }
+
+/// Whether it is worth looking for the devices. The user is asked about the website of the page that wants them, also in a frame, if the pages around it give
+/// it that. Behind the window, where nobody sees that it goes on, there is neither a question nor a yes from before.
+fn Browser.lets_capture(mut b: Browser, number: u32, c: page.Capture) -> bool needs { Machine } {
+    let ((_, id), i) = (b.top_of(number) ?? return false, b.page(number) ?? return false)
+    let (t, wants) = (b.tab(id) ?? return false, wanted(c))
+    let origin = b.pages[i].origin.clone()
+    let said = [b.grant(t, origin, w) for w in wants]
+    if wants.is_empty() || b.is_driven || !b.has_window(t) || !wants.all({ w => b.lets_use(number, w) }) || said.any({ x => x == "denied" }) {
+        // Whoever clicks for it may have forgotten what they said.
+        if b.has_window(t) && !b.is_driven && b.is_real(number) && b.grants.any({ g => g.0 == b.tabs[t].user && g.1 == origin && g.3 == "denied" && wants.contains(g.2) }) { b.news.push(.Refuses(b.wish_for(number, wants))) }
+        b.refuse_capture(number, c.id, "NotAllowedError")
+        return false
+    }
+    true
+}
+
+/// The devices that it wants something of.
+priv fn wanted(c: page.Capture) -> Vec<str> { [x.1.clone() for x in [(c.eye, CAMERA), (c.ear, MICROPHONE)] if x.0 != 0] }
+
+/// For cameras and microphones an origin, and for the place another word in front of that.
+priv fn put_off_by(origin: str, what: str) -> str { if what == PLACE { "$what $origin" } else { origin.clone() } }
+
+/// Whether the user said "not now" to that a moment ago. Many try it once more right away, and that takes a click.
+fn Browser.is_put_off(b: Browser, i: u64, what: str) -> bool needs { std.sys.Clock } {
+    let (key, now) = (put_off_by(b.pages[i].origin, what), std.sys.Clock.now())
+    b.captures.later.any({ x => x.0 == key && now - x.2 < 60 * SECOND && b.pages[i].touched <= x.2 })
+}
+
+fn Browser.put_off(mut b: Browser, i: u64, what: str) needs { std.sys.Clock } {
+    let key = put_off_by(b.pages[i].origin, what)
+    let times = if b.captures.later.find({ x => x.0 == key }) is .Some(x) { x.1 } else { 0 }
+    b.captures.later.retain({ x => x.0 != key })
+    b.captures.later.push((key, times + 1, std.sys.Clock.now()))
+}
+
+fn Browser.wish_for(b: Browser, number: u32, wants: Vec<str>) -> Wish {
+    let origin = if b.page(number) is .Some(i) { b.pages[i].origin.clone() } else { "" }
+    let around = if b.top_of(number) is .Some((top, _)) && b.page(top) is .Some(k) && b.pages[k].origin != origin { b.pages[k].origin.clone() } else { "" }
+    let key = put_off_by(origin, wants[0])
+    let is_final = b.captures.later.any({ x => x.0 == key && x.1 >= MOST_LATER })
+    Wish { page: number, origin, what: std.text.join(wants, " "), around, is_final }
+}
+
+/// The devices are there, but the user didn't say yet whether this page may have them.
+priv fn Browser.ask_capture(mut b: Browser, number: u32, c: page.Capture) needs { Machine } {
+    let ((_, id), i) = (b.top_of(number) ?? return, b.page(number) ?? return)
+    let t = b.tab(id) ?? return
+    let wish = b.wish_for(number, wanted(c))
+    if b.is_put_off(i, CAMERA) || b.captures.asks.any({ x => x.0 == number }) || !b.ask_wish(t, wish) { return b.refuse_capture(number, c.id, "NotAllowedError") }
+    b.captures.asks.push((number, c.clone()))
+}
+
+/// The user answered. With `prompt` that was "not now".
+fn Browser.answer_captures(mut b: Browser, number: u32, said: str) needs { Machine } {
+    let mine = [x.1.clone() for x in b.captures.asks if x.0 == number]
+    // One "not now" can be for several frames.
+    if said == "prompt" && b.page(number) is .Some(i) && !b.is_put_off(i, CAMERA) { b.put_off(i, CAMERA) }
+    b.captures.asks.retain({ x => x.0 != number })
+    for c in mine { if said == "granted" { b.find_devices(number, c.clone()) } else { b.refuse_capture(number, c.id, "NotAllowedError") } }
+}
+
+fn Browser.refuse_capture(mut b: Browser, number: u32, id: u32, why: str) {
+    if b.page(number) is .Some(i) { b.pages[i].send(.Captured { id, why: why.clone(), ear: page.Device {}, eye: page.Device {} }) }
+}
+
+// --- Which there are ----------------------------------------------------------------------------
+
+/// `Out.Devices`
+fn Browser.tell_devices(mut b: Browser, number: u32, id: u32) needs { Machine } {
+    b.captures.waits.push((number, .None, id))
+    b.list_ears()
+}
+
+priv fn Browser.find_devices(mut b: Browser, number: u32, move c: page.Capture) needs { Machine } {
+    if c.ear == 0 && !(std.os.target() is .MacOs) { return b.open_devices(number, c, [], eyes()) }
+    b.captures.waits.push((number, .Some(c), 0))
+    b.list_ears()
+}
+
+priv fn Browser.list_ears(mut b: Browser) needs { Machine } {
+    if b.captures.list.is_some() { return }
+    b.captures.list = sound.Sources.ask()
+    if b.captures.list.is_none() { b.know_ears([]) }
+}
+
+priv fn Browser.eyes_there(b: Browser) -> Vec<Eye> needs { Machine } { if std.os.target() is .MacOs { b.captures.cameras.clone() } else { eyes() } }
+
+/// The server said which microphones there are, or there is no server.
+fn Browser.know_ears(mut b: Browser, ears: Vec<sound.Source>) needs { Machine } {
+    for (number, c, id) in move std.mem.take(mut b.captures.waits) {
+        if move c is .Some(c) {
+            b.open_devices(number, c, ears, if c.eye == 0 { [] } else { b.eyes_there() })
+            continue
+        }
+        let i = b.page(number) ?? continue
+        let all = b.eyes_there()
+        let (hears, sees) = (b.may_capture(number, MICROPHONE), b.may_capture(number, CAMERA))
+        // Before the user let it, a page hears only whether there is one.
+        let (heard, seen): (Vec<page.Device>, Vec<page.Device>) = ([], [])
+        for e in ears { if hears { heard.push(page.Device { name: b.device_name(i, e.name), label: e.label.clone() }) } else if heard.is_empty() { heard.push(page.Device {}) } }
+        for e in all { if sees { seen.push(page.Device { name: b.device_name(i, e.path), label: e.label.clone() }) } else if seen.is_empty() { seen.push(page.Device {}) } }
+        b.pages[i].send(.Devices { id, ears: heard, eyes: seen })
+    }
+}
+
+/// Whether the user let a page have devices of a kind, and can see when it does. Then it may know what they are called, too.
+priv fn Browser.may_capture(b: Browser, number: u32, what: str) -> bool {
+    let (_, tab) = b.top_of(number) ?? return false
+    let (i, t) = (b.page(number) ?? return false, b.tab(tab) ?? return false)
+    !b.is_driven && b.has_window(t) && b.lets_use(number, what) && b.grant(t, b.pages[i].origin, what) == "granted"
+}
+
+/// What a website calls a device: always the same, but something else for each website, once somebody cleared what websites keep, and in private.
+fn Browser.device_name(b: Browser, i: u64, device: str) -> str needs { Machine } {
+    let path = "${b.profile.folder}/devices"
+    let salt = if b.profile.folder == "" || !is_ours(owner_parts(b.pages[i].storage).0) { hex(b.secret) } else {
+        std.sys.Fs.read_text(path) ?? {
+            let new = hex(std.sys.Random.bytes(16) ?? b.secret.clone())
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(new)) ?? ()
+            new
+        }
+    }
+    hex(std.crypto.sha256("$salt\n${b.pages[i].storage}\n$device"))
+}
+
+/// Which of these a page wants, by the names that it has for them: `Capture.ear_names`. Or the name of the error.
+priv fn choose_device(all: Vec<str>, wish: str) -> Result<u64, str> {
+    if all.is_empty() { return .Err("NotFoundError") }
+    let must = wish.starts_with("=")
+    for w in wish.replace("=", "").split(" ") {
+        if w == "default" { return .Ok(0) }
+        if all.find_index({ x => x == w }) is .Some(k) { return .Ok(k) }
+    }
+    if must { .Err("OverconstrainedError") } else { .Ok(0) }
+}
+
+// --- Open and closed ----------------------------------------------------------------------------
+
+/// Opens what a page may have, of all there is, and tells it. Before that the user has to say so, but nobody is asked for something that isn't there.
+fn Browser.open_devices(mut b: Browser, number: u32, c: page.Capture, ears: Vec<sound.Source>, all: Vec<Eye>) needs { Machine } {
+    let i = b.page(number) ?? return
+    let (ear_names, eye_names, which) = ([b.device_name(i, e.name) for e in ears], [b.device_name(i, e.path) for e in all], [0u64; 2])
+    if c.ear != 0 { match choose_device(ear_names, c.ear_names) { .Err(e) => return b.refuse_capture(number, c.id, e), .Ok(k) => which[0] = k } }
+    if c.eye != 0 { match choose_device(eye_names, c.eye_names) { .Err(e) => return b.refuse_capture(number, c.id, e), .Ok(k) => which[1] = k } }
+    // The user may have said something else since it asked, or it is asleep or behind the window by now.
+    if !wanted(c).all({ w => b.may_capture(number, w) }) { return if b.lets_capture(number, c) { b.ask_capture(number, c) } }
+    let (takers, ear, eye, why): (Vec<Taker>, page.Device, page.Device, str) = ([], page.Device {}, page.Device {}, "")
+    if c.ear != 0 {
+        let (k, known) = (which[0], b.captures.ears.any({ x => x.0 == ears[which[0]].name }))
+        // The usual one may be another later, once somebody puts on a headset.
+        if !known { if sound.Microphone.open(if k == 0 { "" } else { ears[k].name.clone() }) is .Some(m) { b.captures.ears.push((ears[k].name.clone(), m)) } else { why = "NotReadableError" } }
+        takers.push(Taker { page: number, id: c.ear, is_ear: true, device: ears[k].name.clone(), without: c.without })
+        ear = page.Device { name: ear_names[k].clone(), label: ears[k].label.clone() }
+    }
+    if c.eye != 0 && why == "" {
+        let (k, known) = (which[1], b.captures.eyes.any({ x => x.0 == all[which[1]].path }))
+        if !known { if Camera.open(all[k].path, c.width, c.height, c.pace) is .Some(o) { b.captures.eyes.push((all[k].path.clone(), o)) } else { why = "NotReadableError" } }
+        takers.push(Taker { page: number, id: c.eye, is_ear: false, device: all[k].path.clone() })
+        eye = page.Device { name: eye_names[k].clone(), label: all[k].label.clone() }
+    }
+    if why != "" {
+        b.close_devices()
+        return b.refuse_capture(number, c.id, why)
+    }
+    b.captures.opens.push(Opening { page: number, id: c.id, takers, ear, eye })
+    b.give_devices()
+}
+
+/// Gives pages what they wait for, where all of it works by now.
+fn Browser.give_devices(mut b: Browser) {
+    if b.captures.opens.is_empty() { return }
+    for o in move std.mem.take(mut b.captures.opens) {
+        if !o.takers.all({ x => b.captures.works(x) }) {
+            b.captures.opens.push(o)
+            continue
+        }
+        for x in o.takers {
+            if !x.is_ear && b.captures.eyes.find_index({ e => e.0 == x.device }) is .Some(k) {
+                let s = b.captures.eyes[k].1.sight
+                o.eye = page.Device { width: s.width, height: s.height, pace: s.pace, ..o.eye.clone() }
+            }
+        }
+        if b.page(o.page) is .Some(i) { b.pages[i].send(.Captured { id: o.id, why: "", ear: o.ear.clone(), eye: o.eye.clone() }) }
+        b.captures.takers.append_move(o.takers)
+    }
+    b.note_captures()
+}
+
+priv fn Captures.works(c: Captures, x: Taker) -> bool { if x.is_ear { c.ears.any({ m => m.0 == x.device && m.1.is_open() }) } else { c.eyes.any({ e => e.0 == x.device && e.1.is_open() }) } }
+
+/// Whether some page takes what this device brings, or waits for it.
+priv fn Captures.needs(c: Captures, is_ear: bool, device: str) -> bool {
+    c.takers.any({ x => x.is_ear == is_ear && x.device == device }) || c.opens.any({ o => o.takers.any({ x => x.is_ear == is_ear && x.device == device }) })
+}
+
+/// Their tabs say who hears and sees the user.
+fn Browser.note_captures(mut b: Browser) {
+    for t in 0..b.tabs.len() { b.tabs[t].captures = b.captures_in(t) }
+    b.news.push(.Tabs)
+}
+
+/// Closes the devices that nobody takes anything of any more.
+priv fn Browser.close_devices(mut b: Browser) needs { Machine } {
+    let at: u64 = 0
+    while at < b.captures.ears.len() {
+        if b.captures.needs(true, b.captures.ears[at].0) { at += 1; continue }
+        b.unwatch(b.captures.ears[at].1.fd())
+        if move b.captures.ears.try_remove(at) is .Some((_, m)) { m.close() }
+    }
+    at = 0
+    while at < b.captures.eyes.len() {
+        if b.captures.needs(false, b.captures.eyes[at].0) { at += 1; continue }
+        b.unwatch(b.captures.eyes[at].1.fd)
+        if move b.captures.eyes.try_remove(at) is .Some((_, c)) { c.close() }
+    }
+    b.note_captures()
+}
+
+/// `Out.Release`
+fn Browser.release_capture(mut b: Browser, number: u32, id: u32) needs { Machine } {
+    if b.captures.shares.any({ s => s.page == number && s.id == id }) { return b.end_shares([id]) }
+    if !b.captures.takers.any({ x => x.page == number && x.id == id }) { return }
+    b.captures.takers.retain({ x => x.page != number || x.id != id })
+    b.close_devices()
+}
+
+/// A page is gone, or comes to rest.
+fn Browser.end_captures(mut b: Browser, number: u32) needs { Machine } {
+    b.end_locating(number)
+    b.captures.asks.retain({ x => x.0 != number })
+    b.captures.waits.retain({ x => x.0 != number })
+    if b.captures.shares.any({ s => s.page == number }) { b.end_shares([s.id for s in b.captures.shares if s.page == number]) }
+    if !b.captures.takers.any({ x => x.page == number }) && !b.captures.opens.any({ o => o.page == number }) { return }
+    b.captures.opens.retain({ o => o.page != number })
+    b.captures.takers.retain({ x => x.page != number })
+    b.close_devices()
+}
+
+/// The user wants that nobody in this tab hears or sees them any more, or knows where they are. Its website has to ask again.
+pub fn Browser.stop_captures(mut b: Browser, id: u32) needs { Machine } {
+    let t = b.tab(id) ?? return
+    let (user, all) = (b.tabs[t].user, b.all_in(b.tabs[t].live))
+    let (mine, finding): (Vec<u64>, Vec<u64>) = ([], [])
+    for x in b.captures.takers { if all.contains(x.page) && b.page(x.page) is .Some(i) && !mine.contains(i) { mine.push(i) } }
+    for x in b.captures.place.seekers { if x.stays && all.contains(x.page) && b.page(x.page) is .Some(i) { finding.push(i) } }
+    // Those that ask again right away have to wait for a click.
+    for i in mine { b.put_off(i, CAMERA) }
+    for i in finding { b.put_off(i, PLACE) }
+    let (seeing, watching) = ([b.pages[i].origin.clone() for i in mine], [b.pages[i].origin.clone() for i in finding])
+    b.end_shares([s.id for s in b.captures.shares if all.contains(s.page)])
+    b.grants.retain({ g => g.0 != user || !(seeing.contains(g.1) && is_capture(g.2) || watching.contains(g.1) && g.2 == PLACE) })
+    b.save_grants()
+}
+
+/// The user took back what they said about some websites, or a tab went behind the window.
+fn Browser.check_captures(mut b: Browser) needs { Machine } {
+    b.check_locating()
+    b.end_opens([o.takers.all({ x => b.may_take(x) }) for o in b.captures.opens], "NotAllowedError")
+    b.end_takers([b.may_take(x) for x in b.captures.takers])
+    let gone = [s.id for s in b.captures.shares if !(b.top_of(s.page) is .Some((_, id)) && b.tab(id) is .Some(t) && b.has_window(t))]
+    if !gone.is_empty() { b.end_shares(gone) }
+}
+
+priv fn Browser.may_take(b: Browser, x: Taker) -> bool { b.may_capture(x.page, if x.is_ear { MICROPHONE } else { CAMERA }) }
+
+/// Those that don't stay wait no longer, and get nothing.
+priv fn Browser.end_opens(mut b: Browser, stay: Vec<bool>, why: str) needs { Machine } {
+    if stay.all({ x => x }) { return }
+    let k: u64 = 0
+    for o in move std.mem.take(mut b.captures.opens) {
+        if stay[k] { b.captures.opens.push(o) } else { b.refuse_capture(o.page, o.id, why) }
+        k += 1
+    }
+    b.close_devices()
+}
+
+/// Nothing comes any more to those that don't stay, and their pages hear of it.
+priv fn Browser.end_takers(mut b: Browser, stay: Vec<bool>) needs { Machine } {
+    if stay.all({ x => x }) { return }
+    let k: u64 = 0
+    for x in move std.mem.take(mut b.captures.takers) {
+        if stay[k] { b.captures.takers.push(x) } else if b.page(x.page) is .Some(i) { b.pages[i].send(.CaptureEnds(x.id)) }
+        k += 1
+    }
+    b.close_devices()
+}
+
+/// What pages in a tab have of the user now: `camera`, `microphone`, `screen` and `location`, with a space between, or nothing.
+fn Browser.captures_in(b: Browser, t: u64) -> str { b.captured_by(b.tabs[t].live) }
+
+/// The same for a page and all in it.
+fn Browser.captured_by(b: Browser, number: u32) -> str {
+    if b.captures.takers.is_empty() && b.captures.shares.is_empty() && b.captures.place.seekers.is_empty() { return "" }
+    let all = b.all_in(number)
+    let (hears, sees) = (b.captures.takers.any({ x => x.is_ear && all.contains(x.page) }), b.captures.takers.any({ x => !x.is_ear && all.contains(x.page) }))
+    let shows = b.captures.shares.any({ s => s.is_on && all.contains(s.page) })
+    let finds = b.captures.place.seekers.any({ x => x.stays && x.may && all.contains(x.page) })
+    std.text.join([x.1.clone() for x in [(sees, CAMERA), (hears, MICROPHONE), (shows, SCREEN), (finds, "location")] if x.0], " ")
+}
+
+// --- What they bring ----------------------------------------------------------------------------
+
+/// What `wait` has to watch for them.
+fn Captures.watches(c: Captures) -> Vec<Watch> {
+    let out: Vec<Watch> = []
+    if c.list is .Some(l) { out.push(Watch { fd: l.fd() }) }
+    for (_, m) in c.ears { out.push(Watch { fd: m.fd(), write: m.wants_write() }) }
+    for (_, o) in c.eyes { out.push(Watch { fd: o.fd }) }
+    for s in c.shares { out.push(Watch { fd: s.process.fd }) }
+    if c.place.finder is .Some(p) { out.push(Watch { fd: p.fd }) }
+    out
+}
+
+/// Something came from this descriptor. `false` if it is none of ours.
+fn Browser.hear_device(mut b: Browser, fd: i32) -> bool needs { Machine } {
+    if b.hear_share(fd) || b.hear_finder(fd) || b.hear_pad(fd) { return true }
+    if b.captures.list is .Some(l) && l.fd() == fd {
+        let .Some(l) = std.mem.replace(mut b.captures.list, .None) else { return true }
+        if l.work() {
+            b.captures.list = .Some(l)
+            return true
+        }
+        b.unwatch(fd)
+        let all = std.mem.replace(mut l.all, .None) ?? []
+        b.captures.cameras = std.mem.take(mut l.eyes)
+        l.close()
+        b.know_ears(all)
+        return true
+    }
+    if b.captures.ears.find_index({ x => x.1.fd() == fd }) is .Some(k) {
+        let goes_on = b.captures.ears[k].1.work()
+        let (device, ways): (str, Vec<page.Without>) = (b.captures.ears[k].0.clone(), [])
+        let why = b.captures.ears[k].1.why.clone()
+        b.give_devices()
+        for x in b.captures.takers { if x.is_ear && x.device == device && !ways.contains(x.without) { ways.push(x.without) } }
+        for (way, samples) in b.captures.ears[k].1.take(ways) {
+            for (number, id) in [(x.page, x.id) for x in b.captures.takers if x.is_ear && x.device == device && x.without == way] { if b.page(number) is .Some(i) { b.pages[i].send(.Heard { id, samples: samples.clone() }) } }
+        }
+        if !goes_on { b.lose_device(true, device, why) }
+        return true
+    }
+    let k = b.captures.eyes.find_index({ x => x.1.fd == fd }) ?? return false
+    let device = b.captures.eyes[k].0.clone()
+    match try b.captures.eyes[k].1.take() {
+        .Err(e) => b.lose_device(false, device, e.why)
+        .Ok(data) => {
+            b.give_devices()
+            let (data, s) = (data ?? return true, b.captures.eyes[k].1.sight)
+            for (number, id) in [(x.page, x.id) for x in b.captures.takers if !x.is_ear && x.device == device] {
+                // One that is busy sees the next one.
+                if b.page(number) is .Some(i) && !b.is_full(number) { b.pages[i].send(.Seen { id, kind: s.kind, width: s.width, height: s.height, data: data.clone() }) }
+            }
+        }
+    }
+    true
+}
+
+/// Somebody pulled it out, or it doesn't open. With `NotAllowedError` it is the system that says no, which the user can change there.
+fn Browser.lose_device(mut b: Browser, is_ear: bool, device: str, why: str) needs { Machine } {
+    let waits = [o.takers.any({ x => x.is_ear == is_ear && x.device == device }) for o in b.captures.opens]
+    if why == "NotAllowedError" { for k in 0..waits.len() { if waits[k] { b.news.push(.Refuses(Wish { by_system: true, ..b.wish_for(b.captures.opens[k].page, [if is_ear { MICROPHONE } else { CAMERA }]) })) } } }
+    b.end_opens([!x for x in waits], why)
+    b.end_takers([x.is_ear != is_ear || x.device != device for x in b.captures.takers])
+}

@@ -1,0 +1,879 @@
+/// What `script/forms.blood` asks: what a click on something does, where links lead, and what a form
+/// sends. What controls hold is in `dom/control.blood`, and what scripts see of them in
+/// `controls.blood`.
+namespace web
+
+@derive(Copy, js.Builtins)
+pub enum FormHelper {
+    // Clicks.
+    /// `(element)`: turns a checkbox or a radio button on or off, before anyone hears of the click.
+    /// Answers with what `UntoggleBox` needs, or with `undefined` when nothing changed.
+    ToggleBox
+    UntoggleBox
+    /// `(element)`: a word for what a click does: `box`, `link`, `label`, `submit`, `reset`, `summary`,
+    /// `file`, `choose` or `popover`. Empty for nothing.
+    ClickKind
+    /// `(event)`: another click like it, for a label's control.
+    CopyEvent
+    /// `(link, event)`: `{ url, how }`
+    LinkTarget
+    /// `(label, clicked)`: the control it is for, unless the click was on something that has a use of its
+    /// own.
+    LabelTarget
+    /// `(element, clicked)`: whether the click was on something inside that has a use of its own.
+    IsBusyInside
+    /// `(url, { replace, newTab, method, type, body, noReferrer })`: goes there.
+    Follow
+    /// `(control)`: whether it is disabled, so that nobody can click it. Something inside of it can be clicked
+    /// by scripts.
+    IsOff
+    /// `(isLoad)`: see `after_load`
+    AfterLoad
+    // Forms.
+    FormOf
+    IsForm
+    /// What `entriesFor` is in the window of a form of another page, or nothing.
+    FarEntries
+    /// `(value)`: fails unless it is a form.
+    ThisForm
+    IsSubmitter
+    /// `(form, submitter)`: whether it goes out unchecked.
+    SkipsCheck
+    /// `(form)`: the user is done with all that is in it.
+    JudgeForm
+    /// `(form, submitter)`: `{ url, how, method, type, dialog, result }`
+    FormTarget
+    /// `(form)`: the name of the encoding that it goes out in.
+    FormCharset
+    /// `(form, submitter, makeFile, charset)`: names and values in turn. A value is text or a File.
+    FormEntries
+    /// `(url, entries, charset)`: the address with the entries as its query.
+    WithQuery
+    /// `(type, entries, charset)`: the body.
+    EncodeForm
+    /// `(element)`: it, or for a form all of its controls, as far as something is wrong with them.
+    InvalidIn
+    /// `(control)`: says what is wrong with it.
+    Complain
+    ResetForm
+    /// `(form)`: the button that Enter presses, null without one, or `undefined` when it is disabled.
+    DefaultButton
+    /// `(field)`: whether Enter in it sends its form even without a button: when that has no other one.
+    SendsAlone
+}
+
+priv fn form_help(mut p: page.Page, f: FormHelper, a: js.Args) -> js.Value fails { js.Throw } {
+    let n = node_of(p, p.vm.arg(a, 0))
+    let other = node_of(p, p.vm.arg(a, 1))
+    match f {
+        .ToggleBox => toggle_box(mut p, n)
+        .UntoggleBox => {
+            untoggle_box(mut p, p.vm.arg(a, 0).as_obj())
+            js.UNDEFINED
+        }
+        .ClickKind => text_value(mut p, if is_link(p.dom, n) && !is_live_link(p, n) { "" } else { click_kind(p.dom, n) })
+        .CopyEvent => copy_click(mut p, p.vm.arg(a, 0).as_obj()).value()
+        .LinkTarget => link_target(mut p, n, p.vm.arg(a, 1).as_obj())
+        .LabelTarget => {
+            let control = p.dom.labeled(n)
+            let busy = control.is_none() || p.dom.is_disabled(control) || is_busy_inside(p, n, other, control)
+            if busy { js.NULL } else { wrap(mut p, control) }
+        }
+        .IsBusyInside => js.Value.bool(is_busy_inside(p, n, other, dom.NONE))
+        .Follow => {
+            let to = text_arg(mut p, a, 0)?
+            follow(mut p, to, p.vm.arg(a, 1).obj_or_none())
+        }
+        .IsOff => js.Value.bool(n.is_some() && p.dom.is_disabled(n))
+        .AfterLoad => {
+            if p.vm.arg(a, 0) != js.TRUE {
+                // A script may have opened another document meanwhile.
+                if p.ready == .Complete { note_moment(mut p, .Shown) }
+                return js.UNDEFINED
+            }
+            note_moment(mut p, .LoadEnd)
+            p.tell_timings()
+            refill(mut p)
+            // Before the page around hears of it, the frame itself has.
+            if p.opening.kind == .Frame && !std.mem.replace(mut p.loader.is_known, true) {
+                p.loader.tells_size = true
+                p.tell_size()
+                p.out.push(.Reached(.Loaded))
+                p.loads_around(true)
+            }
+            js.UNDEFINED
+        }
+        .FormOf => wrap(mut p, p.dom.form_of(n))
+        .IsForm => js.Value.bool(p.dom.is_tag(n, .Form))
+        .FarEntries => {
+            let form = p.vm.arg(a, 0)
+            if !is_far_node(p, form) { return js.UNDEFINED }
+            let home = go_to(mut p, form.as_obj())
+            let is_form = p.dom.is_tag(node_of(p, form), .Form)
+            let there = if is_form { part_value(mut p, "forms", "entriesFor") } else { js.UNDEFINED }
+            come_home(mut p, home)
+            there
+        }
+        .ThisForm => {
+            if !p.dom.is_tag(n, .Form) { fail illegal(mut p) }
+            p.vm.arg(a, 0)
+        }
+        .IsSubmitter => js.Value.bool(is_submitter(p.dom, n))
+        .SkipsCheck => js.Value.bool(p.dom.has_attr(n, "novalidate") || other.is_some() && p.dom.has_attr(other, "formnovalidate"))
+        .FormTarget => form_target(mut p, n, other)
+        .FormCharset => {
+            // The first one it accepts, or that of the page, as in Chrome also if it names none that there is.
+            let words = std.text.split_whitespace(p.dom.attr_or_empty(n, "accept-charset"))
+            let accepted = [name for w in words if htm.sending_name(w) is .Some(name)]
+            text_value(mut p, accepted.get_cloned(0) ?? htm.sending_name(p.encoding()) ?? "UTF-8")
+        }
+        .FormEntries => {
+            let charset = text_arg(mut p, a, 3)?
+            form_entries(mut p, n, other, p.vm.arg(a, 2), charset)?
+        }
+        .WithQuery => {
+            let pairs = entry_texts(mut p, p.vm.arg(a, 1))
+            let query = query_in(pairs, text_arg(mut p, a, 2)?)
+            let to = text_arg(mut p, a, 0)?
+            let u = url.parse(to, .None) catch { url.BadUrl { .. } => return p.vm.arg(a, 0) }
+            u.query = .Some(query)
+            text_value(mut p, u.text())
+        }
+        .EncodeForm => {
+            let pairs = entry_texts(mut p, p.vm.arg(a, 1))
+            let charset = text_arg(mut p, a, 2)?
+            if text_arg(mut p, a, 0)? != "text/plain" { return text_value(mut p, query_in(pairs, charset)) }
+            let out = ""
+            for (name, v) in pairs { out.push("$name=$v\r\n") }
+            new_bytes(mut p, htm.encode(out, charset))
+        }
+        .InvalidIn => {
+            let all: Vec<dom.NodeId> = if p.dom.is_tag(n, .Form) { form_controls(p.dom, n) } else { [n] }
+            let bad: Vec<dom.NodeId> = []
+            for c in all { if will_validate(p.dom, c) && validity(mut p, c) != 0 { bad.push(c) } }
+            node_list(mut p, bad)
+        }
+        .Complain => {
+            let problem = problem_text(p, n, validity(mut p, n))
+            complain(mut p, n, problem)
+            p.web.input.note = "The form wasn't sent, because of ${describe(p, n)}: $problem"
+            js.UNDEFINED
+        }
+        .JudgeForm => {
+            for c in form_controls(p.dom, n) { p.dom.judge(c) }
+            js.UNDEFINED
+        }
+        .ResetForm => {
+            let all = form_controls(p.dom, n)
+            for c in all { if !p.dom.is_form_custom(c) { reset_control(mut p, c) } }
+            for c in all { if p.dom.is_form_custom(c) { reset_custom(mut p, c) } }
+            tell_changes(mut p)
+            js.UNDEFINED
+        }
+        .DefaultButton => {
+            let button = submittable(p.dom, n).find({ c => is_submitter(p.dom, c) }) ?? return js.NULL
+            if p.dom.is_disabled(button) { js.UNDEFINED } else { wrap(mut p, button) }
+        }
+        .SendsAlone => js.Value.bool(holds_up_enter(p.dom, n) && submittable(p.dom, p.dom.form_of(n)).count({ c => holds_up_enter(p.dom, c) }) == 1)
+    }
+}
+
+/// Says below an element what is wrong with it.
+pub fn complain(mut p: page.Page, n: dom.NodeId, text: str) {
+    p.web.input.note = text.clone()
+    p.update_layout()
+    let r = place_on_glass(mut p, n)
+    p.out.push(.Complaint { text: text.clone(), x: r.x, y: r.y, height: r.h })
+}
+
+/// `{ name: value, ... }` for a script of ours.
+priv fn make_record(mut p: page.Page, parts: [(str, js.Value)]) -> js.Value {
+    let o = p.vm.new_object()
+    for (name, v) in parts { p.vm.put(o, name, v) }
+    o.value()
+}
+
+/// `record[name]`, when a script of ours made the record. Pages can't get in between.
+priv fn part_of_record(mut p: page.Page, o: js.Object, name: str) -> js.Value {
+    if o.is_none() { return js.UNDEFINED }
+    let k = p.vm.key(name)
+    if p.vm.own_slot(o, k) is .Some(d) { d.value } else { js.UNDEFINED }
+}
+
+// --- Clicks -------------------------------------------------------------------------------------
+
+priv fn toggle_box(mut p: page.Page, n: dom.NodeId) -> js.Value {
+    if !p.dom.is_tag(n, .Input) { return js.UNDEFINED }
+    let kind = p.dom.input_type(n)
+    let was = p.dom.is_checked(n)
+    if !(kind is .Checkbox | .Radio) || kind == .Radio && was { return js.UNDEFINED }
+    let before = if kind == .Radio { p.dom.radio_group(n).find({ r => p.dom.is_checked(r) }) ?? dom.NONE } else { dom.NONE }
+    let c = p.dom.control(n)
+    let vague = std.mem.replace(mut p.dom.controls[c].indeterminate, false)
+    p.dom.set_checked(n, !was)
+    let state: Vec<js.Value> = [wrap(mut p, n), js.Value.bool(was), js.Value.bool(vague), wrap(mut p, before)]
+    p.vm.new_values(state).value()
+}
+
+/// Someone prevented the click, so nothing happened.
+priv fn untoggle_box(mut p: page.Page, state: js.Object) {
+    let n = node_of(p, p.vm.objs[state.id].items[0])
+    let before = node_of(p, p.vm.objs[state.id].items[3])
+    p.dom.set_checked(n, p.vm.objs[state.id].items[1] == js.TRUE)
+    let c = p.dom.control(n)
+    p.dom.controls[c].indeterminate = p.vm.objs[state.id].items[2] == js.TRUE
+    if before.is_some() { p.dom.set_checked(before, true) }
+}
+
+/// A word for what a click on `n` does, or empty text.
+priv fn click_kind(d: dom.Dom, n: dom.NodeId) -> str {
+    if !d.is_element(n) { return "" }
+    // Those of other documents lead nowhere, nor does an `<area>` without a map.
+    if is_link(d, n) { return if d.nodes[n.i].doc == dom.DOCUMENT && (d.nodes[n.i].tag != .Area || d.is_connected(n)) { "link" } else { "" } }
+    match d.nodes[n.i].tag {
+        // One without a control leaves the click to what is around it.
+        .Label if d.labeled(n).is_some() => "label"
+        .Summary if is_summary(d, n) => "summary"
+        // The mouse is on the summary that we made for one without any.
+        // shortcut: Tab doesn't go there, let it once somebody needs that
+        .Details if d.hover == n && d.hover_part == layout.part_number(.Sign, false) => "summary"
+        .Input => match d.input_type(n) {
+            .Checkbox | .Radio => "box"
+            .File => if d.is_disabled(n) { "" } else { "file" }
+            .Color => if d.is_disabled(n) { "" } else { "choose" }
+            .Submit | .Image | .Reset | .Button => button_kind(d, n)
+            _ => ""
+        }
+        .Button => button_kind(d, n)
+        _ => ""
+    }
+}
+
+priv fn button_kind(d: dom.Dom, n: dom.NodeId) -> str {
+    if d.is_disabled(n) { return "" }
+    if d.form_of(n).is_some() {
+        if is_submitter(d, n) { return "submit" }
+        if is_type(d, n, "reset") { return "reset" }
+        // One that doesn't say its type does nothing in a form, for fear that `submit` was meant.
+        if d.is_tag(n, .Button) && !is_type(d, n, "button") { return "" }
+    }
+    if d.has_attr(n, "popovertarget") || d.has_attr(n, "commandfor") { "popover" } else { "" }
+}
+
+priv fn is_type(d: dom.Dom, n: dom.NodeId, type: str) -> bool {
+    if d.attr(n, "type") is .Some(v) { std.text.eq_ignore_ascii_case(v, type) } else { false }
+}
+
+/// Whether `n` is a button that sends a form.
+priv fn is_submitter(d: dom.Dom, n: dom.NodeId) -> bool {
+    if d.is_tag(n, .Input) { return d.input_type(n) is .Submit | .Image }
+    if !d.is_tag(n, .Button) || is_type(d, n, "button") || is_type(d, n, "reset") { return false }
+    is_type(d, n, "submit") || !d.has_attr(n, "command") && !d.has_attr(n, "commandfor") && !d.is_tag(d.nodes[n.i].parent, .Select)
+}
+
+/// A click like `e`, not sent yet.
+priv fn copy_click(mut p: page.Page, e: js.Object) -> js.Object {
+    let made = sent_event(mut p, "click", js.NO_OBJECT)
+    // What a class adds comes after what every event has.
+    let from = p.web.events.classes[0].blank.len()
+    let same = std.num.min(p.vm.objs[e.id].items.len(), p.vm.objs[made.id].items.len())
+    for i in from..same { p.vm.objs[made.id].items[i] = p.vm.objs[e.id].items[i] }
+    if event_flags(p, e) & TRUSTED == 0 { set_event_flags(mut p, made, 0, TRUSTED) }
+    made
+}
+
+/// Whether `clicked` is something inside `outer` that people use for itself, or `also`.
+priv fn is_busy_inside(p: page.Page, outer: dom.NodeId, clicked: dom.NodeId, also: dom.NodeId) -> bool {
+    for x in chain(p.dom, clicked) {
+        if x == outer { return false }
+        if x == also { return true }
+        let is_used = match p.dom.nodes[x.i].tag {
+            .Button | .Details | .Embed | .Iframe | .Label | .Select | .Textarea => true
+            .Input => p.dom.input_type(x) != .Hidden
+            .Img => p.dom.has_attr(x, "usemap")
+            .Audio | .Video => p.dom.has_attr(x, "controls")
+            _ => is_link(p.dom, x) || is_editing_host(p, x)
+        }
+        if is_used { return true }
+    }
+    false
+}
+
+/// Shows or hides what a `<summary>` belongs to, or the `<details>` themselves.
+priv fn toggle_details(mut p: page.Page, summary: dom.NodeId) {
+    let details = if p.dom.is_tag(summary, .Details) { summary } else { p.dom.nodes[summary.i].parent }
+    if p.dom.has_attr(details, "open") { p.dom.remove_attr(details, "open") } else { p.dom.set_attr(details, "open", "") }
+}
+
+/// What follows when `<details>` or a dialog opened or closed, or came open into the page, or when an open
+/// popover became another kind.
+priv fn flipped(mut p: page.Page, n: dom.NodeId, was_open: bool) {
+    if p.dom.is_tag(n, .Dialog) {
+        if !was_open { on_top_for_escape(mut p, n) }
+        return
+    }
+    if !p.dom.is_tag(n, .Details) {
+        let (hide, el) = (part_value(mut p, "layers", "hide"), wrap(mut p, n))
+        let r = try js.call(mut p, hide, js.UNDEFINED, [el])
+        if r is .Err(e) { report_now(mut p, e.value) }
+        return
+    }
+    let is_open = p.dom.has_attr(n, "open")
+    if is_open != was_open { send_toggle(mut p, n, was_open, is_open, js.NULL, false) }
+    let name = p.dom.attr_or_empty(n, "name")
+    if !is_open || name == "" { return }
+    // Only one of a name is open: the one that opened last. One that was open when it came or got the name
+    // gives way to others.
+    let top = p.dom.root(n)
+    let at = top
+    while at.is_some() {
+        if at != n && p.dom.is_tag(at, .Details) && p.dom.has_attr(at, "open") && p.dom.attr_or_empty(at, "name") == name {
+            p.dom.remove_attr(if was_open { n } else { at }, "open")
+            if was_open { return }
+        }
+        at = p.dom.following(at, top)
+    }
+}
+
+// --- Going elsewhere ----------------------------------------------------------------------------
+
+/// The `target` of a link or a form, or what `<base>` says for all of them.
+priv fn target_of(d: dom.Dom, n: dom.NodeId, name: str) -> str {
+    if d.attr(n, name) is .Some(v) { return v.to_owned() }
+    let at = if d.bases == 0 { dom.NONE } else { d.html() }
+    while at.is_some() && !(d.is_tag(at, .Base) && d.has_attr(at, "target")) { at = d.following(at, dom.DOCUMENT) }
+    if at.is_some() { d.attr_or_empty(at, "target") } else { "" }
+}
+
+priv fn link_target(mut p: page.Page, n: dom.NodeId, e: js.Object) -> js.Value {
+    let href = p.dom.href_or_empty(n)
+    let behind = event_member(mut p, e, "ctrlKey") == js.TRUE || event_member(mut p, e, "metaKey") == js.TRUE
+    let shift = event_member(mut p, e, "shiftKey") == js.TRUE
+    let target = target_of(p.dom, n, "target")
+    let silent = has_word(p.dom.attr_or_empty(n, "rel").ascii_lower_str(), "noreferrer")
+    let known = is_known_by(p.dom, n, target)
+    let to = full_url(p, href.trim())
+    // Another site may not have its pages saved under a name that this one chose.
+    let is_own = to.starts_with("blob:") || to.starts_with("data:") || resolve(p, to) is .Some(u) && u.origin() == page_origin(p)
+    // Who holds Alt, which is Option on a Mac, wants the file and not the page, as in Chrome and Safari.
+    let wants_file = !behind && !shift && event_member(mut p, e, "altKey") == js.TRUE && to.starts_with("http")
+    let name = if is_own && p.dom.has_attr(n, "download") { text_value(mut p, p.dom.attr_or_empty(n, "download")) } else if wants_file { text_value(mut p, "") } else { js.UNDEFINED }
+    // It leads only to another place in this document or in the one that is there, or to a script.
+    let there = if target != "" && window_named(mut p, target) is .Some(id) && p.near_child(id) is .Some(realm) { p.of_realm(realm).opening.url.clone() } else { "" }
+    let bare = to.split("#")[0].clone()
+    let stays = to.starts_with("javascript:") || to.contains("#") && (page_address(p).split("#")[0] == bare || there.split("#")[0] == bare)
+    let to_target = text_value(mut p, target)
+    let policy = text_value(mut p, p.dom.attr_or_empty(n, "referrerpolicy"))
+    let how = make_record(mut p, [("newTab", js.Value.bool(behind || shift)), ("behind", js.Value.bool(behind && !shift)), ("newWindow", js.Value.bool(shift && !behind)),
+        ("noReferrer", js.Value.bool(silent)), ("download", name), ("target", to_target), ("known", js.Value.bool(known)), ("policy", policy), ("stays", js.Value.bool(stays))])
+    let address = text_value(mut p, move to)
+    make_record(mut p, [("url", address), ("how", how)])
+}
+
+/// Whether the page that a link or a form opens in another tab can reach this one.
+priv fn is_known_by(d: dom.Dom, n: dom.NodeId, target: str) -> bool {
+    let rel = d.attr_or_empty(n, "rel").ascii_lower_str()
+    if has_word(rel, "noopener") || has_word(rel, "noreferrer") { false } else { target.ascii_lower_str() != "_blank" || has_word(rel, "opener") }
+}
+
+/// Goes where a link or a form leads.
+priv fn follow(mut p: page.Page, to: str, how: js.Object) -> js.Value {
+    let method = part_of_record(mut p, how, "method")
+    let is_form = !method.is_undefined() || part_of_record(mut p, how, "isForm") == js.TRUE
+    let .Some(u) = parse_url(if is_form { p.upgraded(to) } else { to.clone() }) else {
+        p.web.input.note = "The address isn't valid: $to"
+        return js.UNDEFINED
+    }
+    let ask = page.PolicyAsk { directive: "form-action", address: u.text() }
+    if is_form && !p.allows(ask) { return js.UNDEFINED }
+    let is_script = u.scheme == "javascript"
+    let name = part_of_record(mut p, how, "download")
+    let form = part_of_record(mut p, how, "entries")
+    let (source, by_user) = (part_of_record(mut p, how, "source"), part_of_record(mut p, how, "trusted") == js.TRUE)
+    p.web.api.cause = Cause { source: if source.is_undefined() { js.NULL } else { source }, by_user, form: if form.is_undefined() { js.NULL } else { form } }
+    if name.is_str() && !is_script {
+        save(mut p, u, p.vm.text(name.as_str()))
+        return js.UNDEFINED
+    }
+    let silent = part_of_record(mut p, how, "noReferrer") == js.TRUE
+    let target = part_of_record(mut p, how, "target")
+    let known = part_of_record(mut p, how, "known") == js.TRUE
+    let goal = if part_of_record(mut p, how, "newTab") == js.TRUE { Goal { new_tab: true } } else if target.is_str() { goal_of(mut p, p.vm.text(target.as_str()), known) } else { Goal {} }
+    if goal.new_tab && is_forbidden(p, "allow-popups") { return js.UNDEFINED }
+    let said = part_of_record(mut p, how, "policy")
+    let policy = if said.is_str() { page.REFERRER_POLICIES[page.referrer_policy_in(p.vm.text(said.as_str()))].clone() } else { "" }
+    let referrer = if silent { "" } else { own_referrer(p) }
+    let stays = !goal.new_tab && goal.window == 0 && goal.target == ""
+    let replace = stays && part_of_record(mut p, how, "replace") == js.TRUE
+    // shortcut: a script for a new tab runs here, as an empty tab would help nobody; `open_window` shows how it could run there
+    if is_script && (stays || goal.new_tab) {
+        window_gone(mut p, goal.window)
+        run_address(mut p, u, p.vm.realm, false)
+        return js.UNDEFINED
+    }
+    if stays && !is_form {
+        let _ = go_there(mut p, u, replace, referrer, policy)
+        return js.UNDEFINED
+    }
+    if stays && method.is_undefined() && moves_within(mut p, u, replace) { return js.UNDEFINED }
+    let body = part_of_record(mut p, how, "body")
+    let (bytes, lent): (Vec<u8>, Vec<page.LentPart>) = if body.is_str() { (std.bytes.of_str(p.vm.text(body.as_str())), []) } else { load_in(mut p, body) }
+    if bytes.len() > page.MOST_HANDED {
+        p.say(.Error, "A form with more than ${page.MOST_HANDED >> 20} MB that the page made itself can't go out")
+        return js.UNDEFINED
+    }
+    let type = part_of_record(mut p, how, "type")
+    p.leave(page.Navigation {
+        url: u.text(), method: if method.is_str() { p.vm.text(method.as_str()) } else { "GET" }, body: move bytes, lent: move lent,
+        content_type: if type.is_str() { p.vm.text(type.as_str()) } else { "" }, replace, adds: is_form, new_tab: goal.new_tab, reload: false,
+        new_window: by_user && part_of_record(mut p, how, "newWindow") == js.TRUE,
+        behind: part_of_record(mut p, how, "behind") == js.TRUE, by_hand: by_user, by_user: user_is_active(p),
+        referrer, policy, target: goal.target.clone(), window: goal.window, rules: if is_form { p.rules_for(ask) } else { [] },
+    })
+    p.web.api.cause = Cause {}
+    js.UNDEFINED
+}
+
+/// `<a download>`: hands over what only the page has, or has the browser fetch the rest.
+priv fn save(mut p: page.Page, u: url.Url, name: str) {
+    let address = u.text()
+    if !may_go(mut p, "push", address, false, .None, .Some(name.clone())) { return }
+    let made: Option<page.Made> = if u.scheme is "blob" | "data" { p.own_made(u) } else { .None }
+    if !(u.scheme is "blob" | "data") || made is .Some(m) && !m.lent.is_empty() {
+        p.leave(page.Navigation {
+            url: address, method: "GET", body: [], content_type: "", replace: false, new_tab: false, reload: false,
+            by_user: user_is_active(p), referrer: own_referrer(p), download: .Some(if made is .Some(m) { url.download_name(name, m.type) } else { name.clone() }),
+        })
+        return
+    }
+    let .Some(m) = move made else { return }
+    let page.Made { type, data, .. } = move m
+    let most = if u.scheme == "blob" { page.MOST_SAVED } else { page.MOST_HANDED }
+    if data.len() > most { return p.say(.Error, "$name could not be saved: pages can save files that they make themselves up to ${most >> 20} MB") }
+    let (file, at_url) = (url.download_name(name, type), if is_followed(p) { address.clone() } else { "" })
+    if data.len() <= page.MOST_HANDED { return p.out.push(.Save { name: file, data: move data, printed: false, url: at_url }) }
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + page.SAVE_PIECE, data.len())
+        let last: Option<(str, str)> = if end == data.len() { .Some((file.clone(), at_url.clone())) } else { .None }
+        p.out.push(.SavePart { at, size: data.len(), data: data.slice(at, end), last })
+        at = end
+    }
+}
+
+/// Tells listeners that the page is at a place behind a #, and whether that is another one.
+pub fn fragment_changed(mut p: page.Page, old: str, new: str) {
+    let window = p.vm.global.value()
+    let args: Vec<js.Value> = [window, text_value(mut p, "popstate"), make_record(mut p, [("state", js.NULL)])]
+    let _ = try js.call(mut p, p.web.hooks[Hook.index(.Dispatch)], js.UNDEFINED, args)
+    if old == new { return }
+    let (before, after) = (text_value(mut p, old.clone()), text_value(mut p, new.clone()))
+    let init = make_record(mut p, [("oldURL", before), ("newURL", after)])
+    fire_later(mut p, window, "hashchange", init)
+}
+
+/// The element that the part of an address behind the # names, or `NONE`.
+pub fn fragment_target(d: dom.Dom, fragment: str) -> dom.NodeId {
+    let name = url.decoded(fragment)
+    let n = d.by_id(fragment, dom.DOCUMENT)
+    if n.is_none() { n = d.by_id(name, dom.DOCUMENT) }
+    if n.is_some() || name == "" { return n }
+    n = d.html()
+    while n.is_some() && !(d.is_tag(n, .A) && has_name(d, n, name)) { n = d.following(n, dom.DOCUMENT) }
+    n
+}
+
+/// Scrolls there, makes it `:target`, and lets it have the focus. `stays`: a script or the user scrolled elsewhere meanwhile, so it is only
+/// the target.
+pub fn scroll_to_fragment(mut p: page.Page, fragment: str, stays: bool) {
+    let name = url.decoded(fragment)
+    let aimed = take_aim(mut p)
+    let n = if aimed is .Some(s) { p.dom.common(s) } else { fragment_target(p.dom, fragment) }
+    if p.dom.kind(n) == .Text { n = p.dom.outer_element(n) }
+    let old = std.mem.replace(mut p.dom.target, n)
+    state_changed(mut p, old, n)
+    if stays {
+        // Tab goes on from what the address names, and not from what the user left.
+        p.dom.start = n
+        p.dom.start_gone = false
+        return
+    }
+    let pace = if p.loader.stage == .Loaded { Pace.Styled } else { Pace.Now }
+    if n.is_some() {
+        if (try reveal_around(mut p, n)) is .Err(e) { report_soon(mut p, e.value) }
+        // If it can't have the focus, nobody does, and Tab goes on from here. That comes first: a link that skips to the content often has room only as long
+        // as it has the focus.
+        if p.dom.is_connected(n) { move_focus(mut p, if aimed.is_none() && can_focus(p, n) { n } else { dom.NONE }) }
+        // Scripts that heard of all that may have taken it out.
+        if !p.dom.is_connected(n) { return }
+        p.dom.start = n
+        p.dom.start_gone = false
+        if aimed is .Some(s) { show_span(mut p, s, pace) } else { show_target(mut p, n, pace) }
+    } else if name == "" || name.ascii_lower_str() == "top" {
+        let page = page_scroller(p.dom)
+        if page.is_some() { scroll_to(mut p, page, 0.0, 0.0, pace) }
+    }
+}
+
+/// Gives the focus to an element, or takes it from all.
+pub fn move_focus(mut p: page.Page, n: dom.NodeId) {
+    let (f, to) = (part_value(mut p, "focus", "moveFocus"), if n.is_some() { wrap(mut p, n) } else { js.NULL })
+    if (try js.call(mut p, f, js.UNDEFINED, [to])) is .Err(e) { report_soon(mut p, e.value) }
+}
+
+/// Whether somebody has to open anything in the document to see all of it.
+fn has_shut(d: dom.Dom) -> bool {
+    for i in 1..d.nodes.len() {
+        let n = dom.NodeId { i: i.to_u32() }
+        if d.is_element(n) && (d.is_tag(n, .Details) && !d.has_attr(n, "open") || is_until_found(d, n)) && d.is_connected(n) { return true }
+    }
+    false
+}
+
+/// The same as `reveal_around`, for the browser. Answers whether anything had to be opened.
+pub fn open_around(mut p: page.Page, n: dom.NodeId) -> bool {
+    let before = p.dom.version
+    if (try reveal_around(mut p, n)) is .Err(e) { report_soon(mut p, e.value) }
+    p.dom.version != before
+}
+
+/// Opens what hides `n`: closed `<details>`, and `hidden=until-found`. What the page does when it hears of that can end it.
+priv fn reveal_around(mut p: page.Page, n: dom.NodeId) fails { js.Throw } {
+    let at = n
+    let all: Vec<(dom.NodeId, bool)> = []
+    while at.is_some() {
+        if is_until_found(p.dom, at) { all.push((at, false)) }
+        let around = p.dom.outer_element(at)
+        if p.dom.is_tag(around, .Details) && !p.dom.has_attr(around, "open") && !is_summary(p.dom, at) { all.push((around, true)) }
+        at = around
+    }
+    for (x, is_details) in all {
+        if !is_details && p.dom.is_connected(x) && is_until_found(p.dom, x) { let _ = dispatch(mut p, x, "beforematch", "bubbles")? }
+        if !p.dom.is_connected(x) || (if is_details { p.dom.has_attr(x, "open") } else { !is_until_found(p.dom, x) }) { break }
+        if is_details { p.dom.set_attr(x, "open", "") } else { p.dom.remove_attr(x, "hidden") }
+    }
+    tell_changes(mut p)
+}
+
+priv fn is_until_found(d: dom.Dom, n: dom.NodeId) -> bool { std.text.eq_ignore_ascii_case(d.attr_or_empty(n, "hidden"), "until-found") }
+
+// --- What a form sends --------------------------------------------------------------------------
+
+/// The attribute `form` + `name` of the button, if it has it, or `name` of the form.
+priv fn form_attr(d: dom.Dom, form: dom.NodeId, submitter: dom.NodeId, name: str) -> str {
+    if submitter.is_some() && d.attr(submitter, "form$name") is .Some(v) { return v.to_owned() }
+    d.attr_or_empty(form, name)
+}
+
+priv fn form_target(mut p: page.Page, form: dom.NodeId, submitter: dom.NodeId) -> js.Value {
+    let action = form_attr(p.dom, form, submitter, "action")
+    let method = match form_attr(p.dom, form, submitter, "method").ascii_lower_str() { "post" => "post", "dialog" => "dialog", _ => "get" }
+    let type = match form_attr(p.dom, form, submitter, "enctype").ascii_lower_str() {
+        "multipart/form-data" => "multipart/form-data"
+        "text/plain" => "text/plain"
+        _ => "application/x-www-form-urlencoded"
+    }
+    let target = if submitter.is_some() && p.dom.has_attr(submitter, "formtarget") { p.dom.attr_or_empty(submitter, "formtarget") } else { target_of(p.dom, form, "target") }
+    let dialog = p.dom.parent_element(form)
+    while dialog.is_some() && !p.dom.is_tag(dialog, .Dialog) { dialog = p.dom.parent_element(dialog) }
+    let result = if submitter.is_some() && p.dom.is_tag(submitter, .Input) && p.dom.input_type(submitter) == .Image {
+        let (x, y) = clicked_at(p, submitter)
+        text_value(mut p, "$x,$y")
+    } else if submitter.is_some() && p.dom.has_attr(submitter, "value") { text_value(mut p, p.dom.value(submitter)) } else { js.UNDEFINED }
+    let known = js.Value.bool(is_known_by(p.dom, form, target))
+    let to_target = text_value(mut p, target)
+    let silent = js.Value.bool(has_word(p.dom.attr_or_empty(form, "rel").ascii_lower_str(), "noreferrer"))
+    let how = make_record(mut p, [("target", to_target), ("known", known), ("noReferrer", silent), ("replace", js.Value.bool(leads_on(p)))])
+    let to = text_value(mut p, if action.trim() == "" { page_address(p) } else { full_url(p, action.trim()) })
+    let (method_value, type_value) = (text_value(mut p, method), text_value(mut p, type))
+    let around = wrap(mut p, dialog)
+    make_record(mut p, [("url", to), ("how", how), ("method", method_value), ("type", type_value), ("dialog", around), ("result", result)])
+}
+
+/// The elements of a form whose values could go out, in order.
+priv fn submittable(d: dom.Dom, form: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let top = controls_top(d, form)
+    let at = top
+    while at.is_some() {
+        if d.is_element(at) && (d.nodes[at.i].tag is .Button | .Input | .Select | .Textarea || d.is_form_custom(at)) && d.form_of(at) == form { out.push(at) }
+        at = d.following(at, top)
+    }
+    out
+}
+
+/// Whether Enter in a field of this kind sends a form without a button, if there is no other one.
+priv fn holds_up_enter(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.is_tag(n, .Input) && !(d.input_type(n) is .Hidden | .Range | .Color | .Checkbox | .Radio | .File | .Submit | .Image | .Reset | .Button | .Date | .Month | .Week | .Time | .DatetimeLocal)
+}
+
+/// Names and values as a query, in an encoding.
+priv fn query_in(pairs: Vec<(str, str)>, charset: str) -> str {
+    if charset == "UTF-8" { return url.format_query(pairs) }
+    let out = ""
+    for (name, v) in pairs {
+        if !out.is_empty() { out.push("&") }
+        push_encoded(mut out, htm.encode(name, charset))
+        out.push("=")
+        push_encoded(mut out, htm.encode(v, charset))
+    }
+    out
+}
+
+priv fn push_encoded(mut out: str, bytes: Vec<u8>) {
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b is '*' | '-' | '.' | '_' { out.push_scalar(b.to_u32()) } else if b == ' ' { out.push("+") } else { out.push(htm.percent(b)) }
+    }
+}
+
+priv fn form_entries(mut p: page.Page, form: dom.NodeId, submitter: dom.NodeId, make_file: js.Value, charset: str) -> js.Value fails { js.Throw } {
+    let out: Vec<js.Value> = []
+    for n in submittable(p.dom, form) {
+        let kind = p.dom.input_type(n)
+        let tag = p.dom.nodes[n.i].tag
+        let is_button = tag == .Button || tag == .Input && kind is .Submit | .Image | .Reset | .Button
+        if p.dom.is_disabled(n) || is_button && n != submitter || in_datalist(p.dom, n) { continue }
+        if tag == .Input && kind is .Checkbox | .Radio && !p.dom.is_checked(n) { continue }
+        let name = p.dom.attr_or_empty(n, "name")
+        if p.dom.is_form_custom(n) {
+            // Only its internals know the value.
+            out.push(wrap(mut p, n))
+            out.push(text_value(mut p, name))
+            continue
+        }
+        if tag == .Input && kind == .Image {
+            let (x, y) = clicked_at(p, n)
+            let prefix = if name == "" { "" } else { "$name." }
+            for (axis, v) in [("x", x), ("y", y)] {
+                out.push(text_value(mut p, "$prefix$axis"))
+                out.push(text_value(mut p, "$v"))
+            }
+            continue
+        }
+        if name == "" { continue }
+        let key = text_value(mut p, name.clone())
+        if tag == .Select {
+            for o in p.dom.options(n) {
+                if !p.dom.is_selected(o) || p.dom.is_disabled(o) { continue }
+                out.push(key)
+                out.push(text_value(mut p, p.dom.value(o)))
+            }
+        } else if tag == .Input && kind == .File {
+            let c = p.dom.nodes[n.i].control
+            if p.dom.controls[c].files.is_empty() {
+                let args = [new_bytes(mut p, []), text_value(mut p, "application/octet-stream"), text_value(mut p, ""), js.Value.num(p.vm.today().floor())]
+                out.push(key)
+                out.push(js.call(mut p, make_file, js.UNDEFINED, args)?)
+            } else {
+                // The same ones that scripts see.
+                let (list, files_of) = (file_list(mut p, n)?, part_value(mut p, "blob", "filesOf"))
+                let files = js.call(mut p, files_of, js.UNDEFINED, [list])?.as_obj()
+                for f in p.vm.objs[files.id].items.clone() {
+                    out.push(key)
+                    out.push(f)
+                }
+            }
+        } else {
+            let v = if tag == .Input && kind == .Hidden && std.text.eq_ignore_ascii_case(name, "_charset_") { charset.clone() } else { p.dom.value(n) }
+            if tag == .Textarea && std.text.eq_ignore_ascii_case(p.dom.attr_or_empty(n, "wrap"), "hard") {
+                let cols = parse_int(p.dom.attr_or_empty(n, "cols")) ?? 0
+                v = hard_wrapped(v, if cols > 0 { cols.to_u64() } else { 20 })
+            }
+            out.push(key)
+            out.push(text_value(mut p, move v))
+        }
+        let direction = p.dom.attr_or_empty(n, "dirname")
+        if direction != "" && (tag == .Textarea || tag == .Input && kind is .Hidden | .Text | .Search | .Tel | .Url | .Email | .Password | .Submit | .Reset | .Button) {
+            out.push(text_value(mut p, move direction))
+            out.push(text_value(mut p, if css.direction_of(p.dom, n) == .Rtl { "rtl" } else { "ltr" }))
+        }
+    }
+    p.vm.new_array(move out).value()
+}
+
+/// Text in rows of so many letters, as `wrap=hard` asks for: each ends behind a space, or in the middle of a long word.
+priv fn hard_wrapped(text: str, cols: u64) -> str {
+    let (out, row, count) = ("", "", 0u64)
+    for c in text.chars() {
+        if count == cols && c != '\n' {
+            // What comes behind the last space goes on in the next row.
+            let end = if row.contains(" ") { (row.rfind(" ") ?? 0) + 1 } else { row.len() }
+            out.push(row[..end])
+            out.push("\n")
+            row = row[end..].clone()
+            count = [x for x in row.chars()].len()
+        }
+        row.push(std.text.from_scalar(c))
+        count = if c == '\n' { 0 } else { count + 1 }
+        if c == '\n' { out.push(std.mem.take(mut row)) }
+    }
+    out.push(row)
+    out
+}
+
+priv fn in_datalist(d: dom.Dom, n: dom.NodeId) -> bool {
+    let at = d.parent_element(n)
+    while at.is_some() && !d.is_tag(at, .Datalist) { at = d.parent_element(at) }
+    at.is_some()
+}
+
+/// Where in `n` the mouse was last, in whole pixels; 0 when it was elsewhere.
+priv fn clicked_at(p: page.Page, n: dom.NodeId) -> (i64, i64) {
+    let r = box_bounds(p, n)
+    let (left, top) = scroll_of(p.dom, p.dom.html())
+    let (x, y) = (p.web.input.x + left - r.x, p.web.input.y + top - r.y)
+    if x < 0.0 || y < 0.0 || x >= r.w || y >= r.h { (0, 0) } else { (x.to_i64(), y.to_i64()) }
+}
+
+/// Entries as text: a file is its name, and lines end as the web wants it.
+priv fn entry_texts(mut p: page.Page, list: js.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let o = list.obj_or_none()
+    let i: u64 = 0
+    while i + 1 < p.vm.objs[o.id].items.len() {
+        let (name, v) = (p.vm.objs[o.id].items[i], p.vm.objs[o.id].items[i + 1])
+        i += 2
+        let key = if name.is_str() { p.vm.text(name.as_str()) } else { "" }
+        // The third thing a File has is its name.
+        let text = if v.is_str() { v } else { p.vm.element(v.obj_or_none(), 2) }
+        out.push((web_lines(key), web_lines(if text.is_str() { p.vm.text(text.as_str()) } else { "" })))
+    }
+    out
+}
+
+/// Text with `\r\n` for every line end.
+priv fn web_lines(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n") }
+
+/// What fields hold that isn't from the page, for the user who comes back to it: each with its kind, its name and how many of
+/// those came before it. What the page doesn't want to be kept is left out, and so are passwords.
+// shortcut: fields in frames and shadow trees aren't among them, look into those once somebody misses one
+pub fn typed_fields(d: dom.Dom, restart: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let size: u64 = 0
+    for (n, key) in named_fields(d) {
+        let c: view dom.Control = d.controls[d.nodes[n.i].control]
+        if restart && (!c.draft || !c.claimed || !d.can_keep_text(n)) { continue }
+        let value = if d.is_tag(n, .Select) {
+            let options = d.options(n)
+            if !c.value_set && !options.any({ o => d.controls[d.nodes[o.i].control].checked_set }) { continue }
+            std.text.join([d.value(o) for o in options if d.is_selected(o)], "\n")
+        } else if layout.is_check(d, n) {
+            if !c.checked_set { continue }
+            if c.checked { "on" } else { "" }
+        } else {
+            if !c.value_set { continue }
+            d.value(n)
+        }
+        if restart && value == "" { continue }
+        size += key.len() + value.len()
+        if restart { size += page.BY_HAND.len() + 16 }
+        if size > MOST_TYPED { break }
+        // Who typed it still counts for whoever reads the page later.
+        out.push((if c.claimed { "$key${page.BY_HAND}" } else { key.clone() }, move value))
+    }
+    out
+}
+
+/// As many bytes as the browser keeps of the fields of a page.
+pub const MOST_TYPED: u64 = 1_000_000
+
+/// Editors and fields inside shadow trees count too, even though `named_fields` can't put their text back.
+pub fn fields_for_restart(d: dom.Dom, ask: u32, take: bool) -> page.Out {
+    let written: u64 = 0
+    for i in 1..d.nodes.len() {
+        let c = d.nodes[i].control
+        if c == 0 || !d.controls[c].claimed { continue }
+        let n = dom.NodeId { i: i.to_u32() }
+        if !d.is_connected(n) { continue }
+        if d.nodes[i].tag is .Input | .Textarea {
+            if d.controls[c].value_set && d.controls[c].value != "" { written += 1 }
+        } else if d.text_content(n) != "" { written += 1 }
+    }
+    let all = if written == 0 { [] } else { typed_fields(d, true) }
+    let bytes: u64 = 0
+    for (key, value) in all { bytes += key.len() + value.len() + 16 }
+    .Fields { ask, bytes, loses: written > all.len(), all: if take { move all } else { [] } }
+}
+
+/// Gives the fields what they held before, but for those that the user changed since. Those of a PDF file come a little later.
+pub fn refill(mut p: page.Page) {
+    if p.opening.typed.is_empty() || p.awaits_fields() { return }
+    let restart = p.opening.restart_at != ""
+    if restart && (p.opening.url != p.opening.restart_at || p.opening.kind != .Page || p.opening.came != .Again || p.sheets.is_some()) {
+        p.opening.typed = []
+        return
+    }
+    let kept: Map<str, str> = Map.new()
+    for (key, value) in move std.mem.take(mut p.opening.typed) { kept.insert(key, value) }
+    for (n, key) in named_fields(p.dom) {
+        let by_hand = kept.get_cloned("$key${page.BY_HAND}")
+        if restart && (by_hand.is_none() || !p.dom.can_keep_text(n) || p.dom.controls[p.dom.nodes[n.i].control].claimed) { continue }
+        let value = by_hand.clone() ?? kept.get_cloned(key) ?? continue
+        if p.dom.controls[p.dom.nodes[n.i].control].typed { continue }
+        if p.dom.is_tag(n, .Select) {
+            let wanted = value.split("\n")
+            p.dom.clear_selected(n)
+            for o in p.dom.options(n) { if wanted.contains(p.dom.value(o)) { p.dom.set_selected(o, true) } }
+        } else if layout.is_check(p.dom, n) { p.dom.set_checked(n, value == "on") } else {
+            p.dom.set_value(n, value, false)
+            let i = p.dom.control(n)
+            p.dom.controls[i].claimed = by_hand.is_some()
+            p.dom.controls[i].draft = restart
+        }
+    }
+}
+
+/// The function that does it, right after the event `load`: with `true`, and once more after `pageshow`.
+pub fn after_load(mut p: page.Page) -> js.Value { p.vm.new_native("", 0, .Web(.Form(.AfterLoad))).value() }
+
+/// The fields of the document that may be kept.
+priv fn named_fields(d: dom.Dom) -> Vec<(dom.NodeId, str)> {
+    let out: Vec<(dom.NodeId, str)> = []
+    let count: Map<str, u32> = Map.new()
+    let n = d.following(dom.DOCUMENT, dom.DOCUMENT)
+    while n.is_some() {
+        let kind = match d.nodes[n.i].tag {
+            .Select | .Textarea => d.tag_name(n)
+            .Input => dom.InputType.name(dom.InputType.index(d.input_type(n)))
+            _ => ""
+        }
+        if kind != "" && !(kind is "password" | "hidden" | "file" | "submit" | "image" | "reset" | "button") {
+            let key = "$kind ${d.attr_or_empty(n, "name")}"
+            let before = count.get_cloned(key) ?? 0
+            count.insert(key.clone(), before + 1)
+            if ![n, d.form_of(n)].any({ x => x.is_some() && d.attr_or_empty(x, "autocomplete").trim().ascii_lower_str() == "off" }) { out.push((n, "$key $before")) }
+        }
+        n = d.following(n, dom.DOCUMENT)
+    }
+    out
+}
+
+/// Brings a control back to what the page said.
+priv fn reset_control(mut p: page.Page, n: dom.NodeId) {
+    if p.dom.is_tag(n, .Output) {
+        let text = output_default(p.dom, n)
+        p.dom.replace_children_with_text(n, move text)
+    }
+    let parts = if p.dom.is_tag(n, .Select) { p.dom.options(n) } else { [] }
+    parts.push(n)
+    for x in parts {
+        let c = p.dom.nodes[x.i].control
+        if c == 0 { continue }
+        let part = p.dom.controls[c].from
+        p.dom.controls[c] = dom.Control {
+            error: p.dom.controls[c].error.clone(), indeterminate: p.dom.controls[c].indeterminate, scroll_x: p.dom.controls[c].scroll_x, scroll_y: p.dom.controls[c].scroll_y,
+            no_restart: p.dom.controls[c].no_restart,
+            ..dom.Control.new()
+        }
+        // Whoever types there goes on behind the text, or in the same part of a date.
+        let end = if is_moment(p.dom, x) { (part, 0u32) } else if p.dom.is_text_field(x) {
+            let text = p.dom.typed_value(x)
+            let units = dom.unit_of(text, text.len())
+            (units, units)
+        } else { (0u32, 0u32) }
+        p.dom.controls[c].from = end.0
+        p.dom.controls[c].to = end.1
+    }
+    p.dom.mirror(n, true)
+    p.dom.touch_control(n)
+}

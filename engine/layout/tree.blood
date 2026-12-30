@@ -1,0 +1,539 @@
+/// Where everything on the page goes. This file is the contract between layout, which fills a
+/// `Tree`, and those who read it: painting, scripts and agents.
+namespace layout
+
+@derive(Copy, Eq, Hash)
+pub struct BoxId {
+    pub i: u32
+}
+
+pub const NO_BOX: BoxId = BoxId { i: 0 }
+/// The view: its box is as large as the window, its content as large as the page.
+pub const PAGE: BoxId = BoxId { i: 1 }
+
+/// The result of a layout, in CSS pixels. It is rebuilt as a whole. Scroll positions aren't in it:
+/// they are in `dom.Dom.controls`, the page's own under `<html>`.
+pub struct Tree {
+    /// Box 0 is unused and box 1 is `PAGE`. The first box of each element and pseudo-element comes
+    /// in document order, so where only that order counts, the smaller number is painted first.
+    pub boxes: Vec<Box>
+    pub lines: Vec<Line>
+    pub runs: Vec<Run>
+    pub glyphs: Vec<font.Glyph>
+    /// The first box of node `i`, or `NO_BOX`. An inline element that breaks across lines has
+    /// several, joined by `Box.more`.
+    pub of_node: Vec<BoxId>
+    /// The size of the whole page, at least that of the view. See `Box.back` of `PAGE` for where that begins.
+    pub width: f32
+    pub height: f32
+    /// How large all that there is comes out, also where that is less than the view.
+    pub own: (f32, f32)
+    /// The frame around the page wants no scrollbars.
+    pub still: bool = false
+    /// There is a page around it.
+    pub framed: bool = false
+    /// Set for the next `update`: so much of the page above the view and below it is painted, too, and `Changes` are also about that.
+    pub beyond: f32 = 0.0
+    /// The part of the view that somebody sees who made the page larger with two fingers, and how much larger. The page's scrollbars are there.
+    pub glass: Option<(Area, f32)> = .None
+    /// Where scrollbars rest, those whose bars show all the same: `<html>` for the page.
+    pub bars: Option<Vec<dom.NodeId>> = .None
+    /// Something that turned or moved in a box that scrolls changed how far that goes, since somebody asked last.
+    pub stretched: bool = false
+    /// The sizes of the columns and of the rows of each grid container, by its node.
+    priv grids: Map<u32, (UsedTracks, UsedTracks)> = Map.new()
+    /// The elements whose markers are in the group of each box that scrolls, by its node. Some boxes may have lost theirs.
+    pub groups: Map<u32, Vec<dom.NodeId>> = Map.new()
+    pub cuts: Vec<Cut> = []
+    /// The lines around cells of tables whose borders collapse, from the top clockwise. The first is for those that paint none.
+    pub rules: Vec<Rules> = [NO_RULES]
+    /// How many sheets of paper it takes, each as high as the view. 0 on a screen.
+    pub sheets: u32 = 0
+    /// Where each sheet begins, and where the last one ends, and the name of each, if there are sheets of several sizes.
+    pub edges: Vec<f32> = []
+    pub names: Vec<dom.Word> = []
+    /// The heads and feet of tables that show once more where the table goes on on another sheet, with that height.
+    pub repeats: Vec<(BoxId, f32)> = []
+    /// The lines in the gaps of flex boxes, grids, columns and framesets, and the bars of fractions and roots, by the node of the box and from its corner.
+    /// Where rules ask for `::column`, the columns are among them, as cuts without a line.
+    pub gaps: Map<u32, Vec<Cut>> = Map.new()
+    /// Where in a grid each absolutely positioned element in it belongs, by its node and from the corner of the grid.
+    pub areas: Map<u32, paint.Rect> = Map.new()
+    /// How large the content of boxes that scroll is, by number, as far as somebody had to know while boxes were placed.
+    /// Empty afterwards.
+    priv sized_up: Map<u32, (f32, f32)> = Map.new()
+    /// The boxes that say something about an anchor, by number.
+    pub anchored: Map<u32, Anchored> = Map.new()
+    /// `Images.shots`
+    priv shots: Map<u32, Shot> = Map.new()
+    /// What painting and hit tests have found out about all of it, until something changes.
+    priv stage: Option<Stage> = .None
+    /// What to look at again if the same few elements change on the next frame, until the next layout.
+    priv flicker: Flicker = Flicker {}
+    /// How far drawings with `overflow: visible` reach where that is out of their box, by box and from its corner, once
+    /// somebody had to know.
+    priv drawn: Option<Map<u32, Area>> = .None
+}
+
+@derive(Copy, Eq)
+pub enum BoxKind {
+    /// Holds other boxes, or lines when `lines.len` isn't 0. Flex, grid and table boxes too. The
+    /// captions of a table are its children, but stand above or below its border box.
+    Block
+    /// A piece of an inline element on one line, for its background, border and hit area. Its text
+    /// is `runs`. When there are blocks in the element, these are in a piece of their own, which
+    /// spans the block around and paints nothing: its style is 0, unless opacity, a filter or
+    /// `position` needs it.
+    Inline
+    /// Something that draws itself: an image, a canvas, an `<svg>`, a form control. The text a
+    /// control shows (its value, placeholder or label) is in `lines`. With a `pseudo` it is the
+    /// picture in that pseudo-element's `content`, and its style is 0.
+    Replaced
+    /// The bullet or number of a list item. Its text is in `lines`, unless it is an image.
+    Marker
+}
+
+@derive(Copy)
+pub struct Box {
+    pub kind: BoxKind
+    /// `dom.NONE` for boxes that only the layout needed.
+    pub node: dom.NodeId
+    pub pseudo: css.Pseudo
+    /// In `css.Css.styles`. Boxes that only the layout needed have style 0, which paints nothing.
+    pub style: u32
+    /// The box this one is placed in. For `position: absolute` that is its containing block, for
+    /// `fixed` it is `PAGE` (or an ancestor with a transform), for anything in a line the innermost
+    /// inline piece around it. So whatever scrolls, clips or transforms a box is up this chain.
+    pub parent: BoxId
+    pub first: BoxId
+    pub last: BoxId
+    pub next: BoxId
+    /// The next piece of the same inline element.
+    pub more: BoxId
+    /// The border box, relative to the top left of the parent's border box, not counting the
+    /// parent's scroll position or any transform. `position: relative` is already in it; for
+    /// `sticky` it is where the box sits before it sticks.
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub margin: css.Edges<f32>
+    pub border: css.Edges<f32>
+    pub padding: css.Edges<f32>
+    /// Whether an inline element begins and ends in this piece. Where it doesn't, the piece has no
+    /// border, padding or round corners on that side. Other boxes have both.
+    pub begins: bool
+    pub ends: bool
+    pub lines: Range
+    /// The text inside an inline piece, nested pieces included. For what stands in a line like a letter, it is empty and before the
+    /// text that comes next.
+    pub runs: Range
+    /// How large the content is with the padding box, which it begins at the top left of, when it scrolls.
+    pub scroll_width: f32
+    pub scroll_height: f32
+    /// Or it begins at the right, and at the bottom: then it reaches out to the left, or up, and scroll positions count from 0 down.
+    pub back: (bool, bool) = FROM_CORNER
+    /// In `Tree.cuts`: how to paint a box that goes on in other columns.
+    pub cuts: Range = NOTHING
+    /// In `Tree.rules`, for cells and tables whose borders collapse. Then its style doesn't say how they look.
+    pub rules: Option<u32> = .None
+    /// It has no room at the end of a line that `text-overflow` cuts off, so nobody sees it.
+    pub gone: bool = false
+}
+
+const FROM_CORNER: (bool, bool) = (false, false)
+
+/// A line that two cells share, or that a cell is alone with. Its middle is the edge of the cell.
+@derive(Copy, Eq)
+pub struct Rule {
+    pub width: f32
+    pub style: css.BorderStyle
+    pub color: css.Color
+    pub alone: bool
+}
+
+pub const NO_RULE: Rule = Rule { width: 0.0, style: .None, color: css.Color { rgba: 0 }, alone: false }
+
+/// Where lines of other cells meet at a corner of this one, the wider of them goes on through what is between all: how wide the one that stands is and how high the
+/// one that lies, and the colour. Without any width there is nothing for this cell to paint.
+@derive(Copy, Eq)
+pub struct Joint {
+    pub wide: f32
+    pub high: f32
+    pub color: css.Color
+}
+
+pub const NO_JOINT: Joint = Joint { wide: 0.0, high: 0.0, color: css.Color { rgba: 0 } }
+
+/// The lines around a cell, clockwise from the top, and its corners from the top left.
+@derive(Copy, Eq)
+pub struct Rules {
+    pub sides: [Rule; 4]
+    pub joints: [Joint; 4]
+}
+
+const NO_RULES: Rules = Rules { sides: [NO_RULE; 4], joints: [NO_JOINT; 4] }
+
+/// A piece of a box, relative to its corner: where the box would be if all of it were here, and what of that shows.
+@derive(Copy)
+pub struct Cut {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub shown: Area
+    /// For a line in a gap: this is all of it.
+    pub line: Option<GapLine> = .None
+    /// The box doesn't come here, only what is placed in it: scripts don't hear of this one, but its transform counts for that.
+    pub hung: bool = false
+}
+
+/// What of the box is here.
+fn Cut.area(x: Cut) -> Area { Area { left: x.x, top: x.y, right: x.x + x.width, bottom: x.y + x.height }.meet(x.shown) }
+
+/// How a line in a gap looks. A colour of `None` is that of the text.
+@derive(Copy)
+pub struct GapLine {
+    pub style: css.BorderStyle
+    pub color: Option<css.Color>
+    /// It goes from side to side.
+    pub lies: bool
+}
+
+/// Entries `from` up to `from + len` of a vector.
+@derive(Copy)
+pub struct Range {
+    pub from: u32
+    pub len: u32
+}
+
+pub const NOTHING: Range = Range { from: 0, len: 0 }
+
+/// A line of text and inline boxes. Positions are relative to the border box that holds it.
+@derive(Copy)
+pub struct Line {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    /// From the top of the line down to the baseline.
+    pub baseline: f32
+    /// Behind them in `Tree.runs` are those that a sign takes the place of. Nobody sees them, but scripts hear where they would be.
+    pub runs: Range
+    /// Which way the tops of its letters look. Then its width is what is its height on the page, but `baseline` and all about its
+    /// runs is as if they lay before the reader: `x` along the line, and `y` down from the tops of the letters. See `Line.on_page`.
+    pub turn: LineTurn = .None
+    feed: Feed = Feed { node: dom.NONE, at: 0, x: 0.0, style: 0 }
+}
+
+/// What ends a line, if a break does: a `<br>`, or the line feed at byte `at` of a text. It has no run. `x` is how far along the line it is.
+@derive(Copy)
+pub struct Feed {
+    node: dom.NodeId
+    at: u32
+    x: f32
+    style: u32
+}
+
+/// How a line of text lies: from left to right, down the page with the tops of the letters on the right, or up with these
+/// on the left.
+@derive(Copy, Eq)
+pub enum LineTurn { None, Right, Left }
+
+/// How long a line is, and how high from the tops of its letters down.
+pub fn Line.size(l: Line) -> (f32, f32) { if l.turn == .None { (l.width, l.height) } else { (l.height, l.width) } }
+
+/// A place in the line, `x` along it and `y` down from the tops of its letters, in the box that holds it.
+pub fn Line.on_page(l: Line, x: f32, y: f32) -> (f32, f32) {
+    match l.turn { .None => (l.x + x, l.y + y), .Right => (l.x + l.width - y, l.y + x), .Left => (l.x + y, l.y + l.height - x) }
+}
+
+/// A part of the line in the box that holds it.
+pub fn Line.part(l: Line, a: Area) -> Area {
+    let ((x0, y0), (x1, y1)) = (l.on_page(a.left, a.top), l.on_page(a.right, a.bottom))
+    Area { left: x0.min(x1), top: y0.min(y1), right: x0.max(x1), bottom: y0.max(y1) }
+}
+
+/// How far along a text a point is, where `a` is all of the text on a line that lies like `turn`.
+fn Area.along(a: Area, turn: LineTurn, x: f32, y: f32) -> f32 { match turn { .None => x - a.left, .Right => y - a.top, .Left => a.bottom - y } }
+
+/// The part of such a text from one place to another.
+fn Area.stretch(a: Area, turn: LineTurn, from: f32, to: f32) -> Area {
+    match turn {
+        .None => Area { left: a.left + from, right: a.left + to, ..a }
+        .Right => Area { top: a.top + from, bottom: a.top + to, ..a }
+        .Left => Area { top: a.bottom - to, bottom: a.bottom - from, ..a }
+    }
+}
+
+/// From places in the line, as `on_page` has them, to where these are when the box that holds it has its corner there.
+fn Line.matrix(l: Line, left: f32, top: f32) -> paint.Matrix {
+    let (e, f) = l.on_page(0.0, 0.0)
+    let m = paint.Matrix { e: left + e, f: top + f, ..paint.IDENTITY }
+    match l.turn { .None => m, .Right => paint.Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, ..m }, .Left => paint.Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, ..m } }
+}
+
+/// How the letters of a text stand in their line.
+@derive(Copy, Eq)
+pub enum Stand {
+    /// With it, so on their side where it runs down or up.
+    Along
+    /// Upright and below each other, in a line that runs down.
+    Down
+    /// Upright and beside each other in the place of one letter of such a line, with this share of their width.
+    Together(f32)
+}
+
+/// Text on one line in one style.
+pub struct Run {
+    /// The text node; for generated content and the text of a control, the element.
+    pub node: dom.NodeId
+    /// The innermost box around it: an inline piece, or the box that holds the line.
+    pub parent: BoxId
+    /// In `css.Css.styles`.
+    pub style: u32
+    /// The text as shown, after collapsing spaces and changing case.
+    pub text: str
+    /// The bytes of the node's text that this run shows, for selections. They are the bytes of `text`
+    /// one by one, unless there are more or fewer: then the run is a single character that changed
+    /// case, or a sign that isn't in the node, such as a hyphen or an ellipsis.
+    pub from: u32
+    pub to: u32
+    /// Where the pen starts, relative to the line's top left; `y` is the baseline.
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub ascent: f32
+    pub descent: f32
+    /// In `Tree.glyphs`, with letter and word spacing in their advances. `Glyph.at` counts in `text`.
+    pub glyphs: Range
+    /// The text runs from right to left. Its glyphs go from left to right all the same, so the last one is that
+    /// of the first character.
+    pub back: bool = false
+    /// Where its letters are upright in a line that isn't, each is turned back around the place where it is drawn.
+    pub stand: Stand = .Along
+    /// How many times as large as its style says its letters are: `text-fit`.
+    pub fit: f32 = 1.0
+    /// It is an ellipsis or what the page has for one. That looks like the block that has no room, and isn't a part of the text for scripts.
+    pub dots: bool = false
+}
+
+/// What turns the letters of a run, so that they stand as they do in a line that is `turn`ed.
+fn Stand.matrix(s: Stand) -> paint.Matrix {
+    match s { .Along => paint.IDENTITY, .Down => paint.Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, ..paint.IDENTITY }, .Together(share) => paint.Matrix { a: 0.0, b: -share, c: 1.0, d: 0.0, ..paint.IDENTITY } }
+}
+
+/// What painting has to know that is neither in the document nor in the layout.
+pub struct PaintState {
+    /// The selected text, from one place to another after it. Equal places are no selection, but where the caret of an editor is.
+    pub from: Place
+    pub to: Place
+    /// The caret blinks: whether it shows now.
+    pub caret: bool
+    /// The same where there is no text to stand in: beside an element or inside of it, and there on the page.
+    pub stands: Option<(dom.NodeId, paint.Rect)> = .None
+    /// In a field, whether it is at the end of a line that is broken there, and not at the start of the next one.
+    pub ends: bool = false
+    /// Nothing lies behind the page, not even white: it is shown over something else.
+    pub clear: bool = false
+    /// Or this does, as it is in a frame: `Tree.ground_behind`.
+    pub ground: Option<css.Color> = .None
+    /// Without backgrounds, to save ink.
+    pub bare: bool = false
+    /// The user wants it dark. One that has no such look gets one: see `night.blood`.
+    pub dark: bool = false
+    /// The film that lies below the page: where that is, nothing is. Or the frame with that film, and which part of its picture nothing is behind.
+    pub through: dom.NodeId = dom.NONE
+    pub part: Option<paint.Rect> = .None
+    /// These boxes stay out, with all that is in them, and this is the colour that one of them has behind all of the page.
+    pub without: Vec<BoxId> = []
+    pub floor: Option<css.Color> = .None
+    /// What scrolls in one box is painted by itself.
+    pub belt: Option<Belt> = .None
+    pub grid: paint.Grid = paint.Grid {}
+    /// What an input method hasn't settled yet, by its node, as from and to in bytes. It gets a line below.
+    pub draft: Option<(u32, u32, u32)> = .None
+    /// Text to mark, by node, as from and to in bytes: what `find` found.
+    pub marks: Map<u32, Vec<(u32, u32)>> = Map.new()
+    /// What lies behind selected text where it is light and where it is dark, if the user has colours for that: the letters keep theirs.
+    pub picked: Option<(css.Color, css.Color)> = .None
+    /// What highlights are on.
+    pub lit: Lights = Lights {}
+}
+
+/// The texts and pictures that highlights are on, by node.
+@derive(Eq)
+pub struct Lights {
+    /// Those of scripts and what the address of the page is about, from the bottom to the top.
+    pub parts: Map<u32, Vec<Lit>> = Map.new()
+    /// The number of the style that rules have for what is selected there, if some have one.
+    pub chosen: Map<u32, u32> = Map.new()
+}
+
+/// A part of a text, in bytes, and the number of the style that a highlight has there, or 0. `aimed`: it is what the address is about.
+@derive(Copy, Eq)
+pub struct Lit { pub from: u32, pub to: u32, pub style: u32, pub aimed: bool }
+
+/// A byte in a text node.
+@derive(Copy, Eq)
+pub struct Place {
+    pub node: dom.NodeId
+    pub at: u32
+}
+
+@derive(Copy)
+pub struct Hit {
+    /// The element, or `NONE` outside of everything.
+    pub node: dom.NodeId
+    /// The text node, if the point is on text, and the byte nearest to the point.
+    pub text: dom.NodeId
+    pub offset: u32
+    /// `node` is a drawing that isn't there itself, but one of its parts can be.
+    pub parts_only: bool = false
+    /// The button or the sign of a field, if it is on that: `part_number`.
+    pub part: u8 = 0
+    /// The column whose marker for scrolling it is, or `NONE`: `Dom.columns`. Then `node` is the box that has the columns.
+    pub column: dom.NodeId = dom.NONE
+}
+
+pub fn Tree.new() -> Tree {
+    Tree { boxes: [], lines: [], runs: [], glyphs: [], of_node: [], width: 0.0, height: 0.0, own: (0.0, 0.0) }
+}
+
+pub fn BoxId.is_none(b: BoxId) -> bool { b.i == 0 }
+
+pub fn BoxId.is_some(b: BoxId) -> bool { b.i != 0 }
+
+/// Where the page is: from the corner of the view on, or to the opposite one.
+pub fn Tree.page_area(t: Tree) -> Area {
+    if t.boxes.len() <= PAGE.i { return NO_AREA }
+    let x: view Box = t.boxes[PAGE.i]
+    let (left, top) = (if x.back.0 { x.width - t.width } else { 0.0 }, if x.back.1 { x.height - t.height } else { 0.0 })
+    Area { left, top, right: left + t.width, bottom: top + t.height }
+}
+
+/// Whether the page begins at its right edge, so that it scrolls to the left.
+pub fn Tree.is_leftwards(t: Tree) -> bool { t.boxes.len() > PAGE.i && t.boxes[PAGE.i].back.0 }
+
+/// The element that a box is a part of.
+pub fn Tree.element_of(t: Tree, b: BoxId) -> dom.NodeId {
+    let at = b
+    while at.is_some() && (t.boxes[at.i].node.is_none() || t.boxes[at.i].pseudo != .None) { at = t.boxes[at.i].parent }
+    t.boxes[at.i].node
+}
+
+/// The box of a pseudo-element of `n`.
+pub fn Tree.box_of_pseudo(t: Tree, n: dom.NodeId, which: css.Pseudo) -> BoxId {
+    let .Some(i) = t.boxes.find_index({ b => b.node == n && b.pseudo == which }) else { return NO_BOX }
+    BoxId { i: i.to_u32() }
+}
+
+/// Where the middle of a slider's handle can be: as far left as it goes, from the edge of the slider, and how far it goes from
+/// there. `down`: as far up, for one that lies like lines that run down.
+pub fn Tree.slider(t: Tree, n: dom.NodeId, down: bool) -> Option<(f32, f32)> {
+    let b = t.of_node.get_cloned(n.i.to_u64()) ?? NO_BOX
+    let groove = t.boxes[t.boxes[b.i].first.i]
+    if b.is_none() || groove.first.is_none() { return .None }
+    let handle = t.boxes[groove.first.i]
+    let (line, padding) = (groove.border, groove.padding)
+    .Some(if down {
+        let (from, to) = (line.top + padding.top, line.bottom + padding.bottom)
+        (groove.y + from + handle.margin.top + handle.height / 2.0, groove.height - from - to - handle.height)
+    } else {
+        let (from, to) = (line.left + padding.left, line.right + padding.right)
+        (groove.x + from + handle.margin.left + handle.width / 2.0, groove.width - from - to - handle.width)
+    })
+}
+
+/// Whether a box goes on in further columns.
+pub fn Tree.is_cut(t: Tree, b: BoxId) -> bool { b.is_some() && t.boxes[b.i].cuts.len > 0 }
+
+/// Where the first piece of such a box begins, from the corner of all of them, or the first line of an inline element.
+pub fn Tree.first_piece(t: Tree, c: css.Css, b: BoxId) -> (f32, f32) {
+    let cuts = t.boxes[b.i].cuts
+    if cuts.len == 0 { return t.beside_blocks(c, b, false) ?? (0.0, 0.0) }
+    let one = t.cuts[cuts.from].area()
+    (one.left, one.top)
+}
+
+/// Where the line is that an inline element has before the blocks in it, or `behind` them, even if nothing is on it: from the corner of `b`, its piece
+/// around these. `None` for other pieces.
+// shortcut: only `text-align` says where that begins, make it a line like others once floats beside it or `text-indent` matter to a script
+fn Tree.beside_blocks(t: Tree, c: css.Css, b: BoxId, behind: bool) -> Option<(f32, f32)> {
+    let up = line_holder(t, b)
+    if t.boxes[up.i].lines.len > 0 || !t.is_around_blocks(c, b) { return .None }
+    // The block around it may be nobody's, without a style.
+    while t.boxes[up.i].style == 0 && t.boxes[up.i].parent.is_some() { up = t.boxes[up.i].parent }
+    let (x, s): (view Box, view css.Style) = (t.boxes[b.i], c.styles[t.boxes[up.i].style])
+    let (way, rtl) = (axes_of(s.writing_mode), s.direction == .Rtl)
+    let (wide, high) = if way.swap { (x.height, x.width) } else { (x.width, x.height) }
+    let along: f32 = match s.text_align {
+        .Center | .WebkitCenter => 0.5
+        .Left | .WebkitLeft => 0.0
+        .Right | .WebkitRight => 1.0
+        .End => if rtl { 0.0 } else { 1.0 }
+        _ => if rtl { 1.0 } else { 0.0 }
+    }
+    let at = to_page(paint.Rect { x: wide * along, y: if behind { high } else { 0.0 }, w: 0.0, h: 0.0 }, way, wide, high)
+    .Some((at.x, at.y))
+}
+
+/// Whether a block is the first thing in the piece `b` of an inline element that stands in no line.
+priv fn Tree.is_around_blocks(t: Tree, c: css.Css, b: BoxId) -> bool {
+    let at = t.boxes[b.i].first
+    while at.is_some() && (c.styles[t.boxes[at.i].style].position is .Absolute | .Fixed || c.styles[t.boxes[at.i].style].float != .None) { at = t.boxes[at.i].next }
+    t.boxes[b.i].kind == .Inline && at.is_some() && (t.boxes[at.i].kind != .Inline || t.is_around_blocks(c, at))
+}
+
+/// The columns or the rows of the grid container `n`.
+pub fn Tree.tracks(t: Tree, n: dom.NodeId, columns: bool) -> Option<UsedTracks> {
+    let x = t.grids.get_view(n.i) ?? return .None
+    .Some(if columns { x.0.clone() } else { x.1.clone() })
+}
+
+/// How far the captions of a table reach out of it: above it and below, or to its sides where text runs down. To scripts and transforms they are a part of
+/// it.
+pub fn Tree.captions_of(t: Tree, c: css.Css, b: BoxId) -> css.Edges<f32> {
+    let (box, out): (view Box, css.Edges<f32>) = (t.boxes[b.i], css.all_edges(0.0))
+    if box.kind != .Block || !(c.styles[box.style].display is .Table | .InlineTable) { return out }
+    let at = box.first
+    while at.is_some() {
+        let one: view Box = t.boxes[at.i]
+        if c.styles[one.style].display == .TableCaption {
+            if c.styles[box.style].writing_mode.is_vertical() {
+                out.left = out.left.max(one.margin.left - one.x)
+                out.right = out.right.max(one.x + one.width + one.margin.right - box.width)
+            } else {
+                out.top = out.top.max(one.margin.top - one.y)
+                out.bottom = out.bottom.max(one.y + one.height + one.margin.bottom - box.height)
+            }
+        }
+        at = one.next
+    }
+    out
+}
+
+/// How large the border box of `b` is. One that goes on in other columns has all of its pieces below each other for this.
+pub fn Tree.whole_size(t: Tree, c: css.Css, b: BoxId) -> (f32, f32) {
+    let x: view Box = t.boxes[b.i]
+    if x.cuts.len == 0 { return (x.width, x.height) }
+    let (wide, high, across, down) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for z in t.cuts.slice(x.cuts.from.to_u64(), (x.cuts.from + x.cuts.len).to_u64()) {
+        let r = z.area().rect()
+        wide = wide.max(r.w)
+        high = high.max(r.h)
+        across += r.w
+        down += r.h
+    }
+    if c.styles[x.style].writing_mode.is_vertical() { (across, high) } else { (wide, down) }
+}
+
+/// The size of an element's content box, if it has a box.
+pub fn Tree.content_size(t: Tree, c: css.Css, n: dom.NodeId) -> Option<(f32, f32)> {
+    let b = t.of_node.get_cloned(n.i.to_u64()) ?? NO_BOX
+    if b == NO_BOX { return .None }
+    let (x, (wide, high)): (view Box, (f32, f32)) = (t.boxes[b.i], t.whole_size(c, b))
+    let across = x.border.left + x.border.right + x.padding.left + x.padding.right
+    let down = x.border.top + x.border.bottom + x.padding.top + x.padding.bottom
+    .Some(((wide - across).max(0.0), (high - down).max(0.0)))
+}

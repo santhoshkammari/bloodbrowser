@@ -1,0 +1,141 @@
+/// Nodes that go from one page of this process to another: `frame.contentDocument.body.append(node)`.
+namespace web
+
+/// Whether a value is a node of another page.
+priv fn is_far_node(p: page.Page, v: js.Value) -> bool { is_far(p, v, NODE) }
+
+priv fn is_far(p: page.Page, v: js.Value, what: u16) -> bool { v.is_obj() && !is_here(p, v.as_obj()) && p.vm.objs[v.index()].kind is .Host { class, .. } && class == what }
+
+/// Looks for nodes of other pages among the arguments of a method. Those that the method puts into the tree come over
+/// first. Answers what the method says, where that is clear already.
+priv fn meet(mut p: page.Page, x: Method, this: js.Value, a: js.Args) -> Option<js.Value> fails { js.Throw } {
+    let count: u32 = match x {
+        .Node(.InsertBefore | .ReplaceChild) if is_far_node(p, p.vm.arg(a, 1)) => fail dom_error(mut p, "NotFoundError", "The node before which it goes, or whose place it takes, is not a child of this one.")
+        .Node(.AppendChild | .InsertBefore | .ReplaceChild) | .Parent(.MoveBefore) | .Document(.AdoptNode) | .Range(.InsertNode | .SurroundContents) => 1
+        .Parent(.Append | .Prepend | .ReplaceChildren) | .Child(.Before | .After | .ReplaceWith) => a.len
+        .Element(.InsertAdjacentElement) => 2
+        .Element(.SetAttributeNode | .SetAttributeNodeIn) | .Attrs(.SetNamedItem | .SetNamedItemIn) if is_far_node(p, p.vm.arg(a, 0)) => {
+            let v = p.vm.arg(a, 0)
+            let home = go_to(mut p, v.as_obj())
+            let n = node_of(p, v)
+            let (is_attr, is_used) = (p.dom.kind(n) == .Attr, p.dom.nodes[n.i].host.is_some())
+            come_home(mut p, home)
+            if !is_attr { return .None }
+            if is_used { fail dom_error(mut p, "InUseAttributeError", "The attribute is in use by another element.") }
+            1
+        }
+        .Document(.ImportNode) if is_far_node(p, p.vm.arg(a, 0)) => {
+            let made = copy_over(mut p, p.vm.arg(a, 0), p.vm.to_bool(p.vm.arg(a, 1)))
+            return .Some(wrap(mut p, made))
+        }
+        .Node(.RemoveChild) if is_far_node(p, p.vm.arg(a, 0)) => fail dom_error(mut p, "NotFoundError", "The node is not a child of this one.")
+        .Node(.Contains | .IsSameNode) if is_far_node(p, p.vm.arg(a, 0)) => return .Some(js.FALSE)
+        .Node(.IsEqualNode) if is_far_node(p, p.vm.arg(a, 0)) => {
+            let copy = copy_over(mut p, p.vm.arg(a, 0), true)
+            return .Some(js.Value.bool(p.dom.is_equal(node_of(p, this), copy)))
+        }
+        .Window(.GetComputedStyle) | .Observer(.Observe) if is_far_node(p, p.vm.arg(a, 0)) => {
+            // Its own page knows.
+            let home = go_to(mut p, p.vm.arg(a, 0).as_obj())
+            let r = try do_method(mut p, x, this, a)
+            come_home(mut p, home)
+            return .Some(r?)
+        }
+        .Document(.CreateTreeWalker | .CreateNodeIterator) if is_far_node(p, p.vm.arg(a, 0)) => {
+            let home = go_to(mut p, p.vm.arg(a, 0).as_obj())
+            let document = wrap(mut p, dom.DOCUMENT)
+            let r = try do_method(mut p, x, document, a)
+            come_home(mut p, home)
+            return .Some(r?)
+        }
+        .Range(.SetStart | .SetEnd | .SetStartBefore | .SetStartAfter | .SetEndBefore | .SetEndAfter | .SelectNode | .SelectNodeContents) if is_far_node(p, p.vm.arg(a, 0)) => {
+            // The range is one of that page from now on.
+            let id = range_id(p, this) ?? return .None
+            let home = go_to(mut p, p.vm.arg(a, 0).as_obj())
+            let at = dom.Point { node: dom.DOCUMENT, at: 0 }
+            let new = p.dom.live.ranges.add(dom.Span { from: at, to: at })
+            p.vm.objs[this.index()].kind = .Host { class: RANGE, id: new }
+            p.vm.objs[this.index()].realm = p.vm.realm
+            let r = try do_method(mut p, x, this, a)
+            come_home(mut p, home)
+            p.dom.live.ranges.remove(id)
+            return .Some(r?)
+        }
+        .Range(.IntersectsNode | .IsPointInRange) if is_far_node(p, p.vm.arg(a, 0)) => return .Some(js.FALSE)
+        .Range(.CompareBoundaryPoints) if is_far(p, p.vm.arg(a, 1), RANGE) => fail dom_error(mut p, "WrongDocumentError", "The two ranges are in different trees.")
+        .Range(.ComparePoint) if is_far_node(p, p.vm.arg(a, 0)) => fail dom_error(mut p, "WrongDocumentError", "The node provided and the Range are not in the same tree.")
+        .Selection(.AddRange) if is_far(p, p.vm.arg(a, 0), RANGE) => return .Some(js.UNDEFINED)
+        .Selection(.ContainsNode) if is_far_node(p, p.vm.arg(a, 0)) => return .Some(js.FALSE)
+        // The selection is one of this page only.
+        .Selection(.Collapse | .SetPosition | .Extend | .SelectAllChildren | .SetBaseAndExtent) if is_far_node(p, p.vm.arg(a, 0)) => return .Some(js.UNDEFINED)
+        // Disconnected, and in front.
+        .Node(.CompareDocumentPosition) if is_far_node(p, p.vm.arg(a, 0)) => return .Some(js.Value.int(35))
+        _ => return .None
+    }
+    for i in 0..std.num.min(count, a.len) {
+        let v = p.vm.arg(a, i)
+        if is_far_node(p, v) { bring_over(mut p, v)? }
+    }
+    .None
+}
+
+/// Moves a node of another page into this one, with all that is in it. Scripts keep the objects that they have.
+priv fn bring_over(mut p: page.Page, v: js.Value) fails { js.Throw } {
+    let there = p.vm.objs[v.index()].realm
+    let home = go_to(mut p, v.as_obj())
+    let n = node_of(p, v)
+    let stays = p.dom.kind(n) == .Document || p.dom.is_shadow(n)
+    if !stays { p.dom.remove(n) }
+    let told = try changed(mut p)
+    // Apply pending changes of size while the canvas still belongs to this page.
+    clear_canvases(mut p)
+    come_home(mut p, home)
+    told?
+    if stays { return }
+    let i = p.near.page_away(there) ?? return
+    let (_, all) = p.dom.take_over(p.near.away[i].dom, n, dom.DOCUMENT)
+    for (old, new) in all {
+        let w = p.near.away[i].dom.wrappers[old.i]
+        if w == 0 { continue }
+        p.near.away[i].dom.wrappers[old.i] = 0
+        p.dom.wrappers[new.i] = w
+        p.vm.objs[w].kind = .Host { class: NODE, id: new.i }
+        p.vm.objs[w].realm = p.realm
+        // Its methods have to be those of this page. In other browsers it keeps the old prototype, which works there.
+        let proto = p.vm.proto_of(js.Object { id: w })
+        let q: view Web = p.near.away[i].web
+        if q.protos.contains(proto) || q.tag_protos.contains(proto) {
+            let own = node_proto(mut p, new)
+            p.vm.replace_proto(js.Object { id: w }, own)
+        }
+        // What belongs to it, such as `el.style`. Lists of what is inside are made again.
+        // shortcut: a WebGL scene stays behind, move it too once a site moves a canvas with one
+        let items = [x for x in std.mem.take(mut p.vm.objs[w].items) if !(p.vm.objs[x.index()].kind is .Host { class: LIST | SCENE, .. })]
+        for x in items {
+            if p.vm.objs[x.index()].kind is .Host { class: BOARD, id } { bring_board(mut p, x.as_obj(), id, new) }
+            else if p.vm.objs[x.index()].kind is .Host { class, id } && id == old.i {
+                p.vm.objs[x.index()].kind = .Host { class, id: new.i }
+                p.vm.objs[x.index()].realm = p.realm
+            }
+        }
+        p.vm.objs[w].items = move items
+        p.vm.note_change(js.Object { id: w })
+    }
+    p.near.away[i].dom.leave_behind(all)
+    // Who watched it there goes on here.
+    js.turn(mut p, there)
+    let watched = leave_watched(mut p, all)
+    // Observers of sizes and of what is in sight find out at the next frame.
+    p.web.api.wakes = true
+    come_home(mut p, home)
+    watch_on(mut p, move watched)
+}
+
+/// `importNode` for a node of another page.
+priv fn copy_over(mut p: page.Page, v: js.Value, deep: bool) -> dom.NodeId {
+    let .Host { id, .. } = p.vm.objs[v.index()].kind else { return dom.NONE }
+    let i = p.near.page_away(p.vm.objs[v.index()].realm) ?? return dom.NONE
+    let (all, _) = p.dom.take_over(p.near.away[i].dom, dom.NodeId { i: id }, dom.DOCUMENT)
+    // Some of that isn't in a copy, such as a shadow tree.
+    p.dom.clone_node(all, deep, dom.DOCUMENT)
+}

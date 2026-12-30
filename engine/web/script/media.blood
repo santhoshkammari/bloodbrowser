@@ -1,0 +1,1067 @@
+namespace web
+
+/// What `<video>` and `<audio>` do, and `decode` of `<img>`. A film itself is in `page/player.blood`: this decides what it plays, lets it
+/// run or stops it, and tells the page in events what `$.filmState` says. `$.use('media')` has:
+/// - `changed(el)`: other attributes or sources, or the element came or went.
+/// - `startFilm(el, state)`, `pauseFilm(el)`, `seekFilm(el, time)` and `stateOf(el)` for the controls.
+/// - `isSource(value)`: whether it is a MediaSource, which can have an address like a Blob.
+/// - `lookAt(el)`: whether there is something new, as when subtitles came that it waited for.
+pub const SOURCE_MEDIA: str = r##"
+const { List, Map, Math, WeakMap, Symbol, RegExp, TypeError, constants, define, described, ownKeys, KEY, illegal, need, resolved, rejected, word, double, NaN, Infinity } = $.use('base')
+const { EventTarget, handlers, fire } = $.use('events')
+const { getAttributeNS, hasAttributeNS } = Element.prototype
+const attribute = (el, name) => $.call(getAttributeNS, el, null, name)
+const has = (el, name) => $.call(hasAttributeNS, el, null, name)
+
+// The numbers of `networkState` and `readyState`.
+const EMPTY = 0, IDLE = 1, LOADING = 2, NO_SOURCE = 3
+const CURRENT = 2, FUTURE = 3, ENOUGH = 4
+// `page.Eager`
+const NOTHING = 0, START = 1, ALL = 2
+
+// `list` has starts and ends in turns.
+class TimeRanges {
+  #list
+  constructor(key, list) {
+    illegal(key)
+    this.#list = list
+  }
+  get length() { return this.#list.length / 2 }
+  start(i) { return this.#at('start', i, 0) }
+  end(i) { return this.#at('end', i, 1) }
+  #at(name, i, more) {
+    i = i >>> 0
+    if (i >= this.length) $.fail('IndexSizeError', `Failed to execute '${name}' on 'TimeRanges': The index provided (${i}) is greater than or equal to the maximum bound (${this.length}).`)
+    return this.#list[i * 2 + more]
+  }
+}
+class MediaError {
+  #code
+  #message
+  constructor(key, code, message) {
+    illegal(key)
+    this.#code = code
+    this.#message = message
+  }
+  get code() { return this.#code }
+  get message() { return this.#message }
+}
+constants(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 })
+
+// Subtitles, if the page has some.
+const tracks = () => $.loaded('tracks')
+const each = Array.prototype.values
+
+// --- What an element knows about its film
+
+const states = new WeakMap
+const stateOf = el => {
+  let state = states.get(el)
+  if (!state) states.set(el, state = {
+    // `src` is the attribute as it was last seen, `stream` is `srcObject`, and `url` the address in use.
+    src: null, stream: null, url: '', source: null,
+    // Another object for each film. What was due for the last one doesn't happen any more.
+    run: {}, network: EMPTY, ready: 0, duration: NaN, width: 0, height: 0, error: null,
+    // `starts`: how many jumps listeners don't know about yet, and `held`: the last one is over already.
+    // `begun`: how many times `play` is still on its way to them.
+    paused: true, ended: false, over: false, seeking: false, starts: 0, held: false, begun: 0, auto: true, covered: true, from: 0, until: Infinity,
+    // Where its address says that it begins, if `from` is that.
+    cut: 0,
+    // The `<source>` elements that are still to be tried, or null. The promises of `play()`. What was played.
+    left: null, tried: null, waits: [], played: [],
+    // The film whose first picture was there, and the last `<source>` that was seen. When `timeupdate` was last.
+    shows: null, seen: null,
+    // It waits until somebody is near. Whether it is in the page.
+    isFar: false, here: false, resumes: false,
+    // Until somebody says something else, it is silent if the attribute says so.
+    said: undefined, get muted() { return this.said ?? has(el, 'muted') }, set muted(muted) { this.said = muted },
+    told: 0, volume: 1, rate: 1, defaultRate: 1, pitch: true, frames: 0, dropped: 0, calls: new Map, lastCall: 0,
+  })
+  return state
+}
+
+// Events go out one after the other, later.
+const tell = (el, ...types) => {
+  const state = stateOf(el), { run } = state
+  $.later(() => { for (const type of types) if (state.run === run) fire(el, type) })
+}
+
+const tellPlay = (el, state) => {
+  state.begun++
+  tell(el, 'play', state.ready >= FUTURE ? 'playing' : 'waiting')
+  $.later(() => state.begun--)
+}
+
+// The promises that `play()` gave are settled, unless somebody asks again.
+const settle = (state, error) => {
+  const all = state.waits
+  if (!all.length) return
+  state.waits = []
+  $.later(() => { for (const p of all) error ? $.reject(p, error) : $.resolve(p) })
+}
+
+const eager = (el, state) => {
+  if (!state.paused || has(el, 'autoplay')) return ALL
+  const how = attribute(el, 'preload')?.toLowerCase()
+  return how === 'none' ? state.asked ? START : NOTHING : how === 'auto' || how === '' ? ALL : START
+}
+
+// What it plays is over, and it begins again with whatever is to be played now. `asked`: a script called `load()`, and then
+// `preload=none` doesn't count.
+const load = (el, asked = false) => {
+  const state = stateOf(el), had = state.network
+  state.run = {}
+  state.resumes = false
+  state.asked = asked
+  state.starts = 0
+  state.held = false
+  // Whoever said play() before there was anything hears of it with what comes now, and a time that was set for the first picture stays.
+  if (had !== EMPTY) settle(state, $.domError('AbortError', 'The play() request was interrupted by a new load request.'))
+  if (had === LOADING || had === IDLE) tell(el, 'abort')
+  if (had !== EMPTY) {
+    if (state.cut) state.from = state.cut = 0
+    const at = $.filmTime(el) || state.from
+    close(el, state)
+    tell(el, 'emptied')
+    if (at) tell(el, 'timeupdate')
+    state.network = EMPTY
+    state.ready = 0
+    state.paused = true
+    state.seeking = state.ended = state.over = false
+    state.duration = NaN
+    state.width = state.height = 0
+    state.until = Infinity
+    state.played = []
+    tracks()?.reset(el)
+  }
+  state.error = null
+  state.auto = true
+  if (state.rate !== state.defaultRate) {
+    state.rate = state.defaultRate
+    tell(el, 'ratechange')
+  }
+  choose(el, state)
+}
+
+const close = (el, state) => {
+  $.openFilm(el, '')
+  state.source?.detach()
+  state.source = null
+}
+
+// What script/live.blood has for a stream, which can be that of another page.
+const streams = (stream, name) => $.farPart(stream, 'live', name) ?? $.loaded('live')?.[name]
+const isLive = state => streams(state.stream, 'isStream')?.(state.stream)
+// Finds something to play: once the script that runs is done, as it may add more, and after the events that are due.
+const choose = (el, state) => {
+  const { run } = state
+  state.network = NO_SOURCE
+  state.covered = true
+  $.later(() => {
+    if (state.run !== run) return
+    state.isFar = $.isFar(el)
+    // It has one, as in Chrome.
+    if (state.isFar) return state.network = IDLE
+    tracks()?.wait(el)
+    state.left = null
+    if (state.stream) {
+      begin(el, state)
+      state.url = ''
+      if (insides.has(state.stream)) attach(el, state, inside(state.stream))
+      else if (isLive(state)) {
+        state.source = streams(state.stream, 'playing')(el, state.stream, volumeOf(state))
+        $.openReels(el, true, state.source.hasPictures)
+        state.source.begin()
+        ready(el, state)
+      } else fail(el, state, 'This kind of stream can\'t be played here.')
+    } else if (has(el, 'src')) {
+      begin(el, state)
+      const src = attribute(el, 'src')
+      if (src) open(el, state, src)
+      else fail(el, state, 'The src attribute is empty.')
+    } else {
+      state.left = sourcesOf(el)
+      if (!state.left.length) return state.network = EMPTY
+      begin(el, state)
+      tryNext(el, state)
+    }
+  })
+}
+const begin = (el, state) => {
+  state.network = LOADING
+  tell(el, 'loadstart')
+}
+const sourcesOf = el => {
+  const all = new List
+  for (let child = el.firstElementChild; child; child = child.nextElementSibling) if (child.localName === 'source') all.push(child)
+  return all
+}
+
+// The next `<source>` that may work.
+const tryNext = (el, state) => {
+  while (state.left.length) {
+    // Those of which scripts hear that they don't play come last: `media.Plays`.
+    const at = state.left.findIndex(source => !($.plays(attribute(source, 'type') ?? '') < 0))
+    const [source] = state.left.splice(Math.max(at, 0), 1), [src, type, media] = [attribute(source, 'src'), attribute(source, 'type'), attribute(source, 'media')]
+    state.tried = state.seen = source
+    if (src && (!type || $.plays(type)) && (!media || $.mediaMatches(media))) return open(el, state, src)
+    skip(el, state, source)
+  }
+  state.tried = null
+  // Another one may come.
+  state.network = NO_SOURCE
+  $.loaded('controls')?.update(el)
+}
+
+// A `<source>` hears that it wasn't any good, unless it is gone by then.
+const skip = (el, state, source) => {
+  const { run } = state
+  $.later(() => { if (state.run === run && source.parentNode === el) fire(source, 'error') })
+}
+
+// `film.mp4#t=10,20` begins and stops there. Hours and minutes may be in front of the seconds.
+const TIME = '(?:(?:(\\d+):)?([0-5]?\\d):)?(\\d+(?:\\.\\d*)?)s?', SPAN = new RegExp(`^(?:npt:)?(?:${TIME})?(?:,${TIME})?$`)
+const spanIn = url => {
+  const at = url.indexOf('#'), t = at < 0 ? null : new ($.use('url').URLSearchParams)(url.slice(at + 1)).getAll('t').pop(), parts = t && SPAN.exec(t)
+  const time = i => parts && parts[i + 2] ? (parts[i] ?? 0) * 3600 + (parts[i + 1] ?? 0) * 60 + +parts[i + 2] : 0
+  return [time(1), time(4) || Infinity]
+}
+
+// What nobody has seen yet, in a tab behind others: it loads once somebody has been there, as in Chrome.
+const unseen = new Map
+const open = (el, state, address) => {
+  const url = $.fullUrl(address)
+  if (!$.parseUrl(url)) return fail(el, state, 'This is not an address.')
+  state.url = url
+  if ($.isUnseen()) return unseen.set(el, [state.run, url])
+  const source = url.startsWith('blob:') ? $.blobAt(url) : null
+  if (insides.has(source)) return attach(el, state, inside(source))
+  const how = eager(el, state)
+  $.openFilm(el, url, how)
+  if (how === NOTHING) {
+    state.network = IDLE
+    tell(el, 'suspend')
+  }
+  const [from, until] = spanIn(url)
+  if (!state.from) state.from = state.cut = from
+  state.until = until > from ? until : Infinity
+  ready(el, state)
+}
+const attach = (el, state, source) => {
+  if (!source.attach(el)) return fail(el, state, 'The MediaSource is in use already.')
+  state.source = source
+  $.openReels(el)
+  source.show()
+  ready(el, state)
+}
+// A new film gets to know what is set already.
+const ready = (el, state) => {
+  tellVolume(el, state)
+  $.coverFilm(el, state.covered && has(el, 'poster'))
+  roll(el, state)
+  if (state.from) $.seekFilm(el, state.from)
+}
+
+// A film that its attribute starts. A silent one only runs while it shows, as in Chrome: it begins when somebody gets there, and waits while they
+// are elsewhere. That ends once a script or somebody starts it, stops it or gives it a voice.
+const begins = (el, state) => {
+  state.paused = false
+  uncover(el, state)
+  tellPlay(el, state)
+  tracks()?.march(el, true)
+  $.hurryFilm(el, ALL)
+  roll(el, state)
+}
+// Its attribute starts it, as long as nobody else did or stopped it.
+const startsItself = (el, state) => { if (state.auto && state.paused && has(el, 'autoplay') && mayStart(state)) needsEye(el, state) ? follow(el) : begins(el, state) }
+let eye
+const needsEye = (el, state) => state.auto && state.muted && el.localName === 'video' && has(el, 'autoplay')
+const follow = el => {
+  eye ??= new ($.use('sight').IntersectionObserver)(all => {
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i].target, state = stateOf(el)
+      if (!needsEye(el, state)) eye.unobserve(el)
+      else if (!all[i].intersectionRatio) halt(el, state)
+      else if (state.paused && state.ready >= ENOUGH && !isEnded(state)) begins(el, state)
+    }
+  })
+  // It hears anew where the element is.
+  eye.unobserve(el)
+  eye.observe(el)
+}
+
+// Lets it run or not, which it doesn't as long as its subtitles are on their way.
+const roll = (el, state) => {
+  const goes = !state.paused && state.rate > 0 && !tracks()?.isPending(el)
+  $.runFilm(el, goes, state.rate || 1, state.pitch)
+  state.source?.roll?.(goes)
+}
+const volumeOf = state => state.muted ? 0 : state.volume
+// Streams that have its sound as well get all of it. Then `gain` is what everybody hears it by.
+const tellVolume = (el, state) => {
+  if (state.gain) state.gain.value = volumeOf(state)
+  $.filmVolume(el, state.gain ? 1 : volumeOf(state))
+}
+
+// It can't go on. `code`: one of the numbers of MediaError.
+const fail = (el, state, message, code = 4) => {
+  if (code === 4 && state.left && state.tried) {
+    close(el, state)
+    skip(el, state, state.tried)
+    return tryNext(el, state)
+  }
+  state.error = new MediaError(KEY, code, message)
+  state.network = code === 4 ? NO_SOURCE : IDLE
+  tell(el, 'error')
+  // Then it stands still. One that had begun keeps its last picture and its place in the page.
+  const { run } = state
+  $.later(() => {
+    if (state.run !== run) return
+    if (code === 4) settle(state, $.domError('NotSupportedError', 'Failed to load because no supported source was found.'))
+    halt(el, state)
+  })
+  if (code === 4) close(el, state)
+  else $.runFilm(el, false, state.rate, state.pitch)
+}
+
+// Whether a film may make a noise without a click.
+const mayStart = state => state.muted || !state.volume || $.maySound() || state.stream && $.loaded('devices')?.captures()
+
+// `over`: it is at its end. `ended`: listeners know it.
+const isEnded = state => (state.ended || state.over) && !state.seeking
+
+const start = (el, state) => {
+  state.resumes = false
+  if (state.network === EMPTY) choose(el, state)
+  if (isEnded(state)) seek(el, 0)
+  if (state.paused) {
+    state.paused = false
+    uncover(el, state)
+    tracks()?.march(el)
+    tellPlay(el, state)
+  }
+  if (state.ready >= FUTURE) settle(state)
+  state.auto = false
+  // With `preload=none` it loads from now on, also if somebody stops it before it has begun to.
+  state.asked = true
+  $.hurryFilm(el, ALL)
+  roll(el, state)
+}
+const uncover = (el, state) => {
+  if (!state.covered) return
+  state.covered = false
+  $.coverFilm(el, false)
+}
+
+const pause = el => {
+  const state = stateOf(el)
+  if (state.network === EMPTY) choose(el, state)
+  state.auto = false
+  halt(el, state)
+}
+const halt = (el, state, behind = false) => {
+  state.resumes = behind && !state.paused
+  if (state.paused) return
+  state.paused = true
+  roll(el, state)
+  tell(el, 'timeupdate', 'pause')
+  settle(state, $.domError('AbortError', 'The play() request was interrupted by a call to pause().'))
+}
+
+const seek = (el, time) => {
+  const state = stateOf(el), had = state.ready
+  if (!had) {
+    state.cut = 0
+    return state.from = time
+  }
+  if (state.duration >= 0) time = Math.min(time, state.duration)
+  time = Math.max(time, 0)
+  state.seeking = true
+  state.ended = false
+  // Until it is there nothing shows.
+  state.ready = 1
+  uncover(el, state)
+  tracks()?.jump(el)
+  $.seekFilm(el, time)
+  // Its end may be there at once, but listeners have to hear of the beginning first.
+  const { run } = state, waits = had >= FUTURE && !state.paused
+  state.starts++
+  $.later(() => {
+    if (state.run !== run) return
+    state.starts--
+    fire(el, 'seeking')
+    if (waits && state.run === run) fire(el, 'waiting')
+    if (state.held && !state.starts) lookLater(el, run)
+  })
+}
+const lookLater = (el, run) => $.later(() => { if (stateOf(el).run === run) look(el) })
+
+// There is something new about the film, time went on, the page slept or the tab changed. Without `el` somebody sees the page for the first time.
+const look = (el, slept, shown, sound) => {
+  if (!el) {
+    for (const [el, [run, url]] of [...unseen]) if (stateOf(el).run === run) open(el, stateOf(el), url)
+    return unseen.clear()
+  }
+  if (slept) return pause(el)
+  const state = states.get(el)
+  if (!state) return
+  if (shown !== undefined) {
+    if (shown === $.isHidden()) return
+    if (!shown) {
+      // The visibilitychange handler may already have given it a voice or replaced it.
+      if ((!sound || state.muted) && (state.ready || $.filmState(el)?.[0])) halt(el, state, true)
+      return
+    }
+    // Only undo our own pause. An attribute still waits for the film to be in view.
+    if (!state.resumes) return
+    state.resumes = false
+    if (state.paused && !state.error && !isEnded(state) && mayStart(state)) needsEye(el, state) ? follow(el) : begins(el, state)
+    return
+  }
+  const now = $.filmState(el)
+  if (!now) return
+  const [there, duration, width, height, isOver, seeks, isLoading, frames, dropped, moves, broken, lost] = now
+  const { run, ready: had } = state, said = type => fire(el, type)
+  let ready = there > CURRENT && tracks()?.isPending(el) ? CURRENT : there
+  if (broken || lost && !isLoading && there < ENOUGH) return state.error ? undefined : fail(el, state, broken || lost, had ? broken ? 3 : 2 : 4)
+  state.frames = frames
+  state.dropped = dropped
+  state.over = isOver
+  if (isLoading || state.source) state.network = LOADING
+  // It goes on with the next one, if a listener wants something else.
+  if (state.network === LOADING && !isLoading && had | ready && !state.source) {
+    said('progress')
+    if (state.run !== run) return
+    state.network = IDLE
+    tell(el, 'suspend')
+  }
+  // Players show a ring from `waiting` to `playing`, so that mustn't come first.
+  if (state.begun) return lookLater(el, run)
+  const length = duration || (ready ? Infinity : NaN), lasts = ready && !(length === state.duration), turns = width && el.localName === 'video' && (width !== state.width || height !== state.height)
+  if (lasts) state.duration = length
+  if (turns) {
+    state.width = width
+    state.height = height
+  }
+  const first = ready && !had
+  if (first) {
+    // First listeners hear what it is, even if all of it is there already.
+    state.ready = 1
+    const { from } = state
+    state.from = state.cut = 0
+    if (from) seek(el, from)
+  }
+  // At loadedmetadata the length is news even if a script set it before the first bytes came.
+  for (const [is, type] of [[first || lasts, 'durationchange'], [turns, 'resize'], [first, 'loadedmetadata']]) {
+    if (is) said(type)
+    if (state.run !== run) return
+  }
+  if (first) return lookLater(el, run)
+  if (state.seeking) {
+    // Listeners hear of the beginning before the end.
+    state.held = !seeks && state.starts > 0
+    if (seeks || state.held) return
+    state.seeking = false
+    state.ready = ready
+    tracks()?.march(el, true)
+    if (state.run !== run) return
+    said('timeupdate')
+    said('seeked')
+    if (state.run !== run || state.seeking) return
+  }
+  state.ready = ready
+  // A listener of the first picture can still hold it back, but not have it start by itself.
+  const starts = has(el, 'autoplay')
+  // Take the play promises before a listener can pause on the first picture.
+  const canPlay = had < FUTURE && ready >= FUTURE, playing = canPlay && !state.paused
+  if (playing) {
+    roll(el, state)
+    settle(state)
+  }
+  if (ready >= CURRENT && state.shows !== run) {
+    state.shows = run
+    said('loadeddata')
+    if (state.run !== run) return
+  }
+  if (canPlay) {
+    said('canplay')
+    if (state.run !== run) return
+    if (playing) said('playing')
+  }
+  if (had < ENOUGH && ready >= ENOUGH) {
+    said('canplaythrough')
+    if (starts) startsItself(el, state)
+  }
+  if (state.run !== run) return
+  if (had >= FUTURE && ready < FUTURE && !state.paused && !isOver) said('waiting')
+  if (moves || isOver && !state.paused) note(state.played, $.filmTime(el))
+  if (moves && state.until < Infinity) {
+    if ($.filmTime(el) < state.until) $.wakeFilm(el, state.until)
+    else {
+      state.until = Infinity
+      return pause(el)
+    }
+  }
+  if (moves || isOver) tracks()?.march(el, true)
+  if (state.run !== run || state.seeking) return
+  // Who moves one that stands still to its end hears nothing of that.
+  const stops = isOver && !state.ended && !state.paused
+  if (stops && has(el, 'loop')) return seek(el, 0)
+  // A stream has something again after it had nothing.
+  const revives = state.ended && !isOver && isLive(state)
+  state.ended = isOver
+  if (revives) startsItself(el, state)
+  if (stops) {
+    state.paused = true
+    // Its attribute has done its work: somebody who goes back to the first picture now only wants to see that. A stream goes on with what comes.
+    if (!isLive(state)) state.auto = false
+    roll(el, state)
+  }
+  // Subtitles make it look more often.
+  if (moves && $.now() > state.told + 100 || stops) {
+    state.told = $.now()
+    said('timeupdate')
+  }
+  if (stops) {
+    if (state.run === run) said('pause')
+    if (state.run === run) said('ended')
+  }
+}
+$.setHook($.hook('film'), look)
+
+// Adds a moment to the times that were played, which are starts and ends in turns.
+const note = (played, now) => {
+  const last = played.length - 1
+  if (last > 0 && now >= played[last - 1] && now <= played[last] + 2) played[last] = Math.max(played[last], now)
+  else played.push(Math.max(0, now - 0.25), now)
+}
+
+// Attributes, sources, or whether it is in the page. `anew`: it got the address that it had.
+const changed = (el, anew) => {
+  const state = stateOf(el), src = attribute(el, 'src')
+  if ($.isConnected(el) !== state.here) {
+    state.here = !state.here
+    if (state.here) state.ready >= ENOUGH && needsEye(el, state) && follow(el)
+    else $.later(() => {
+      if (state.here) return
+      halt(el, state)
+      eye?.unobserve(el)
+    })
+  }
+  if (has(el, 'controls')) $.use('controls').show(el)
+  else $.loaded('controls')?.hide(el)
+  if (src !== state.src || anew) {
+    state.src = src
+    if (src !== null) return load(el)
+  }
+  if (state.isFar) {
+    state.isFar = $.isFar(el)
+    if (!state.isFar) choose(el, state)
+    return
+  }
+  if (state.network === EMPTY && src === null && sourcesOf(el).length) choose(el, state)
+  else if (state.network === NO_SOURCE && state.left && !state.error && !state.tried) {
+    // It waits for another source, behind the last one that it tried.
+    const all = sourcesOf(el), at = all.indexOf(state.seen)
+    state.left = all.slice(at < 0 ? -1 : at + 1)
+    if (state.left.length) {
+      state.network = LOADING
+      tryNext(el, state)
+    }
+  } else if (state.network) $.hurryFilm(el, eager(el, state))
+}
+
+// --- MediaSource: a script brings the bytes
+
+// What is behind a MediaSource and a SourceBuffer, which pages don't get to see.
+const insides = new WeakMap
+const inside = it => insides.get(it) ?? illegal()
+// How much a buffer may hold, with and without pictures, as in Chrome, and how much of what was played stays when there is no room.
+const MOST = 150 * 1024 * 1024, MOST_SOUND = 12 * 1024 * 1024, BEHIND = 10
+
+class SourceBufferList extends EventTarget {
+  constructor(key) {
+    illegal(key)
+    super()
+  }
+  length = 0;
+  [Symbol.iterator]() { return $.call(each, this) }
+}
+handlers(SourceBufferList, 'addsourcebuffer removesourcebuffer')
+// Pages can't change what is in a list.
+const setList = (list, all) => {
+  for (let i = 0; i < all.length || i < list.length; i++) {
+    if (i < all.length) define(list, i, { value: all[i], enumerable: true, configurable: true })
+    else delete list[i]
+  }
+  define(list, 'length', { value: all.length, configurable: true })
+}
+
+class MediaSource extends EventTarget {
+  constructor() {
+    super()
+    const source = this, buffers = new SourceBufferList(KEY), active = new SourceBufferList(KEY)
+    insides.set(this, {
+      // `isWhole`: nothing more comes.
+      state: 'closed', el: null, duration: NaN, all: [], buffers, active, isWhole: false,
+      isOpen() { return this.state === 'open' },
+      attach(el) {
+        if (this.el || this.state !== 'closed') return false
+        this.el = el
+        $.later(() => {
+          if (this.el !== el) return
+          this.state = 'open'
+          fire(source, 'sourceopen')
+        })
+        return true
+      },
+      detach() {
+        this.el = null
+        this.state = 'closed'
+        this.duration = NaN
+        for (const b of this.all) b.isGone = true
+        const had = this.all.length
+        this.all = []
+        this.list()
+        if (had) $.later(() => fire(buffers, 'removesourcebuffer'))
+        $.later(() => fire(source, 'sourceclose'))
+      },
+      list() {
+        setList(buffers, this.all.map(b => b.owner))
+        const before = active.length
+        setList(active, this.all.filter(b => b.isActive).map(b => b.owner))
+        if (active.length > before) fire(active, 'addsourcebuffer')
+        else if (active.length < before) $.later(() => fire(active, 'removesourcebuffer'))
+      },
+      // The highest time at which something buffered starts.
+      last() {
+        let last = 0
+        for (const b of this.all) last = Math.max(last, $.reelState(b.reel)[4])
+        return last
+      },
+      // And the highest at which something ends.
+      end() {
+        let end = 0
+        for (const b of this.all) end = Math.max(end, $.reelState(b.reel)[5])
+        return end
+      },
+      setDuration(time) {
+        if (time < this.last()) $.fail('InvalidStateError', 'The new duration is less than the start of something that is buffered.')
+        this.lengthen(Math.max(time, this.end()))
+      },
+      // Listeners hear of it later.
+      lengthen(time) {
+        if (time === this.duration) return
+        this.duration = time
+        this.show()
+        const { el } = this, state = el && stateOf(el)
+        if (!state) return
+        state.duration = time
+        tell(el, 'durationchange')
+        if (state.ready && $.filmTime(el) > time) seek(el, time)
+      },
+      // Tells the player what there is.
+      show() { if (this.el) $.setReels(this.el, this.duration || 0, this.isWhole, this.all.map(b => b.reel)) },
+      reopen() {
+        if (this.state !== 'ended') return
+        this.state = 'open'
+        this.isWhole = false
+        this.show()
+        $.later(() => fire(source, 'sourceopen'))
+      },
+      finish(why) {
+        this.state = 'ended'
+        this.isWhole = !why
+        $.later(() => fire(source, 'sourceended'))
+        if (!why) this.lengthen(this.end())
+        this.show()
+        if (why && this.el) fail(this.el, stateOf(this.el), 'The media source gave up.', stateOf(this.el).ready ? why === 'network' ? 2 : 3 : 4)
+      },
+    })
+  }
+  static isTypeSupported(type) { return isKnown(`${type}`) }
+  static get canConstructInDedicatedWorker() { return false }
+  get sourceBuffers() { return inside(this).buffers }
+  get activeSourceBuffers() { return inside(this).active }
+  get readyState() { return inside(this).state }
+  get duration() {
+    const own = inside(this)
+    return own.state === 'closed' ? NaN : own.duration
+  }
+  set duration(time) {
+    const own = inside(this)
+    time = +time
+    if (time < 0 || time !== time) throw new TypeError('Failed to set the \'duration\' property on \'MediaSource\': The duration must be a number from 0 on.')
+    if (own.state !== 'open' || own.all.some(b => b.updating)) $.fail('InvalidStateError', 'The MediaSource can\'t change its duration now.')
+    own.setDuration(time)
+  }
+  addSourceBuffer(type) {
+    need(arguments, 1, 'execute \'addSourceBuffer\' on \'MediaSource\'')
+    const own = inside(this)
+    if (!`${type}`) throw new TypeError('Failed to execute \'addSourceBuffer\' on \'MediaSource\': The type provided is empty.')
+    if (!isKnown(`${type}`)) $.fail('NotSupportedError', `Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`)
+    if (own.state !== 'open') $.fail('InvalidStateError', 'Failed to execute \'addSourceBuffer\' on \'MediaSource\': The MediaSource\'s readyState is not \'open\'.')
+    const buffer = new SourceBuffer(KEY, own)
+    inside(buffer).take(`${type}`)
+    own.all.push(inside(buffer))
+    own.list()
+    own.show()
+    $.later(() => fire(own.buffers, 'addsourcebuffer'))
+    return buffer
+  }
+  removeSourceBuffer(buffer) {
+    need(arguments, 1, 'execute \'removeSourceBuffer\' on \'MediaSource\'')
+    const own = inside(this), i = own.all.indexOf(inside(buffer))
+    if (i < 0) $.fail('NotFoundError', 'The SourceBuffer provided is not contained in this MediaSource.')
+    inside(buffer).stop()
+    inside(buffer).isGone = true
+    own.all.splice(i, 1)
+    own.list()
+    own.show()
+    $.later(() => fire(own.buffers, 'removesourcebuffer'))
+  }
+  endOfStream(why = undefined) {
+    if (why !== undefined) word(why, ['network', 'decode'], 'EndOfStreamError')
+    const own = inside(this)
+    if (own.state !== 'open' || own.all.some(b => b.updating)) $.fail('InvalidStateError', 'Failed to execute \'endOfStream\' on \'MediaSource\': The MediaSource\'s readyState is not \'open\'.')
+    own.finish(why)
+  }
+  setLiveSeekableRange(start, end) {
+    need(arguments, 2, 'execute \'setLiveSeekableRange\' on \'MediaSource\'')
+    if (inside(this).state !== 'open') $.fail('InvalidStateError', 'Failed to execute \'setLiveSeekableRange\' on \'MediaSource\': The MediaSource is not open.')
+    if (!(start >= 0 && end >= start)) throw new TypeError('Failed to execute \'setLiveSeekableRange\' on \'MediaSource\': The range isn\'t valid.')
+    inside(this).live = [+start, +end]
+  }
+  clearLiveSeekableRange() {
+    if (inside(this).state !== 'open') $.fail('InvalidStateError', 'Failed to execute \'clearLiveSeekableRange\' on \'MediaSource\': The MediaSource is not open.')
+    inside(this).live = null
+  }
+}
+handlers(MediaSource, 'sourceopen sourceended sourceclose')
+const isKnown = type => $.use('capabilities').fitsSource(type)
+
+// Whether bytes begin with a fragment of an MP4 file: `moof`, or what comes before it.
+const isPart = bytes => {
+  const name = $.textOf(bytes.slice(4, 8))
+  return name === 'moof' || name === 'styp' || name === 'sidx'
+}
+
+class SourceBuffer extends EventTarget {
+  constructor(key, source) {
+    illegal(key)
+    super()
+    const buffer = this
+    insides.set(this, {
+      owner: this, source, reel: $.newReel(), updating: false, isCutting: false, isActive: false, isGone: false, mode: 'segments', offset: 0, from: 0, until: Infinity,
+      // Does something with the bytes later, with the events that belong to it.
+      run(work) {
+        this.updating = true
+        const turn = this.turn = {}
+        $.later(() => fire(buffer, 'updatestart'))
+        $.later(() => {
+          if (this.turn !== turn) return
+          let good = true
+          try { work() } catch { good = false }
+          this.updating = this.isCutting = false
+          this.turn = null
+          const [hasPictures, hasSound] = $.reelState(this.reel), { el } = source
+          source.show()
+          if (!this.isActive && hasPictures | hasSound) {
+            this.isActive = true
+            source.list()
+          }
+          fire(buffer, good ? 'update' : 'error')
+          fire(buffer, 'updateend')
+          if (!good) $.later(() => source.state === 'open' && source.finish('decode'))
+          // What that means for the film is another matter, and comes after it.
+          else if (el) $.later(() => {
+            if (source.el !== el) return
+            look(el)
+            if (source.el === el && stateOf(el).ready) fire(el, 'progress')
+          })
+        })
+      },
+      stop() {
+        if (!this.updating) return
+        this.updating = false
+        this.turn = null
+        $.later(() => {
+          fire(buffer, 'abort')
+          fire(buffer, 'updateend')
+        })
+      },
+      // Fails unless something new can begin.
+      check() {
+        if (this.isGone) $.fail('InvalidStateError', 'This SourceBuffer has been removed from the parent media source.')
+        if (this.updating) $.fail('InvalidStateError', 'This SourceBuffer is still processing an \'appendBuffer\' or \'remove\' operation.')
+      },
+      // The same for what may only change between two parts.
+      checkParts() {
+        this.check()
+        this.source.reopen()
+        if ($.reelState(this.reel)[6]) $.fail('InvalidStateError', 'This SourceBuffer is in the middle of a media segment.')
+      },
+      // Frames without times follow each other.
+      take(type) {
+        this.isTimeless = /^\s*audio\/(mpeg|aac)/i.test(type)
+        if (this.isTimeless) this.mode = 'sequence'
+      },
+    })
+  }
+  get mode() { return inside(this).mode }
+  set mode(mode) {
+    const own = inside(this)
+    if (mode !== 'segments' && mode !== 'sequence') return
+    own.check()
+    if (own.isTimeless && mode === 'segments') throw new TypeError('Failed to set the \'mode\' property on \'SourceBuffer\': The mode value provided (\'segments\') is invalid for a byte stream format that uses generated timestamps.')
+    own.checkParts()
+    own.mode = mode
+  }
+  get updating() { return inside(this).updating }
+  get buffered() {
+    const own = inside(this)
+    if (own.isGone) $.fail('InvalidStateError', 'This SourceBuffer has been removed from the parent media source.')
+    const all = $.reelRanges(own.reel)
+    if (own.source.state === 'ended' && all.length) all[all.length - 1] = $.reelState(own.reel)[5]
+    return new TimeRanges(KEY, all)
+  }
+  get timestampOffset() { return inside(this).offset }
+  set timestampOffset(time) {
+    const own = inside(this)
+    time = double(time)
+    own.checkParts()
+    own.offset = time
+    if (own.mode === 'sequence') $.placeReel(own.reel, time)
+  }
+  get appendWindowStart() { return inside(this).from }
+  set appendWindowStart(time) {
+    const own = inside(this)
+    time = double(time)
+    own.check()
+    if (time < 0 || time >= own.until) throw new TypeError('Failed to set the \'appendWindowStart\' property on \'SourceBuffer\': The value is outside of the window.')
+    own.from = time
+  }
+  get appendWindowEnd() { return inside(this).until }
+  set appendWindowEnd(time) {
+    const own = inside(this)
+    time = +time
+    own.check()
+    if (!(time > own.from)) throw new TypeError('Failed to set the \'appendWindowEnd\' property on \'SourceBuffer\': The value is outside of the window.')
+    own.until = time
+  }
+  appendBuffer(data) {
+    need(arguments, 1, 'execute \'appendBuffer\' on \'SourceBuffer\'')
+    const own = inside(this), { source, reel } = own, bytes = $.copyBytes(data)
+    own.check()
+    source.reopen()
+    const most = $.reelState(reel)[0] ? MOST : MOST_SOUND, isFull = () => $.reelState(reel)[3] + bytes.byteLength > most && $.reelState(reel)[3]
+    if (isFull()) {
+      // What was played goes first.
+      const now = source.el ? $.filmTime(source.el) - BEHIND : 0
+      if (now > 0) $.cutReel(reel, 0, now)
+      if (isFull()) $.fail('QuotaExceededError', 'Failed to execute \'appendBuffer\' on \'SourceBuffer\': The SourceBuffer is full, and cannot free space to append additional buffers.')
+    }
+    own.run(() => {
+      own.offset = $.appendReel(reel, bytes, own.offset, own.from, own.until, own.mode === 'sequence')
+      const [hasPictures, hasSound, length, , , end, , isStrange] = $.reelState(reel)
+      if (source.duration !== source.duration && source.all.some(b => $.reelState(b.reel)[0] || $.reelState(b.reel)[1])) source.duration = length || Infinity
+      if (end > source.duration) source.duration = end
+      if (!hasPictures && !hasSound && (isStrange || bytes.byteLength > 8 && isPart(bytes))) throw new TypeError('A part of a film without its beginning, or one of a kind that nobody can read')
+    })
+  }
+  remove(start, end) {
+    need(arguments, 2, 'execute \'remove\' on \'SourceBuffer\'')
+    const own = inside(this)
+    start = double(start)
+    end = +end
+    own.check()
+    if (!(start >= 0 && start <= own.source.duration) || !(end > start)) throw new TypeError('Failed to execute \'remove\' on \'SourceBuffer\': The range isn\'t valid.')
+    own.source.reopen()
+    own.isCutting = true
+    own.run(() => $.cutReel(own.reel, start, end))
+  }
+  abort() {
+    const own = inside(this)
+    if (own.isGone || own.source.state !== 'open') $.fail('InvalidStateError', 'Failed to execute \'abort\' on \'SourceBuffer\': The parent media source is not open.')
+    if (own.isCutting) $.fail('InvalidStateError', 'Failed to execute \'abort\' on \'SourceBuffer\': It is removing something.')
+    own.stop()
+    $.restartReel(own.reel)
+    own.from = 0
+    own.until = Infinity
+  }
+  changeType(type) {
+    need(arguments, 1, 'execute \'changeType\' on \'SourceBuffer\'')
+    const own = inside(this)
+    if (!`${type}`) throw new TypeError('Failed to execute \'changeType\' on \'SourceBuffer\': The type provided is empty.')
+    own.check()
+    if (!isKnown(`${type}`)) $.fail('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is not supported.`)
+    own.source.reopen()
+    $.restartReel(own.reel, true)
+    own.take(`${type}`)
+  }
+}
+handlers(SourceBuffer, 'updatestart update updateend error abort')
+
+// --- What pages call
+
+const noTimes = new TimeRanges(KEY, [])
+const members = {
+  play() {
+    const state = stateOf(this)
+    if (state.error?.code === 4) return rejected($.domError('NotSupportedError', 'The element has no supported sources.'))
+    if (state.paused && !mayStart(state)) return rejected($.domError('NotAllowedError', 'play() failed because the user didn\'t interact with the document first.'))
+    const p = $.promise()
+    state.waits.push(p)
+    start(this, state)
+    return p
+  },
+  pause() { pause(this) },
+  load() { load(this, true) },
+  canPlayType(type) {
+    need(arguments, 1, 'execute \'canPlayType\' on \'HTMLMediaElement\'')
+    return ['', 'maybe', 'probably'][$.plays(type)] ?? ''
+  },
+  // The picture is ready to show as soon as it is there. One that takes its place meanwhile isn't what was asked for.
+  decode() {
+    const p = $.promise(), named = () => `${attribute(this, 'src')} ${attribute(this, 'srcset')}`, asked = named()
+    const settle = isRight => {
+      if (isRight) $.resolve(p)
+      else $.reject(p, $.domError('EncodingError', 'The source image cannot be decoded.'))
+    }
+    $.when(resolved(), () => {
+      const shown = this.currentSrc
+      const isHere = () => this.ownerDocument === window.document
+      const look = () => settle(isHere() && shown !== '' && this.currentSrc === shown && (this.naturalWidth || this.naturalHeight))
+      if (named() !== asked || !isHere()) $.later(settle, false)
+      else if (this.complete) $.later(look)
+      else for (const type of ['load', 'error']) this.addEventListener(type, look, { once: true })
+    })
+    return p
+  },
+  fastSeek(time) { seek(this, double(time)) },
+  captureStream() { return $.use('live').played(this) },
+  getVideoPlaybackQuality() {
+    const { frames, dropped } = stateOf(this)
+    return { creationTime: $.now(), totalVideoFrames: frames + dropped, droppedVideoFrames: dropped, corruptedVideoFrames: 0 }
+  },
+  // By these pages find out whether a film has any sound, and show a button for that.
+  get webkitAudioDecodedByteCount() { return $.filmBytes(this, false) },
+  get webkitVideoDecodedByteCount() { return $.filmBytes(this, true) },
+  get webkitDecodedFrameCount() { return this.getVideoPlaybackQuality().totalVideoFrames },
+  get webkitDroppedFrameCount() { return stateOf(this).dropped },
+  requestVideoFrameCallback(f) {
+    if (typeof f !== 'function') throw new TypeError('Failed to execute \'requestVideoFrameCallback\' on \'HTMLVideoElement\': parameter 1 is not of type \'Function\'.')
+    const state = stateOf(this)
+    state.calls.set(++state.lastCall, f)
+    if (state.calls.size === 1) watch(this, state)
+    return state.lastCall
+  },
+  cancelVideoFrameCallback(id) { stateOf(this).calls.delete(+id) },
+  get currentSrc() { return stateOf(this).url },
+  get error() { return stateOf(this).error },
+  get networkState() { return stateOf(this).network },
+  get readyState() { return stateOf(this).ready },
+  get seeking() { return stateOf(this).seeking },
+  get duration() {
+    const { duration, source, ready } = stateOf(this)
+    return source && ready ? source.duration : duration
+  },
+  get paused() { return stateOf(this).paused },
+  get ended() { return isEnded(stateOf(this)) && !has(this, 'loop') },
+  get buffered() { return new TimeRanges(KEY, $.filmRanges(this)) },
+  get played() { return new TimeRanges(KEY, [...stateOf(this).played]) },
+  get seekable() {
+    const state = stateOf(this), { source } = state, { duration } = source ?? state, all = $.filmRanges(this)
+    if (source?.live) return new TimeRanges(KEY, [Math.min(source.live[0], all[0] ?? Infinity), Math.max(source.live[1], all[all.length - 1] ?? 0)])
+    if (duration < Infinity) return new TimeRanges(KEY, [0, duration])
+    return duration && all.length ? new TimeRanges(KEY, [0, all[all.length - 1]]) : noTimes
+  },
+  get videoWidth() { return stateOf(this).width },
+  get videoHeight() { return stateOf(this).height },
+  get currentTime() {
+    const { ready, from } = stateOf(this)
+    return ready ? $.filmTime(this) : from
+  },
+  set currentTime(time) { seek(this, double(time)) },
+  get volume() { return stateOf(this).volume },
+  set volume(volume) {
+    volume = double(volume)
+    if (volume < 0 || volume > 1) $.fail('IndexSizeError', `Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${volume}) is outside the range [0, 1].`)
+    setVolume(this, volume, stateOf(this).muted)
+  },
+  get muted() { return stateOf(this).muted },
+  set muted(muted) {
+    const state = stateOf(this)
+    // From now on the attribute says nothing about it.
+    state.said = state.muted
+    setVolume(this, state.volume, !!muted)
+  },
+  get playbackRate() { return stateOf(this).rate },
+  set playbackRate(rate) {
+    rate = double(rate)
+    if (rate && !(rate >= 0.0625 && rate <= 16)) $.fail('NotSupportedError', `Failed to set the 'playbackRate' property on 'HTMLMediaElement': The provided playback rate (${rate}) is not in the supported playback range.`)
+    const state = stateOf(this)
+    if (rate === state.rate) return
+    state.rate = rate
+    roll(this, state)
+    tell(this, 'ratechange')
+  },
+  get defaultPlaybackRate() { return stateOf(this).defaultRate },
+  set defaultPlaybackRate(rate) {
+    const state = stateOf(this)
+    rate = double(rate)
+    if (rate === state.defaultRate) return
+    state.defaultRate = rate
+    tell(this, 'ratechange')
+  },
+  get preservesPitch() { return stateOf(this).pitch },
+  set preservesPitch(on) {
+    const state = stateOf(this)
+    if (state.pitch === !!on) return
+    state.pitch = !!on
+    roll(this, state)
+  },
+  get srcObject() { return stateOf(this).stream },
+  set srcObject(stream) {
+    stateOf(this).stream = stream ?? null
+    load(this)
+  },
+}
+
+const setVolume = (el, volume, muted) => {
+  const state = stateOf(el)
+  if (volume === state.volume && muted === state.muted) return
+  state.volume = volume
+  state.muted = muted
+  tellVolume(el, state)
+  state.source?.loud?.(volumeOf(state))
+  // Silent ones may start by themselves, but not go on aloud.
+  if (!state.paused && !mayStart(state)) pause(el)
+  tell(el, 'volumechange')
+}
+
+// Calls back once for each picture that is due, even if nobody sees the film, but only once the element knows how large it is.
+const watch = (el, state) => {
+  const wait = now => {
+    if (!state.calls.size) return
+    const [mediaTime = -1, came] = $.filmState(el)?.slice(12) ?? []
+    if (mediaTime === state.shot || mediaTime < 0 || !state.width) return window.requestAnimationFrame(wait)
+    state.shot = mediaTime
+    const { calls, width, height } = state, presentedFrames = state.shots = (state.shots ?? 0) + 1
+    state.calls = new Map
+    for (const f of [...calls.values()]) $.call(f, undefined, now, { presentationTime: now, expectedDisplayTime: now, width, height, mediaTime, presentedFrames, ...state.source?.about?.(came) })
+  }
+  window.requestAnimationFrame(wait)
+}
+const window = globalThis
+
+// Properties are called by `get name` and `set name`.
+const offers = { TimeRanges, MediaError, MediaSource, SourceBuffer, SourceBufferList, changed, lookAt: el => look(el), tellVolume, startFilm: start, pauseFilm: pause, seekFilm: seek, stateOf, isSource: it => insides.get(it)?.attach !== undefined }
+for (const name of ownKeys(members)) {
+  const { value, get, set } = described(members, name)
+  if (value) offers[name] = value
+  if (get) offers[`get ${name}`] = get
+  if (set) offers[`set ${name}`] = set
+}
+$.part(offers)
+"##

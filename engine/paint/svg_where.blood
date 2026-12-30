@@ -1,0 +1,548 @@
+/// Where the elements of an `<svg>` are and how large, for scripts that ask, and which of them is at a point.
+namespace paint
+
+/// An element of a picture.
+pub struct Part {
+    /// From the coordinates that its shape is in to those of the picture's box, and to those of the `<svg>` around it.
+    pub whole: Matrix
+    pub near: Matrix
+    /// It has `display: none` or is for others, itself or around it.
+    pub gone: bool
+    /// It only shows where others refer to it, or not at all.
+    pub unseen: bool
+    node: dom.NodeId
+    look: Look
+}
+
+/// Finds an element of the picture `root`, whose box is `w` by `h` large.
+pub fn svg_part(d: dom.Dom, s: css.Css, root: dom.NodeId, w: f32, h: f32, n: dom.NodeId) -> Option<Part> {
+    let path: Vec<dom.NodeId> = [n]
+    while path[path.len() - 1] != root {
+        let up = d.nodes[path[path.len() - 1].i].parent
+        if !d.is_element(up) || path.len().to_u32() > MAX_DEPTH { return .None }
+        path.push(up)
+    }
+    let out = Part { whole: IDENTITY, near: IDENTITY, gone: false, unseen: false, node: n, look: plain_look(w, h, 0) }
+    let left = MAX_WORK
+    while path.try_pop() is .Some(at) {
+        out.look = look_at(d, s, at, out.look)
+        out.gone = out.gone || s.style(at).display == .None || is_for_others(d, at)
+        out.unseen = out.unseen || out.gone || is_unseen(d.tag_name(at))
+        let own = if at == root { IDENTITY } else { own_matrix(d, s, at, out.look, mut left) }
+        let is_view = d.tag_name(at) == "svg"
+        if is_view {
+            let box = if at == root { Rect { x: 0.0, y: 0.0, w, h } } else { box_of(d, s, at, out.look, s.style(at).font_size) }
+            let (place, inside) = placed_view(d, at, out.look, box)
+            own = own.after(place)
+            out.look = inside
+        }
+        out.whole = out.whole.after(own)
+        out.near = if is_view && at != n { own } else { out.near.after(own) }
+    }
+    out.look.grain = out.whole.scale()
+    .Some(out)
+}
+
+/// Like `view_of`. An `<svg>` without a size shows nothing, but scripts still measure what is in it.
+priv fn placed_view(d: dom.Dom, n: dom.NodeId, l: Look, box: Rect) -> (Matrix, Look) {
+    if view_of(d, n, l, box) is .Some(v) { return v }
+    let size = if view_box(d, n) is .Some(v) && !v.is_empty() { v } else { box }
+    (Matrix { e: box.x, f: box.y, ..IDENTITY }, Look { w: size.w, h: size.h, zoom: 1.0, ..l })
+}
+
+/// What `transform-origin` counts from, and the size its percentages are of.
+pub fn Part.frame(x: Part, d: dom.Dom, s: css.Css) -> Rect {
+    let left = MAX_WORK
+    own_frame(d, s, x.node, x.look, mut left)
+}
+
+/// Whether the size of an element with this name is that of the properties `width` and `height`.
+pub fn has_size(name: str) -> bool { name is "rect" | "image" | "foreignObject" }
+
+/// How wide and high such an element is.
+pub fn Part.size(x: Part, d: dom.Dom, s: css.Css, pictures: Map<u32, Bitmap>) -> Option<(f32, f32)> {
+    if x.gone || !has_size(d.tag_name(x.node)) { return .None }
+    let r = sized(d, s, pictures, x.node, x.look)
+    .Some((r.w, r.h))
+}
+
+/// The outline of an element that is a shape.
+pub fn Part.outline(x: Part, d: dom.Dom, s: css.Css) -> Option<Path> {
+    let left = MAX_WORK
+    shape_of(d, s, x.node, d.tag_name(x.node), x.look, s.style(x.node).font_size, mut left)
+}
+
+/// Whether a point, in the coordinates of its shape, is inside of its outline, or on it.
+pub fn Part.holds(x: Part, d: dom.Dom, s: css.Css, px: f32, py: f32, on_line: bool) -> bool {
+    let .Some(path) = x.outline(d, s) else { return false }
+    if on_line { pen_holds(d, s, x.node, path, x.look, x.whole, 1.0, px, py) } else { path.holds(px, py, if x.look.even_odd { .EvenOdd } else { .NonZero }) }
+}
+
+/// The rectangle around what an element shows, strokes aside, in the coordinates that its shape is in. `inked`: with
+/// strokes and whatever else gets colour. `pictures`: as for `draw_svg`.
+pub fn Part.extent(x: Part, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, inked: bool = false) -> Rect {
+    let walk = Walk { left: MAX_WORK, open: [], pictures, inked }
+    extent_of(d, s, mut fonts, mut walk, x.node, x.look, x.whole.scale()) ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// How far a sign at the end of a line, or a `<filter>` that nobody knows the place of, may spread what is drawn: farther than they do.
+priv const SPREAD: f32 = 1000.0
+
+/// The same for an element that looks like `l`, or nothing when it shows none. `k` is how much larger the picture
+/// shows than its coordinates say.
+priv fn extent_of(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, k: f32) -> Option<Rect> {
+    let em = s.style(n).font_size
+    let name = d.tag_name(n)
+    walk.left -= 1
+    if walk.left < 0 || l.depth >= MAX_DEPTH { return .None }
+    if shape_of(d, s, n, name, l, em, mut walk.left) is .Some(path) {
+        if !path.commands.is_empty() {
+            if !walk.inked { return .Some(path.extent()) }
+            let marked = l.markers != [0; 3] && name is "path" | "line" | "polyline" | "polygon"
+            return .Some(path.bounds().grow(if marked { SPREAD } else if l.stroke is .None { 0.0 } else { l.stroke_width * 0.5 * l.miter_limit.max(1.5) }))
+        }
+        // Those without a size still have a place, but only for themselves.
+        if walk.in_group { return .None }
+        return match name {
+            "rect" => .Some(sized(d, s, walk.pictures, n, l))
+            "circle" | "ellipse" => .Some(Rect { x: place_of(d, s, n, s.shape(n).cx, "cx", l.w, em) ?? 0.0, y: place_of(d, s, n, s.shape(n).cy, "cy", l.h, em) ?? 0.0, w: 0.0, h: 0.0 })
+            _ => .None
+        }
+    }
+    match name {
+        "image" | "foreignObject" => {
+            let r = sized(d, s, walk.pictures, n, l)
+            if walk.in_group && r.is_empty() { .None } else { .Some(r) }
+        }
+        "text" | "tspan" | "textPath" => {
+            let out: Option<Rect> = .None
+            let t = lines_around(d, s, mut fonts, n, l)
+            for r in t.runs { if d.is_inside(r.node, n) { out = joined(out, t.area(r, s, mut fonts, k)) } }
+            out
+        }
+        "use" => {
+            let u = used_by(d, s, walk, n, l, em)?
+            walk.in_group = true
+            walk.open.push(u.node)
+            defer walk.open.truncate(walk.open.len() - 1)
+            let own = look_at(d, s, u.node, u.look)
+            let place = Matrix { e: u.box.x, f: u.box.y, ..IDENTITY }.after(own_matrix(d, s, u.node, own, mut walk.left))
+            if u.is_view {
+                let (view, inside) = placed_view(d, u.node, own, u.box)
+                place = view
+                own = inside
+            }
+            .Some(place.bounds(extent_of(d, s, mut fonts, mut walk, u.node, own, k)?))
+        }
+        _ => {
+            let out: Option<Rect> = .None
+            walk.in_group = true
+            for at in d.children(n) {
+                if !shows_in(d, s, n, at) { continue }
+                let own = look_at(d, s, at, l)
+                let place = own_matrix(d, s, at, own, mut walk.left)
+                if d.tag_name(at) == "svg" {
+                    let (view, inside) = placed_view(d, at, own, box_of(d, s, at, own, s.style(at).font_size))
+                    place = place.after(view)
+                    own = inside
+                }
+                if extent_of(d, s, mut fonts, mut walk, at, own, k) is .Some(shape) {
+                    let r = shape
+                    if walk.inked { for f in s.filters[s.style(at).filter] { match f {
+                        .Blur(b) => { r = r.grow(3.0 * b) }
+                        // Here `blur` is the deviation itself, twice as much as in `box-shadow`.
+                        .DropShadow(x) => { r = joined(.Some(r), Rect { x: r.x + x.x, y: r.y + x.y, ..r }.grow(3.0 * x.blur)) ?? r }
+                        // What it makes ends with its place, which goes by the shapes alone.
+                        .Url(link) if d.tag_name(at) != "svg" => {
+                            walk.inked = false
+                            let (shapes, view) = (extent_of(d, s, mut fonts, mut walk, at, own, k), Rect { x: 0.0, y: 0.0, w: own.w, h: own.h })
+                            walk.inked = true
+                            r = filter_place(d, s, at, link, Units { box: shapes ?? Rect { w: 0.0, h: 0.0, ..view }, view }) ?? r.grow(SPREAD)
+                        }
+                        .Url(_) => { r = r.grow(SPREAD) }
+                        _ => {}
+                    } } }
+                    out = joined(out, place.bounds(r))
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Where a `rect`, an `image` or a `foreignObject` goes. A side without a length is 0, but that of a picture follows from the other one, or from
+/// how large the picture is.
+priv fn sized(d: dom.Dom, s: css.Css, pictures: Map<u32, Bitmap>, n: dom.NodeId, l: Look) -> Rect {
+    let own = s.style(n)
+    let box = box_of(d, s, n, l, own.font_size)
+    if box.w >= 0.0 && box.h >= 0.0 { return box }
+    let (w, h) = if d.tag_name(n) == "image" && pictures.get_view(n.i) is .Some(b) { size_shown(b, own) } else { (0.0f32, 0.0f32) }
+    if w * h == 0.0 { return Rect { w: box.w.max(0.0), h: box.h.max(0.0), ..box } }
+    Rect { w: if box.w >= 0.0 { box.w } else if box.h >= 0.0 { box.h * w / h } else { w }, h: if box.h >= 0.0 { box.h } else if box.w >= 0.0 { box.w * h / w } else { h }, ..box }
+}
+
+/// The rectangle around both, even if one is only a line or a point.
+priv fn joined(a: Option<Rect>, b: Rect) -> Option<Rect> {
+    let .Some(r) = a else { return .Some(b) }
+    let (x, y) = (r.x.min(b.x), r.y.min(b.y))
+    .Some(Rect { x, y, w: (r.x + r.w).max(b.x + b.w) - x, h: (r.y + r.h).max(b.y + b.h) - y })
+}
+
+// --- Text ---------------------------------------------------------------------------------------
+
+/// The text that `n`, which looks like `l`, is part of.
+priv fn lines_around(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, n: dom.NodeId, move l: Look) -> Lines {
+    let top = n
+    while d.tag_name(top) != "text" && d.is_element(d.nodes[top.i].parent) { top = d.nodes[top.i].parent }
+    // What comes from around the text doesn't matter for its place.
+    let own = if top == n { l } else { look_at(d, s, top, Look { used: false, depth: l.depth, grain: l.grain, ..plain_look(l.w, l.h, 0) }) }
+    lines_of(d, s, mut fonts, top, own)
+}
+
+/// How wide a run is.
+pub fn Written.width(r: Written) -> f32 {
+    let out = 0.0f32
+    for g in r.glyphs { out += g.advance }
+    out
+}
+
+/// How far its letters go up and down from the line they stand on, as whole pixels where `k` of them make up one here.
+pub fn Written.height(r: Written, s: css.Css, mut fonts: font.Fonts, k: f32) -> (f32, f32) {
+    let m = fonts.metrics_on(k, s.style(r.node).font(), r.size)
+    (m.ascent, m.descent)
+}
+
+/// The rectangle around the cells of its letters.
+pub fn Lines.area(t: Lines, r: Written, s: css.Css, mut fonts: font.Fonts, k: f32) -> Rect {
+    let (up, down) = r.height(s, mut fonts, k)
+    if r.path == 0 && r.turn == 0.0 {
+        let on_line = Rect { x: r.x, y: r.y - up, w: r.width(), h: up + down }
+        return if r.down { DOWN.bounds(on_line) } else { on_line }
+    }
+    let out: Option<Rect> = .None
+    let x = 0.0f32
+    for g in r.glyphs {
+        if t.place(r, x, g.advance) is .Some(m) { out = joined(out, m.bounds(Rect { x: 0.0, y: -up, w: g.advance / r.stretch, h: up + down })) }
+        x += g.advance
+    }
+    out ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// How far from the start of a run the glyphs are that start at each byte of its text, and how wide.
+priv fn Written.starts(r: Written) -> Vec<Option<(f32, f32)>> {
+    let out = Vec.filled<Option<(f32, f32)>>(r.text.len(), .None)
+    let pen = 0.0f32
+    for g in r.glyphs {
+        let at = g.at.to_u64()
+        if at < out.len() { out[at] = if out[at] is .Some(p) { .Some((p.0, p.1 + g.advance)) } else { .Some((pen, g.advance)) } }
+        pen += g.advance
+    }
+    out
+}
+
+/// Where a letter is, and the bytes of its text node.
+@derive(Copy)
+pub struct Cell {
+    pub from: u32
+    pub to: u32
+    /// In coordinates of its own, where its line runs to the right. `place` takes them to those of the text. Letters beside each other on
+    /// a straight line have the same.
+    pub r: Rect
+    pub place: Matrix
+    /// It is read from right to left.
+    pub back: bool
+}
+
+/// The letters of a run in the order of its text, where `k` pixels make up one here. Those that one glyph stands for share its width.
+pub fn Lines.letters(t: Lines, r: Written, s: css.Css, mut fonts: font.Fonts, k: f32) -> Vec<Cell> {
+    let (starts, is_straight, (up, down)) = (r.starts(), r.path == 0 && r.turn == 0.0, r.height(s, mut fonts, k))
+    let (out, i): (Vec<Cell>, u64) = ([], 0)
+    while i < starts.len() {
+        let (first, end, letters) = (i, i + 1, 0.0f32)
+        while end < starts.len() && starts[end].is_none() { end += 1 }
+        i = end
+        let .Some((at, width)) = starts[first] else { continue }
+        let .Some(place) = (if is_straight { t.place(r, 0.0, 0.0) } else { t.place(r, at, width) }) else { continue }
+        let b = first
+        while b < end {
+            letters += 1.0
+            b = std.text.next_grapheme(r.text, b)
+        }
+        let (back, wide, before) = (r.level & 1 == 1, width / r.stretch / letters, 0.0f32)
+        b = first
+        while b < end {
+            let next = std.num.min(std.text.next_grapheme(r.text, b), end)
+            // Capitals can be more letters than what they are written for.
+            let past = next
+            while past < r.text.len() && r.places[past] == r.places[b] { past += 1 }
+            let x = wide * (if back { letters - 1.0 - before } else { before }) + if is_straight { at / r.stretch } else { 0.0 }
+            out.push(Cell { from: r.places[b], to: r.places[past], r: Rect { x, y: -up, w: wide, h: up + down }, place, back })
+            before += 1.0
+            b = next
+        }
+    }
+    out
+}
+
+/// Where the letters between two bytes of their text node are, those beside each other as one. For the same byte twice it is the edge that
+/// a caret would stand at.
+pub fn cells_between(cells: Vec<Cell>, from: u32, to: u32) -> Vec<(Matrix, Rect)> {
+    let out: Vec<(Matrix, Rect)> = []
+    for c in cells {
+        if from == to {
+            if from < c.from || from > c.to { continue }
+            let is_end = from == c.to && c.to > c.from
+            out = [(c.place, Rect { x: if is_end != c.back { c.r.x + c.r.w } else { c.r.x }, w: 0.0, ..c.r })]
+            if !is_end { return out }
+            continue
+        }
+        if c.from >= to || c.to <= from { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == c.place {
+            let q = out[last - 1].1
+            if (q.x + q.w - c.r.x).abs() < 0.01 || (c.r.x + c.r.w - q.x).abs() < 0.01 {
+                out[last - 1].1 = Rect { x: q.x.min(c.r.x), w: q.w + c.r.w, ..q }
+                continue
+            }
+        }
+        out.push((c.place, c.r))
+    }
+    out
+}
+
+/// The texts in an element of the picture `root`, whose box is `w` by `h` large, or that text itself, each with the matrix from its
+/// coordinates to those of the box. Without those that don't show.
+pub fn texts_drawn(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, root: dom.NodeId, w: f32, h: f32, n: dom.NodeId) -> Vec<(Matrix, Lines)> {
+    let out: Vec<(Matrix, Lines)> = []
+    let at = n
+    while at.is_some() {
+        let name = if d.is_element(at) { d.tag_name(at) } else { "" }
+        if name == "text" && svg_part(d, s, root, w, h, at) is .Some(part) && !part.unseen { out.push((part.whole, lines_of(d, s, mut fonts, at, part.look))) }
+        // HTML in a drawing has texts, and maybe drawings, of its own.
+        at = if name is "text" | "foreignObject" { d.after(at, n) } else { d.following(at, n) }
+    }
+    out
+}
+
+/// The cell of each UTF-16 unit of the text in an element: where on its line it starts and ends, how wide it is, how far it goes
+/// up and down, and how far it is turned. What has none of its own shares the one before it, and isn't a number.
+pub fn Part.cells(x: Part, d: dom.Dom, s: css.Css, mut fonts: font.Fonts) -> Vec<[f32; 8]> {
+    let out: Vec<[f32; 8]> = []
+    let t = lines_around(d, s, mut fonts, x.node, x.look)
+    for r in t.runs {
+        if !d.is_inside(r.node, x.node) { continue }
+        let (up, down) = r.height(s, mut fonts, x.whole.scale())
+        let places = r.starts()
+        let i: u64 = 0
+        while i < r.text.len() {
+            let c = r.text.decode_char(i)
+            if places[i] is .Some((at, width)) {
+                let (from, to, turn) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32), r.turn + if r.down && !r.stands { 90.0 } else { 0.0 })
+                if t.place(r, at, width) is .Some(m) {
+                    from = m.apply(0.0, -r.drop)
+                    to = m.apply(width / r.stretch, -r.drop)
+                    if r.path > 0 { turn = m.b.atan2(m.a) * 180.0 / std.f32.PI }
+                }
+                if r.level & 1 == 1 { std.mem.swap(mut from, mut to) }
+                out.push([from.0, from.1, to.0, to.1, width, up - r.drop, down + r.drop, turn])
+            } else { out.push([std.f32.NAN; 8]) }
+            if c.c > 0xFFFF { out.push([std.f32.NAN; 8]) }
+            i += c.len
+        }
+    }
+    out
+}
+
+// --- Finding things -----------------------------------------------------------------------------
+
+/// The innermost element of the picture `root` that has something at a point of its box, or with `all` everyone that does, the topmost first.
+pub fn svg_hits(
+    d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, root: dom.NodeId, w: f32, h: f32, x: f32, y: f32, all: bool,
+) -> Vec<dom.NodeId> {
+    let walk = Walk { left: MAX_WORK, open: [], pictures, all, scale: s.style(root).zoom }
+    let _ = hit_view(d, s, mut fonts, mut walk, root, look_at(d, s, root, plain_look(w, h, 0)), Rect { x: 0.0, y: 0.0, w, h }, false, x, y)
+    std.mem.take(mut walk.hits)
+}
+
+/// Notes that `n` is at the point. This and what follows answer whether that is all that was asked for.
+priv fn note_hit(mut walk: Walk, n: dom.NodeId) -> bool {
+    walk.hits.push(n)
+    !walk.all
+}
+
+/// What is inside of an `<svg>` or `<symbol>`, whose `viewBox` goes into `box`.
+priv fn hit_view(
+    d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, box: Rect, clip: bool, x: f32, y: f32,
+) -> bool {
+    if clip && !box.has(x, y) { return false }
+    let Some((place, inside)) = view_of(d, n, l, box) else { return false }
+    let Some(back) = place.inverse() else { return false }
+    let (px, py) = back.apply(x, y)
+    let before = std.mem.replace(mut walk.to_box, walk.to_box.after(place))
+    let out = hit_children(d, s, mut fonts, mut walk, n, inside, px, py)
+    walk.to_box = before
+    out
+}
+
+priv fn Rect.has(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// The same with its right and its lower edge.
+priv fn Rect.reaches(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x <= r.x + r.w && y <= r.y + r.h }
+
+/// The last one drawn is on top.
+priv fn hit_children(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, x: f32, y: f32) -> bool {
+    let at = d.nodes[n.i].last
+    while at.is_some() {
+        if d.is_element(at) && hit_element(d, s, mut fonts, mut walk, at, l, x, y) { return true }
+        at = d.nodes[at.i].prev
+    }
+    false
+}
+
+priv fn hit_element(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, around: Look, x: f32, y: f32) -> bool {
+    let own = s.style(n)
+    let name = d.tag_name(n)
+    walk.left -= 1
+    if own.display == .None || walk.left < 0 || around.depth >= MAX_DEPTH || is_unseen(name) || is_for_others(d, n) { return false }
+    let l = look_at(d, s, n, around)
+    let m = own_matrix(d, s, n, l, mut walk.left)
+    let Some(back) = m.inverse() else { return false }
+    let (px, py) = back.apply(x, y)
+    let before = std.mem.replace(mut walk.to_box, walk.to_box.after(m))
+    defer walk.to_box = before
+    if clip_of(d, s, n, l, mut walk.left) is .Some(clip) && !clip.0.holds(px, py, clip.1) { return false }
+    let (fill, stroke) = l.takes(own.pointer_events)
+    if shape_of(d, s, n, name, l, own.font_size, mut walk.left) is .Some(path) {
+        if own.pointer_events == .BoundingBox { return path.extent().reaches(px, py) && note_hit(mut walk, n) }
+        // Most shapes are somewhere else.
+        let k = if l.fixed { walk.scale / walk.to_box.scale().max(1.0e-6) } else { 1.0 }
+        let reach = if stroke { l.stroke_width * k * 0.5 * l.miter_limit.max(1.5) } else { 0.0 }
+        if !(fill || stroke) || !path.bounds().grow(reach.max(0.01)).has(px, py) { return false }
+        let is_in = fill && path.holds(px, py, if l.even_odd { .EvenOdd } else { .NonZero })
+        return (is_in || stroke && pen_holds(d, s, n, path, l, walk.to_box, walk.scale, px, py)) && note_hit(mut walk, n)
+    }
+    let done = match name {
+        "g" | "a" => hit_children(d, s, mut fonts, mut walk, n, l, px, py)
+        "switch" => {
+            let at = switched(d, n, true)
+            at.is_some() && hit_element(d, s, mut fonts, mut walk, at, l, px, py)
+        }
+        "svg" => hit_view(d, s, mut fonts, mut walk, n, l, box_of(d, s, n, l, own.font_size), !(own.overflow_x is .Visible), px, py)
+        "use" => {
+            let Some(u) = used_by(d, s, walk, n, l, own.font_size) else { return false }
+            walk.open.push(u.node)
+            defer walk.open.truncate(walk.open.len() - 1)
+            let before = walk.hits.len()
+            let _ = if u.is_view {
+                hit_view(d, s, mut fonts, mut walk, u.node, look_at(d, s, u.node, u.look), u.box, true, px, py)
+            } else {
+                walk.to_box = walk.to_box.after(Matrix { e: u.box.x, f: u.box.y, ..IDENTITY })
+                hit_element(d, s, mut fonts, mut walk, u.node, u.look, px - u.box.x, py - u.box.y)
+            }
+            // Scripts only know the `use`.
+            let is_hit = walk.hits.len() > before
+            walk.hits.truncate(before)
+            is_hit && note_hit(mut walk, n)
+        }
+        "text" => {
+            // Maps have thousands of them, and most are far away.
+            if rough_area(d, s, n, l) is .Some(r) && !r.has(px, py) { return false }
+            let k = walk.to_box.scale()
+            let t = lines_of(d, s, mut fonts, n, Look { grain: k, ..l })
+            for i in 0..t.runs.len() {
+                let r = t.runs[t.runs.len() - 1 - i]
+                let (fill, stroke) = r.look.takes(s.style(r.node).pointer_events)
+                if (fill || stroke) && t.area(r, s, mut fonts, k).has(px, py) && note_hit(mut walk, r.node) { return true }
+            }
+            false
+        }
+        "image" | "foreignObject" => (l.visible || own.pointer_events is .All | .BoundingBox) && own.pointer_events != .None && sized(d, s, walk.pictures, n, l).has(px, py) && note_hit(mut walk, n)
+        _ => false
+    }
+    if done || own.pointer_events != .BoundingBox || !(name is "g" | "a" | "svg" | "switch" | "text") { return done }
+    // What holds others can be there itself, behind them.
+    let (place, inside) = if name == "svg" { placed_view(d, n, l, box_of(d, s, n, l, own.font_size)) } else { (IDENTITY, l) }
+    let Some(r) = extent_of(d, s, mut fonts, mut walk, n, inside, 1.0) else { return false }
+    place.bounds(r).reaches(px, py) && note_hit(mut walk, n)
+}
+
+/// A rectangle that a `<text>` doesn't get out of, as far as its places and the number of its letters say. `None` along a path.
+priv fn rough_area(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look) -> Option<Rect> {
+    let (left, top, right, bottom) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    let (long, high, by) = (0.0f32, 0.0f32, 0.0f32)
+    let at = n
+    while at.is_some() {
+        if d.is_text(at) {
+            let own = s.style(d.nodes[at.i].parent)
+            // Hardly any letter is wider than twice its size.
+            long += d.nodes[at.i].text.len().to_f32() * (own.font_size * 2.0 + own.letter_spacing.abs() + own.word_spacing.abs())
+            high = high.max(own.font_size * 3.0)
+        } else if d.is_element(at) {
+            if d.tag_name(at) == "textPath" { return .None }
+            let em = s.style(at).font_size
+            let (across, down) = (if d.shown(at, "x").is_some() { lengths(d, at, "x", l.w, em) } else { [] }, if d.shown(at, "y").is_some() { lengths(d, at, "y", l.h, em) } else { [] })
+            if at == n && across.is_empty() { across.push(0.0) }
+            if at == n && down.is_empty() { down.push(0.0) }
+            stretch_over(across, mut left, mut right)
+            stretch_over(down, mut top, mut bottom)
+            for name in ["dx", "dy", "textLength"] { if d.shown(at, name).is_some() { for v in lengths(d, at, name, l.w.max(l.h), em) { by += v.abs() } } }
+        }
+        at = d.following(at, n)
+    }
+    if s.style(n).writing_mode.is_vertical() { std.mem.swap(mut long, mut high) }
+    // One that is turned reaches as far down as across.
+    if d.shown(n, "rotate").is_some() { high = high.max(s.style(n).font_size * 6.0) }
+    .Some(Rect { x: left - long - by, y: top - high - by, w: right - left + (long + by) * 2.0, h: bottom - top + (high + by) * 2.0 })
+}
+
+priv fn stretch_over(all: Vec<f32>, mut low: f32, mut high: f32) {
+    for v in all {
+        low = low.min(v)
+        high = high.max(v)
+    }
+}
+
+/// Whether the mouse can touch the inside and the line of a shape.
+pub fn Look.takes(l: Look, how: css.PointerEvents) -> (bool, bool) {
+    let (fill, stroke) = (!(l.fill is .None), !(l.stroke is .None))
+    match how {
+        .None => (false, false)
+        .Auto | .Visiblepainted => (l.visible && fill, l.visible && stroke)
+        .Visible => (l.visible, l.visible)
+        .Visiblefill => (l.visible, false)
+        .Visiblestroke => (false, l.visible)
+        .Painted => (fill, stroke)
+        .Fill => (true, false)
+        .Stroke => (false, true)
+        .All | .BoundingBox => (true, true)
+    }
+}
+
+/// Whether the line of a shape covers a point. `m` takes its coordinates to those around the drawing, where a pen that nothing makes
+/// larger has `k` times its size.
+priv fn pen_holds(d: dom.Dom, s: css.Css, n: dom.NodeId, path: Path, l: Look, m: Matrix, k: f32, x: f32, y: f32) -> bool {
+    let pen = stroke_of(d, s, n, path, l)
+    if !l.fixed { return stroke_holds(path, pen, x, y) }
+    let flat = Path.new()
+    flat.add_path(path, m)
+    pen.width *= k
+    pen.dash_offset *= k
+    for v in mut pen.dashes { v *= k }
+    let (px, py) = m.apply(x, y)
+    stroke_holds(flat, pen, px, py)
+}
+
+/// Whether a pen that goes along a path covers a point.
+priv fn stroke_holds(path: Path, stroke: Stroke, x: f32, y: f32) -> bool {
+    // One pixel around the point tells, up close.
+    let c = Canvas.new(1, 1)
+    c.transform(Matrix { a: 64.0, b: 0.0, c: 0.0, d: 64.0, e: 0.5 - x * 64.0, f: 0.5 - y * 64.0 })
+    c.stroke_path(path, stroke, .Color(css.BLACK))
+    c.bitmap.pixels[0] >> 24 >= 60
+}
+
+/// The outline of a shape that is in no picture, where only its attributes count.
+pub fn loose_outline(d: dom.Dom, s: css.Css, n: dom.NodeId) -> Option<Path> {
+    let left = MAX_WORK
+    shape_of(d, s, n, d.tag_name(n), plain_look(0.0, 0.0, 0), 16.0, mut left)
+}

@@ -1,0 +1,593 @@
+namespace media
+
+// Vorbis I (xiph.org/vorbis/doc/Vorbis_I_spec.html): a packet has a rough curve of the spectrum for each channel, the floor, and what is left
+// when one divides by it, the residue. Each block overlaps with half of the one before.
+
+/// Unpacks the sound of a track.
+pub struct Vorbis {
+    pub channels: u32
+    pub rate: u32
+    /// Of short and of long blocks.
+    priv sizes: [u64; 2]
+    priv books: Vec<Book>
+    priv floors: Vec<Floor>
+    priv residues: Vec<Residue>
+    priv mappings: Vec<Mapping>
+    /// Whether blocks are long, and their mapping.
+    priv modes: Vec<(bool, u64)>
+    priv turns: Vec<Turn>
+    /// How a block comes up where it overlaps with one that is short, or where both are long.
+    priv slopes: Vec<Vec<f32>>
+    /// The second half of the last block by channels, and the size of that block, or 0.
+    priv last: Vec<Vec<f32>>
+    priv before: u64
+}
+
+/// A code for numbers, or for vectors.
+struct Book {
+    dims: u64
+    /// Where a 0 and a 1 lead from each node: to another one, to an entry with `LEAF`, or nowhere, which is 0.
+    tree: Vec<[u32; 2]>
+    /// How the entries stand for vectors: not at all, by a grid of `count` numbers for each dimension, or one by one.
+    kind: u32
+    count: u64
+    numbers: Vec<f32>
+    adds_up: bool
+}
+
+priv const LEAF: u32 = 0x8000_0000
+/// The entries of all codes together, and their numbers. Real files have some ten thousand.
+priv const MAX_ENTRIES: u64 = 1 << 20
+
+/// A curve of straight lines between points.
+priv struct Floor {
+    /// The class of each group of points.
+    groups: Vec<u64>
+    classes: Vec<FloorClass>
+    /// By how much the heights are multiplied.
+    scale: i32
+    /// Where the points are, and by their number the closest ones before them to the left and to the right.
+    places: Vec<i32>
+    left: Vec<u64>
+    right: Vec<u64>
+    /// Their numbers from left to right.
+    order: Vec<u64>
+}
+
+@derive(Copy)
+priv struct FloorClass {
+    count: u64
+    /// The book that says which of the other ones to take for the heights, and with how many bits each. `NO_BOOK` is a height of 0.
+    bits: u64
+    chooser: u64
+    books: [u64; 8]
+}
+
+priv const NO_BOOK: u64 = 0xFFFF
+
+priv struct Residue {
+    kind: u32
+    from: u64
+    to: u64
+    /// Of a partition.
+    size: u64
+    classes: u64
+    chooser: u64
+    /// By class, one for each round.
+    books: Vec<[u64; 8]>
+}
+
+priv struct Mapping {
+    /// Pairs of channels that were made into something like a sum and a difference.
+    pairs: Vec<(u64, u64)>
+    /// By channel, which of the parts it has.
+    parts: Vec<u64>
+    floors: Vec<u64>
+    residues: Vec<u64>
+}
+
+/// Bits, the lowest of each byte first.
+struct LowBits {
+    /// With some zeros at the end.
+    data: Vec<u8>
+    at: u64
+    end: u64
+}
+
+fn LowBits.new(data: [u8]) -> LowBits {
+    let all = data.to_vec()
+    for _ in 0..TAIL { all.push(0) }
+    LowBits { data: move all, at: 0, end: data.len() * 8 }
+}
+
+/// Up to 32 bits. Beyond the end there are only zeros.
+@inline
+@overflow(wrap)
+priv fn LowBits.take(mut b: LowBits, n: u64) -> u64 {
+    let i = b.at >> 3
+    let x = if i + 8 > b.data.len() { 0u64 } else { std.bytes.load_u64_le(b.data, i) >> (b.at & 7) }
+    b.at += n
+    x & ((1u64 << n) - 1)
+}
+
+@inline
+priv fn LowBits.flag(mut b: LowBits) -> bool { b.take(1) != 0 }
+
+priv fn LowBits.is_over(b: LowBits) -> bool { b.at > b.end }
+
+/// How many bits a number takes: 0 for 0, 1 for 1, 2 for 2 and 3.
+priv fn width(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+priv fn wrong(why: str) -> Broken { Broken { why: "Vorbis with $why" } }
+
+// --- What comes first ---------------------------------------------------------------------------
+
+/// `setup` has the three packets that come first, as WebM has them: 2, the sizes of the first two, and then all of them.
+pub fn Vorbis.new(setup: [u8]) -> Vorbis fails { Broken } {
+    let sizes: [u64; 2] = [0, 0]
+    let i: u64 = 1
+    for k in 0..2u64 {
+        while i < setup.len() && setup[i] == 255 {
+            sizes[k] += 255
+            i += 1
+        }
+        if i < setup.len() { sizes[k] += setup[i].to_u64() }
+        i += 1
+    }
+    if setup.len() == 0 || setup[0] != 2 || i + sizes[0] + sizes[1] > setup.len() { fail wrong("half a start") }
+    let v = read_first(setup[i..i + sizes[0]])?
+    let b = LowBits.new(setup[i + sizes[0] + sizes[1]..])
+    if b.take(8) != 5 || b.take(32) != 0x6272_6F76 || b.take(16) != 0x7369 { fail wrong("no codes") }
+    let entries: u64 = 0
+    for _ in 0..b.take(8) + 1 {
+        v.books.push(read_book(mut b, mut entries)?)
+        if b.is_over() { fail wrong("half a code") }
+    }
+    for _ in 0..b.take(6) + 1 { if b.take(16) != 0 { fail wrong("an unknown transform") } }
+    for _ in 0..b.take(6) + 1 { v.floors.push(v.read_floor(mut b)?) }
+    for _ in 0..b.take(6) + 1 { v.residues.push(v.read_residue(mut b)?) }
+    for _ in 0..b.take(6) + 1 { v.mappings.push(v.read_mapping(mut b)?) }
+    for _ in 0..b.take(6) + 1 {
+        let is_long = b.flag()
+        let kinds = b.take(32)
+        let m = b.take(8)
+        if kinds != 0 || m >= v.mappings.len() { fail wrong("an unknown mode") }
+        v.modes.push((is_long, m))
+    }
+    if !b.flag() || b.is_over() { fail wrong("half a start") }
+    v
+}
+
+/// The first packet: how the sound is.
+priv fn read_first(data: [u8]) -> Vorbis fails { Broken } {
+    let b = LowBits.new(data)
+    if b.take(8) != 1 || b.take(32) != 0x6272_6F76 || b.take(16) != 0x7369 || b.take(32) != 0 { fail wrong("another version") }
+    let (channels, rate) = (b.take(8), b.take(32))
+    b.at += 96
+    let (short, long) = (1u64 << b.take(4), 1u64 << b.take(4))
+    if channels == 0 || channels > 8 { fail wrong("$channels channels") }
+    if rate == 0 || rate > 768_000 || short < 64 || long > 8192 || short > long || !b.flag() || b.is_over() { fail wrong("strange numbers") }
+    Vorbis {
+        channels: channels.to_u32(), rate: rate.to_u32(), sizes: [short, long], books: [], floors: [], residues: [], mappings: [], modes: [], turns: [Turn.new(n / 4, 1.0) for n in [short, long]],
+        slopes: [[rise(i, n / 2) for i in 0..n / 2] for n in [short, long]], last: [[] for _ in 0..channels], before: 0,
+    }
+}
+
+priv fn rise(i: u64, n: u64) -> f32 {
+    let s = ((i.to_f64() + 0.5) / n.to_f64() * std.f64.PI / 2.0).sin()
+    (s * s * std.f64.PI / 2.0).sin().to_f32()
+}
+
+priv fn read_book(mut b: LowBits, mut entries: u64) -> Book fails { Broken } {
+    if b.take(24) != 0x564342 { fail wrong("no code where one should be") }
+    let (dims, n) = (b.take(16), b.take(24))
+    entries += n
+    if dims == 0 || n == 0 || entries > MAX_ENTRIES { fail wrong("too large a code") }
+    let lengths: Vec<u8> = Vec.with_capacity(n)
+    if b.flag() {
+        let length = b.take(5) + 1
+        while lengths.len() < n {
+            let count = b.take(width(n - lengths.len()))
+            if count > n - lengths.len() || length > 32 { fail wrong("a wrong code") }
+            for _ in 0..count { lengths.push(length.to_u8()) }
+            length += 1
+        }
+    } else {
+        let is_sparse = b.flag()
+        for _ in 0..n { lengths.push(if !is_sparse || b.flag() { b.take(5).to_u8() + 1 } else { 0 }) }
+    }
+    if b.is_over() { fail wrong("half a code") }
+    let k = Book { dims, tree: tree_of(lengths)?, kind: b.take(4).to_u32(), count: 0, numbers: [], adds_up: false }
+    if k.kind == 0 { return k }
+    let (least, step) = (unpacked_float(b.take(32)), unpacked_float(b.take(32)))
+    let bits = b.take(4) + 1
+    k.adds_up = b.flag()
+    match k.kind {
+        1 => {
+            // The largest number whose power is no more than the entries.
+            k.count = n.to_f64().pow(1.0 / dims.to_f64()).floor().to_u64() + 1
+            while power(k.count, dims) > n { k.count -= 1 }
+        }
+        2 => { k.count = n * dims }
+        _ => fail wrong("an unknown code")
+    }
+    entries += k.count
+    if entries > MAX_ENTRIES || k.count * bits > b.end.saturating_sub(b.at) { fail wrong("too large a code") }
+    k.numbers = [b.take(bits).to_f32() * step + least for _ in 0..k.count]
+    k
+}
+
+/// `x` to the power of `n`, or something very large.
+priv fn power(x: u64, n: u64) -> u64 {
+    let out: u64 = 1
+    if x < 2 { return x }
+    for _ in 0..n {
+        out *= x
+        if out > MAX_ENTRIES { break }
+    }
+    out
+}
+
+priv fn unpacked_float(x: u64) -> f32 {
+    let size = (x & 0x1F_FFFF).to_f64() * 2.0f64.pow((x >> 21 & 0x3FF).to_f64() - 788.0)
+    (if x >> 31 != 0 { -size } else { size }).to_f32()
+}
+
+/// Each entry gets the lowest word of its length that isn't taken yet, and that isn't the start of another one.
+priv fn tree_of(lengths: Vec<u8>) -> Vec<[u32; 2]> fails { Broken } {
+    let tree: Vec<[u32; 2]> = [[0, 0]]
+    // By its length the free word that comes first, from the highest bit on, and one bit more to say that there is one. The longer they
+    // are, the lower.
+    let free = [0u64; 33]
+    free[0] = 1 << 32
+    let used: u64 = 0
+    for i in 0..lengths.len() {
+        let length = lengths[i].to_u64()
+        if length == 0 { continue }
+        let z = length
+        while z > 0 && free[z] == 0 { z -= 1 }
+        if free[z] == 0 { fail wrong("too many words in a code") }
+        let word = free[z]
+        free[z] = 0
+        for y in z + 1..length + 1 { free[y] = word + (1u64 << (32 - y)) }
+        used += 1
+        let at: u64 = 0
+        for k in 0..length {
+            let bit = word >> (31 - k) & 1
+            if k + 1 == length { tree[at][bit] = i.to_u32() | LEAF } else {
+                if tree[at][bit] == 0 {
+                    tree[at][bit] = tree.len().to_u32()
+                    tree.push([0, 0])
+                }
+                at = tree[at][bit].to_u64()
+            }
+        }
+    }
+    // A single word is right whatever comes.
+    if used == 1 && tree.len() == 1 { tree[0][1] = tree[0][0] }
+    tree
+}
+
+priv fn Vorbis.read_floor(v: Vorbis, mut b: LowBits) -> Floor fails { Broken } {
+    // shortcut: kind 0 is from before 2002, and no file with it came up. Write it once one does
+    if b.take(16) != 1 { fail wrong("a very old kind of curve") }
+    let groups = [b.take(4) for _ in 0..b.take(5)]
+    let classes: Vec<FloorClass> = []
+    let count: u64 = 0
+    for g in groups { count = std.num.max(count, g + 1) }
+    for _ in 0..count {
+        let c = FloorClass { count: b.take(3) + 1, bits: b.take(2), chooser: 0, books: [NO_BOOK; 8] }
+        if c.bits > 0 { c.chooser = b.take(8) }
+        for i in 0..1u64 << c.bits {
+            let k = b.take(8)
+            c.books[i] = if k == 0 { NO_BOOK } else { k - 1 }
+            if k > v.books.len() { fail wrong("a curve without its code") }
+        }
+        if c.chooser >= v.books.len() { fail wrong("a curve without its code") }
+        classes.push(c)
+    }
+    let scale = b.take(2).to_i32() + 1
+    let bits = b.take(4)
+    let places: Vec<i32> = [0, (1u64 << bits).to_i32()]
+    for g in groups { for _ in 0..classes[g].count { places.push(b.take(bits).to_i32()) } }
+    // By their places first.
+    let order = [places[i].to_u64() << 16 | i for i in 0..places.len()]
+    order.sort()
+    for x in mut order { x = x & 0xFFFF }
+    for i in 1..order.len() { if places[order[i]] == places[order[i - 1]] { fail wrong("a curve that stands still") } }
+    let (left, right): (Vec<u64>, Vec<u64>) = ([0, 0], [1, 1])
+    for i in 2..places.len() {
+        let (l, r) = (0u64, 1u64)
+        for j in 2..i {
+            if places[j] < places[i] && places[j] > places[l] { l = j }
+            if places[j] > places[i] && places[j] < places[r] { r = j }
+        }
+        left.push(l)
+        right.push(r)
+    }
+    Floor { groups, classes, scale, places, left, right, order }
+}
+
+priv fn Vorbis.read_residue(v: Vorbis, mut b: LowBits) -> Residue fails { Broken } {
+    let r = Residue { kind: b.take(16).to_u32(), from: b.take(24), to: b.take(24), size: b.take(24) + 1, classes: b.take(6) + 1, chooser: b.take(8), books: [] }
+    let rounds: Vec<u64> = []
+    for _ in 0..r.classes {
+        let low = b.take(3)
+        rounds.push(low | (if b.flag() { b.take(5) << 3 } else { 0 }))
+    }
+    for x in rounds {
+        let books = [NO_BOOK; 8]
+        for i in 0..8u64 {
+            if x >> i & 1 == 0 { continue }
+            books[i] = b.take(8)
+            if books[i] >= v.books.len() || v.books[books[i]].kind == 0 { fail wrong("a residue without its code") }
+        }
+        r.books.push(books)
+    }
+    if r.kind > 2 || r.chooser >= v.books.len() { fail wrong("an unknown residue") }
+    r
+}
+
+priv fn Vorbis.read_mapping(v: Vorbis, mut b: LowBits) -> Mapping fails { Broken } {
+    let channels = v.channels.to_u64()
+    if b.take(16) != 0 { fail wrong("an unknown mapping") }
+    let count = if b.flag() { b.take(4) + 1 } else { 1 }
+    let m = Mapping { pairs: [], parts: [], floors: [], residues: [] }
+    if b.flag() {
+        for _ in 0..b.take(8) + 1 {
+            let (x, y) = (b.take(width(channels - 1)), b.take(width(channels - 1)))
+            if x == y || x >= channels || y >= channels { fail wrong("a wrong pair of channels") }
+            m.pairs.push((x, y))
+        }
+    }
+    if b.take(2) != 0 { fail wrong("an unknown mapping") }
+    m.parts = [if count > 1 { b.take(4) } else { 0 } for _ in 0..channels]
+    for _ in 0..count {
+        let _ = b.take(8)
+        m.floors.push(b.take(8))
+        m.residues.push(b.take(8))
+    }
+    if m.parts.any({ x => x >= count }) || m.floors.any({ x => x >= v.floors.len() }) || m.residues.any({ x => x >= v.residues.len() }) { fail wrong("a wrong mapping") }
+    m
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+/// Forgets what came before, after a jump.
+pub fn Vorbis.reset(mut v: Vorbis) { v.before = 0 }
+
+/// The size of the block in a packet, or 0 if it is no sound.
+fn Vorbis.block(v: Vorbis, packet: [u8]) -> u64 {
+    if packet.len() == 0 || packet[0] & 1 != 0 { return 0 }
+    let mode = (packet[0] >> 1).to_u64() & ((1u64 << width(v.modes.len() - 1)) - 1)
+    if mode < v.modes.len() { v.sizes[if v.modes[mode].0 { 1u64 } else { 0 }] } else { 0 }
+}
+
+/// Unpacks a packet: numbers from -1 to 1 for each channel, in turns. There are none for the first one, since it needs another to overlap with.
+pub fn Vorbis.push(mut v: Vorbis, packet: [u8]) -> Vec<f32> fails { Broken } {
+    let size = v.block(packet)
+    if size == 0 { fail wrong("a packet without sound") }
+    let b = LowBits.new(packet)
+    b.at = 1
+    let (is_long, m) = v.modes[b.take(width(v.modes.len() - 1))]
+    // How the blocks before and after are. One sees that from them, too.
+    if is_long { b.at += 2 }
+    let (channels, half) = (v.channels.to_u64(), size / 2)
+    let map: view Mapping = v.mappings[m]
+    let curves: Vec<Vec<f32>> = [v.floors[map.floors[map.parts[c]]].read(v.books, mut b, half) for c in 0..channels]
+    let has_sound = [!x.is_empty() for x in curves]
+    // Of a pair both are there, or none.
+    let is_read = has_sound.clone()
+    for (x, y) in map.pairs {
+        let any = is_read[x] || is_read[y]
+        is_read[x] = any
+        is_read[y] = any
+    }
+    let lines: Vec<Vec<f32>> = [Vec.filled<f32>(half, 0.0) for _ in 0..channels]
+    for i in 0..map.residues.len() {
+        let all = [c for c in 0..channels if map.parts[c] == i]
+        v.residues[map.residues[i]].read(v.books, mut b, mut lines, all, is_read, half)
+    }
+    for k in 0..map.pairs.len() {
+        let (x, y) = map.pairs[map.pairs.len() - 1 - k]
+        for i in 0..half {
+            let (p, q) = (lines[x][i], lines[y][i])
+            let (l, r) = if p > 0.0 { if q > 0.0 { (p, p - q) } else { (p + q, p) } } else if q > 0.0 { (p, p + q) } else { (p - q, p) }
+            lines[x][i] = l
+            lines[y][i] = r
+        }
+    }
+    let count = if v.before == 0 { 0 } else { (v.before + size) / 4 }
+    let out: Vec<f32> = Vec.filled<f32>(count * channels, 0.0)
+    let block: Vec<f32> = Vec.filled<f32>(size, 0.0)
+    for c in 0..channels {
+        if has_sound[c] {
+            for i in 0..half { lines[c][i] *= curves[c][i] }
+            v.turns[if is_long { 1u64 } else { 0 }].back(lines[c], 0, mut block)
+        } else { for i in 0..size { block[i] = 0.0 } }
+        if count > 0 { v.join(c, block, mut out) }
+        v.last[c] = block.slice(half, size)
+    }
+    v.before = size
+    out
+}
+
+/// Lets the last block of a channel go over into the next one, from the middle of one to that of the other.
+priv fn Vorbis.join(v: Vorbis, c: u64, block: Vec<f32>, mut out: Vec<f32>) {
+    let (channels, before, size) = (v.channels.to_u64(), v.before, block.len())
+    let slope: view Vec<f32> = v.slopes[if std.num.min(before, size) == v.sizes[0] { 0u64 } else { 1 }]
+    let n = slope.len()
+    // Where they overlap, and where the new one would start.
+    let from = before / 4 - n / 2
+    for i in 0..(before + size) / 4 {
+        // In the new block, which may start later than here.
+        let k = i + size / 4
+        let new = if k >= before / 4 { block[k - before / 4] } else { 0.0 }
+        out[i * channels + c] = if i < from { v.last[c][i] } else if i < from + n { v.last[c][i] * slope[n - 1 - (i - from)] + new * slope[i - from] } else { new }
+    }
+}
+
+/// The next number of a code, or `None` at the end of the packet.
+@inline
+priv fn Book.next(k: Book, mut b: LowBits) -> Option<u64> {
+    let at: u64 = 0
+    while b.at < b.end {
+        let to = k.tree[at][b.data[b.at >> 3].to_u64() >> (b.at & 7) & 1]
+        b.at += 1
+        if to & LEAF != 0 { return .Some((to & ~LEAF).to_u64()) }
+        if to == 0 { break }
+        at = to.to_u64()
+    }
+    b.at = b.end
+    .None
+}
+
+/// Reads the curve of a channel. Empty if it is silent.
+priv fn Floor.read(f: Floor, books: Vec<Book>, mut b: LowBits, half: u64) -> Vec<f32> {
+    if !b.flag() { return [] }
+    let most: i32 = [256i32, 128, 86, 64][(f.scale - 1).to_u64()]
+    let bits = width((most - 1).to_u64())
+    let heights: Vec<i32> = [b.take(bits).to_i32(), b.take(bits).to_i32()]
+    for g in f.groups {
+        let c = f.classes[g]
+        let which: u64 = if c.bits > 0 { books[c.chooser].next(mut b) ?? return [] } else { 0 }
+        for _ in 0..c.count {
+            let k = c.books[which & ((1u64 << c.bits) - 1)]
+            which = which >> c.bits
+            // More than this is no height, and would be too much to count with.
+            heights.push(if k == NO_BOOK { 0 } else { std.num.min(books[k].next(mut b) ?? return [], 1023).to_i32() })
+        }
+    }
+    if b.is_over() { return [] }
+    // Each point says how far it is from the line between its neighbours, and those that aren't far aren't needed.
+    let counts = Vec.filled<bool>(heights.len(), false)
+    counts[0] = true
+    counts[1] = true
+    for i in 2..heights.len() {
+        let (l, r) = (f.left[i], f.right[i])
+        let guess = height_at(f.places[l], heights[l], f.places[r], heights[r], f.places[i])
+        let (above, below, x) = (most - guess, guess, heights[i])
+        if x == 0 {
+            heights[i] = guess
+            continue
+        }
+        counts[l] = true
+        counts[r] = true
+        counts[i] = true
+        heights[i] = std.num.clamp<i32>(if x >= 2 * std.num.min(above, below) { if above > below { x } else { most - 1 - x } } else if x & 1 == 1 { guess - (x + 1) / 2 } else { guess + x / 2 }, 0, most - 1)
+    }
+    let out: Vec<f32> = Vec.with_capacity(half)
+    let (x, y) = (0i32, heights[0] * f.scale)
+    for i in f.order {
+        if !counts[i] || f.places[i] == 0 { continue }
+        draw_line(x, y, f.places[i], heights[i] * f.scale, half, mut out)
+        x = f.places[i]
+        y = heights[i] * f.scale
+    }
+    while out.len() < half { out.push(floor_step(y)) }
+    out
+}
+
+/// The height at `x` on the line between two points.
+priv fn height_at(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    let off = (y1 - y0).abs() * (x - x0) / (x1 - x0)
+    if y1 < y0 { y0 - off } else { y0 + off }
+}
+
+/// Goes on with a line up to a point, in whole steps as the standard has them.
+priv fn draw_line(x0: i32, y0: i32, x1: i32, y1: i32, half: u64, mut out: Vec<f32>) {
+    let (wide, high) = (x1 - x0, y1 - y0)
+    let step = high / wide
+    let rest = high.abs() - step.abs() * wide
+    let (y, err) = (y0, 0i32)
+    for _ in 0..wide {
+        if out.len() >= half { return }
+        out.push(floor_step(y))
+        err += rest
+        y += step
+        if err >= wide {
+            err -= wide
+            y += if high < 0 { -1 } else { 1 }
+        }
+    }
+}
+
+/// 256 steps of about half a decibel, up to 1.
+priv fn floor_step(y: i32) -> f32 { FLOOR_STEPS[std.num.clamp<i32>(y, 0, 255).to_u64()] }
+
+priv const FLOOR_STEPS: [f32; 256] = floor_steps()
+
+@budget(max_steps: 50000000)
+priv fn floor_steps() -> [f32; 256] {
+    // 10 to the power of 7 / 256, whose first digits the table of the standard has.
+    let out = [1.0f32; 256]
+    let x: f64 = 1.0
+    for i in 0..255 {
+        x /= 1.064985635350429
+        out[254 - i] = x.to_f32()
+    }
+    out
+}
+
+/// Reads what is left of the spectrum of the channels in `all`, as far as they are to be read.
+priv fn Residue.read(r: Residue, books: Vec<Book>, mut b: LowBits, mut lines: Vec<Vec<f32>>, all: Vec<u64>, is_read: Vec<bool>, half: u64) {
+    if r.kind < 2 {
+        let some = [c for c in all if is_read[c]]
+        r.read_lines(books, mut b, mut lines, some, half)
+    } else if all.any({ c => is_read[c] }) {
+        // The channels are in turns, as one.
+        let n = all.len()
+        let one: Vec<Vec<f32>> = [Vec.filled<f32>(half * n, 0.0)]
+        r.read_lines(books, mut b, mut one, [0], half * n)
+        for k in 0..n { for i in 0..half { lines[all[k]][i] = one[0][i * n + k] } }
+    }
+}
+
+priv fn Residue.read_lines(r: Residue, books: Vec<Book>, mut b: LowBits, mut lines: Vec<Vec<f32>>, all: Vec<u64>, size: u64) {
+    let (from, to) = (std.num.min(r.from, size), std.num.min(r.to, size))
+    if to <= from { return }
+    let count = (to - from) / r.size
+    let each = books[r.chooser].dims
+    let classes: Vec<Vec<u8>> = [Vec.filled<u8>(count, 0) for _ in all]
+    for round in 0..8u64 {
+        let k: u64 = 0
+        while k < count {
+            if round == 0 {
+                for j in 0..all.len() {
+                    let x = books[r.chooser].next(mut b) ?? return
+                    for i in 0..each {
+                        let at = k + each - 1 - i
+                        if at < count { classes[j][at] = (x % r.classes).to_u8() }
+                        x /= r.classes
+                    }
+                }
+            }
+            let end = std.num.min(k + each, count)
+            while k < end {
+                for j in 0..all.len() {
+                    let book = r.books[classes[j][k].to_u64()][round]
+                    if book != NO_BOOK && !books[book].add_vectors(mut b, r.kind == 0, mut lines[all[j]], from + k * r.size, r.size) { return }
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+/// Adds vectors to `size` numbers from `at` on: one after the other, or each `spread` over all of them. `false` at the end of the packet.
+fn Book.add_vectors(k: Book, mut b: LowBits, spread: bool, mut out: Vec<f32>, at: u64, size: u64) -> bool {
+    let steps = size / k.dims
+    let i: u64 = 0
+    while i < (if spread { steps } else { size }) {
+        let e = k.next(mut b) ?? return false
+        let (sum, rest) = (0.0f32, e)
+        for j in 0..std.num.min(k.dims, if spread { k.dims } else { size - i }) {
+            let x = sum + k.numbers[if k.kind == 2 { e * k.dims + j } else { rest % k.count }]
+            rest /= k.count
+            if k.adds_up { sum = x }
+            out[at + i + (if spread { j * steps } else { j })] += x
+        }
+        i += if spread { 1 } else { k.dims }
+    }
+    true
+}

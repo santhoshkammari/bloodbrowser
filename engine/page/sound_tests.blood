@@ -1,0 +1,204 @@
+namespace page
+
+test "a page is heard once the user did something, and in time" {
+    let l = lab(r##"<body><button id=b>x</button><script>
+        const c = new AudioContext, log = [], tone = c.createOscillator(), script = c.createScriptProcessor(256, 1, 1), source = c.createBufferSource()
+        c.onstatechange = () => log.push(c.state)
+        source.buffer = new AudioBuffer({ length: 480, sampleRate: 48000 })
+        source.buffer.getChannelData(0).fill(0.25)
+        source.connect(script).connect(c.destination)
+        tone.connect(c.destination)
+        script.onaudioprocess = e => { if (!log.includes('heard')) log.push('heard', e.inputBuffer.getChannelData(0)[255]) }
+        tone.onended = e => log.push(e.type)
+        source.start()
+        tone.start()
+        tone.stop(0.5)
+        c.resume().then(() => log.push('resumed'))
+    </script>"##)
+    l.run(1000.0)
+    assert l.eval("[c.state, c.currentTime, log.length].join()") == "\"suspended,0,0\"" && !l.said.any({ x => x.starts_with("sound") })
+    let _ = l.click("#b")
+    l.run(1000.0)
+    let state = l.eval("log.join() + ' ' + c.state")
+    assert state == "\"resumed,running,heard,0.25,ended running\""
+    // The clock of the sound goes like that of the page.
+    let _ = l.eval("var before = c.currentTime; setTimeout(() => { before = c.currentTime - before }, 2000)")
+    l.run(3000.0)
+    assert l.eval("before > 1.98 && before < 2.02") == "true"
+    // Half a second of the tone went to the browser, and no silence after it.
+    let frames: u64 = 0
+    for x in l.said { if x.starts_with("sound") { frames += std.num.parse_u64(x.split(" ")[3]) ?? 0 } }
+    assert frames >= 24000 && frames < 27000
+    assert l.eval("const o = c.createOscillator(); o.connect(c.destination); o.start(); 'on'") == "\"on\""
+    l.run(200.0)
+    assert l.eval("c.suspend(); const t = c.currentTime; 'off'") == "\"off\""
+    // What came up to then may be heard.
+    l.said.clear()
+    l.run(1000.0)
+    assert !l.said.any({ x => x.starts_with("sound") }) && l.eval("[c.state, c.currentTime === t].join()") == "\"suspended,true\""
+}
+
+test "sound goes through a stream: into another context, a file and an element" {
+    let l = lab(r##"<body><button id=b>x</button><audio id=a></audio><script>
+        const tick = ms => new Promise(r => setTimeout(r, ms)), out = [], fails = f => { try { return f() } catch (e) { return e.name } }
+        b.onclick = async () => {
+          const c = new AudioContext, d = c.createMediaStreamDestination(), s = d.stream, [k] = s.getTracks()
+          out.push([d.numberOfInputs, d.numberOfOutputs, d.channelCount, d.channelCountMode, s.active, s.id.length, s.getAudioTracks().length, s.getVideoTracks().length, s.getTrackById(k.id) === k, k.kind, k.label, k.enabled, k.readyState].join())
+          out.push([new MediaStream().active, new MediaStream(s).getTracks()[0] === k, new MediaStream([k]).id !== s.id, s.clone().getTracks()[0] === k, fails(() => new MediaStream(5)), fails(() => s.addTrack(1)), fails(() => new MediaStreamTrack), fails(() => c.createMediaStreamSource(new MediaStream)), fails(() => c.createMediaStreamSource({}))].join())
+          const tone = c.createOscillator(), quiet = new GainNode(c, { gain: 0.5 }), other = new AudioContext({ sampleRate: 24000 }), look = other.createAnalyser()
+          tone.connect(quiet).connect(d)
+          tone.start()
+          other.createMediaStreamSource(s).connect(look)
+          const loud = () => { const x = new Float32Array(2048); look.getFloatTimeDomainData(x); return Math.max(...x).toFixed(1) }
+          await tick(500)
+          out.push(loud())
+          k.enabled = false
+          await tick(400)
+          out.push(loud())
+          k.enabled = true
+          const r = new MediaRecorder(s), parts = [], said = []
+          for (const e of ['start', 'dataavailable', 'pause', 'resume', 'stop']) r.addEventListener(e, x => { said.push(e); if (x.data) parts.push(x.data) })
+          out.push([r.state, fails(() => r.pause()), MediaRecorder.isTypeSupported('audio/wav'), MediaRecorder.isTypeSupported('audio/webm; codecs="opus"'), MediaRecorder.isTypeSupported('audio/webm;codecs=vp8'), fails(() => new MediaRecorder(s, { mimeType: 'audio/wav' }))].join())
+          r.start()
+          out.push(fails(() => r.start()))
+          await tick(600)
+          r.requestData()
+          r.pause()
+          await tick(500)
+          r.resume()
+          await tick(400)
+          r.stop()
+          out.push(r.state + ' ' + r.mimeType)
+          await tick(50)
+          const clip = await c.decodeAudioData(await new Blob(parts).arrayBuffer())
+          out.push(said.join(' '), Math.abs(clip.duration - 1) < 0.06, clip.numberOfChannels, Math.max(...clip.getChannelData(1).slice(20000, 30000)).toFixed(1))
+          a.srcObject = s
+          a.onplaying = () => out.push('playing')
+          await a.play()
+          await tick(500)
+          out.push([a.readyState, a.duration, a.currentTime > 0.4 && a.currentTime < 0.6, a.paused].join())
+          a.pause()
+          const next = new MediaRecorder(s)
+          next.onstop = () => out.push('over')
+          next.start()
+          k.stop()
+          await tick(50)
+          out.push([k.readyState, s.active, next.state].join())
+          document.title = 'done'
+        }
+    </script>"##)
+    l.run(100.0)
+    let _ = l.click("#b")
+    l.run(8000.0)
+    let want = [
+        "1,0,2,explicit,true,36,1,0,true,audio,MediaStreamAudioDestinationNode,true,live", "false,true,true,false,TypeError,TypeError,TypeError,InvalidStateError,TypeError", "0.5", "0.0", "inactive,InvalidStateError,false,true,false,NotSupportedError",
+        "InvalidStateError", "inactive audio/webm;codecs=opus", "start dataavailable pause resume dataavailable stop", "true", "2", "0.5", "playing", "4,Infinity,true,false", "over", "ended,false,inactive",
+    ]
+    assert l.eval("out.join('|')") == "\"${std.text.join(want.to_vec(), "|")}\""
+}
+
+test "a graph that takes too long leaves the page half of its time" {
+    let l = lab("<body><button id=b>x</button><script>const ch = new MessageChannel; ch.port1.onmessage = () => ch.port2.postMessage(0); b.onclick = () => { const c = new AudioContext; new OscillatorNode(c).connect(c.destination); setTimeout(() => ch.port2.postMessage(0), 41_000) }</script>")
+    l.run(100.0)
+    let _ = l.click("#b")
+    let (end, others) = (l.now + 4000.0, 0.0f64)
+    while l.now < end {
+        let status = l.p.work(l.now)
+        // Here a bit of sound takes longer than it is, and some time after the click there is always a message.
+        if l.p.sounded > 0.0 { l.now += 80.0 } else if status is .Idle(at) { l.now = (at ?? end).max(l.now + 0.1) } else {
+            l.now += 1.0
+            others += 1.0
+        }
+        l.hear()
+    }
+    assert others > 1300.0 && others < 2200.0
+}
+
+test "sound out of a stream isn't late for good, whatever held it up" {
+    let l = lab(r##"<body><button id=b>x</button><script>
+        let c, other, tone, look, ms
+        const x = new Float32Array(256), loud = () => { look.getFloatTimeDomainData(x); return Math.max(...x) > 0.1 }
+        const time = async () => { const t = performance.now(); tone.gain.value = 1; while (!loud()) await new Promise(r => setTimeout(r, 5)); ms = performance.now() - t; tone.gain.value = 0 }
+        b.onclick = () => {
+          c = new AudioContext; other = new AudioContext; look = new AnalyserNode(other, { fftSize: 256 }); tone = new GainNode(c, { gain: 0 })
+          const from = new OscillatorNode(c), d = c.createMediaStreamDestination()
+          from.connect(tone).connect(d); from.start(); other.createMediaStreamSource(d.stream).connect(look)
+        }
+    </script>"##)
+    l.run(100.0)
+    let _ = l.click("#b")
+    // Nobody listens at first. Then the page is busy for a while.
+    for (begin, end) in [("1", "1"), ("other.suspend(); 1", "other.resume(); 1"), ("const t = performance.now(); 1", "1")] {
+        let _ = l.eval(begin)
+        if begin.starts_with("const") { l.now += 400.0 } else { l.run(1000.0) }
+        let _ = l.eval(end)
+        l.run(2500.0)
+        let _ = l.eval("time(); 1")
+        l.run(1000.0)
+        assert l.eval("ms > 20 && ms < 200") == "true"
+    }
+}
+
+test "scripts of worklets make sound in a scope of their own" {
+    let l = lab_with([("https://a.example/", """
+        <script>
+        const heard = port => new Promise(r => { const all = []; port.onmessage = e => { if (all.push(e.data) === 2) r(all.sort()) } })
+        const fails = async f => { try { return await f() ?? 'nothing' } catch (e) { return e.name } }
+        const done = (async () => {
+          const c = new OfflineAudioContext(1, 128 * 8, 48000), out = [], make = (name, o) => new AudioWorkletNode(c, name, o)
+          out.push(await fails(() => make('p')), await fails(() => c.audioWorklet.addModule('none.js')), await fails(() => c.audioWorklet.addModule('p.js')), await fails(() => c.audioWorklet.addModule('p.js')))
+          out.push(await fails(() => make('nobody')), await fails(() => make('p', { numberOfOutputs: 2, outputChannelCount: [1] })), await fails(() => make('p', { numberOfInputs: 0, numberOfOutputs: 0 })))
+          const n = make('p', { parameterData: { gain: 0.25 }, processorOptions: { a: [1] } }), s = c.createConstantSource(), answer = heard(n.port)
+          out.push([...n.parameters.keys()], n.parameters.get('gain').value, n.parameters.get('pan').automationRate)
+          n.port.postMessage([1])
+          s.start()
+          s.connect(n).connect(c.destination)
+          // This one breaks in its second turn, whose sound is the last.
+          const broken = make('p', { numberOfInputs: 0, processorOptions: { fails: true } })
+          broken.connect(c.destination)
+          broken.onprocessorerror = e => out.push(e.message)
+          const d = (await c.startRendering()).getChannelData(0), all = await answer
+          await new Promise(r => setTimeout(r, 50))
+          out.push([0, 255, 256, 1023].map(i => d[i]), all)
+          return out.map(x => String(x)).join(' | ')
+        })()
+        </script>
+        """), ("https://a.example/lib/part.js", "export const typeOf = (name) => typeof globalThis[name]"), ("https://a.example/p.js", """
+        import { typeOf } from './lib/part.js'
+        class P extends AudioWorkletProcessor {
+          static get parameterDescriptors() { return [{ name: 'gain', defaultValue: 0.5, automationRate: 'k-rate' }, { name: 'pan' }] }
+          constructor(o) {
+            super()
+            this.fails = o.processorOptions?.fails
+            this.turns = 0
+            this.port.onmessage = e => this.port.postMessage([e.data instanceof Array, typeOf('window'), typeOf('setTimeout'), import.meta.url, globalThis instanceof AudioWorkletGlobalScope].join())
+          }
+          process(inputs, outputs, parameters) {
+            if (++this.turns === 2) this.port.postMessage([inputs[0]?.length, inputs[0]?.[0] instanceof Float32Array, inputs[0]?.[0]?.[5], currentFrame, sampleRate, parameters.gain.length].join())
+            for (const channel of outputs[0]) channel.fill(parameters.gain[0])
+            if (this.fails && this.turns === 2) throw new Error('oh')
+            return true
+          }
+        }
+        registerProcessor('p', P)
+        """)])
+    l.run(1000.0)
+    assert l.eval("done") == "\"InvalidStateError | AbortError | nothing | nothing | InvalidStateError | IndexSizeError | NotSupportedError | gain,pan | 0.25 | a-rate | Uncaught Error: oh | 0.75,0.75,0.25,0.25 | 1,true,1,128,48000,1,true,undefined,undefined,https://a.example/p.js,true\""
+}
+
+test "a worklet that nobody knows any more stays until its modules have come and run" {
+    let l = lab_with([
+        ("https://a.example/", "<script>var said = 'nothing'; new OfflineAudioContext(1, 128, 48000).audioWorklet.addModule('one.js').then(() => said = 'ran', e => said = e.name)</script>"),
+        ("https://a.example/one.js", "import { two } from './two.js'; registerProcessor(two, class extends AudioWorkletProcessor { process() { return false } })"), ("https://a.example/two.js", "export const two = 'two'"),
+    ])
+    l.holds = true
+    l.run(200.0)
+    // First the page's own files, then the first module, then what that wants.
+    for _ in 0..3u32 {
+        js.collect(mut l.p)
+        for r in std.mem.take(mut l.waiting) { l.answer(r) }
+        l.run(200.0)
+        js.collect(mut l.p)
+    }
+    assert l.waiting.is_empty() && l.eval("said") == "\"ran\""
+}

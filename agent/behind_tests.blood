@@ -1,0 +1,908 @@
+namespace hemo
+
+/// The browser of a user with one tab, which has a page of theirs.
+priv fn Browser.with_user(mut b: Browser) -> (u32, u32) needs { Machine } {
+    b.options.only_opens = true
+    b.pretend_tab("https://mail.example/")
+}
+
+/// An agent of this name with a tab behind the window. Answers its number, the tab and the page.
+priv fn Browser.with_agent(mut b: Browser, name: str, address: str) -> (u32, u32, u32) needs { Machine } {
+    let who = b.agent_named(name)
+    let (id, number) = b.pretend_tab(address, who, who)
+    (who, id, number)
+}
+
+/// What an agent hears at once of a step, or nothing while it waits.
+priv fn Browser.answers(mut b: Browser, who: u32, name: str, params: str) -> str needs { Machine } {
+    b.news = []
+    b.begin_step(who, b.take_number(), Step { name: name.clone(), params: params.clone() })
+    std.text.join([a.text.clone() for n in b.news if n is .Answer(a)], "\n")
+}
+
+/// The commands that a page got since the last time.
+priv fn Browser.asked_of(mut b: Browser, number: u32) -> u64 { b.sent(number).count({ m => m is .Do { .. } }) }
+
+test "a key that an agent presses in a frame is for the page around it as well, if it scrolls nothing in there" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, _, number) = b.with_agent("ada", "https://a.example/")
+            let frame = b.pretend(.Child(number), 1, "https://b.example/")
+            // Nobody pressed any so far.
+            b.say(frame, .KeyIdle { key: "End", mods: 0 })
+            assert b.sent(number).is_empty() && b.answers(ada, "press", "{\"key\":\"End\"}") == "" && b.asked_of(number) == 1
+            b.say(number, .Reply { id: b.agents[b.agent(ada) ?? 0].run, reply: .InFrame(1) })
+            assert b.asked_of(frame) == 1
+            b.say(frame, .KeyIdle { key: "End", mods: 0 })
+            assert b.sent(number).any({ m => m is .ChildKey { id: 1, key: "End", .. } })
+        }
+    } }
+}
+
+test "what a user prints is up to the page in the frame with the focus, once, and then to that of the tab" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, _, number) = b.with_agent("ada", "https://a.example/")
+            let frame = b.pretend(.Child(number), 1, "https://b.example/")
+            let run = 0u32
+            for (says, is_inside) in [(page.Reply.Data([1]), true), (.Around, false)] {
+                let _ = b.answers(ada, "pdf", "{\"by_user\":true}")
+                run = b.agents[b.agent(ada) ?? 0].run
+                assert b.asked_of(number) == 1
+                b.say(number, .Reply { id: run, reply: .InFrame(1) })
+                assert b.asked_of(frame) == 1 && b.run_at(run) is .Some(r) && b.runs[r].frame == frame
+                b.say(frame, .Reply { id: run, reply: says.clone() })
+                assert b.run_at(run).is_none() == is_inside && b.asked_of(number) == (if is_inside { 0 } else { 1 })
+            }
+            // Nobody is around that one.
+            b.say(number, .Reply { id: run, reply: .Around })
+            assert b.run_at(run).is_none() && b.asked_of(number) == 0
+        }
+    } }
+}
+
+test "a page may want its frames painted once more for a picture of all of it, and only once" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, _, number) = b.with_agent("ada", "https://a.example/")
+            let frame = b.pretend(.Child(number), 1, "https://b.example/")
+            let _ = b.answers(ada, "screenshot", "{\"full\":true}")
+            let run = b.agents[b.agent(ada) ?? 0].run
+            for _ in 0..2u32 {
+                assert b.sent(frame).any({ m => m is .Paint }) && b.asked_of(number) == 0
+                b.say(frame, .Painted)
+                assert b.asked_of(number) == 1
+                b.say(number, .Reply { id: run, reply: .FramesFirst })
+            }
+            assert b.run_at(run).is_none()
+        }
+    } }
+}
+
+test "an agent behind the window sees, uses and closes only tabs of its own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, on_mail) = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "https://a.example/1")
+            let (bob, two, on_two) = b.with_agent("bob", "https://a.example/2")
+            // The same name is the same agent, and somebody without one never is.
+            assert b.agent_named("ada") == ada && b.agent_named("") != b.agent_named("") && b.active() == mail && b.windows() == 1
+            assert b.answers(ada, "tabs", "{}") == "* $one  https://a.example/1  https://a.example/1" && b.answers(bob, "tabs", "{}").contains("a.example/2")
+            for other in [mail, two] {
+                for name in ["select", "close", "text", "eval", "click", "back", "network", "zoom", "move"] {
+                    // For these two that is its first tab: further down.
+                    if other == 1 && name is "select" | "close" { continue }
+                    let why = b.answers(ada, name, "{\"tab\":\"$other\",\"target\":\"a\",\"script\":\"1\",\"to\":\"1\"}")
+                    assert why.starts_with("There is no tab $other. These are open:\n* $one ") && !why.contains("mail") && !why.contains("/2")
+                }
+            }
+            assert b.sent(on_mail).is_empty() && b.asked_of(on_two) == 0 && b.tabs.len() == 3 && b.active() == mail
+            // Its steps go to its own tab at once, whatever the user does meanwhile, and nobody is asked for that.
+            b.pages[b.page(on_one) ?? 0].used = std.sys.Clock.now()
+            assert b.answers(ada, "text", "{}") == "" && b.asked_of(on_one) == 1 && !b.agents.any({ a => a.asks.is_some() })
+            // Another one can do something at the same time.
+            assert b.answers(bob, "click", "{\"target\":\"a\"}") == "" && b.asked_of(on_two) == 1 && b.runs.len() == 2
+            // An answer of a page that wasn't asked is none.
+            b.say(on_two, .Reply { id: b.agents[b.agent(ada) ?? 0].run, reply: .Text("of another") })
+            assert !b.news.any({ n => n is .Answer(_) })
+            b.say(on_one, .Reply { id: b.agents[b.agent(ada) ?? 0].run, reply: .Text("hello") })
+            assert b.news.any({ n => n is .Answer(a) && a.text == "hello" })
+            // "1" is its first tab, and what shows after that is no business of others.
+            assert b.answers(ada, "close", "{\"tab\":\"1\"}") == "Closed. No tab is open now."
+            assert b.tab(one).is_none() && b.tab(mail).is_some() && b.tab(two).is_some()
+            assert b.answers(ada, "tabs", "{}").starts_with("No tab is open") && b.answers(ada, "text", "{}").starts_with("No page is open")
+            assert b.answers(ada, "lookup", "{}").starts_with("There is no command \"lookup\"") && b.answers(ada, "commands", "{}") == "No plugin adds a command"
+        }
+    } }
+}
+
+test "what an agent behind the window opens is behind it, too, and there is an end to that" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, _) = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "https://a.example/1")
+            // The page opens one after a click of the agent, which goes on there.
+            assert b.answers(ada, "click", "{\"target\":\"a\"}") == ""
+            b.say(on_one, .Navigate(page.Navigation { new_tab: true, size: .Some((500.0, 400.0)), ..typed("https://a.example/more") }))
+            let two = b.tab_of(b.agent(ada) ?? 0)
+            // It hears once where its tabs are, and what the user can do there.
+            let bob = b.agent_named("bob")
+            for (is_first, address) in [(true, "https://a.example/"), (false, "https://a.example/2")] {
+                b.begin_step(bob, b.take_number(), Step { name: "new", params: "{\"url\":\"$address\"}" })
+                assert b.runs[b.runs.len() - 1].text.contains("behind the window of the user") == is_first
+                b.end_step(b.agent(bob) ?? 0)
+            }
+            b.end_agent(bob)
+            assert two != one && two != mail && b.tabs.count({ t => t.agent == ada && t.user == ada && t.window == ada }) == 2 && b.runs.any({ r => r.opened == two })
+            assert b.active() == mail && b.windows() == 1 && !b.news.any({ n => n is .Opens(_) | .Raise(_) })
+            // A frame of a page in one is no other tab.
+            let (inner, theirs) = (b.pretend(.Child(on_one), 1, "https://b.example/"), b.pretend(.Child(b.tabs[b.tab(mail) ?? 0].live), 1, "https://b.example/"))
+            let k = b.agent(ada) ?? 0
+            assert b.may_join(k, inner) && !b.may_join(k, theirs) && !b.may_join(0, inner) && b.is_at_home(inner)
+            while b.add_tab(true, ada, 0, ada) != 0 {}
+            assert b.tabs.count({ t => t.agent == ada }) == MOST_BEHIND && b.add_tab(true) != 0
+            while b.agent_named("") != 0 {}
+            assert b.agents.len() == MOST_AGENTS + 1 && b.agent_named("ada") == ada
+        }
+    } }
+}
+
+test "an agent behind the window has cookies and storage of its own, which no file keeps" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, on_mail) = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "https://mail.example/")
+            let cookie = net.Cookie { name: "who", value: "user", domain: "mail.example", host_only: true, path: "/", secure: true, http_only: true, same_site: .Lax, expires: .Some(4_000_000_000) }
+            assert b.net.set_cookie(cookie, 0) && b.answers(ada, "cookies", "{}") == "No cookies"
+            assert b.answers(ada, "cookies", "{\"do\":\"set\",\"name\":\"who\",\"value\":\"Lovelace\"}") == "Cookie set" && b.answers(ada, "cookies", "{}").starts_with("who=Lovelace")
+            // One that another website got in a page there says where it counts.
+            assert b.net.set_cookie(net.Cookie { name: "id", value: "Lovelace", domain: "chat.example", host_only: true, path: "/", secure: true, http_only: true, same_site: .None, expires: .None }, ada, "https://mail.example")
+            assert b.answers(ada, "cookies", "{}").ends_with("id=Lovelace  chat.example/  in pages of https://mail.example")
+            let (t, u) = (b.tab(one) ?? 0, b.tab(mail) ?? 0)
+            for (number, tab, value) in [(on_mail, u, "of the user"), (on_one, t, "of Lovelace")] {
+                b.pages[b.page(number) ?? 0].storage = b.storage_for(tab, number, "https://mail.example/", "https://mail.example")
+                b.say(number, .Store { session: false, key: .Some("k"), value: .Some(value.clone()) })
+            }
+            assert b.profile.storage("https://mail.example") == [("k", "of the user")] && b.profile.storage("$ada https://mail.example") == [("k", "of Lovelace")]
+            // Nor does anybody hear where it was.
+            for (number, title, address) in [(on_mail, "Inbox", "https://mail.example/inbox"), (on_one, "Secret plans", "https://mail.example/secret")] {
+                assert b.net.place(number, "https://mail.example/", .Public, .None, b.who_at(number))
+                b.say(number, .Title(title.clone()))
+                b.say(number, .History { url: address.clone(), state: .None, replace: false, key: "a", id: "b", from: "" })
+            }
+            b.zoom(one, 2.0)
+            // Also when the user has it in front of them, where the interface has its picture.
+            let (there, _) = b.pretend_tab("https://lovelace.example/", ada, ada)
+            b.show_tab(there, b.front())
+            for site in ["https://lovelace.example/", "https://mail.example/"] { b.keep_icon(site, "data:image/png;base64,AAAA") }
+            b.save()
+            b.let_keep()
+            b.put_behind(there)
+            assert b.tabs[t].zoom == 2.0 && b.tabs[u].zoom == 1.0 && b.tabs[t].url.ends_with("/secret")
+            let said = ""
+            let files: Vec<str> = [b.profile.folder.clone()]
+            let i: u64 = 0
+            while i < files.len() {
+                for e in std.sys.Fs.list(files[i]) ?? [] { files.push("${files[i]}/${e.name}") }
+                said.push("${files[i]} ${std.text.from_utf8_lossy(std.sys.Fs.read(files[i]) ?? [])}")
+                i += 1
+            }
+            assert said.contains("of the user") && said.contains("inbox") && b.profile.icon("https://mail.example") != "" && b.profile.icon("https://lovelace.example") == "" && !said.contains("ovelace") && !said.contains("ecret") && b.visits("ecret", 0, 9).is_empty() && b.answers(ada, "tabs", "{}").contains("Secret plans")
+            // It goes with the agent, and that of the user stays.
+            b.end_agent(ada)
+            b.tick()
+            assert b.tabs.len() == 1 && b.net.cookies(ada).is_empty() && b.net.cookies(0).len() == 1 && b.users.len() == 2
+            assert b.profile.storage("$ada https://mail.example").is_empty() && b.profile.storage("https://mail.example").len() == 1
+        }
+    } }
+}
+
+test "a page behind the window can't show, ask or say anything to the user" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (_, on_mail) = b.with_user()
+            let (_, _, on_one) = b.with_agent("ada", "https://a.example/")
+            for (number, is_seen) in [(on_mail, true), (on_one, false)] {
+                let heard: u64 = 0
+                for m in [
+                    page.Out.Copy(page.Clip { text: "x" }), .Selected("x"), .WantsSelected, .Dialog { kind: .Confirm, message: "Really?", initial: "" }, .Pick { many: false, accept: "", folder: false }, .Cursor { look: 1, own: page.Small {}, at: (0, 0) }, .Hint("x"),
+                    .Complaint { text: "x", x: 1.0, y: 1.0, height: 1.0 }, .Menu(page.Menu { x: 1.0, y: 1.0, link: "", image: "", film: "", selected: "", editable: false }), .Caret(.Some(page.Caret { x: 1.0, y: 1.0, height: 9.0 })),
+                    .Wants("clipboard-read"), .TakeMouse { on: true, raw: false }, .Swipes(1.0), .Pulls(1.0), .Zooms(1.0), .DroppedAbove("x"), .Took { ask: 1, used: .Some(false) }, .Painted, .Aims(page.ItemArea { x: 1.0, y: 2.0, width: 3.0, height: 4.0 }),
+                    .Navigate(page.Navigation { new_tab: true, ..typed("mailto:x@example.org") }), .Navigate(typed("mailto:x@example.org")), .Navigate(page.Navigation { new_tab: true, by_user: false, ..typed("https://a.example/ad") }),
+                    .Save { name: "x.pdf", data: [1], printed: false, url: "" }, .FullScreen(true), .Login { x: 1.0, y: 1.0, width: 9.0, height: 9.0, room: 0, name: "" },
+                ] {
+                    // As if somebody had clicked there just now, in the page and in none.
+                    for clicked in [true, false] {
+                        if b.page(number) is .Some(i) { b.pages[i].touched = if clicked { std.sys.Clock.now() } else { 0 } }
+                        b.news = []
+                        b.say(number, m)
+                        for n in move b.take_news() { if !(n is .Tabs | .Downloads) { heard += 1 } }
+                    }
+                }
+                assert if is_seen { heard > 15 } else { heard == 0 }
+                // The page hears no: nobody answers, and there is no question left for later.
+                let t = b.tabs.find_index({ t => t.live == number }) ?? 0
+                assert b.tabs[t].dialog.is_some() == is_seen && (is_seen || b.tabs[t].wish.is_none() && b.tabs[t].outside.is_none())
+                assert is_seen || b.sent(number).any({ x => x is .Answer(.None) })
+            }
+            // What it copied is for its agent, and the file, too.
+            assert b.agents[b.agent_at(b.tabs.find_index({ t => t.live == on_one }) ?? 0)].copied == "x" && b.agents[0].copied == ""
+            assert b.downloads.count({ d => d.is_users() }) == 2 && b.downloads.len() == 4
+        }
+    } }
+}
+
+/// An order for the tabs of an agent.
+priv fn looks_as(name: str) -> Order { Order { steps: [Step { name: BEHIND, params: name.clone() }, Step { name: "text", params: "{}" }], ends: false, profile: "" } }
+
+test "an agent behind the window ends with its connection, or a while after its last word" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, on_mail) = b.with_user()
+            for fd in [-1i32, -2, -3, -4] { b.host.guests.push(Guest { fd }) }
+            b.hear_agent(0, looks_as(""))
+            b.hear_agent(1, looks_as("ada"))
+            let (one, ada) = (b.host.guests[0].agent, b.host.guests[1].agent)
+            assert one != 0 && ada != 0 && one != ada && b.agents.len() == 3
+            let _ = (b.pretend_tab("https://a.example/", one, one), b.pretend_tab("https://b.example/", ada, ada))
+            // The same connection is the same agent, and another command line with that name, too.
+            b.answer_guests()
+            b.hear_agent(0, looks_as(""))
+            b.hear_agent(2, looks_as("ada"))
+            assert b.agents.len() == 3 && b.host.guests[2].agent == ada && b.runs.len() == 2
+            // One of the same name waits for the other, and nobody else does.
+            b.hear_agent(3, looks_as("ada"))
+            assert b.host.guests.map({ g => g.waits }) == [false, false, false, true]
+            b.lose_guest(0)
+            assert b.agent(one).is_none() && b.agent(ada).is_some() && b.tabs.len() == 2 && b.runs.len() == 1
+            b.lose_guest(1)
+            assert b.host.guests.map({ g => g.waits }) == [false, false] && b.runs.len() == 1 && b.agent(ada).is_some()
+            let later = std.sys.Clock.now() + IDLE + SECOND
+            b.tend_agents(later)
+            assert b.agent(ada).is_some() && b.next_agent() == std.u64.MAX
+            b.lose_guest(1)
+            assert b.next_agent() < later
+            b.tend_agents(later)
+            assert b.agent(ada).is_none() && b.tabs.len() == 1 && b.fronts.len() == 1 && b.active() == mail && b.sent(on_mail).is_empty()
+            b.begin_step(ada, 77, Step { name: "tabs", params: "{}" })
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == GONE })
+        }
+    } }
+}
+
+test "a tab of an agent comes into the window and goes back as it is, with its cookies wherever it goes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, on_mail) = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "https://a.example/")
+            let (frame, slept) = (b.pretend(.Child(on_one), 1, "https://b.example/"), b.pretend(.Resting(one), 0, "https://a.example/before"))
+            let window = b.front()
+            let list = b.tabs_behind()
+            assert list.len() == 1 && list[0].id == one && list[0].url == "https://a.example/" && list[0].doing == "" && list[0].asks.is_none()
+            for n in [on_mail, on_one, frame, slept] { let _ = b.sent(n) }
+            for _ in 0..2 {
+                b.show_tab(one, window)
+                assert b.active() == one && b.windows() == 1 && b.tabs_behind().is_empty() && b.tabs.count({ t => t.window == window }) == 2
+                for n in [on_one, frame] {
+                    let got = b.sent(n)
+                    assert got.count({ m => m is .Sees(.Frames) }) == 1 && !got.any({ m => m is .Drop | .Leave(_) | .Head(_) | .Sees(.None) | .Shown(false) })
+                }
+                // Back behind it, and the user where they were.
+                b.put_behind(one)
+                assert b.active() == mail && b.tabs_behind().len() == 1 && b.tab_of(b.agent(ada) ?? 0) == one
+                for n in [on_one, frame] {
+                    let got = b.sent(n)
+                    assert got.count({ m => m is .Sees(.None) }) == 1 && !got.any({ m => m is .Shown(false) })
+                }
+            }
+            let t = b.tab(one) ?? 0
+            assert b.tabs[t].live == on_one && b.tabs[t].visits.len() == 1 && b.tabs[t].user == ada && b.tabs[t].agent == ada && b.page(slept).is_some()
+            let said = "! The user has tab $one in front of them now\n! The user put tab $one behind their window again"
+            assert b.answers(ada, "tabs", "{}") == "* $one  https://a.example/  https://a.example/\n$said\n$said"
+            // One of the user has no agent that it could go to, and nobody shows it twice.
+            b.put_behind(mail)
+            b.show_tab(mail, window)
+            assert b.active() == mail
+            // The last tab of a window leaves an empty one there.
+            b.show_tab(one, window)
+            b.close_tab(mail)
+            b.put_behind(one)
+            assert b.tabs.count({ t => t.window == window && t.user == 0 && t.agent == 0 }) == 1 && b.active() != one && b.active() != 0
+            // What comes from it has its cookies: another window, a copy, a link of its page. What the user opens beside it has theirs.
+            b.show_tab(one, window)
+            b.move_out(one)
+            assert b.windows() == 2 && b.tabs[b.tab(one) ?? 0].user == ada && b.tabs[b.tab(one) ?? 0].agent == ada
+            b.duplicate(one)
+            let copy = b.active()
+            b.pages[b.page(on_one) ?? 0].touched = std.sys.Clock.now()
+            b.say(on_one, .Navigate(page.Navigation { new_tab: true, ..typed("https://a.example/more") }))
+            let more = b.active()
+            assert copy != one && more != copy
+            // Nor does the agent hear what the user types there, such as a password in the window that a sign-in opens.
+            for id in [copy, more] { assert b.tab(id) is .Some(t) && b.tabs[t].user == ada && b.tabs[t].agent == ada && b.tabs[t].hid(net.Entry { method: "POST", url: "https://a.example/login", key: 1, begun: std.sys.Clock.now() }) }
+            let own = b.open_tab("https://a.example/", true, 0, one)
+            assert b.tabs[b.tab(own) ?? 0].user == 0 && b.tabs[b.tab(own) ?? 0].agent == 0
+            // They are the user's once the agent is gone, and still have what they had.
+            b.end_agent(ada)
+            b.tick()
+            assert b.agents.len() == 1 && b.users.len() == 3
+            for id in [one, copy, more] {
+                assert b.tab(id) is .Some(t) && b.tabs[t].user == ada && b.tabs[t].agent == 0
+                b.closed(id)
+            }
+            b.pages.retain({ p => !(p.role is .Leaving) })
+            b.tick()
+            assert b.users.len() == 2
+        }
+    } }
+}
+
+test "in a tab that an agent showed them the user comes first, and what they do there isn't told" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, _) = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "https://a.example/")
+            let k = b.agent(ada) ?? 0
+            assert b.answers(ada, "click", "{\"target\":\"a\"}") == ""
+            b.say(on_one, .Reply { id: b.agents[k].run, reply: .Failed("no") })
+            // The click of the agent a moment ago opens nothing in the window.
+            let _ = b.sent(on_one)
+            b.show_tab(one, b.front())
+            assert b.sent(on_one).any({ m => m is .Hides })
+            b.news = []
+            b.say(on_one, .Navigate(page.Navigation { new_tab: true, ..typed("https://a.example/ad") }))
+            assert b.tabs.len() == 2 && b.agent_in(b.tab(one) ?? 0) == .Some(Presence { is: "own", site: "https://a.example", doing: "", who: "ada" }) && b.agents[0].asks.is_none()
+            // Nobody has to agree to anything there, but it waits while they type, and leaves alone what is theirs.
+            b.send(on_one, .Key(page.KeyPress { down: true, key: "a", code: "KeyA", text: "a", mods: 0, repeat: false }))
+            let _ = b.sent(on_one)
+            assert b.answers(ada, "fill", "{\"target\":\"p\",\"text\":\"x\"}") == "" && b.asked_of(on_one) == 0 && b.next_agent() <= std.sys.Clock.now() + PAUSE
+            b.pages[b.page(on_one) ?? 0].used = 0
+            b.tick()
+            assert b.asked_of(on_one) == 1 && b.agent_in(b.tab(one) ?? 0) is .Some(x) && x.doing == "fill p" && b.pages[b.page(on_one) ?? 0].touched == 0
+            b.say(on_one, .Reply { id: b.agents[k].run, reply: .Failed("no") })
+            for name in ["close", "move", "zoom", "resize"] { assert b.answers(ada, name, "{\"to\":\"1\",\"width\":\"400\"}") == "The user has tab $one in front of them, and \"$name\" is theirs there" }
+            b.select(mail)
+            assert b.answers(ada, "select", "{\"tab\":\"$one\"}") == "" && b.active() == mail
+            b.runs = []
+            b.end_step(k)
+            // A question of the page waits for whoever answers first.
+            b.select(one)
+            b.say(on_one, .Dialog { kind: .Confirm, message: "Delete it?", initial: "" })
+            assert b.answers(ada, "text", "{}").starts_with("The user's window shows a dialog")
+            b.tabs[b.tab(one) ?? 0].outside = .Some(Outside { address: "mailto:x@example.org" })
+            b.put_behind(one)
+            assert b.answers(ada, "text", "{}").starts_with("The page shows a dialog") && b.answers(ada, "dialog", "{\"do\":\"accept\"}").starts_with("The dialog was accepted.")
+            assert b.sent(on_one).any({ m => m is .Answer(.Some(_)) })
+            // What they type its page keeps to itself, from the first moment on, and so does one that comes later.
+            assert b.answers(ada, "snapshot", "{}") == "" && b.sent(on_one).any({ m => m is .Hides })
+            b.say(on_one, .Reply { id: b.agents[k].run, reply: .Failed("no") })
+            // It took from the first look until the last.
+            let t = b.tab(one) ?? 0
+            b.tabs[t].hides_from = 10_000_000
+            b.tabs[t].hides_until = 20_000_000
+            for (begun, time, is_hidden) in [(5_000_000u64, Option<u32>.Some(1), false), (5_000_000, .Some(9), true), (5_000_000, .None, true), (15_000_000, .Some(1), true), (25_000_000, .Some(1), false)] {
+                assert b.tabs[t].hid(net.Entry { method: "POST", url: "https://a.example/login", key: 1, begun, time }) == is_hidden
+            }
+            assert !b.tabs[b.tab(mail) ?? 0].hid(net.Entry { method: "GET", url: "https://a.example/", key: 1, begun: 1 })
+        }
+    } }
+}
+
+test "the user keeps a tab of an agent, or closes it, and the agent hears of that" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "https://a.example/")
+            let (two, on_two) = b.pretend_tab("https://a.example/2", ada, ada)
+            let (three, on_three) = b.pretend_tab("https://a.example/3", ada, ada)
+            // In the middle of a step, and between two.
+            b.show_tab(one, b.front())
+            b.put_behind(one)
+            b.show_tab(three, b.front())
+            assert b.answers(ada, "text", "{}") == "" && b.asked_of(on_three) == 1
+            b.keep_tab(three)
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == "The user keeps tab $three for themselves" }) && b.sent(on_three).any({ m => m is .Undo(_) }) && b.runs.is_empty()
+            assert b.answers(ada, "text", "{\"tab\":\"$three\"}").starts_with("There is no tab $three.") && b.tabs[b.tab(three) ?? 0].user == ada && b.asked_of(on_three) == 0
+            // From now on it takes their word, as in any other tab of theirs.
+            assert b.is_lent(b.tab(three) ?? 0)
+            b.closed(two)
+            assert b.sent(on_two).is_empty() && b.answers(ada, "tabs", "{}").ends_with("! The user closed tab $two") && !b.answers(ada, "tabs", "{}").contains("closed")
+            assert b.answers(ada, "text", "{\"tab\":\"$one\"}") == "" && b.asked_of(on_one) == 1
+            b.closed(one)
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == "The user closed tab $one" }) && b.runs.is_empty()
+            assert b.answers(ada, "text", "{}").starts_with("No page is open")
+        }
+    } }
+}
+
+test "an agent asks for the user, who comes, does something and gives the tab back" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, _) = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "https://a.example/")
+            let (window, k) = (b.front(), b.agent(ada) ?? 0)
+            let asks = "{\"message\":\"Please sign\\nin here\"}"
+            // They hear of it once, however often it asks, and nobody takes them anywhere.
+            assert b.answers(ada, "show", asks) == "" && b.news.count({ n => n is .Notify { key, .. } && key == PLEA }) == 1
+            assert b.tabs_behind()[0].asks == .Some("Please sign in here") && b.tabs_behind()[0].tells && b.tabs_behind()[0].doing == "" && b.active() == mail && b.sent(on_one).is_empty()
+            for r in mut b.runs { r.due = 1 }
+            b.tick()
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("The user hasn't come yet.") }) && b.tabs_behind()[0].tells
+            assert b.answers(ada, "show", asks) == "" && !b.news.any({ n => n is .Notify { .. } })
+            // It is theirs until they are through with it.
+            b.show_tab(one, window)
+            b.tick()
+            assert b.active() == one && b.tabs[b.tab(one) ?? 0].asked() == .Some("Please sign in here") && !b.news.any({ n => n is .Answer(_) }) && b.asked_of(on_one) == 0
+            b.put_behind(one)
+            assert b.active() == mail && b.tabs[b.tab(one) ?? 0].plea.is_none() && b.asked_of(on_one) == 1 && b.runs.len() == 1 && b.runs[0].text == BACK && b.agents[k].notes.is_empty()
+            b.runs = []
+            b.end_step(k)
+            // They came while nobody waited: it hears that at once, and for something else they have to come again.
+            assert b.answers(ada, "show", asks) == ""
+            for r in mut b.runs { r.due = 1 }
+            b.show_tab(one, window)
+            b.tick()
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("The user has it in front of them") })
+            b.put_behind(one)
+            assert b.tabs_behind()[0].asks.is_none() && b.answers(ada, "show", asks) == "" && b.runs[0].stage is .Settling && b.runs[0].text == BACK
+            b.runs = []
+            b.end_step(k)
+            // Agents say how long in milliseconds, or in seconds.
+            for (time, seconds) in [("20000", 20u64), ("600", 600), ("5000000", 600), ("1000", 1)] {
+                assert b.answers(ada, "show", "{\"timeout\":\"$time\"}") == "" && (b.runs[0].due - std.sys.Clock.now() + SECOND / 2) / SECOND == seconds
+                b.runs = []
+                b.end_step(k)
+            }
+            b.end_plea(b.tab(one) ?? 0)
+            // Without time for it now, the next words are only in the list.
+            assert b.answers(ada, "show", "{}") == "" && b.tabs_behind()[0].asks == .Some("")
+            b.decline(one)
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("The user has no time for that now") }) && b.news.any({ n => n is .NotifyEnds { .. } }) && b.runs.is_empty()
+            assert b.answers(ada, "show", asks) == "" && !b.news.any({ n => n is .Notify { .. } }) && b.tabs_behind()[0].asks.is_some() && !b.tabs_behind()[0].tells
+            // A click on the note of the desktop is as good as "Show". Whoever goes on alone needs nobody.
+            let mark = if b.tabs[b.tab(one) ?? 0].plea is .Some(x) { x.mark } else { 0 }
+            b.notified(0, mark, "click")
+            assert b.active() == one && !b.agents[k].is_hushed
+            b.put_behind(one)
+            b.runs = []
+            b.end_step(k)
+            let _ = b.answers(ada, "show", asks)
+            b.runs = []
+            b.end_step(k)
+            assert b.answers(ada, "click", "{\"target\":\"a\"}") == "" && b.tabs[b.tab(one) ?? 0].plea.is_none()
+            // Only they put it behind their window.
+            assert b.answers(ada, "hide", "{}").starts_with("This window is the user's")
+        }
+    } }
+}
+
+test "a browser of an agent's own gets a window with its tabs as they are, and goes on when that closes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let ((one, on_one), (two, on_two), home) = (b.pretend_tab("https://a.example/1"), b.pretend_tab("https://a.example/2"), b.front())
+            b.select(one)
+            b.say(on_one, .Icon("data:image/svg+xml,<svg></svg>"))
+            assert b.tabs[0].icon.is_empty()
+            // One that ends with its command can't have any.
+            b.run_as(1, "show", "{}")
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("Nobody sees this browser") }) && b.fronts.len() == 1
+            b.options.may_show = true
+            for (say, tab, ends) in [("{}", one, "user"), ("{}", one, "hide"), ("{\"message\":\"Please sign in\",\"tab\":$two}", two, "user"), ("{\"message\":\"Please sign in\",\"tab\":$two}", two, "nothing")] {
+                let asks = say.contains("message")
+                b.news = []
+                b.run_as(2, "show", say)
+                let window = b.front()
+                assert window != home && b.news.any({ n => n is .Opens(id) && id == window }) && b.active() == tab && [t.id for t in b.tabs if t.window == window] == [one, two] && !b.tabs[0].icon.is_empty()
+                assert b.sent(if asks { on_two } else { on_one }).any({ m => m is .Sees(.Frames) }) && !b.news.any({ n => n is .Answer(_) })
+                let t = b.tab(tab) ?? 0
+                if ends == "nothing" { b.stay_in("There is no screen") } else {
+                    b.answer_shown()
+                    // Whoever asks for the user waits for them, and hears nothing of what they type, nor in a window that opens meanwhile.
+                    assert b.news.any({ n => n is .Answer(a) && !a.failed && a.text.starts_with("A window shows your tabs now") }) != asks
+                    assert (b.agent_in(t) is .Some(x) && x.is == "alone") == asks && b.tabs[t].asked().is_some() == asks
+                    let (more, _) = b.pretend_tab("https://a.example/more")
+                    for id in [tab, more] { assert b.tabs[b.tab(id) ?? 0].hid(net.Entry { method: "POST", url: "https://a.example/in", key: 1, begun: std.sys.Clock.now() }) == asks }
+                    b.close_tab(more)
+                    b.select(tab)
+                    if ends == "hide" { b.run_as(3, "hide", "{}") } else { b.put_behind(tab) }
+                }
+                assert b.front() == home && b.active() == tab && [t.id for t in b.tabs if t.window == home] == [one, two] && !b.options.window && b.news.any({ n => n is .Ends(id) && id == window })
+                assert b.tabs[t].plea.is_none() && b.agent_in(t).is_none() && (b.runs.len() == 1 && b.runs[0].text == BACK) == (asks && ends == "user")
+                assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == "There is no screen" }) == (ends == "nothing")
+                // The window goes, and takes nothing along.
+                b.close_front(window)
+                assert b.tabs.len() == 2 && b.fronts.len() == 1
+                b.runs = []
+            }
+            // They came while nobody waited. Whoever only shows it again needs no answer from them.
+            b.run_as(2, "show", "{\"message\":\"Please sign in\"}")
+            b.runs = []
+            b.put_behind(b.active())
+            b.news = []
+            b.run_as(2, "show", "{}")
+            b.answer_shown()
+            assert b.news.any({ n => n is .Answer(a) && !a.failed && a.text.starts_with("A window shows your tabs now") })
+            b.go_in(false)
+            // It ends when nobody came for a while, or with its last tab, but not while somebody looks at it.
+            b.host.listener = 1 << 20
+            b.host.last = std.sys.Clock.now()
+            assert !b.is_through()
+            b.host.last = 0
+            assert b.is_through() == (std.sys.Clock.now() >= IDLE)
+            b.run_as(4, "show", "{}")
+            assert !b.is_through()
+            for id in [one, two] { b.close_tab(id) }
+            b.close_front(b.front())
+            assert b.is_through() && !b.options.window
+            b.host.listener = -1
+        }
+    } }
+}
+
+priv const BANK: str = "https://bank.example"
+priv const SHOP: str = "https://shop.example"
+
+/// A tab where an agent works as the user, who said yes to that at this address. Answers the tab and the page.
+priv fn Browser.with_yes(mut b: Browser, who: u32, address: str) -> (u32, u32) needs { Machine } {
+    let (id, number) = b.pretend_tab(address, 0, who)
+    b.let_in(id, joined_site(address), true)
+    (id, number)
+}
+
+/// What `open URL --as-user` gives a browser.
+priv fn as_user(address: str) -> str { "{\"url\":\"$address\",\"as_user\":\"true\"}" }
+
+/// Nobody waits for the step at hand any more.
+priv fn Browser.drop_step(mut b: Browser, k: u64) {
+    b.runs = []
+    b.end_step(k)
+}
+
+test "nothing loads as the user before they say yes, and that counts for one tab at one website" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, _) = b.with_user()
+            let (ada, one, _) = b.with_agent("ada", "https://a.example/")
+            let (k, asks) = (b.agent(ada) ?? 0, as_user("$BANK/in?x=1"))
+            b.agents[k].title = "Claude Code"
+            assert b.answers(ada, "new", asks) == ""
+            let tab = b.agents[k].tab
+            assert b.agents[k].asks == .Some((tab, BANK)) && b.news.any({ n => n is .Notify { title, text, .. } && title == "“Claude Code” wants to work as you" && text.contains("bank.example") })
+            for _ in 0..2 {
+                b.tick()
+                assert b.tab(tab) is .Some(t) && b.tabs[t].user == 0 && b.tabs[t].live == 0 && b.tabs[t].going.is_none() && b.active() == mail && b.tab_of(k) == one
+            }
+            assert b.tabs_behind().any({ x => x.id == tab && x.wants == BANK && x.from == "" && x.is_you && x.tells && x.who == "Claude Code" }) && !b.tabs_behind().any({ x => x.id == one && x.is_you })
+            // It asks once, however often it tries, and a yes to something else is none.
+            b.agents[k].until = 1
+            b.tick()
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("The user hasn't answered yet: their window asks whether you may work at $BANK as them.") })
+            assert b.answers(ada, "tabs", "{}").contains("  $tab  (empty until the user says whether you may be at $BANK)") && b.host.joined.said.is_empty()
+            assert b.answers(ada, "new", asks) == "" && b.agents[k].tab == tab && !b.news.any({ n => n is .Notify { .. } })
+            b.let_in(tab, SHOP, true)
+            b.tick()
+            assert b.tab(tab) is .Some(t) && b.tabs[t].going.is_none()
+            b.let_in(tab, BANK, true)
+            assert b.news.any({ n => n is .NotifyEnds { .. } }) && b.agents[k].asks.is_none()
+            b.tick()
+            let number = b.arrived(tab, "", text_head("$BANK/in?x=1", "text/html"))
+            assert b.may_join(k, number) && b.tab_of(k) == tab && b.runs.len() == 1 && b.runs[0].text.starts_with("= Tab $tab, as the user at $BANK") && b.who_at(number).user == 0
+            b.drop_step(k)
+            // Another tab, and another website in this one, take another yes. Nothing goes there before.
+            let _ = b.sent(number)
+            assert b.answers(ada, "open", "{\"url\":\"$SHOP/\"}") == "" && b.agents[k].asks == .Some((tab, SHOP)) && b.tab(tab) is .Some(t) && b.tabs[t].going.is_none() && !b.is_setting_out(t) && b.sent(number).is_empty()
+            assert b.tabs_behind().any({ x => x.id == tab && x.wants == SHOP && x.from == BANK })
+            // Whoever goes on where they may be needs no word any more.
+            assert b.answers(ada, "text", "{}") == "" && b.agents[k].asks.is_none() && b.asked_of(number) == 1
+            b.drop_step(k)
+            assert b.answers(ada, "new", asks) == "" && b.agents[k].tab != tab && b.agents[k].asks == .Some((b.agents[k].tab, BANK))
+            b.drop_step(k)
+            // The user's own cookies are there for the page, and nobody reads them out.
+            assert b.net.set_cookie(net.Cookie { name: "who", value: "user", domain: "bank.example", host_only: true, path: "/", secure: true, http_only: true, same_site: .Lax, expires: .None }, 0)
+            for name in ["cookies", "login", "network"] { assert b.answers(ada, name, "{\"tab\":\"$tab\",\"name\":\"x\",\"password\":\"y\",\"find\":\"fail\"}") == "\"$name\" is for tabs with cookies of your own, and tab $tab has those of the user" }
+            for (address, why) in [("file:///home/ada/x.html", "is none"), ("about:blank", "is none")] { assert b.answers(ada, "new", as_user(address)).contains(why) }
+            // Everybody at a command line could be the one without a name, and in a browser of its own nobody is signed in.
+            let usual = b.agent_named(USUAL)
+            assert b.answers(usual, "new", asks).contains("--session NAME") && b.agents[b.agent(usual) ?? 0].asks.is_none()
+            b.options.only_opens = false
+            b.run_as(5, "new", asks)
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("Nobody is signed in here") })
+            b.run_as(6, "open", "{\"url\":\"file://server/share/x.html\"}")
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("Files of other computers") })
+        }
+    } }
+}
+
+test "open goes on as the user where the agent is that already, and else in another tab, which waits for their word in any case" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, one, _) = b.with_agent("ada", "$BANK/")
+            let (k, here, new) = (b.agent(ada) ?? 0, as_user("$BANK/in"), "{\"url\":\"$BANK/in\",\"as_user\":true,\"new_tab\":true}")
+            for asks in [here.clone(), new.clone()] {
+                assert b.answers(ada, "open", asks) == "" && b.agents[k].tab != one && b.agents[k].asks == .Some((b.agents[k].tab, BANK))
+                assert b.tab(b.agents[k].tab) is .Some(t) && b.tabs[t].live == 0 && b.tabs[t].going.is_none()
+                b.let_in(b.agents[k].tab, BANK, false)
+            }
+            let (tab, _) = b.with_yes(ada, "$BANK/")
+            for (asks, is_there) in [(here, true), (new, false)] {
+                assert b.answers(ada, "open", asks) == "" && (b.agents[k].tab == tab && b.agents[k].asks.is_none()) == is_there
+                b.drop_step(k)
+            }
+        }
+    } }
+}
+
+test "at a sign-in an agent hears once more how it gets the account of the user, but not where it has that" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, one, on_one) = b.with_agent("ada", "$SHOP/account")
+            let (tab, number) = b.with_yes(ada, "$SHOP/account")
+            for (id, there, lines, hears) in [(one, on_one, "textbox \"Search\"", false), (one, on_one, "form:\n  textbox \"Word\" \u{2}1.0\u{2} (required, password)", true), (one, on_one, "textbox \"Word\" \u{2}1.0\u{2} (password)", false), (tab, number, "textbox \"Word\" \u{2}1.0\u{2} (password)", false)] {
+                assert b.answers(ada, "snapshot", "{\"tab\":\"$id\"}") == ""
+                b.say(there, .Reply { id: b.agents[b.agent(ada) ?? 0].run, reply: .Shows(page.Sight { lines: lines.clone() }) })
+                assert b.news.any({ n => n is .Answer(a) && a.text.contains("\"open URL --as-user\"") == hears })
+            }
+            // In a browser of its own there is only one way, and none is needed where somebody tests what they build.
+            b.options.only_opens = false
+            for (address, may, hears) in [("$SHOP/in", true, true), ("$SHOP/in", false, false), ("http://localhost:3000/in", true, false), ("http://127.0.0.1/in", true, false), ("about:blank", true, true)] {
+                b.options.may_show = may
+                let (id, there) = b.pretend_tab(address)
+                b.news = []
+                b.run_as(9, "snapshot", "{\"tab\":$id}")
+                b.say(there, .Reply { id: 9, reply: .Shows(page.Sight { lines: "textbox \"Word\" \u{2}1.0\u{2} (password)" }) })
+                assert b.news.any({ n => n is .Answer(a) && a.id == 9 && a.text.contains("\"show\" opens a window") == hears && !a.text.contains("--as-user") })
+            }
+        }
+    } }
+}
+
+test "what an agent does can stand beside the page of the user, who goes on there" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            b.show_side(true)
+            let window = b.front()
+            b.resize(page.View { width: 1008.0, ..DEFAULT_VIEW }, window)
+            let (mail, of_mail) = b.with_user()
+            let (_, one, _) = b.with_agent("ada", "https://shop.example/cart")
+            let _ = b.sent(of_mail)
+            b.show_tab(one, window, mail)
+            // Its page hears of another size and nothing else.
+            assert !b.sent(of_mail).any({ m => m is .Shown(_) || m is .Focused(_) })
+            assert [(x.0, x.2.to_u32()) for x in b.pages_beside(window)] == [(mail, 500u32), (one, 500)] && b.active_in(window) == mail && b.is_shown(one)
+            // Given back it is behind the window again, and the page of the user has all of it.
+            b.put_behind(one)
+            assert [(x.0, x.2.to_u32()) for x in b.pages_beside(window)] == [(mail, 1008u32)] && b.tab(one) is .Some(t) && !b.has_window(t) && b.tabs[t].row == 0
+            // One that asks the user for something has the keyboard.
+            let mark = b.take_number()
+            b.tabs[b.tab(one) ?? 0].plea = .Some(Plea { text: "Sign, please", mark })
+            b.show_tab(one, window, mail, true)
+            assert [(x.0, x.2.to_u32()) for x in b.pages_beside(window)] == [(one, 500u32), (mail, 500)] && b.active_in(window) == one
+            b.put_behind(one)
+            // The user can keep it where it stands.
+            b.show_tab(one, window, mail)
+            b.keep_tab(one)
+            assert b.pages_beside(window).len() == 2 && b.tab(one) is .Some(t) && b.tabs[t].agent == 0 && b.strip(window) == [mail, one]
+        }
+    } }
+}
+
+test "a yes to one agent is none for another, nor for whoever uses the tab in front of the user, and it ends with the tab" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, _) = b.with_user()
+            let (ada, bob) = (b.agent_named("ada"), b.agent_named("bob"))
+            let (tab, number) = b.with_yes(ada, "$BANK/")
+            assert b.answers(ada, "text", "{}") == "" && b.asked_of(number) == 1
+            b.drop_step(b.agent(ada) ?? 0)
+            assert b.answers(bob, "text", "{\"tab\":\"$tab\"}").starts_with("No page is open") && b.answers(bob, "tabs", "{}").starts_with("No tab is open")
+            // The same website for the other one is another question.
+            assert b.answers(bob, "new", as_user("$BANK/")) == "" && b.agents[b.agent(bob) ?? 0].asks.is_some()
+            // --window means the tab in front of the user, whoever has it.
+            assert b.answers(0, "text", "{}") == "" && b.agents[0].asks == .Some((mail, "https://mail.example"))
+            b.end_step(0)
+            b.show_tab(tab, b.front())
+            assert b.answers(0, "text", "{}") == "The tab in front of the user is that of another agent." && b.asked_of(number) == 0
+            assert b.agent_in(b.tab(tab) ?? 0) is .Some(x) && x.is == "own" && x.is_you && !x.is_blind && x.wants == ""
+            // An end to those of --window is none for this one, and the other way round.
+            b.send_away()
+            assert b.answers(ada, "text", "{}") == "" && b.asked_of(number) == 1
+            // The user keeps the tab, and with that it is like all of theirs.
+            b.keep_tab(tab)
+            assert b.host.joined.said.is_empty() && b.news.any({ n => n is .Answer(a) && a.failed && a.text.contains("keeps tab $tab") })
+            assert b.answers(ada, "text", "{\"tab\":\"$tab\"}").starts_with("No page is open") && b.answers(0, "text", "{}") == "" && b.agents[0].asks == .Some((tab, BANK)) && b.asked_of(number) == 0
+            // Nor is there anything left of it once the agent is gone, or the tab.
+            let (more, _) = b.with_yes(ada, "$BANK/")
+            b.show_tab(more, b.front())
+            b.end_agent(ada)
+            assert b.host.joined.said.is_empty() && b.tab(more) is .Some(t) && b.tabs[t].is_own()
+            let (last, _) = b.with_yes(bob, "$SHOP/")
+            assert b.host.joined.said.len() == 1
+            b.closed(last)
+            assert b.host.joined.said.is_empty()
+        }
+    } }
+}
+
+test "as the user an agent hears nothing of another website, whoever leads the tab there and wherever it shows" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, _, _) = b.with_agent("ada", "https://a.example/")
+            let k = b.agent(ada) ?? 0
+            let gone = "The tab is at $BANK now, and the user let you see it only at $SHOP. Your next command asks them again, and \"show\" has them go on there themselves."
+            // Its page leads there while it does something, or servers do before anything shows, or the user goes there in their window.
+            for way in ["page", "server", "user"] {
+                let (tab, number) = b.with_yes(ada, "$SHOP/cart")
+                let _ = b.answers(ada, "tabs", "{}")
+                if way == "page" { assert b.answers(ada, "click", "{\"tab\":\"$tab\",\"target\":\"a\"}") == "" }
+                if way == "server" { assert b.answers(ada, "open", "{\"tab\":\"$tab\",\"url\":\"$SHOP/away\"}") == "" }
+                if way == "user" { b.show_tab(tab, b.front()) }
+                let there = b.arrived(tab, if way == "server" { "" } else { "$BANK/secret" }, text_head("$BANK/secret", "text/html"))
+                b.say(there, .Title("Balance: 4711"))
+                b.say(there, .Console(page.Message { level: .Error, text: "ada@bank.example", url: "", line: 0, column: 0 }))
+                b.say(number, .Reply { id: b.agents[k].run, reply: .Text("too late") })
+                if way == "user" {
+                    assert b.agent_in(b.tab(tab) ?? 0) is .Some(x) && x.is_blind
+                    b.put_behind(tab)
+                } else { assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == gone }) }
+                b.news = []
+                let said = ""
+                for (name, params) in [("tabs", ""), ("resize", "\"width\":\"900\",\"height\":\"700\","), ("zoom", "\"to\":\"1.5\","), ("downloads", ""), ("location", "\"latitude\":\"off\",")] { said.push("${b.answers(ada, name, "{$params\"tab\":\"$tab\"}")}\n") }
+                assert said.contains("$tab  (at $BANK, which the user didn't let you see)  (as the user)") && !said.contains("secret") && !said.contains("4711") && !said.contains("ada@")
+                if way == "user" { assert b.answers(ada, "snapshot", "{\"tab\":\"$tab\"}") == gone }
+                // Each of these is about the page, and asks. A person may still be asked for there.
+                for name in ["text", "eval", "select", "screenshot", "upload", "back"] {
+                    assert b.answers(ada, name, "{\"tab\":\"$tab\",\"target\":\"a\",\"script\":\"1\",\"files\":\"x\"}") == "" && b.agents[k].asks == .Some((tab, BANK)) && b.asked_of(there) == 0
+                    b.drop_step(k)
+                }
+                assert b.answers(ada, "show", "{\"tab\":\"$tab\",\"message\":\"Sign in\"}") == "" && b.tabs_behind().any({ x => x.id == tab && x.asks == .Some("Sign in") })
+                b.show_tab(tab, b.front())
+                b.put_behind(tab)
+                assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == gone }) && b.asked_of(there) == 0
+                // A no holds there, and it can go back to where it may be.
+                b.let_in(tab, BANK, false)
+                assert b.tab(tab).is_some() && b.answers(ada, "text", "{\"tab\":\"$tab\"}") == "The user doesn't want you to work at $BANK as them. Don't ask again by yourself."
+                assert b.answers(ada, "open", "{\"tab\":\"$tab\",\"url\":\"$SHOP/cart\"}") == "" && b.agents[k].asks.is_none()
+                let home = b.arrived(tab, "$SHOP/cart", text_head("$SHOP/cart", "text/html"))
+                assert b.may_join(k, home)
+                b.drop_step(k)
+                assert !b.answers(ada, "console", "{\"tab\":\"$tab\"}").contains("ada@")
+                assert b.answers(ada, "close", "{\"tab\":\"$tab\"}").starts_with("Closed. ")
+                b.host.joined.said = []
+            }
+        }
+    } }
+}
+
+test "as the user an agent gets no files of other websites, and nothing else that lies on the way" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let ada = b.agent_named("ada")
+            let (tab, number) = b.with_yes(ada, "$SHOP/")
+            let frame = b.pretend(.Child(number), 1, "$BANK/in")
+            // A page of the shop leads to a file of the bank, which comes with the cookies of the user.
+            for (address, may) in [("$BANK/statement.zip", false), ("$SHOP/invoice.zip", true)] {
+                assert b.answers(ada, "eval", "{\"script\":\"1\"}") == ""
+                let k = b.agent(ada) ?? 0
+                b.load(tab, .Some(number), typed("$SHOP/file"), .Push)
+                b.say(number, .Reply { id: b.agents[k].run, reply: .Left { note: "", to: "$SHOP/file" } })
+                let _ = b.arrived(tab, "", text_head(address, "application/zip"))
+                assert b.downloads.any({ d => d.agent == ada }) == may
+                if !may { assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.contains("a file at $BANK, where the user didn't let you be") && !a.text.contains("statement") }) }
+                b.news = []
+                b.end_downloads()
+                b.downloads = []
+                b.drop_step(k)
+            }
+            // Nor what a frame of another website makes, while that of the page itself is fine.
+            b.say(frame, .Save { name: "x.csv", data: [1], printed: false, url: "" })
+            assert b.downloads.is_empty()
+            b.say(number, .Save { name: "x.csv", data: [1], printed: false, url: "" })
+            assert b.downloads.len() == 1 && b.downloads[0].agent == ada
+            // An answer without a page tells no more than where it came from.
+            assert b.answers(ada, "open", "{\"url\":\"$SHOP/ping\"}") == ""
+            let _ = b.arrived(tab, "", page.Head { status: 204, ..text_head("$BANK/ping?token=secret", "") })
+            assert b.news.any({ n => n is .Answer(a) && a.text.contains("$BANK answered without a new page (204)") && !a.text.contains("secret") })
+        }
+    } }
+}
+
+test "what an agent does as the user is not what the user did, and it gets nothing that they saved" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (mail, on_mail) = b.with_user()
+            let ada = b.agent_named("ada")
+            let (tab, number) = b.with_yes(ada, "$BANK/")
+            let k = b.agent(ada) ?? 0
+            assert b.answers(ada, "click", "{\"target\":\"a\"}") == "" && b.pages[b.page(number) ?? 0].touched == 0
+            for m in [page.Out.Navigate(page.Navigation { new_tab: true, ..typed("$BANK/more") }), .Navigate(page.Navigation { new_tab: true, size: .Some((400.0, 300.0)), ..typed("$SHOP/ad") }), .Wants("clipboard-read"), .FullScreen(true), .Copy(page.Clip { text: "x" })] { b.say(number, m) }
+            assert b.tabs.len() == 2 && b.windows() == 1 && b.tabs[b.tab(tab) ?? 0].full == 0 && b.agents[k].copied == "x" && !b.take_news().any({ n => n is .Copy(_) | .ReadsClipboard(_) | .Popup { .. } | .Opens(_) })
+            b.drop_step(k)
+            // What the user did there a moment ago is no yes either, once it is behind the window again.
+            b.show_tab(tab, b.front())
+            b.pages[b.page(number) ?? 0].touched = std.sys.Clock.now()
+            b.put_behind(tab)
+            b.say(number, .Navigate(page.Navigation { new_tab: true, ..typed("$BANK/more") }))
+            assert b.tabs.len() == 2
+            // Passwords and addresses, behind the window and in it, also right after a click of the user.
+            b.vault = Vault { is_open: true, list: [Login { origin: BANK, name: "ada", password: "pw", used: 1 }, Login { origin: "https://mail.example", name: "ada", password: "pw", used: 1 }] }
+            b.profile.cards = [Card { fields: [("email", "ada@example.org"), ("name", "Ada")], used: 1 }]
+            for (number, tab, is_theirs) in [(number, tab, false), (on_mail, mail, true)] {
+                for is_shown in [false, true] {
+                    if is_shown { if is_theirs { b.select(tab) } else { b.show_tab(tab, b.front()) } }
+                    let i = b.page(number) ?? 0
+                    let lists: u64 = 0
+                    for m in [page.Out.Login { x: 1.0, y: 1.0, width: 9.0, height: 9.0, room: 0, name: "" }, .WantsCard { x: 1.0, y: 1.0, width: 9.0, height: 9.0, kinds: ["email"] }] {
+                        b.pages[i].touched = std.sys.Clock.now()
+                        b.news = []
+                        b.say(number, m)
+                        lists += b.news.count({ n => n is .Logins { .. } })
+                    }
+                    b.pick_login(number, "ada")
+                    b.say(number, .SignedIn { name: "ada", password: "new", is_new: false })
+                    assert (lists > 0) == (is_theirs && is_shown) && (is_theirs || !b.sent(number).any({ m => m is .Login { .. } | .Card(_) }) && b.tabs[b.tab(tab) ?? 0].offer.is_none())
+                }
+            }
+        }
+    } }
+}
+
+test "End stops an agent that works as the user in the middle of a command" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let ada = b.agent_named("ada")
+            let (tab, number) = b.with_yes(ada, "$BANK/")
+            assert b.answers(ada, "click", "{\"target\":\"a\"}") == "" && b.asked_of(number) == 1
+            b.closed(tab)
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text == "The user closed tab $tab" }) && b.runs.is_empty() && b.page(number).is_none() && b.host.joined.said.is_empty()
+            // Or while it still waits for their word, and whoever stops waiting leaves nothing behind.
+            assert b.answers(ada, "new", as_user("$BANK/")) == ""
+            b.closed(b.agents[b.agent(ada) ?? 0].tab)
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("The user closed tab") }) && b.tabs.len() == 1 && b.agents[b.agent(ada) ?? 0].asks.is_none()
+            b.host.guests.push(Guest { fd: -1 })
+            b.hear_agent(0, Order { steps: [Step { name: BEHIND, params: "ada" }, Step { name: "new", params: as_user("$BANK/") }], ends: false, profile: "" })
+            assert b.tabs.len() == 2 && b.tabs_behind()[0].wants == BANK
+            b.lose_guest(0)
+            assert b.tabs.len() == 1 && b.agents[b.agent(ada) ?? 0].asks.is_none() && b.agents[b.agent(ada) ?? 0].run == 0
+            // A tab that has something in it stays.
+            let (there, _) = b.with_yes(ada, "$BANK/")
+            b.host.guests.push(Guest { fd: -1 })
+            b.hear_agent(0, Order { steps: [Step { name: BEHIND, params: "ada" }, Step { name: "open", params: as_user("$SHOP/") }], ends: false, profile: "" })
+            assert b.tabs_behind()[0].wants == SHOP
+            b.lose_guest(0)
+            assert b.tab(there).is_some() && b.agents[b.agent(ada) ?? 0].asks.is_none()
+        }
+    } }
+}
+
+test "after a no the question stands only in the list, whoever asks it again" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let _ = b.with_user()
+            let (ada, bob) = (b.agent_named("ada"), b.agent_named("bob"))
+            assert b.answers(ada, "new", as_user("$BANK/")) == ""
+            b.let_in(b.agents[b.agent(ada) ?? 0].tab, BANK, false)
+            assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.starts_with("The user doesn't want you to work at $BANK as them.") }) && b.tabs.len() == 1
+            for (who, site, is_aloud) in [(ada, BANK, false), (ada, SHOP, false), (bob, BANK, false), (bob, SHOP, true)] {
+                assert b.answers(who, "new", as_user("$site/")) == "" && b.news.any({ n => n is .Notify { .. } }) == is_aloud
+                let k = b.agent(who) ?? 0
+                assert b.tabs_behind().any({ x => x.id == b.agents[k].tab && x.wants == site && x.tells == is_aloud })
+                b.agents[k].until = 1
+                b.tick()
+                assert b.news.any({ n => n is .Answer(a) && a.failed && a.text.contains("in the list of agents, behind a button in their toolbar") != is_aloud })
+            }
+            // They can still say yes there, and from then on it may ask aloud again.
+            assert b.answers(ada, "new", as_user("$BANK/")) == ""
+            b.let_in(b.agents[b.agent(ada) ?? 0].tab, BANK, true)
+            b.tick()
+            assert b.runs.len() == 1 && !b.agents[b.agent(ada) ?? 0].is_hushed && b.answers(bob, "new", as_user("$BANK/")) == "" && b.news.any({ n => n is .Notify { .. } })
+        }
+    } }
+}
