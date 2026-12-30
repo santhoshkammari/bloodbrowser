@@ -51,7 +51,7 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 
 | | Stage | What | Number to hit |
 |---|---|---|---|
-| 1 | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
+| 1 (done) | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
 | 2 | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
 | 3 | Tabs that sleep | Hidden tabs give back their picture right away. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
 | 4 | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |

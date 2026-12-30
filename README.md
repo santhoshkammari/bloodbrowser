@@ -19,7 +19,8 @@ The last line prints `Hello`. `./hemo` by itself opens a window. Leave out `--lt
 ## Different from Hemoglobin
 
 - Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push.
-- **Don't press "Update" in the window.** It still asks GitHub for the newest *Hemoglobin*, and would put that in the place of this program. "Say when there is a newer version" in the settings turns the question off.
+- It never offers an update, and asks nobody for one. Hemoglobin's own releases would have taken the place of this program. Once bloodbrowser has releases, `RELEASES` and `RELEASE_KEYS` in `browser/newer.blood` say where they are and who signs them.
+- "Report" on a page that crashed opens the issues of bloodbrowser, not those of Hemoglobin.
 
 ## License
 
