@@ -3,6 +3,7 @@
 Scripts that anybody can run. Their first lines say how.
 
 - `race.py`: bloodbrowser's own. How long browsers take until something is on the screen, and how much memory they take with one tab and with a hundred, in a real window. `results/` has what came out.
+- `searchlike.mjs`: a page of about the weight of a search engine's, for `race.py --only search` where the real one can't be reached.
 - The other two are Hemoglobin's, and so are the numbers below:
 
 - `browsers.mjs`: how long browsers take to start and to read a website, with how much memory, and how quick their scripts are. Each release is measured with it, in the summary of its workflow run.
