@@ -88,7 +88,7 @@ On your computer, with the real one:
 | G1 (done) | Google is the search engine, and the only one | |
 | G2 (done) | Connected already: when the window shows, when you come back to it and when you type. Never in a private window | A first search as quick as another one |
 | G3 (done) | Asked already: when Google offers just what you typed, or you are at one of its offers, the results are fetched before Enter. Goes by "Offer words while I type" | Under 60 ms: it is 51 |
-| G4 | Less to send: older results as the dictionary for the next (RFC 9842) | A second search with a third fewer bytes |
+| G4 (done, 0.4.0) | Less to send: older results as the dictionary for the next (RFC 9842) | A second search with a third fewer bytes: 71 KB, before 106 KB. On the simulated line, which is as fast for few bytes as for many, it shows 43 ms after Enter, before 45 ms |
 | G5 | Read already: the page reads and lays out those results before Enter, and shows them at Enter. Its scripts wait until then | Under 25 ms |
 | G6 | The first results fetched ahead, when the page asks for it | |
 
