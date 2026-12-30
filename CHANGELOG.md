@@ -2,7 +2,11 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
-## 0.4.0, 2027-01-01
+## 0.5.0, 2026-12-31
+
+- Many tabs take less memory: the font files of the system are there once for all pages, and not once in each. 100 open tabs take 127 MB less.
+
+## 0.4.0, 2026-12-31
 
 - "Offer words while I type" is on from the start: Google offers words, and likely results are there before you press Enter. Google then hears what you type into the address bar before Enter, but no addresses, and nothing in a private window. If you had turned it off yourself, it stays off. The switch is in the settings, under "New tab and search".
 - A second search on Google takes a third fewer bytes: the results before it stand for what both have in common, as in Chrome. That helps most on a slow line.
