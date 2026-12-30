@@ -99,19 +99,21 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | | Stage | What | Number to hit |
 |---|---|---|---|
 | 1 (done) | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
-| 2 | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
+| 2 (done, 0.3.0) | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
 | 3 | Tabs that sleep | Hidden tabs give back their picture right away. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
-| 4 | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
+| 4 (done, 0.3.0) | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
 | 5 | Nothing in advance | No spare page until there was time for it, and nothing read or asked before the first picture that it doesn't need | `window` in 8 ms, an empty tab in 25 MB |
 | 6 | Pages that start ready | A page process is a copy of one that has set itself up already, and shares its memory | A page in 20 ms, a simple awake one in 5 MB |
 | 7 | Always there | A small process without a window waits and opens one at once. The user can switch it off | 1 MB of its own while it waits, `drawn` in 5 ms |
-| 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays | Speedometer 3.1: 20 |
+| 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays unless a way with machine code is judged no less safe | Speedometer 3.1: 20 |
+| 9 | Others' Blood code | "chekc for blood based anyone did for us". JavaScript engines and other parts written in Blood by others: each is measured here against ours, with its licence and how safe it is. Only what wins on real pages and passes the tests comes in, with credit | Beside our own number for each, in this file |
+| 10 | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's. The real test is on a laptop |
+| 11 | Only what everyday browsing needs | Features that nobody misses leave, those first that cost start time or memory. Gone with 0.3.0: the toolbar as a website, the developer tools | Numbers with each version in `CHANGELOG.md` |
 
 ## Only Blood
 
 | Not Blood today | Where | What to do |
 |---|---|---|
-| HTML, CSS and JavaScript of the toolbar, menus and settings | `ui/interface.blood`, `ui/tools.blood` | Stages 2 and 4 |
 | `stack.c`, two lines for the linker of Windows | `package.blood`, Windows only | Not in the Linux program. Goes when Blood has words for it, or with Windows |
 | The C library of the system, called by name | the list `ffi` in `package.blood` | It stays the door to Linux. Those that only copy memory or start threads can go. Whether Blood can do without it entirely is still to be looked up |
 | Scripts for making tables, packing and testing: Python, shell, JavaScript, Swift | `tools/`, `.github/`, `bench/` | Not part of the program. Port those that we use |

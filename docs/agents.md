@@ -50,7 +50,6 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 - `hemo network /api` shows what was sent there and what came back, also over a WebSocket. `network slow 8000 /api` has answers from there come 8 s later, to look at the page while it waits, and `network fail /api` none, until `network ok`.
 - `hemo location America/New_York then reload` shows the page in the time zone there.
-- In `eval`, `$('p')` finds the first element and `$$('p')` an array of all, unless the page calls something else so. What somebody picked in the developer tools of the window (`F12`) is `$0` there, and `picked` as a target.
 
 ## In the browser of a user
 
