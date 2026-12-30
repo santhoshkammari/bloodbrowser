@@ -30,6 +30,10 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.4.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New are the memory of one page, 37 MB, before 46, and results after Enter as it is installed, 42 ms, before 186.
+
 ### With 0.3.0
 
 The window is drawn in Blood. The same computer on the same evening, the middle of 12 starts (8 beside Chrome), 3 runs for memory, one for the tabs and for Speedometer: `bench/results/0.3.0`.
@@ -97,7 +101,7 @@ On your computer, with the real one:
 | Target | Today | Can it hold as worded? | The closest that can, and how we measure it |
 |---|---|---|---|
 | Opens in 5 ms | 13 ms to the first pixel, 17 ms to an empty tab, 37 ms to a page | The window yes, or nearly: an empty one takes 6.5 ms. A page from the internet no, as one answer from a server takes 10 to 100 ms | The window with its toolbar in 8 ms, and in 5 ms with stage 7. A page from this computer in 20 ms. `window`, `drawn` and `page` in `bench/race.py` |
-| 1 MB of memory | 45 MB | Not with a window: a picture of 1280 x 860 with 4 bytes a pixel is 4.4 MB by itself, and 1920 x 1080 is 8.3 MB. Even the empty `window` takes 9 MB, nearly all of it two such pictures | 1 MB of its own while no window is open. With an empty tab 10 MB, pictures included |
+| 1 MB of memory | 37 MB | Not with a window: a picture of 1280 x 860 with 4 bytes a pixel is 4.4 MB by itself, and 1920 x 1080 is 8.3 MB. Even the empty `window` takes 9 MB, nearly all of it two such pictures | 1 MB of its own while no window is open. With an empty tab 10 MB, pictures included |
 | 100 tabs in 5 MB | 831 MB awake. Asleep the 99 others cost **4.7 MB together** | Awake no: that would be 50 KB for each, less than the text and styles of most pages. Asleep **yes, today**, but only after a new start | Any 99 tabs that nobody looks at cost 5 MB together. The one in front costs what its page needs |
 
 ## Where the time and the memory go
@@ -124,7 +128,7 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | 9 (looked at, 0.3.0) | Others' Blood code | "chekc for blood based anyone did for us". See below: no engine comes in. The time goes to other places than the loop that they make faster | |
 | 10 (done, 0.3.0) | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's, and none on the real one on Santhosh's laptop (31 December 2026) |
 | 11 | Only what everyday browsing needs | Features that nobody misses leave, those first that cost start time or memory. Gone with 0.3.0: the toolbar as a website, the developer tools | Numbers with each version in `CHANGELOG.md` |
-| 12 (after the memory work of 0.4.0) | Faster paths for scripts | From [pull request 826 of blood-browser](https://github.com/context-dot-dev/blood-browser/pull/826), another browser in Blood. See "Faster paths for scripts" below | Speedometer 3.1: more than 11.9, with each path measured by itself |
+| 12 (after the memory work of 0.4.0) | Faster paths for scripts | From [pull request 826 of blood-browser](https://github.com/context-dot-dev/blood-browser/pull/826), another browser in Blood. See "Faster paths for scripts" below | Speedometer 3.1: more than 11.7, with each path measured by itself |
 
 ## Script engines in Blood by others
 
