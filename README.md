@@ -7,16 +7,16 @@
 ## Beside Chrome
 
 <!-- numbers -->
-| | bloodbrowser 0.3.0 | Chrome 159.0.8154.112 |
+| | bloodbrowser 0.4.0 | Chrome 159.0.8154.112 |
 |---|--:|--:|
-| Open the browser, empty tab ready | **16 ms** | 249 ms |
-| Open it with a page | **34 ms** | 291 ms |
-| Memory, one page | **46 MB** | 420 MB |
-| Memory, 100 tabs | **826 MB** | 1,478 MB |
-| Open it with Google's front page (1) | **189 ms** | 550 ms |
-| Google results after Enter (1), words offered as you type (2) | **45 ms** | 108 ms |
-| The same with that turned off | 186 ms | **108 ms** |
-| Speedometer 3.1, scripts and pages, more is better | 11.9 | **23.6** |
+| Open the browser, empty tab ready | **16 ms** | 227 ms |
+| Open it with a page | **36 ms** | 255 ms |
+| Memory, one page | **37 MB** | 423 MB |
+| Memory, 100 tabs | **814 MB** | 1,518 MB |
+| Open it with Google's front page (1) | **184 ms** | 491 ms |
+| Google results after Enter (1), words offered as you type (2) | **42 ms** | 104 ms |
+| The same with that turned off | 185 ms | **100 ms** |
+| Speedometer 3.1, scripts and pages, more is better | 11.7 | **21.6** |
 | Size of the program | **38 MB** | 433 MB |
 
 Measured on 2026-12-30 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
