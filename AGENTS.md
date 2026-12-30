@@ -1,3 +1,11 @@
+# bloodbrowser
+
+This started as Hemoglobin 0.7.3, and what follows is its own guide, which still holds. `README.md` says where the code came from. What is different here:
+
+- The aim is speed and size: an instant start, the least memory, a hundred tabs. Measure before and after each change that could touch either.
+- Every core part is written in Blood. Don't add C, or a library that isn't Blood.
+- "Hemoglobin's README" is `HEMOGLOBIN.md` now.
+
 # Hemoglobin
 
 A web browser written from scratch in [Blood](https://blood-lang.org), for Linux, macOS and Windows. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.

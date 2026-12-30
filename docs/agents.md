@@ -1,6 +1,6 @@
 # For agents and test suites
 
-[The README](../README.md#test-with-it) shows what answers look like. This is the rest, and `hemo help` lists all commands.
+[The README](../HEMOGLOBIN.md#test-with-it) shows what answers look like. This is the rest, and `hemo help` lists all commands.
 
 ## The first minute
 
