@@ -41,7 +41,7 @@ The window is drawn in Blood. The same computer on the same evening, the middle 
 | First pixel of the window, later start with a page | 13 ms | 14 ms | 233 ms |
 | Memory, empty tab | **45 MB** | 58 MB | 454 MB |
 | Memory, one page | **46 MB** | 62 MB | 419 MB |
-| 100 tabs, all awake | 1,047 MB | 1,047 MB | 1,482 MB |
+| 100 tabs, all awake | **831 MB** | 1,047 MB | 1,482 MB |
 | 100 tabs, 99 asleep | **53 MB** | 68 MB | 1,488 MB |
 | Speedometer 3.1, 5 rounds, more is better | 10.8 | 10.7 | not run again |
 
@@ -98,12 +98,12 @@ On your computer, with the real one:
 |---|---|---|---|
 | Opens in 5 ms | 13 ms to the first pixel, 17 ms to an empty tab, 37 ms to a page | The window yes, or nearly: an empty one takes 6.5 ms. A page from the internet no, as one answer from a server takes 10 to 100 ms | The window with its toolbar in 8 ms, and in 5 ms with stage 7. A page from this computer in 20 ms. `window`, `drawn` and `page` in `bench/race.py` |
 | 1 MB of memory | 45 MB | Not with a window: a picture of 1280 x 860 with 4 bytes a pixel is 4.4 MB by itself, and 1920 x 1080 is 8.3 MB. Even the empty `window` takes 9 MB, nearly all of it two such pictures | 1 MB of its own while no window is open. With an empty tab 10 MB, pictures included |
-| 100 tabs in 5 MB | 1,047 MB awake. Asleep the 99 others cost **4.7 MB together** | Awake no: that would be 50 KB for each, less than the text and styles of most pages. Asleep **yes, today**, but only after a new start | Any 99 tabs that nobody looks at cost 5 MB together. The one in front costs what its page needs |
+| 100 tabs in 5 MB | 831 MB awake. Asleep the 99 others cost **4.7 MB together** | Awake no: that would be 50 KB for each, less than the text and styles of most pages. Asleep **yes, today**, but only after a new start | Any 99 tabs that nobody looks at cost 5 MB together. The one in front costs what its page needs |
 
 ## Where the time and the memory go
 
 - **Three processes for one tab:** the browser with about 20 MB, the page, and a spare one for the next tab (`keep_spare` in `browser/browser.blood`). An empty tab has a page process too, though the browser draws it.
-- **Tabs behind the front one keep their picture:** about 340 of the 1,068 MB, 3.4 MB for each tab, for something that nobody sees.
+- **Tabs behind the front one keep their picture** as it is for 30 seconds, and the last ones up to 74 MB together, so that going back to them takes no time. After that it is packed: `browser/packed.blood`.
 - **Tabs fall asleep only when the computer runs out of memory**, and only after ten minutes (`browser/room.blood`). The way to sleep and wake is there already.
 
 ## Stages
