@@ -370,6 +370,70 @@ def race_tabs(browsers, screen, base, args, out):
             print(json.dumps({**row, 'awake': row['awake']['Pss'], 'asleep': row['asleep']['Pss']}), flush=True)
 
 
+def key(screen, *words):
+    subprocess.run(['xdotool', *words], env={'DISPLAY': screen.name, 'PATH': '/usr/bin:/bin'}, check=True)
+
+
+def shows(frame, colour, least=12):
+    """Whether so many pixels have the colour, below what could be a toolbar."""
+    return memoryview(frame).cast('I')[160 // STEP * WIDTH:].tolist().count(colour) + memoryview(frame).cast('I')[160 // STEP * WIDTH:].tolist().count(0xff000000 | colour) >= least
+
+
+def until(screen, begun, colour, limit=15):
+    """The milliseconds until the screen has something new, and until it has the colour."""
+    last, frames, end = screen.look(), [], None
+    while time.perf_counter() < begun + limit and not end:
+        frame, now = screen.look(), time.perf_counter()
+        if frame != last:
+            last = frame
+            if shows(frame, colour): return (now - begun) * 1000
+    return None
+
+
+def race_search(browsers, screen, base, args, out):
+    """A search engine: its front page as the first page of a new browser, and results for words typed into the address bar. `--engine` is its address up to the host,
+    `--front` and `--hit` a colour that only its front page and only its results have."""
+    front, hit, search = int(args.front, 16), int(args.hit, 16), args.engine + '/search?q=%s'
+    if args.settings: more = {'chrome': ['--ignore-certificate-errors-spki-list=' + args.settings]}
+    else: more = {'chrome': []}
+    for what in args.searches.split(','):
+        runs = {b.name: [] for b in browsers}
+        for i in range(-1, args.runs):
+            for b in browsers:
+                home = Home(b.user)
+                if b.kind == 'hemo':
+                    folder = home.path + '/.local/share/hemo/default'
+                    os.makedirs(folder)
+                    with open(folder + '/search', 'w') as f: f.write(search + '\n')
+                    for at, _, files in os.walk(home.path + '/.local'):
+                        for x in [at, *(os.path.join(at, y) for y in files)]: os.chown(x, b.user.pw_uid, b.user.pw_gid)
+                time.sleep(args.gap)
+                begun = time.perf_counter()
+                process = launch(b, home, b.command(home.path, [] if what == 'new' else [args.engine + '/'], more.get(b.kind, [])), screen)
+                if what == 'front': took = until(screen, begun, front)
+                else:
+                    # `new`: the engine wasn't visited yet. `again`: its front page is there.
+                    time.sleep(args.settle)
+                    key(screen, 'mousemove', '640', '700')
+                    window = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', '.'], env={'DISPLAY': screen.name, 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True).stdout.split()
+                    for w in window[-1:]: key(screen, 'windowfocus', w)
+                    key(screen, 'key', 'ctrl+l')
+                    time.sleep(0.2)
+                    typed = 'weather today' if b.kind == 'hemo' else search.replace('%s', 'weather+today')
+                    key(screen, 'type', '--delay', '40' if b.kind == 'hemo' else '5', typed)
+                    time.sleep(0.4)
+                    begun = time.perf_counter()
+                    key(screen, 'key', 'Return')
+                    took = until(screen, begun, hit)
+                if i == 0: screen.picture(f'{args.out}/{b.name}-search-{what}.png')
+                end(b, home, process, screen)
+                home.close()
+                if i >= 0: runs[b.name].append(took)
+        for b in browsers:
+            out.append({'test': 'search', 'what': what, 'browser': b.name, 'engine': args.engine, 'raw': runs[b.name], 'ms': spread(runs[b.name])})
+            print(json.dumps({k: v for k, v in out[-1].items() if k != 'raw'}), flush=True)
+
+
 def race_scripts(browsers, screen, base, args, out):
     """Speedometer 3.1 from a folder: git clone --depth 1 -b release/3.1 https://github.com/WebKit/Speedometer"""
     if not args.speedometer: raise SystemExit('Where is Speedometer? --speedometer FOLDER')
@@ -399,6 +463,11 @@ def main():
     p.add_argument('--gap', type=float, default=0.5, help='seconds of rest before each start')
     p.add_argument('--settle', type=float, default=10, help='seconds before the memory is read')
     p.add_argument('--speedometer', help='its folder, for --only scripts')
+    p.add_argument('--engine', default='https://www.google.com')
+    p.add_argument('--front', default='4285f4')
+    p.add_argument('--hit', default='1a0dab')
+    p.add_argument('--searches', default='front,new,again')
+    p.add_argument('--settings', help='the SHA-256 of a public key that Chrome shall trust, for searchlike.mjs')
     p.add_argument('--iterations', type=int, default=5)
     p.add_argument('--cold', action='store_true', help='also start with an empty disk cache (root)')
     args = p.parse_args()
@@ -421,6 +490,7 @@ def main():
             elif part == 'headless': race_headless(real, base, args, out)
             elif part == 'memory': race_memory(browsers, screen, base, args, out)
             elif part == 'tabs': race_tabs(real, screen, base, args, out)
+            elif part == 'search': race_search(real, screen, base, args, out)
             elif part == 'scripts': race_scripts(real, screen, base, args, out)
             else: raise SystemExit(f'There is no part {part}')
             with open(f'{args.out}/{part}.json', 'w') as f: json.dump({'about': about, 'results': [r for r in out if r['test'] == part]}, f, indent=1)

@@ -30,6 +30,51 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+## Google first
+
+"get to the chores of how chrome aka chromium all rednre up the google faster. ( we for now support google only defaut enginer). build deeply core level blood to that ." So this comes before the stages 2 to 8 below.
+
+### How Chrome does it
+
+From its design documents, its blog and the comments in its source. We read how it works and write our own: no line of it comes here.
+
+| | What Chrome does | Do we have it? |
+|---|---|---|
+| Connected already | It opens a connection to the search engine about 5 seconds after the start and again when that closes, so a search doesn't pay for DNS, TCP and TLS [(source)](https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/navigation_predictor/search_engine_preconnector.cc) | No |
+| Asked already | While you type, Google's suggestions say which search is likely. Chrome fetches those results, or builds the whole page unseen, and shows it at Enter [(design)](https://www.chromium.org/developers/design-documents/omnibox-prefetch-for-default-search-engines/) | No |
+| Less to send | One results page is the dictionary that packs the next one: 107 KB become 60 KB in Google's example, and 23% less on average [(blog)](https://developer.chrome.com/blog/search-compression-dictionaries?hl=en) | No |
+| The first results fetched ahead | Google's page asks for that with speculation rules, about 60 ms less until the website you pick is there [(blog)](https://developer.chrome.com/blog/search-speculation-rules?hl=en) | No |
+| Looks ahead in the HTML | Scripts, styles and pictures are asked for before the parser gets there | Yes, `Page.look_ahead` |
+| A process that waits | The next page doesn't wait for a new process | Yes, `keep_spare` |
+| Paints while it loads | The top of the results shows before the end of the HTML is there | Partly. To be measured |
+
+### Where we start
+
+The cloud computer that we measure on may not reach Google. So `bench/searchlike.mjs` stands in: a front page of 121 KB and results of 486 KB (20 and 82 KB packed), with scripts of 109 and 132 KB packed, over HTTP/2 and TLS, 15 ms away in each direction, and 80 ms of thinking for each search. It is a page of about that weight and not Google's: what Chrome and Google do only with each other doesn't happen there. Middle of 10 runs, with the least and the most, same computer as below, until the page has painted:
+
+| | bloodbrowser | Chrome |
+|---|--:|--:|
+| Start with the search engine's front page | **160 ms** (149 to 166) | 442 ms (413 to 466) |
+| First search, from an empty tab | **253 ms** (247 to 285) | 293 ms (282 to 321) |
+| Another search, already connected | **181 ms** (172 to 214) | 207 ms (205 to 209) |
+
+A first search costs 73 ms more than another one: that is making the connection. Of the 181 ms, 110 are the way there and back and the thinking of the server. The other 70 are ours: unpacking, reading, running the scripts that stand before the results, laying out and painting. On the real Google scripts may count for more, and Chrome's are twice as fast.
+
+On your computer, with the real one:
+
+    sudo python3 bench/race.py --user $USER --only search --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
+
+### Stages
+
+| | What | Number to hit, on the stand-in |
+|---|---|---|
+| G1 | Google is the search engine, and the only one | |
+| G2 | Connected already: the browser opens the connection when its window shows, when you come back to it and when you start to type. Never in a private window | First search 253 to 185 ms |
+| G3 | The 70 ms that are ours: measure each step of the results page, then speed up the slowest in the core | Another search 181 to 150 ms |
+| G4 | Asked already: the results are fetched when you pause while typing. Google then hears what you typed before Enter, so it goes by the setting "Offer words while I type" | Another search under 60 ms |
+| G5 | Less to send: shared dictionaries (RFC 9842) for Brotli | A second search with 40% fewer bytes |
+| G6 | The first results fetched ahead, when the page asks for it | |
+
 ## The three targets, and what physics says
 
 | Target | Today | Can it hold as worded? | The closest that can, and how we measure it |
