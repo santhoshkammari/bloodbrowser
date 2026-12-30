@@ -1,6 +1,9 @@
 # Next to Chrome
 
-Two scripts that anybody can run. Their first lines say how.
+Scripts that anybody can run. Their first lines say how.
+
+- `race.py`: bloodbrowser's own. How long browsers take until something is on the screen, and how much memory they take with one tab and with a hundred, in a real window. `results/` has what came out.
+- The other two are Hemoglobin's, and so are the numbers below:
 
 - `browsers.mjs`: how long browsers take to start and to read a website, with how much memory, and how quick their scripts are. Each release is measured with it, in the summary of its workflow run.
 - `answers.mjs`: how much an agent reads for a first look at a page and after a click, with `hemo mcp` and with Playwright MCP.
