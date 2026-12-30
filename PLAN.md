@@ -40,39 +40,41 @@ From its design documents, its blog and the comments in its source. We read how 
 
 | | What Chrome does | Do we have it? |
 |---|---|---|
-| Connected already | It opens a connection to the search engine about 5 seconds after the start and again when that closes, so a search doesn't pay for DNS, TCP and TLS [(source)](https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/navigation_predictor/search_engine_preconnector.cc) | No |
-| Asked already | While you type, Google's suggestions say which search is likely. Chrome fetches those results, or builds the whole page unseen, and shows it at Enter [(design)](https://www.chromium.org/developers/design-documents/omnibox-prefetch-for-default-search-engines/) | No |
+| Connected already | It opens a connection to the search engine about 5 seconds after the start and again when that closes, so a search doesn't pay for DNS, TCP and TLS [(source)](https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/navigation_predictor/search_engine_preconnector.cc) | Since 0.1.0 |
+| Asked already | While you type, Google's suggestions say which search is likely. Chrome fetches those results, or builds the whole page unseen, and shows it at Enter [(design)](https://www.chromium.org/developers/design-documents/omnibox-prefetch-for-default-search-engines/) | Since 0.2.0, results but not yet the whole page |
 | Less to send | One results page is the dictionary that packs the next one: 107 KB become 60 KB in Google's example, and 23% less on average [(blog)](https://developer.chrome.com/blog/search-compression-dictionaries?hl=en) | No |
 | The first results fetched ahead | Google's page asks for that with speculation rules, about 60 ms less until the website you pick is there [(blog)](https://developer.chrome.com/blog/search-speculation-rules?hl=en) | No |
 | Looks ahead in the HTML | Scripts, styles and pictures are asked for before the parser gets there | Yes, `Page.look_ahead` |
 | A process that waits | The next page doesn't wait for a new process | Yes, `keep_spare` |
 | Paints while it loads | The top of the results shows before the end of the HTML is there | Partly. To be measured |
 
-### Where we start
+### Where we are
 
-The cloud computer that we measure on may not reach Google. So `bench/searchlike.mjs` stands in: a front page of 121 KB and results of 486 KB (20 and 82 KB packed), with scripts of 109 and 132 KB packed, over HTTP/2 and TLS, 15 ms away in each direction, and 80 ms of thinking for each search. It is a page of about that weight and not Google's: what Chrome and Google do only with each other doesn't happen there. Middle of 10 runs, with the least and the most, same computer as below, until the page has painted:
+Simulated: the cloud computer that we measure on has no way to Google, so `bench/searchlike.mjs` plays www.google.com for both browsers. 40 ms there and back is our assumption for a home line in India to the nearest Google, and 100 ms for the search itself; its first lines say why. A results page has 486 KB of HTML (106 KB packed) and scripts of 247 KB packed. Chrome takes it for Google and does all that it does only there: it connects early, asks before Enter and takes older pages as dictionaries.
 
-| | bloodbrowser | Chrome |
-|---|--:|--:|
-| Start with the search engine's front page | **160 ms** (149 to 166) | 442 ms (413 to 466) |
-| First search, from an empty tab | **253 ms** (247 to 285) | 293 ms (282 to 321) |
-| Another search, already connected | **181 ms** (172 to 214) | 207 ms (205 to 209) |
+From Enter until the results have painted, typed at 90 ms for each key with 300 ms before Enter. Middle of 8 runs, with the least and the most:
 
-A first search costs 73 ms more than another one: that is making the connection. Of the 181 ms, 110 are the way there and back and the thinking of the server. The other 70 are ours: unpacking, reading, running the scripts that stand before the results, laying out and painting. On the real Google scripts may count for more, and Chrome's are twice as fast.
+| | 0.1.0 | 0.2.0 | 0.2.0, "Offer words while I type" on | Chrome |
+|---|--:|--:|--:|--:|
+| First search, from an empty tab | 204 ms (193 to 213) | like 0.1.0, not raced | **51 ms** (48 to 77) | 93 ms (87 to 115) |
+| Another search | 193 ms (187 to 219) | like 0.1.0, not raced | **44 ms** (38 to 46) | 73 ms (69 to 78) |
+| Start with Google's front page | 187 ms (179 to 200) | like 0.1.0, not raced | | 489 ms (471 to 516) |
+
+With that setting off, Google hears nothing before Enter, and 140 of the 204 ms are waiting for its answer. Chrome has it on unless told otherwise. An earlier race had Chrome slower, as the page it got then wasn't Google to it.
 
 On your computer, with the real one:
 
-    sudo python3 bench/race.py --user $USER --only search --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
+    sudo python3 bench/race.py --user $USER --only search --settle 6 --guess --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
 
 ### Stages
 
 | | What | Number to hit, on the stand-in |
 |---|---|---|
 | G1 (done) | Google is the search engine, and the only one | |
-| G2 (done) | Connected already: the browser opens the connection when its window shows, when you come back to it and when you start to type. Never in a private window | First search 253 to 185 ms |
-| G3 | The 70 ms that are ours: measure each step of the results page, then speed up the slowest in the core | Another search 181 to 150 ms |
-| G4 | Asked already: the results are fetched when you pause while typing. Google then hears what you typed before Enter, so it goes by the setting "Offer words while I type" | Another search under 60 ms |
-| G5 | Less to send: shared dictionaries (RFC 9842) for Brotli | A second search with 40% fewer bytes |
+| G2 (done) | Connected already: when the window shows, when you come back to it and when you type. Never in a private window | A first search as quick as another one |
+| G3 (done) | Asked already: when Google offers just what you typed, or you are at one of its offers, the results are fetched before Enter. Goes by "Offer words while I type" | Under 60 ms: it is 51 |
+| G4 | Less to send: older results as the dictionary for the next (RFC 9842) | A second search with a third fewer bytes |
+| G5 | Read already: the page reads and lays out those results before Enter, and shows them at Enter. Its scripts wait until then | Under 25 ms |
 | G6 | The first results fetched ahead, when the page asks for it | |
 
 ## The three targets, and what physics says
