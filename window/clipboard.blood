@@ -1,0 +1,215 @@
+/// Copy and paste between programs, and how X does it; `offers.blood` is for Wayland. In X the program that copied keeps the text and hands it out
+/// itself, each time someone pastes.
+namespace hemo.window
+
+@derive(Copy, Eq)
+pub enum Selection {
+    /// Copy and paste.
+    Clipboard
+    /// What is selected, for pasting with the middle button.
+    Primary
+}
+
+/// A paste of ours on its way.
+priv struct Pasting {
+    /// Who asked for it.
+    window: u32
+    selection: u32
+    text: std.bytes.Bytes
+    /// How much of the piece at hand is in `text`, in words.
+    words: u32
+    /// The text comes in pieces, and an empty one ends it.
+    pieces: bool
+    /// It is in the old 8-bit encoding.
+    latin1: bool
+    /// What came as text, once its HTML is on its way.
+    got: Option<str> = .None
+    /// There is no text, but there may be a picture.
+    is_image: bool = false
+    /// The text is where files are, so there may be a list of them.
+    is_list: bool = false
+}
+
+/// The most text we take from another program.
+const MAX_PASTE: u64 = 64 * 1024 * 1024
+
+/// How much of it one answer may bring, in words.
+const PASTE_WORDS: u32 = 256 * 1024
+
+priv fn selection_atom(d: Display, s: Selection) -> u32 {
+    if s == .Primary { atom(d, "PRIMARY") } else { atom(d, "CLIPBOARD") }
+}
+
+/// Offers a text to other programs for pasting, until one of them copies something.
+pub fn Display.offer(mut d: Display, move clip: page.Clip, to: Selection) {
+    if std.os.target() is .MacOs | .Windows {
+        // Nothing else pastes what is only selected there.
+        if to == .Clipboard { want(mut d, .Copy { text: clip.text.clone(), html: clip.html.clone(), image: clip.image.clone(), secret: d.is_private }) }
+        return
+    }
+    if d.way.is_on { offer_way(mut d, to, clip) } else { request(mut d, SET_SELECTION_OWNER, 0, [d.hidden, selection_atom(d, to), d.time], []) }
+    if to == .Primary { d.primary = clip.text.clone() } else { d.clipboard = clip }
+}
+
+const HTML: str = "text/html"
+const PNG: str = "image/png"
+/// Other programs take HTML for something older without this.
+priv const HTML_HEAD: str = "<meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\">"
+
+/// HTML from another program, with all that this puts around it: Office has its styles there, and the table around cells.
+priv fn html_in(data: [u8]) -> str {
+    let text = if data.len() > 1 && data[0] == 0xFF && data[1] == 0xFE { htm.decode(data, .Some("utf-16le")) } else { std.text.from_utf8_lossy(data) }
+    text.replace(HTML_HEAD, "")
+}
+
+/// Asks for what was copied last, by whatever program. `EventKind.Pasted` brings it, or an empty text if there is none.
+pub fn Display.paste(mut d: Display, w: Window, from: Selection) {
+    if std.os.target() is .MacOs | .Windows { return if from == .Clipboard { want(mut d, .Paste(w.id)) } }
+    if d.way.is_on {
+        d.way.seat.wanted = .Some(from)
+        d.way.seat.pastes = w.id
+        d.due = 0
+        return
+    }
+    let selection = selection_atom(d, from)
+    let text = std.bytes.Bytes.new()
+    d.pasting = .Some(Pasting { window: w.id, selection, text, words: 0, pieces: false, latin1: false })
+    convert(mut d, selection, "UTF8_STRING")
+}
+
+priv fn convert(mut d: Display, selection: u32, kind: str) {
+    let words = [d.hidden, selection, atom(d, kind), atom(d, "HEMO_PASTE"), d.time]
+    request(mut d, CONVERT_SELECTION, 0, words, [])
+}
+
+/// SelectionNotify: the other program put the text into a property of ours, or it couldn't.
+priv fn start_paste(mut d: Display, mut events: Vec<Event>, m: [u8]) {
+    let .Some(p) = std.mem.take(mut d.pasting) else { return }
+    if word_at(m, 12) != p.selection {
+        d.pasting = .Some(p)
+        return
+    }
+    if word_at(m, 20) != 0 {
+        read_paste(mut d, 0)
+        d.pasting = .Some(p)
+    } else if p.got.is_some() { end_paste(mut d, mut events, move p) } else if !p.latin1 {
+        // An old program may not know UTF-8.
+        convert(mut d, p.selection, "STRING")
+        p.latin1 = true
+        d.pasting = .Some(p)
+    } else if !p.is_image && p.selection == selection_atom(d, .Clipboard) {
+        convert(mut d, p.selection, PNG)
+        p.is_image = true
+        d.pasting = .Some(p)
+    } else { add(d, mut events, p.window, .Pasted(page.Clip { text: "" })) }
+}
+
+/// Asks for what is in the property from there on. The server removes it once it is read to the
+/// end, and that tells the other program to go on.
+priv fn read_paste(mut d: Display, from: u32) {
+    let remove: u8 = 1
+    let any_type: u32 = 0
+    let words = [d.hidden, atom(d, "HEMO_PASTE"), any_type, from, PASTE_WORDS]
+    ask(mut d, .Paste, GET_PROPERTY, remove, words, [])
+}
+
+/// The next piece of a long text is there.
+priv fn next_paste(mut d: Display) {
+    if d.pasting is .Some(p) && p.pieces { read_paste(mut d, 0) }
+}
+
+priv fn take_paste(mut d: Display, mut events: Vec<Event>, m: [u8]) {
+    let .Some(p) = std.mem.take(mut d.pasting) else { return }
+    if word_at(m, 8) == atom(d, "INCR") {
+        p.pieces = true
+        d.pasting = .Some(p)
+        return
+    }
+    // xclip gives the picture even when asked for text.
+    if word_at(m, 8) == atom(d, PNG) { p.is_image = true }
+    let value = value_of(m)
+    if p.text.len() + value.len() > MAX_PASTE { return }
+    p.text.push_bytes(value)
+    p.words += (value.len() / 4).to_u32()
+    let left = word_at(m, 12)
+    if left > 0 && value.len() > 0 {
+        read_paste(mut d, p.words)
+        d.pasting = .Some(p)
+    } else if p.pieces && (value.len() > 0 || p.words > 0) {
+        p.words = 0
+        d.pasting = .Some(p)
+    } else { end_paste(mut d, mut events, move p) }
+}
+
+/// All of the text is there, or of its HTML, or there is none.
+priv fn end_paste(mut d: Display, mut events: Vec<Event>, move p: Pasting) {
+    if p.is_image {
+        let image = if p.selection == selection_atom(d, .Clipboard) && p.got.is_none() { p.text.view_of().to_vec() } else { [] }
+        return add(d, mut events, p.window, .Pasted(page.Clip { text: p.got ?? "", image }))
+    }
+    if p.is_list {
+        let paths = paths_in(p.text)
+        if !paths.is_empty() { return add(d, mut events, p.window, .PastedFiles { paths, clip: page.Clip { text: p.got ?? "" } }) }
+        return ask_more(mut d, HTML, Pasting { is_list: false, ..p })
+    }
+    if p.got is .Some(text) { return add(d, mut events, p.window, .Pasted(page.Clip { text: text.clone(), html: html_in(p.text) })) }
+    if p.text.len() == 0 { return add(d, mut events, p.window, .Pasted(page.Clip { text: "" })) }
+    let text = if p.latin1 { from_latin1(p.text) } else { std.text.from_utf8_lossy(p.text) }
+    if p.selection == selection_atom(d, .Primary) { return add(d, mut events, p.window, .Pasted(page.Clip { text })) }
+    let is_list = text.starts_with("/") || text.starts_with("file://")
+    ask_more(mut d, if is_list { FILES } else { HTML }, Pasting { got: .Some(text), is_list, ..p })
+}
+
+/// The same in another form.
+priv fn ask_more(mut d: Display, kind: str, move p: Pasting) {
+    convert(mut d, p.selection, kind)
+    d.pasting = .Some(Pasting { text: std.bytes.Bytes.new(), words: 0, pieces: false, ..p })
+}
+
+/// SelectionRequest: another program wants our text, in some form, in a property of its window.
+priv fn serve_paste(mut d: Display, m: [u8]) {
+    let window = word_at(m, 12)
+    let selection = word_at(m, 16)
+    let target = word_at(m, 20)
+    // Very old programs leave out where to put it.
+    let property = if word_at(m, 24) != 0 { word_at(m, 24) } else { target }
+    let is_primary = selection == atom(d, "PRIMARY")
+    let text = if is_primary { d.primary.clone() } else { d.clipboard.text.clone() }
+    let html = if is_primary { "" } else { d.clipboard.html.clone() }
+    let atoms = atom(d, "ATOM")
+    let utf8 = atom(d, "UTF8_STRING")
+    let mime = atom(d, "text/plain;charset=utf-8")
+    let latin1 = atom(d, "STRING")
+    let targets = atom(d, "TARGETS")
+    // The name comes from KDE, but other clipboard managers know it, too.
+    let hint = atom(d, "x-kde-passwordManagerHint")
+    let given = true
+    let is_dragged = selection == atom(d, "XdndSelection")
+    let has_picture = !is_primary && !d.clipboard.image.is_empty()
+    let has_text = !has_picture || text != ""
+    if is_dragged { given = serve_given(mut d, window, property, target) } else if target == targets {
+        let all: Vec<u32> = if has_text { [targets, utf8, mime, latin1] } else { [targets] }
+        if has_picture { all.push(atom(d, PNG)) }
+        if html != "" { all.push(atom(d, HTML)) }
+        if d.is_private { all.push(hint) }
+        put_property(mut d, window, property, atoms, 32, to_bytes(all))
+    } else if target == hint && d.is_private {
+        put_property(mut d, window, property, hint, 8, "secret")
+    } else if target == atom(d, PNG) && has_picture {
+        let image = d.clipboard.image.clone()
+        put_property(mut d, window, property, target, 8, image)
+    } else if target == atom(d, HTML) && html != "" {
+        put_property(mut d, window, property, target, 8, "$HTML_HEAD$html")
+    } else if has_text && (target == utf8 || target == mime) {
+        put_property(mut d, window, property, target, 8, text)
+    } else if has_text && target == latin1 {
+        put_property(mut d, window, property, latin1, 8, to_latin1(text))
+    } else {
+        given = false
+    }
+    let notify: u32 = 31
+    let answer = [
+        window, 0, notify, word_at(m, 4), window, selection, target, if given { property } else { 0 }, 0, 0,
+    ]
+    request(mut d, SEND_EVENT, 0, answer, [])
+}

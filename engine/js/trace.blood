@@ -1,0 +1,420 @@
+/// Where running code comes from: stack traces, and the words of the script for messages.
+namespace js
+
+/// What an instruction belongs to in the source.
+@derive(Copy)
+priv struct Mark {
+    at: u32
+    /// For a call, where the text of what it calls starts. `NOWHERE` for others.
+    from: u32
+}
+
+/// The mark for the instruction in front of `pc`.
+priv fn Exec.mark_of(x: Exec, code: u32, pc: u32) -> Mark {
+    let c = x.codes[code]
+    let end = if code.to_u64() + 1 < x.codes.len() { x.codes[code + 1].positions.to_u64() } else { x.positions.len() }
+    let i = c.positions.to_u64()
+    let place = c.start
+    let m = Mark { at: c.from, from: NOWHERE }
+    while i < end {
+        place += read_varint(x.positions, mut i)
+        if place >= pc { break }
+        let d = read_varint(x.positions, mut i)
+        m.at = if d & 2 != 0 { m.at.wrapping_sub(d / 4) } else { m.at.wrapping_add(d / 4) }
+        m.from = if d & 1 != 0 { m.at.wrapping_sub(read_varint(x.positions, mut i)) } else { NOWHERE }
+    }
+    m
+}
+
+/// The line and column of a place in a source, both from 1.
+priv fn Exec.line_column_of(mut x: Exec, source: u32, at: u32) -> (u32, u32) {
+    x.unpack(source.to_u64())
+    if x.sources[source].lines.is_empty() {
+        let lines: Vec<u32> = [0]
+        let inner: Vec<u32> = []
+        let count: u32 = 0
+        let text: [u8] = x.sources[source].text
+        for i in 0..text.len() {
+            if i % INNER_STEP == 0 { inner.push(count) }
+            if text[i] == '\n' { lines.push(i.to_u32() + 1) }
+            if text[i] & 0xC0 == 0x80 { count += 1 }
+        }
+        inner.push(count)
+        x.sources[source].lines = move lines
+        x.sources[source].inner = move inner
+    }
+    let low: u64 = 0
+    let high = x.sources[source].lines.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if x.sources[source].lines[middle] <= at { low = middle } else { high = middle }
+    }
+    let s = x.sources[source]
+    let (start, end) = (s.lines[low], std.num.min(at, s.text.len().to_u32()))
+    (s.line + low.to_u32(), end.saturating_sub(start) + 1 - (s.inner_bytes(end) - s.inner_bytes(start)))
+}
+
+/// How many bytes in front of `at` don't begin a character.
+priv fn Source.inner_bytes(s: Source, at: u32) -> u32 {
+    let text: [u8] = s.text
+    let step = at.to_u64() / INNER_STEP
+    let count = s.inner[step]
+    // Most stretches have none.
+    if s.inner.get_cloned(step + 1) == .Some(count) { return count }
+    for i in step * INNER_STEP..at.to_u64() { if text[i] & 0xC0 == 0x80 { count += 1 } }
+    count
+}
+
+/// `url:line:column` for a place in the source of a function.
+priv fn Exec.place_text(mut x: Exec, code: u32, at: u32) -> str {
+    let source = x.codes[code].source
+    let (line, column) = x.line_column_of(source, at)
+    "${x.sources[source].url}:$line:$column"
+}
+
+priv fn trace_line(name: str, place: str) -> str { if name == "" { "\n    at $place" } else { "\n    at $name ($place)" } }
+
+/// Traces show this many calls, unless the page changes `Error.stackTraceLimit`.
+priv const TRACE_LIMIT: u64 = 10
+
+/// `header`, then one `    at name (url:line:column)` line per running call. With `above` only for those below the call of that function.
+pub fn stack_trace(mut p: page.Page, header: str, above: Object = NO_OBJECT) -> str {
+    let out = header.clone()
+    let limit = TRACE_LIMIT
+    let ctor = p.vm.ctor(.Error)
+    if ctor.is_some() {
+        let wanted = p.vm.peek(ctor, p.vm.key("stackTraceLimit"))
+        limit = if wanted.is_num() { wanted.as_num().to_u32().to_u64() } else { 0 }
+    }
+    let shown: u64 = 0
+    let (pc, base) = (p.vm.exec.pc, p.vm.exec.base)
+    let i = p.vm.exec.depth
+    let last: Option<u32> = .None
+    let shows = above.is_none()
+    while i > 0 && shown < limit {
+        i -= 1
+        let f = p.vm.exec.frames[i]
+        let c = p.vm.exec.codes[f.code]
+        let at = if c.flags & CODE_BUILTIN != 0 { 0 } else { p.vm.exec.mark_of(f.code, pc).at }
+        // The functions whose steps stand in this one come before it, as if somebody had called them.
+        for k in c.handlers..(c.handlers + c.handler_count) {
+            let h = p.vm.exec.handlers[k]
+            if !h.is_inner() || pc <= h.from || pc > h.to || shown >= limit { continue }
+            let code = f.code + h.register - INNER
+            if shows {
+                let name = frame_name(mut p, code, NO_OBJECT, UNDEFINED, .Plain)
+                out.push(trace_line(name, p.vm.exec.place_text(code, at)))
+                shown += 1
+            }
+            shows = shows || p.vm.objs[above.id].kind is .Function(g) && g.code == code
+            at = h.target - h.from
+        }
+        // Of the engine's own functions, only those of the language that a page can call show up, as elsewhere.
+        if shows && shown < limit && (c.flags & CODE_BUILTIN == 0 || c.flags & (CODE_METHOD | CODE_ARROW) == CODE_METHOD && !p.vm.exec.sources[c.source].url.starts_with("builtin:web/")) {
+            let name = frame_name(mut p, f.code, f.f, p.vm.exec.stack[base + THIS_REGISTER], f.kind)
+            out.push(trace_line(name, if c.flags & CODE_BUILTIN != 0 { "<anonymous>" } else { p.vm.exec.place_text(f.code, at) }))
+            shown += 1
+        }
+        shows = shows || f.f == above
+        let cell = p.vm.exec.stack[base + c.hidden]
+        last = if c.flags & CODE_ASYNC != 0 && cell.is_obj() && p.vm.objs[cell.index()].kind is .Generator(id) { .Some(id) } else { .None }
+        pc = f.pc
+        base = f.base
+    }
+    // Who waits for the async function that was resumed or for what a promise called, and who for that. Promises can wait for each other.
+    let promise = if last is .Some(id) { p.vm.suspended.cells[id].promise } else { p.vm.exec.settles }
+    for _ in 0..100 {
+        if shown >= limit { break }
+        let .Promise(waited) = p.vm.objs[promise.id].kind else { break }
+        let found: Option<Reaction> = .None
+        for r in p.vm.promises.cells[waited].reactions { if found.is_none() || found is .Some(.Then { .. }) && !(r is .Then { .. }) { found = .Some(r) } }
+        if found is .Some(.Then { next, .. }) {
+            promise = next
+            continue
+        }
+        if found is .Some(.Part { list, index }) {
+            out.push("\n    at async Promise.${if p.vm.element(list, 2) == TRUE { "allSettled" } else { "all" }} (index $index)")
+            promise = p.vm.element(list, 0).as_obj()
+            shown += 1
+            continue
+        }
+        let .Some(.Resume(waiter)) = found else { break }
+        let .Generator(next) = p.vm.objs[waiter.id].kind else { break }
+        promise = p.vm.suspended.cells[next].promise
+        let code = p.vm.suspended.cells[next].code
+        let this = p.vm.suspended.cells[next].registers.get_cloned(THIS_REGISTER.to_u64()) ?? UNDEFINED
+        let name = frame_name(mut p, code, NO_OBJECT, this, .Plain)
+        let place = p.vm.exec.place_text(code, p.vm.exec.mark_of(code, p.vm.suspended.cells[next].pc).at)
+        out.push(if name == "" { "\n    at async $place" } else { "\n    at async $name ($place)" })
+        shown += 1
+    }
+    out
+}
+
+/// The functions of the page that run now, the innermost first, by the numbers of their code.
+pub fn running(p: page.Page) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = p.vm.exec.depth
+    while i > 0 {
+        i -= 1
+        let code = p.vm.exec.frames[i].code
+        if p.vm.exec.codes[code].flags & CODE_BUILTIN == 0 { out.push(code) }
+    }
+    out
+}
+
+/// A function and where it starts: `name (url:line:column)`.
+pub fn code_text(mut p: page.Page, code: u32) -> str {
+    let c = p.vm.exec.codes[code]
+    let name = if c.flags & CODE_TOP != 0 { "(top level)" } else if c.name == NO_KEY { p.vm.exec.assigned_to(code) } else { p.vm.key_text(c.name) }
+    if name == "" { name = "(anonymous)" }
+    let (line, column) = p.vm.exec.line_column_of(c.source, c.from)
+    "$name (${p.vm.exec.sources[c.source].url}:$line:$column)"
+}
+
+/// How a trace names a call: `f`, `Type.method [as other]`, `new Type`. `f` can be `NO_OBJECT`, and `this` is what it was called on.
+priv fn frame_name(mut p: page.Page, code: u32, f: Object, this: Value, kind: FrameKind) -> str {
+    let c = p.vm.exec.codes[code]
+    if c.flags & CODE_TOP != 0 { return if p.vm.exec.sources[c.source].evaluated { "eval" } else { "" } }
+    // Until somebody asked for its properties, it is called what the script calls it.
+    let name = if f.is_some() && p.vm.objs[f.id].flags & LAZY == 0 { function_name(mut p, f.value()) } else { "" }
+    if name == "" && c.name != NO_KEY { name = "${if c.flags & CODE_GETTER != 0 { "get " } else if c.flags & CODE_SETTER != 0 { "set " } else { "" }}${p.vm.key_text(c.name)}" }
+    if kind == .Construct || c.flags & CODE_CLASS != 0 { return "new ${if name == "" { "<anonymous>" } else { name }}" }
+    if name == "" { name = p.vm.exec.assigned_to(code) }
+    // Only plain names go with a class: `get x`, `#x` and `[Symbol.iterator]` stand alone.
+    if this.is_nullish() || this == p.vm.global.value() || name != "" && !fits_class(name) { return name }
+    let class = class_text(mut p, this)
+    let held = if this.is_obj() { p.vm.name_on(this.as_obj(), name, f) } else { "" }
+    if name == "" { "$class.${if held == "" { "<anonymous>" } else { held }}" } else if held == "" || held == name { "$class.$name" } else { "$class.$name [as $held]" }
+}
+
+priv fn fits_class(name: str) -> bool {
+    let b: [u8] = name
+    b[0] != '#' && !(b[0] >= '0' && b[0] <= '9') && word_at(name, 0) == name
+}
+
+/// The class of a value, as far as its constructor tells. What has none goes by its tag, such as `JSON`.
+priv fn class_text(mut p: page.Page, v: Value) -> str {
+    if !v.is_obj() { return match v.type() { .String => "String", .Symbol => "Symbol", .Boolean => "Boolean", .BigInt => "BigInt", _ => "Number" } }
+    if p.vm.objs[v.index()].kind is .Proxy { .. } { return "Proxy" }
+    let maker = if p.vm.is_callable(v) { v.as_obj() } else { p.vm.peek(v.as_obj(), Name.Constructor.key()).obj_or_none() }
+    // A class without a name goes by that of the one it extends.
+    for _ in 0..100 {
+        if !p.vm.is_callable(maker.value()) { break }
+        let name = function_name(mut p, maker.value())
+        if name == "Object" && !p.vm.is_callable(v) { break }
+        if name != "" { return name }
+        maker = p.vm.proto_of(maker)
+    }
+    if p.vm.is_callable(v) { return "Function" }
+    let tag = p.vm.peek(v.as_obj(), WellKnown.ToStringTag.key())
+    if tag.is_str() && tag != p.vm.empty.value() { p.vm.text(tag.as_str()) } else { "Object" }
+}
+
+/// What the properties of `o` and its prototypes call the function `f`, which has this name itself. Not more than a hundred are looked at.
+priv fn Vm.name_on(mut vm: Vm, o: Object, name: str, f: Object) -> str {
+    if f.is_none() { return "" }
+    if name != "" {
+        let k = vm.key(name)
+        if vm.peek(o, k) == f.value() { return name.clone() }
+    }
+    let at = o
+    let left: u64 = 100
+    while at.is_some() && !(vm.objs[at.id].kind is .Proxy { .. }) {
+        let shape = vm.objs[at.id].shape
+        for i in 0..vm.props_of(shape).len() {
+            if left == 0 { return "" }
+            left -= 1
+            let x = vm.props_of(shape)[i]
+            if x.flags & ACCESSOR == 0 && vm.slots[vm.objs[at.id].base.to_u64() + i] == f.value() { return vm.key_text(x.key) }
+        }
+        at = vm.proto_of(at)
+    }
+    ""
+}
+
+/// `a.b` for a function without a name that the script puts there: `a.b = () => 1`. Empty for others.
+priv fn Exec.assigned_to(mut x: Exec, code: u32) -> str {
+    let c = x.codes[code]
+    x.unpack(c.source.to_u64())
+    let text: view str = x.sources[c.source].text
+    let b: [u8] = text
+    let end = std.num.min(c.from.to_u64(), b.len())
+    while end > 0 && b[end - 1] <= ' ' { end -= 1 }
+    if end == 0 || b[end - 1] != '=' { return "" }
+    end -= 1
+    while end > 0 && b[end - 1] <= ' ' { end -= 1 }
+    let start = end
+    while start > 0 && (is_word_byte(b[start - 1]) || b[start - 1] == '.') { start -= 1 }
+    if text[start..end].starts_with("this.") { start += 5 }
+    let path = text[start..end].clone()
+    path.replace(".prototype.", ".")
+}
+
+/// Where the scripts that run now are, for an error that may come of it later: a function and an instruction in turn. A trace in words
+/// would have to read all their texts, which are packed.
+pub fn callers(mut p: page.Page) -> Object {
+    let out: Vec<Value> = []
+    let pc = p.vm.exec.pc
+    let i = p.vm.exec.depth
+    while i > 0 && out.len() < TRACE_LIMIT * 2 {
+        i -= 1
+        let f = p.vm.exec.frames[i]
+        if p.vm.exec.codes[f.code].flags & CODE_BUILTIN == 0 {
+            out.push(Value.int(f.code.to_u64()))
+            out.push(Value.int(pc.to_u64()))
+        }
+        pc = f.pc
+    }
+    p.vm.new_values(move out)
+}
+
+/// Has the error `o` come from those `callers`, or from nowhere.
+pub fn blame(mut p: page.Page, o: Object, callers: Object) {
+    if !(p.vm.objs[o.id].kind is .Error) { return }
+    let frames = ""
+    for i in 0..p.vm.objs[callers.id].items.len() / 2 {
+        let (code, pc) = (p.vm.element(callers, i * 2).as_num().to_u32(), p.vm.element(callers, i * 2 + 1).as_num().to_u32())
+        // Its script can be gone.
+        if code.to_u64() >= p.vm.exec.codes.len() || p.vm.exec.sources[p.vm.exec.codes[code].source].is_gone { continue }
+        let name = frame_name(mut p, code, NO_OBJECT, UNDEFINED, .Plain)
+        let at = p.vm.exec.mark_of(code, pc).at
+        frames.push(trace_line(name, p.vm.exec.place_text(code, at)))
+    }
+    p.vm.objs[o.id].items[0] = p.vm.new_str(move frames).value()
+    p.vm.note_change(o)
+}
+
+/// Where an error was made, or what isn't one was thrown: URL, line and column, from 1. Empty when nobody knows.
+pub fn error_position(mut p: page.Page, v: Value) -> (str, u32, u32) {
+    let all = error_calls(mut p, v)
+    if !all.is_empty() { return (all[0].1.clone(), all[0].2, all[0].3) }
+    let (value, code, pc) = p.vm.exec.threw
+    // The code can be gone, with an `eval` for example.
+    if value != v || code.to_u64() >= p.vm.exec.codes.len() || p.vm.exec.codes[code].flags & CODE_BUILTIN != 0 { return ("", 0, 0) }
+    let source = p.vm.exec.codes[code].source
+    let (line, column) = p.vm.exec.line_column_of(source, p.vm.exec.mark_of(code, pc).at)
+    (p.vm.exec.sources[source].url.clone(), line, column)
+}
+
+/// The calls that led to an error, the last one first: name, URL, line and column, from 1.
+pub fn error_calls(mut p: page.Page, v: Value) -> Vec<(str, str, u32, u32)> {
+    let o = v.obj_or_none()
+    if !(p.vm.objs[o.id].kind is .Error) || !p.vm.element(o, 0).is_str() { return [] }
+    trace_calls(p.vm.text(p.vm.element(o, 0).as_str()))
+}
+
+priv fn trace_calls(text: str) -> Vec<(str, str, u32, u32)> {
+    let out: Vec<(str, str, u32, u32)> = []
+    for line in text.lines() {
+        if !line.starts_with("    at ") || line.ends_with("<anonymous>)") { continue }
+        let from: u64 = if line[7..].starts_with("async ") { 13 } else { 7 }
+        let (name, place) = ("", line[from..].clone())
+        if line.ends_with(")") {
+            let at = line.find(" (") ?? 5
+            name = line[from..std.num.max(at, from)].clone()
+            place = line[at + 2..line.len() - 1].clone()
+        }
+        let parts = place.split(":")
+        let n = parts.len()
+        if n < 3 { break }
+        let (row, column) = (std.num.parse_u64(parts[n - 2]) ?? 0, std.num.parse_u64(parts[n - 1]) ?? 0)
+        let tail = parts[n - 2].len() + parts[n - 1].len() + 2
+        out.push((name, place[..(place.len() - tail)].clone(), row.to_u32(), column.to_u32()))
+    }
+    out
+}
+
+// --- The words of the script --------------------------------------------------------------------
+
+/// The mark of the instruction at hand, and its source.
+priv fn Exec.current_mark(x: Exec) -> (Mark, u32) {
+    let code = x.called().code
+    (x.mark_of(code, x.pc), x.codes[code].source)
+}
+
+priv fn is_word_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c == '\\' || c >= 0x80 }
+
+/// The name at `at`, with a `#` in front if there is one.
+priv fn word_at(text: str, at: u32) -> str {
+    let b: [u8] = text
+    let end = at.to_u64()
+    while end < b.len() {
+        if !is_word_byte(b[end]) && !(b[end] == '#' && end == at.to_u64()) { break }
+        end += 1
+    }
+    text[at.to_u64()..end]
+}
+
+/// What the running script calls, as it is written there; or else what `v` is.
+priv fn called_text(mut p: page.Page, v: Value) -> str {
+    let found = written_text(mut p)
+    if found == "" { value_text(mut p, v) } else { found }
+}
+
+/// What the instruction at hand calls or takes apart, as the script says it. Empty when it doesn't.
+priv fn written_text(mut p: page.Page) -> str {
+    if p.vm.exec.depth == 0 || p.vm.exec.codes[p.vm.exec.called().code].flags & CODE_BUILTIN != 0 { return "" }
+    let (m, source) = p.vm.exec.current_mark()
+    p.vm.exec.unpack(source.to_u64())
+    let text: view str = p.vm.exec.sources[source].text
+    let word = word_at(text, m.at)
+    let found = written(text, m, word)
+    if found == "" { return "" }
+    let missing = unopened(found)
+    if found.len() <= 80 && !found.contains("\n") && missing is .Some(k) { return "${"(".repeat(k)}$found" }
+    let b: [u8] = text
+    if word != "" && m.at > 0 && b[m.at - 1] == '.' { "(intermediate value).$word" } else { "(intermediate value)" }
+}
+
+/// The text of what a call calls. `word` is the name at the mark, if there is one.
+priv fn written(text: str, m: Mark, word: str) -> str {
+    let at = m.at.to_u64()
+    let b: [u8] = text
+    if m.from != NOWHERE {
+        let end = at + word.len()
+        if at < b.len() && b[at] == '[' {
+            // `x[k]`, whose mark is at the bracket.
+            let open: u64 = 0
+            while end < b.len() && end < at + 80 {
+                if b[end] == '[' { open += 1 }
+                if b[end] == ']' { open -= 1 }
+                end += 1
+                if open == 0 { break }
+            }
+            end = text.floor_char_boundary(end)
+        }
+        return text[m.from.to_u64()..end].clone()
+    }
+    if word != "new" { return "" }
+    let end = at + 3
+    while end < b.len() && b[end] != '(' && b[end] != ';' && b[end] != ',' && b[end] != ')' && b[end] != '\n' { end += 1 }
+    text[(at + 3)..end].trim()
+}
+
+/// How many parentheses close in `text` that open in front of it. `None` if a bracket stays open.
+priv fn unopened(text: str) -> Option<u64> {
+    let (open, missing) = (0u64, 0u64)
+    let b: [u8] = text
+    for c in b {
+        if c == '(' || c == '[' || c == '{' { open += 1 }
+        if c != ')' && c != ']' && c != '}' { continue }
+        if open > 0 { open -= 1 } else if c == ')' { missing += 1 } else { return .None }
+    }
+    if open == 0 { .Some(missing) } else { .None }
+}
+
+/// The complaint about a variable that is used too early.
+@cold
+priv fn unset_error(mut p: page.Page) -> Throw {
+    let (m, source) = p.vm.exec.current_mark()
+    p.vm.exec.unpack(source.to_u64())
+    let name = word_at(p.vm.exec.sources[source].text, m.at)
+    if name == "this" || name == "super" || name == "" { return unset_this(mut p) }
+    reference_error(mut p, "Cannot access '$name' before initialization")
+}
+
+@inline(never)
+priv fn unset_this(mut p: page.Page) -> Throw {
+    reference_error(mut p, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+}

@@ -1,0 +1,291 @@
+/// Pipes on Windows, where `std.sys.Poll` can wait for nothing but sockets.
+namespace hemo
+
+/// A pipe to a process that we start: our end, and the one for it, which it can only read from or write to. We are the one that serves it, or else
+/// the process could act in our name.
+fn new_pipe(gives: bool) -> (u64, u64) needs { Win32 } fails { std.sys.IoError } {
+    let name = std.sys.utf8_to_utf16_nul("\\\\.\\pipe\\hemo-${random_name()?}")
+    let (comes, goes, first, not_remote) = (1u32, 2u32, 0x8_0000u32, 8u32)
+    let ours = Win32.CreateNamedPipeW(at_text(mut name), first | if gives { goes } else { comes }, not_remote, 1, 65536, 65536, 0, .None)
+    if ours == std.u64.MAX { fail last_failure("a pipe") }
+    // It is handed down to the process, and says nothing of who we are.
+    let (inherited, read, write, there, anonymous): (Vec<u64>, u32, u32, u32, u32) = ([24, 0, 1], 0x8000_0000, 0x4000_0000, 3, 0x10_0000)
+    let theirs = Win32.CreateFileW(name, if gives { read } else { write }, 0, .Some(inherited), there, anonymous, 0)
+    if theirs == std.u64.MAX {
+        let why = last_failure("a pipe")
+        let _ = Win32.CloseHandle(ours)
+        fail why
+    }
+    (ours, theirs)
+}
+
+/// A socket for what comes `from` a pipe and for what goes `to` one, for `Poll`: two threads hand it on. They close the pipes once the socket is
+/// closed. 0 is our own input and output.
+fn pipes_as_socket(from: u64, to: u64) -> i32 needs { Win32, std.os.Libc } fails { std.sys.IoError } {
+    let (ours, theirs) = socket_pair()?
+    let (about, what): (u64, Vec<u64>) = (Win32.calloc(3, 8).raw(), [theirs.to_u64(), from, to])
+    if about != 0 { let _ = Win32.put(about, what, 24) }
+    let thread = if about == 0 { 0 } else { Win32.CreateThread(.None, CARRIER_STACK, spot(Win32.into_pipe().raw()), spot(about), ONLY_RESERVED, .None) }
+    if thread == 0 { fail last_failure("a thread") }
+    let _ = Win32.CloseHandle(thread)
+    ours
+}
+
+/// The same for the process of the windows, which has the other end of the socket itself, twice: its input and its output. So no thread has to wake for each
+/// picture. A page gets pipes, as a socket is more of Windows than it needs. Nothing where another program stands between this one and its sockets, as some
+/// filters for the internet do: nobody but this process can use such a socket.
+fn socket_shared() -> Option<(i32, [u64; 2])> needs { Win32, std.os.Libc } {
+    let (ours, other) = (try socket_pair()).ok()?
+    let (end, theirs) = (std.os.from_raw(other), [0u64; 2])
+    for i in 0..2 {
+        theirs[i] = std.os.with_win32_socket(end.borrow(), { s =>
+            let (me, shared, the_same_rights, bare, bytes, what_lies_under_it) = (Win32.GetCurrentProcess(), 0u64, 2u32, 0u64, 0u32, 0x4800_0022u32)
+            if Win32.WSAIoctl(s, what_lies_under_it, .None, 0, mut bare, 8, mut bytes, .None, .None) != 0 || bare != s || Win32.DuplicateHandle(me, s, me, mut shared, 0, 1, the_same_rights) == 0 { 0u64 } else { shared }
+        }) ?? 0
+    }
+    std.os.close_quiet(move end)
+    if theirs[0] != 0 && theirs[1] != 0 { return .Some((ours, theirs)) }
+    for x in theirs { if x != 0 { let _ = Win32.CloseHandle(x) } }
+    std.sys.close_raw(ours)
+    .None
+}
+
+priv const CARRIER_STACK: u64 = 256 * 1024
+/// The size of the stack is what it may grow to.
+priv const ONLY_RESERVED: u32 = 0x1_0000
+priv const CARRIES: u64 = 65536
+
+/// Two sockets that are connected with each other, the first one for `Poll`.
+fn socket_pair() -> (i32, i32) needs { Win32, std.os.Libc } fails { std.sys.IoError } {
+    let made = try {
+        let door = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.os.close_quiet(move door)
+        let port = std.os.port_of(door)?
+        let pair: Option<(i32, i32)> = .None
+        for _ in 0..20u64 {
+            let ours = std.os.into_raw(move std.os.tcp_connect_addr(std.sys.SocketAddr.localhost(port), .None)?)
+            errdefer std.sys.close_raw(ours)
+            let theirs = std.os.into_raw(move std.os.accept(door)?)
+            // Another program on this computer may have been quicker.
+            if peer_port(theirs) == port_of(ours) {
+                pair = .Some((ours, theirs))
+                break
+            }
+            for x in [ours, theirs] { std.sys.close_raw(x) }
+        }
+        pair
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "a socket") }
+    made ?? fail std.sys.io(.Denied, "a socket")
+}
+
+priv fn port_of(fd: i32) -> u16 needs { std.os.Libc } {
+    let end = std.os.from_raw(fd)
+    let port = std.os.port_of(end) ?? 0
+    let _ = std.os.into_raw(move end)
+    port
+}
+
+priv fn peer_port(fd: i32) -> u16 needs { Win32 } {
+    let end = std.os.from_raw(fd)
+    let port = std.os.with_win32_socket(end.borrow(), { s =>
+        let (who, bytes) = (std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }, std.os.SockLen { len: 128 })
+        if Win32.getpeername(s, mut who, mut bytes) == 0 { who.port.swap_bytes() } else { 0u16 }
+    })
+    let _ = std.os.into_raw(move end)
+    port ?? 0
+}
+
+/// Reads from a pipe or writes to it once, and waits for that alone: somebody else can be at the same pipe meanwhile. `about` is an `OVERLAPPED` with
+/// its event. Answers how many bytes went, or 0 when the pipe has an end.
+priv fn carry(pipe: u64, writes: bool, mut what: [u8], bytes: u64, mut about: [u64]) -> u64 needs { Win32 } {
+    let (at, n, pending) = (spot(Win32.bytes(mut what, 0, 0).raw()), 0u32, 997u32)
+    let ok = if writes { Win32.WriteFile(spot(pipe), at, bytes.to_u32(), .None, spot(at_words(about))) } else { Win32.ReadFile(spot(pipe), at, bytes.to_u32(), .None, spot(at_words(about))) }
+    if ok == 0 && Win32.GetLastError() != pending || Win32.GetOverlappedResult(pipe, mut about, mut n, 1) == 0 { 0 } else { n.to_u64() }
+}
+
+/// Runs in a thread of its own: what goes into the socket goes into the pipe. Cleans up behind both threads.
+@c_fn("hemo_carry_in")
+priv fn carry_in(with: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { Win32, std.os.Libc } {
+        let what: Vec<u64> = [0, 0, 0]
+        let _ = Win32.get(mut what, with, 24)
+        let (fd, from, to) = (what[0].to_i32(), what[1], what[2])
+        let other = Win32.CreateThread(.None, CARRIER_STACK, spot(Win32.out_of_pipe().raw()), spot(with), ONLY_RESERVED, .None)
+        let (room, about, end): (Vec<u8>, Vec<u64>, std.os.Fd) = (Vec.zeroed_u8(CARRIES), [0, 0, 0, Win32.CreateEventW(.None, 1, 0, .None)], std.os.from_raw(fd))
+        loop {
+            let n = std.os.recv(end, mut room) ?? 0
+            if n == 0 || (if to == 0 { (try std.os.write_raw_all(1, room[..n])).is_err() } else { carry(to, true, mut room, n, mut about) != n }) { break }
+        }
+        // Whoever is at the other end may still read what came before this one.
+        if to != 0 {
+            let _ = Win32.FlushFileBuffers(to)
+            let _ = Win32.DisconnectNamedPipe(to)
+        }
+        // Who closed that end for writing hears that all of it went.
+        std.os.shutdown_write(end) ?? ()
+        let _ = Win32.WaitForSingleObject(other, std.u32.MAX)
+        for x in [other, about[3], from, if to == from { 0 } else { to }] { if x != 0 { let _ = Win32.CloseHandle(x) } }
+        std.os.close_quiet(move end)
+        Win32.free(spot(with))
+    }
+    0
+}
+
+/// The same for what comes out of the pipe.
+@c_fn("hemo_carry_out")
+priv fn carry_out(with: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { Win32, std.os.Libc } {
+        let what: Vec<u64> = [0, 0, 0]
+        let _ = Win32.get(mut what, with, 24)
+        let (end, from) = (std.os.from_raw(what[0].to_i32()), what[1])
+        let (room, about): (Vec<u8>, Vec<u64>) = (Vec.zeroed_u8(CARRIES), [0, 0, 0, Win32.CreateEventW(.None, 1, 0, .None)])
+        loop {
+            let n = if from == 0 { std.sys.read_raw(0, mut room) ?? 0 } else { carry(from, false, mut room, CARRIES, mut about) }
+            if n == 0 || (try std.os.send_all(end, room[..n])).is_err() { break }
+        }
+        std.os.shutdown_write(end) ?? ()
+        let _ = std.os.into_raw(move end)
+        let _ = Win32.CloseHandle(about[3])
+    }
+    0
+}
+
+/// Reads once from a socket onto the end of `into`.
+fn receive_more(socket: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let from = into.len()
+    into.resize(from + CARRIES, 0)
+    let got = try std.os.recv(socket, mut into.slice_mut(from, from + CARRIES))
+    into.truncate(from + if got is .Ok(n) { n } else { 0 })
+    got?
+}
+
+// --- Sessions -----------------------------------------------------------------------------------
+
+/// What the user is called, and what their programs may do now. Both are written such as S-1-5-21-1-2-3-1001. An administrator has two kinds of programs:
+/// S-1-16-8192 are the usual ones, and S-1-16-12288 may do everything.
+priv fn who_we_are() -> (str, str) needs { Win32 } fails { std.sys.IoError } { (in_words(asked_of_us(1)?), in_words(asked_of_us(25)?)) }
+
+priv fn in_words(about: Vec<u64>) -> str needs { Win32 } {
+    // The number follows its address: a byte for the version, one for how many parts there are, six for who gave it, and four for each part.
+    let at = (about[0] - at_words(about)) / 8
+    let out = "S-1-${about[at] >> 56}"
+    for i in 0..about[at] >> 8 & 0xFF { out.push("-${about[at + 1 + i / 2] >> (32 * (i % 2)) & 0xFFFF_FFFF}") }
+    out
+}
+
+/// What the system says of this process, by the number of the question: 1 is the user, 25 the level.
+priv fn asked_of_us(what: i32) -> Vec<u64> needs { Win32 } fails { std.sys.IoError } {
+    let (token, needed, to_ask, out) = (0u64, 0u32, 8u32, Vec.filled<u64>(32, 0))
+    if Win32.OpenProcessToken(Win32.GetCurrentProcess(), to_ask, mut token) == 0 { fail last_failure("who the user is") }
+    let ok = Win32.GetTokenInformation(token, what, mut out, 256, mut needed) != 0
+    let _ = Win32.CloseHandle(token)
+    if !ok { fail last_failure("who the user is") }
+    out
+}
+
+/// What the pipe of a session is called. Everybody on the computer can see that, but only this user can open it.
+fn pipe_of_session(session: str) -> Option<str> needs { Win32 } {
+    let (user, level) = who_we_are() catch { std.sys.IoError { .. } => return .None }
+    .Some("\\\\.\\pipe\\hemo-$user-$level-${file_name(session)}")
+}
+
+/// One more place for somebody to come in by that name. `first`: nobody has the name yet.
+priv fn new_door(name: Option<Spot>, first: bool) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    let (user, level) = who_we_are()?
+    // It belongs to the user, and all rights are theirs alone. Programs of theirs that may do less than this one can't open it.
+    let (rules, descriptor, version) = (std.sys.utf8_to_utf16_nul("O:${user}D:P(A;;GA;;;$user)S:(ML;;NWNRNX;;;$level)"), 0u64, 1u32)
+    if Win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(rules, version, mut descriptor, .None) == 0 { fail last_failure("the pipe of a session") }
+    let security: Vec<u64> = [24, descriptor, 0]
+    let (both_ways, overlapped, nobody_has_it, not_remote, any_number) = (3u32, 0x4000_0000u32, if first { 0x8_0000u32 } else { 0 }, 8u32, 255u32)
+    let pipe = Win32.CreateNamedPipeW(name, both_ways | overlapped | nobody_has_it, not_remote, any_number, 65536, 65536, 0, .Some(security))
+    let why = last_failure("the pipe of a session")
+    let _ = Win32.LocalFree(spot(descriptor))
+    if pipe == std.u64.MAX { fail why }
+    pipe
+}
+
+/// Makes the pipe of a session, and a socket for `Poll` that says when somebody came in by it: `next_guest`. Nothing when another browser has it.
+fn claim_pipe(path: str) -> Option<i32> needs { Win32, std.os.Libc } {
+    let name = std.sys.utf8_to_utf16_nul(path)
+    let first = new_door(at_text(mut name), true) ?? return .None
+    let (ours, theirs) = socket_pair() ?? return .None
+    // What the thread has to know: where to say it, the pipe, and its name.
+    let what: Vec<u64> = [theirs.to_u64(), first]
+    for i in 0..(name.len() + 3) / 4 {
+        let word: u64 = 0
+        for k in 0..4u64 { if 4 * i + k < name.len() { word = word | name[4 * i + k].to_u64() << (16 * k) } }
+        what.push(word)
+    }
+    let about = Win32.calloc(what.len(), 8).raw()
+    if about == 0 { return .None }
+    let _ = Win32.put(about, what, what.len() * 8)
+    let thread = Win32.CreateThread(.None, CARRIER_STACK, spot(Win32.doorkeeper().raw()), spot(about), ONLY_RESERVED, .None)
+    if thread == 0 { return .None }
+    let _ = Win32.CloseHandle(thread)
+    .Some(ours)
+}
+
+/// Runs in a thread of its own, as long as the browser: lets in whoever comes, one after the other, and gives each a socket.
+@c_fn("hemo_keep_door")
+priv fn keep_door(with: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { Win32, std.os.Libc } {
+        let what: Vec<u64> = [0, 0]
+        let _ = Win32.get(mut what, with, 16)
+        let (news, door, name) = (std.os.from_raw(what[0].to_i32()), what[1], spot(with + 16))
+        loop {
+            let (about, n, is_there, pending): (Vec<u64>, u32, u32, u32) = ([0, 0, 0, Win32.CreateEventW(.None, 1, 0, .None)], 0, 535, 997)
+            let ok = Win32.ConnectNamedPipe(door, mut about) != 0
+            let why = Win32.GetLastError()
+            let came = ok || why == is_there || why == pending && Win32.GetOverlappedResult(door, mut about, mut n, 1) != 0
+            let _ = Win32.CloseHandle(about[3])
+            // The next one finds a door even before this one has their socket.
+            let next = new_door(name, false) ?? break
+            let guest = if came { pipes_as_socket(door, door) ?? -1 } else { -1 }
+            let used = std.mem.replace(mut door, next)
+            if guest < 0 {
+                let _ = Win32.CloseHandle(used)
+            } else if (try std.os.send_all(news, [(guest & 0xFF).to_u8(), (guest >> 8 & 0xFF).to_u8()])).is_err() {
+                // The browser is about to end. They hear that, and are the next one.
+                std.sys.close_raw(guest)
+                let _ = Win32.CloseHandle(door)
+                break
+            }
+        }
+        std.os.close_quiet(move news)
+    }
+    0
+}
+
+/// The socket of whoever came in, once the one of `claim_pipe` says so.
+fn next_guest(news: i32) -> Option<i32> needs { std.os.Libc } {
+    let end = std.os.from_raw(news)
+    let two = [0u8, 0]
+    let n = std.os.recv(end, mut two) ?? 0
+    let _ = std.os.into_raw(move end)
+    if n == 2 { .Some(two[0].to_i32() | two[1].to_i32() << 8) } else { .None }
+}
+
+/// Goes to a session by the name of its pipe, and only to one of this user: anybody could have taken that name.
+fn enter_pipe(path: str) -> std.os.Fd from {} needs { Win32, std.os.Libc } fails { std.sys.IoError } {
+    let name = std.sys.utf8_to_utf16_nul(path)
+    let (read_and_write, there, overlapped, anonymous, is_busy) = (0xC000_0000u32, 3u32, 0x4000_0000u32, 0x10_0000u32, 231u32)
+    let pipe = std.u64.MAX
+    for _ in 0..5u64 {
+        pipe = Win32.CreateFileW(name, read_and_write, 0, .None, there, overlapped | anonymous, 0)
+        if pipe != std.u64.MAX || Win32.GetLastError() != is_busy { break }
+        let _ = Win32.WaitNamedPipeW(name, 1000)
+    }
+    if pipe == std.u64.MAX { fail last_failure(path) }
+    let (me, owner, descriptor, a_kernel_object, its_owner) = (asked_of_us(1)?, 0u64, 0u64, 6i32, 1u32)
+    let is_mine = Win32.GetSecurityInfo(pipe, a_kernel_object, its_owner, mut owner, .None, .None, .None, mut descriptor) == 0 && Win32.EqualSid(spot(owner), spot(me[0])) != 0
+    let _ = me.len()
+    let _ = Win32.LocalFree(spot(descriptor))
+    if !is_mine {
+        let _ = Win32.CloseHandle(pipe)
+        fail std.sys.io(.Denied, path)
+    }
+    std.os.from_raw(pipes_as_socket(pipe, pipe)?)
+}

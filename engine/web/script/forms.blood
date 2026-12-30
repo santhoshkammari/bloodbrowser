@@ -1,0 +1,282 @@
+namespace web
+
+/// What clicks do, and forms. `$.use('forms')` has:
+/// - `beforeClick(el)` and `afterClick(el, event, state, kept, target)`, for `send` in `events`. `target` is
+///   what was clicked, and `el` what acts on it.
+/// - `clickOn(el, by, keys)`: clicks for the user, from a click `by` or with the keys held for Enter.
+/// - `setSelecting(on)`: whether the click that follows ends a selection of text by the mouse. Labels do nothing then.
+/// - `navigate(url, how)`: goes to an address as `location` and links do. `how` can have `replace`,
+///   `newTab` and `reload`.
+/// - `submit(form, submitter)`: checks a form, asks its listeners and sends it.
+/// - `entriesFor(form, submitter)`: names and values in turn. A value is text or a File.
+/// - `check(el)`: whether a control or all of a form is as it should be. If not, it tells the user.
+/// - `choose(el)`: asks the user for a date, a time or a colour.
+/// - methods of elements and forms.
+pub const SOURCE_FORMS: str = r##"
+const window = globalThis
+const { Set, TypeError } = $.use('base')
+const { fire, send, report } = $.use('events')
+const { moveFocus } = $.use('focus')
+
+// --- Clicks
+
+const clicking = new Set
+
+const click = (el, by, keys) => {
+  if ($.isOff(el)) return
+  send(el, by ? $.copyEvent(by) : $.newEvent('click', { view: window, pointerId: -1, ...keys }))
+}
+
+// A checkbox changes before anyone hears of the click, and back if someone prevents it.
+const beforeClick = el => $.toggleBox(el)
+
+const afterClick = (el, event, state, kept, target) => {
+  if (kept) {
+    const kind = $.clickKind(el)
+    if (kind) acts[kind](el, event, state, target)
+  } else if (state) $.untoggleBox(state)
+}
+
+// The mouse selected text with the press that this click is from.
+let selecting = false
+const setSelecting = on => { selecting = on }
+
+const acts = {
+  __proto__: null,
+  box(el, event, state) {
+    if (!state || !$.isConnected(el)) return
+    fire(el, 'input')
+    fire(el, 'change')
+  },
+  link(el, event) {
+    if ($.isGone()) return
+    const { url, how } = $.linkTarget(el, event)
+    navigate(url, { ...how, source: el, trusted: event.isTrusted })
+    // What a listener sent to the same frame doesn't get there any more.
+    if (how.target && !how.stays) for (const x of planned) if (x.target === how.target) planned.delete(x)
+  },
+  label(el, event, state, target) {
+    const control = $.labelTarget(el, target)
+    if (!control) return
+    // Who selects its text doesn't want what it is for. As in Chrome, with a double or triple click only the focus stays.
+    const isPicking = selecting && event.isTrusted
+    if (isPicking && event.detail === 1) return
+    const to = !isPicking && $.focusInside(control)
+    // The mouse gives it the focus here, too, which only fields for text show.
+    if (event.isTrusted && event.detail) $.pressed(false)
+    if (to) moveFocus(to)
+    click(control, event)
+    if (event.isTrusted && $.fieldKind(control) === 'select' && $.focused() === control) $.use('menu').open(control)
+  },
+  submit(el, event) { submit($.formOf(el), el, event.isTrusted) },
+  reset(el) { reset($.formOf(el)) },
+  file(el) { $.askFiles(el) },
+  choose(el) { choose(el) },
+  summary(el, event, state, target) { if (!$.isBusyInside(el, target)) $.toggleDetails(el) },
+  popover(el, event, state, target) { $.use('layers').press(el, target) },
+}
+
+// --- Going elsewhere
+
+const navigate = (url, how) => $.follow(url, how)
+const codeIn = (address, first) => {
+  // A form on its way to a new frame can still take the place of its first address.
+  if (first) for (const x of planned) if (x.target === first) return
+  return $.codeIn(address)
+}
+// `first` is the frame's name for its initial address, null otherwise. The page that asked for the script checks its policies.
+const runAddress = (codeIn, address, first, isAwaited) => {
+  const code = codeIn(address, first)
+  if (code === undefined) return $.later(runAddress, codeIn, address, first, isAwaited)
+  let text
+  if (code !== null && !$.isGone()) try { text = $.call($.compile(code, $.address()[0])) } catch (error) { report(error) }
+  if (typeof text === 'string') $.showText(text)
+  else if (isAwaited) $.hasLoaded(first !== null && code !== null)
+}
+
+// --- Forms
+
+const submitting = new Set
+const resetting = new Set
+const building = new Set
+
+const submit = (form, submitter = null, trusted = false) => {
+  if (!$.isConnected(form) || submitting.has(form)) return
+  submitting.add(form)
+  try {
+    $.judgeForm(form)
+    if (!$.skipsCheck(form, submitter) && !check(form)) return
+    if (!fire(form, 'submit', { submitter, composed: submitter !== null })) return
+  } finally {
+    submitting.delete(form)
+  }
+  sendForm(form, submitter, trusted, true)
+}
+
+// What forms are about to send. Of all that a script has one send in one go, the last counts: for each target, or for all if it
+// came by `submit`.
+const planned = new Set
+const plan = (form, target, all, go) => {
+  for (const x of planned) if (x.form === form && (all || x.target === target)) planned.delete(x)
+  const own = { __proto__: null, form, target }
+  planned.add(own)
+  // The script goes on first.
+  $.later(() => { if (planned.delete(own)) go() })
+}
+
+const sendForm = (form, submitter, trusted, isChecked) => {
+  if (!$.isConnected(form) || building.has(form) || $.isForbidden('allow-forms')) return
+  const { url, how, method, type, dialog, result } = $.formTarget(form, submitter)
+  if (method === 'dialog') {
+    if (dialog) $.use('layers').closeDialog(dialog, result)
+    return
+  }
+  const charset = $.formCharset(form)
+  const list = entries(form, submitter, charset)
+  // Listeners can have taken it away.
+  if (!$.isConnected(form)) return
+  const why = { ...how, isForm: true, source: submitter ?? form, trusted }
+  const isScript = url.startsWith('javascript:')
+  if (method === 'get' || isScript) return plan(form, how.target, isChecked, () => navigate(isScript ? url : $.withQuery(url, list, charset), why))
+  const packed = type === 'multipart/form-data' ? $.use('formdata').encodeMultipart(list, charset) : { 0: type, 1: $.encodeForm(type, list, charset) }
+  plan(form, how.target, isChecked, () => navigate(url, { ...why, method: 'POST', type: packed[0], body: packed[1], entries: list }))
+}
+
+// For `new FormData`. The form can be one of another window.
+const entriesFor = (form, submitter) => {
+  if ($.isForm(form)) {
+    if (submitter !== null) checkSubmitter(form, submitter, 'construct \'FormData\'')
+    return entries(form, submitter)
+  }
+  const there = $.farEntries(form)
+  if (!there) throw new TypeError('Failed to construct \'FormData\': parameter 1 is not of type \'HTMLFormElement\'.')
+  return there(form, submitter)
+}
+
+const entries = (form, submitter, charset = 'UTF-8') => {
+  if (building.has(form)) $.fail('InvalidStateError', 'The form is constructing entry list.')
+  building.add(form)
+  try {
+    const { makeFormData, listOf } = $.use('formdata')
+    const { makeFile } = $.use('blob')
+    const formData = makeFormData([]), list = listOf(formData), found = $.formEntries(form, submitter, makeFile, charset)
+    for (let i = 0; i < found.length; i += 2) {
+      if ($.isNode(found[i])) $.loaded('internals')?.addEntries(list, found[i], found[i + 1])
+      else list.push(found[i], found[i + 1])
+    }
+    fire(form, 'formdata', { formData })
+    return listOf(formData)
+  } finally {
+    building.delete(form)
+  }
+}
+
+const checkSubmitter = (form, submitter, what) => {
+  if (!$.isSubmitter(submitter)) throw new TypeError(`Failed to ${what}: The specified element is not a submit button.`)
+  if ($.formOf(submitter) !== form) $.fail('NotFoundError', `Failed to ${what}: The specified element is not owned by this form element.`)
+}
+
+const check = el => {
+  const bad = $.invalidIn(el)
+  let first = null
+  for (let i = 0; i < bad.length; i++) if (fire(bad[i], 'invalid') && !first) first = bad[i]
+  if (first) {
+    const to = $.focusInside(first)
+    if (to && $.focused() === to) $.reveal(to)
+    else if (to) moveFocus(to, undefined, undefined, undefined, undefined, el => $.reveal(el))
+    $.complain(first)
+  }
+  return !bad.length
+}
+
+const reset = form => {
+  if (!form || resetting.has(form)) return
+  resetting.add(form)
+  try {
+    if (fire(form, 'reset')) $.resetForm(form)
+  } finally {
+    resetting.delete(form)
+  }
+}
+
+$.setHook($.hook('picked'), () => {
+  const picked = $.takePicked()
+  if (!picked) return
+  const [el, hasFiles] = picked
+  if (!hasFiles) return fire(el, 'cancel')
+  fire(el, 'input')
+  fire(el, 'change')
+})
+
+// The field that the user chooses something for in the window, and what it held when the page last heard `input` and `change`.
+let chooser = null, heard = null, changed = null
+
+const choose = el => {
+  heard = changed = $.askChoice(el)
+  chooser = heard === null ? null : el
+}
+
+$.setHook($.hook('chosen'), (value, isDone) => {
+  const el = chooser, now = el && $.putChosen(el, value)
+  if (now === null) return
+  if (now !== heard) {
+    heard = now
+    fire(el, 'input')
+  }
+  if (isDone && now !== changed) {
+    changed = now
+    fire(el, 'change')
+  }
+})
+
+// What the user picked in the window goes into its fields as if they typed it. For a list it is the place of an option.
+$.setHook($.hook('login'), all => {
+  const { change } = $.use('edit')
+  for (let i = 0; i < all.length; i++) {
+    const { 0: el, 1: text } = all[i]
+    moveFocus(el)
+    if (typeof text === 'number') {
+      if ($.chooseOptions(el, [text])) fire(el, 'input'), fire(el, 'change')
+      continue
+    }
+    $.selectAll(el, false)
+    change(el, text ? 'insertText' : 'deleteContentBackward', text)
+  }
+})
+
+$.part({
+  forgetForms() { planned.clear() },
+  beforeClick, afterClick, setSelecting, choose, navigate, codeIn, runAddress, entriesFor, check,
+  clickOn: click, submitForm: submit,
+  click() {
+    if ($.isOff(this) || clicking.has(this)) return
+    clicking.add(this)
+    try {
+      send(this, $.trust($.newEvent('click', { view: window, pointerId: -1 }), false))
+    } finally {
+      clicking.delete(this)
+    }
+  },
+  submit() { sendForm($.thisForm(this), null, false, false) },
+  requestSubmit(submitter = null) {
+    $.thisForm(this)
+    if (submitter !== null) checkSubmitter(this, submitter, 'execute \'requestSubmit\' on \'HTMLFormElement\'')
+    submit(this, submitter)
+  },
+  reset() { reset($.thisForm(this)) },
+  reportValidity() { return check(this) },
+  showPicker() {
+    if (!$.isHtml(this)) throw new TypeError('Illegal invocation')
+    const kind = $.fieldKind(this), isFree = /^(file|choose)$/.test($.clickKind(this))
+    if ($.isDisabled(this) || this.readOnly && /^(text|number|moment)$/.test(kind)) $.fail('InvalidStateError', 'showPicker() cannot be used on immutable controls.')
+    if (!isFree && $.ancestors().some(origin => origin !== window.origin)) $.fail('SecurityError', 'showPicker() called from cross-origin iframe.')
+    if (kind === 'select' && !$.isSeen(this)) $.fail('NotSupportedError', 'showPicker() requires the select is rendered.')
+    if ($.userActed() !== 2) $.fail('NotAllowedError', 'showPicker() requires a user gesture.')
+    if (kind === 'select') $.isOpen(this) || $.use('menu').open(this)
+    else if ($.clickKind(this) === 'file') $.askFiles(this)
+    else if (kind === 'moment' || $.clickKind(this) === 'choose') choose(this)
+    else $.openMenu(this)
+    $.useUpClick()
+  },
+})
+"##

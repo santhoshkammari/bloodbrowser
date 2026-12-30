@@ -1,0 +1,446 @@
+/// Fonts: reading font files, choosing faces, turning text into glyphs and glyphs into pixels.
+namespace font
+
+/// The fonts of a page. A face is known by name before its file is there; asking for text in it
+/// puts it in `wanted`, and the closest face that is loaded stands in until `loaded` brings it.
+pub struct Fonts {
+    /// Lists of family names, as in `font-family`. List 0 is the default font.
+    pub families: Vec<Vec<str>>
+    /// Files someone should load. The page takes them from here.
+    pub wanted: Vec<Want>
+    /// Goes up when what is shown may look different, so layout has to run again.
+    pub version: u64
+    /// The time in milliseconds, which the page keeps up to date, and when that began.
+    pub now: f64 = 0.0
+    pub began: f64 = 0.0
+    /// Since when somebody sees something of the page. Until then no font comes too late for its text.
+    pub seen_since: Option<f64> = .None
+    /// When `show_waiting` has something to do, on the same clock.
+    pub hidden_until: f64 = std.f64.INFINITY
+    /// How many pixels of the screen one here is wide. The heights of letters and lines are whole ones there, so that lines stand evenly.
+    pub grid: f32 = 1.0
+    /// Every word is shaped by itself, and no letter moves towards a space: canvas text, as in Chrome.
+    pub by_words: bool = false
+    /// The screen has more pixels than pages count, however large these are shown. Letters stand one of them higher there if a whole number of
+    /// them below the line is less than the font asks for, as in Chrome on Linux.
+    pub fine: bool = false
+
+    /// Family names in lower case, and lists of their numbers in the order of `families`.
+    priv names: Map<str, ()>
+    priv lists: Map<Vec<u32>, ()>
+    priv fresh_names: u64 = 0
+    priv sources: Vec<Source>
+    /// Numbers for new rules in old places, counting down from the other end.
+    priv spare: u32 = std.u32.MAX
+    /// The files that are here. The first is the built-in font, and so is the first face.
+    priv fonts: Vec<Font>
+    /// Which of them came for a `Source.file`, also when its rule has gone: sheets come back.
+    priv files: Map<u64, u32> = Map.new()
+    /// How many bytes of files may still come.
+    priv room: u64 = MOST_FONTS
+    priv faces: Vec<Face>
+    /// The lists of features and of axes that queries name.
+    priv settings: Map<Vec<Feature>, ()>
+    /// What `font-palette` can say, by the numbers that queries have, what the page says about names in there, and the
+    /// colours that this came down to for a font. The first is the one that the font itself uses.
+    priv palettes: Map<Palette, ()>
+    priv palette_rules: Vec<PaletteRule> = []
+    priv paints: Map<Vec<u32>, ()>
+    /// Every query so far, and what it came down to.
+    priv queries: Map<(Query, u16), ()>
+    priv stacks: Vec<Stack>
+    /// Characters that a stack couldn't settle because a source wasn't here, by those two and `neighbours`.
+    priv waits: Map<(u32, u32, u32), (u32, Need)>
+    /// Where words can be divided, by a hash of the word: layouts ask for the same ones again and again.
+    priv divided: Map<u64, Divided> = Map.new()
+    /// What letters with accents are made of, once a font lacks one.
+    priv accented: Map<u32, (u32, u32)> = Map.new()
+    /// How many fonts of the system were asked for and aren't here yet, and how many times letters of one: `letters.blood`.
+    pub awaited: u32
+    priv strays: Vec<Stray> = []
+    /// Something was in none of the fonts of a stack that are here.
+    priv strayed: bool = false
+    /// Whose shapes characters have that several languages share, when the page doesn't say: `set_language`.
+    priv language: u32 = NOBODY_SAYS
+
+    priv words: Words
+    priv run: Run
+    priv masks: Masks
+    priv stamps: Stamps
+    priv raster: paint.Raster
+}
+
+/// All fonts of a page together, unpacked. The largest ones, for Chinese and its neighbours, take 20 MB.
+const MOST_FONTS: u64 = 400_000_000
+
+/// A font file to load, and `id`, by which `Fonts.loaded` names it.
+pub struct Want {
+    pub id: u32
+    pub what: WantKind
+}
+
+pub enum WantKind {
+    /// From `@font-face`: any of these URLs, best first.
+    Url(Vec<str>)
+    /// A family installed on the system, in lower case, since case doesn't count in these names.
+    Family { name: str, weight: u16, italic: bool }
+    /// Any installed font that has this character.
+    /// `language`: whose shapes it shall have, if several share it, or 0.
+    Character { c: u32, weight: u16, italic: bool, language: u32 }
+    /// Outlines of a font that is here without them, whose number is `id`: `Fonts.ask_letters`.
+    Letters
+}
+
+/// How to pick a face: the `font-family` list, and the style properties that matter.
+@derive(Copy, Eq, Hash)
+pub struct Query {
+    pub families: u32
+    pub weight: u16
+    pub italic: bool
+    /// Small capitals instead of small letters (1) or of all (2), whether the font has them or not.
+    pub caps: u8 = 0
+    /// How wide the letters are, in tenths of a percent.
+    pub stretch: u16 = 1000
+    /// Numbers from `Fonts.settings`: the features that are turned on or off, and where on its axes a variable font is
+    /// to be.
+    pub features: u16 = 0
+    pub axes: u16 = 0
+    /// What isn't made up when the font has none of its own: `NO_BOLD` and its kin.
+    pub without: u8 = 0
+    /// For lines that run down the page, in which these letters stand upright.
+    pub down: bool = false
+    /// What fonts call the language of the text, from `language`, or 0.
+    pub language: u32 = 0
+    /// Where letters lean by another angle than `ITALIC`: `oblique 20deg`, in quarters of a degree. `italic` is only for those
+    /// that lean to the right.
+    pub lean: i16 = 0
+    /// Which colours a font with several sets of them uses: a number from `Fonts.palette`.
+    pub palette: u16 = 0
+    /// Which size letters get, if that isn't the font size.
+    pub size_adjust: css.SizeAdjust = .None
+    pub emoji: css.Emoji = .Normal
+}
+
+/// How far letters lean that are `italic`, in quarters of a degree.
+pub const ITALIC: i16 = 56
+
+/// How far letters lean, to the right.
+pub fn Query.angle(q: Query) -> i16 { if q.lean != 0 { q.lean } else if q.italic { ITALIC } else { 0 } }
+
+pub const NO_BOLD: u8 = 1
+pub const NO_SLANT: u8 = 2
+pub const NO_SMALL_CAPS: u8 = 4
+/// `font-optical-sizing: none`
+pub const NO_OPTICAL: u8 = 8
+/// `text-rendering: geometricPrecision`: letters stand as `Fonts.fine` says on every screen.
+pub const EXACT: u8 = 16
+
+/// A feature of a font and how much of it, or an axis and the place on it. `tag` is the four letters as one number.
+@derive(Copy, Eq, Hash)
+pub struct Feature {
+    pub tag: u32
+    pub value: f32
+}
+
+/// In pixels, for one face and size. `ascent`, `descent`, which is positive, and `line_gap` are whole
+/// ones: together they are `line-height: normal`.
+@derive(Copy)
+pub struct Metrics {
+    pub ascent: f32
+    pub descent: f32
+    pub line_gap: f32
+    pub x_height: f32
+    pub cap_height: f32
+    /// How far the pen moves after a `0`, for `ch`, and after a `水`, for `ic`: less than nothing if that isn't in the first font that may have it.
+    pub zero_width: f32
+    pub water_width: f32 = -1.0
+    /// How far below the baseline an underline starts.
+    pub underline_position: f32
+    pub underline_thickness: f32
+    /// The width of an average letter, and of the box that would hold any glyph: what the `size` of a
+    /// text field counts in.
+    pub average: f32 = 0.0
+    pub widest: f32 = 0.0
+    /// How far the letters reach above the baseline and below it, without accents: together the font size.
+    pub em: (f32, f32)
+    /// The one they are of.
+    pub face: u32 = 0
+    /// `Fonts.grid` for these.
+    pub grid: f32 = 1.0
+}
+
+/// One glyph of shaped text. `at` is the byte in the text where its character starts; glyphs of
+/// one ligature or cluster share it.
+@derive(Copy, Eq)
+pub struct Glyph {
+    pub face: u32
+    pub id: u32
+    pub at: u32
+    /// How far the pen moves, and where to draw relative to it, right and down, in pixels.
+    pub advance: f32
+    pub x: f32
+    pub y: f32
+}
+
+/// How a glyph covers pixels: one byte each, row by row, 255 for full.
+pub struct Mask {
+    /// Where the top left pixel sits relative to the pen, right and down.
+    pub left: i32
+    pub top: i32
+    pub width: u32
+    pub height: u32
+    pub cover: Vec<u8>
+    /// Instead of that, for the stripes of a screen: how much each colour of a pixel gets, as `0xAARRGGBB`, where the first is the most of them.
+    pub colors: Vec<u32> = []
+}
+
+/// What a font file says about itself.
+pub struct FaceInfo {
+    pub family: str
+    /// What programs call that which know no more than four styles of a family: `Arial Black`, `Segoe UI Light`. Often the same.
+    pub old_family: str
+    pub weight: u16
+    /// From 1 to 9, where 5 is the usual one and 3 is `Condensed`.
+    pub width: u16
+    pub italic: bool
+    pub monospace: bool
+    /// Which font of a collection file this is.
+    pub index: u32
+    /// Where on its axes it lies, if it is one of several in there: `named_places`.
+    pub axes: Vec<Feature> = []
+}
+
+pub struct BadFont {
+    pub message: str
+}
+
+/// The family for text that nobody gave a font, and the last one that any other list falls back to.
+pub const LAST_RESORT: str = "-webkit-standard"
+
+/// Without any font, for the time that somebody works with the real ones.
+pub fn Fonts.nothing() -> Fonts {
+    Fonts {
+        families: [], wanted: [], version: 0, names: Map.new(), lists: Map.new(), sources: [], fonts: [],
+        faces: [], settings: Map.new(), palettes: Map.new(), paints: Map.new(), queries: Map.new(), stacks: [], waits: Map.new(), awaited: 0,
+        words: Words.new(), run: Run { pieces: [], steps: 0 }, masks: Masks.new(), stamps: Stamps.new(), raster: paint.Raster.new(),
+    }
+}
+
+pub fn Fonts.new() -> Fonts {
+    let built = built_in()
+    let first = built.face(Look { font: 0, weight: 400, tilted: false, size: 0, bold: false, slant: 0 }, [])
+    let f = Fonts { fonts: [built], faces: [first], ..Fonts.nothing() }
+    let _ = f.family_list([LAST_RESORT])
+    // Scripts hear the name that Chrome has for it.
+    f.families[0] = [if std.os.macos() { "Times" } else { "Times New Roman" }]
+    let _ = f.settings([])
+    let _ = f.palette(.Normal)
+    let _ = f.paints.ensure([], ())
+    f
+}
+
+/// How much another page has from these. Nothing, if some of it belongs to this page or is still on its way here.
+pub fn Fonts.use_for_others(f: Fonts) -> u64 {
+    if f.awaited == 0 && f.wanted.is_empty() && f.stacks.len() < 1000 && !f.sources.any({ s => s.declared || s.state is .Asked }) { f.words.glyphs.len() } else { 0 }
+}
+
+/// Everything but the pictures of letters. The files come with `take_up`.
+pub fn Fonts.for_others(f: Fonts, now: f64) -> Fonts {
+    let out = f.clone()
+    out.masks = Masks.new()
+    out.stamps = Stamps.new()
+    out.now = now
+    out.seen_since = .None
+    out.hidden_until = std.f64.INFINITY
+    out
+}
+
+/// A copy for somebody who paints beside us. What they shaped and drew with the `last` one stays, or they begin with the letters that we have.
+// shortcut: with all files, some MB for each; let them read those of the page once a type for shared bytes can lie in it
+pub fn Fonts.for_painters(mut f: Fonts, move last: Fonts) -> Fonts {
+    let (words, masks, stamps) = (std.mem.replace(mut f.words, Words.new()), std.mem.replace(mut f.masks, Masks.new()), std.mem.replace(mut f.stamps, Stamps.new()))
+    let out = f.clone()
+    if last.version == f.version && !last.masks.list.is_empty() {
+        let Fonts { words: shaped, masks: drawn, stamps: stamped, .. } = move last
+        out.words = move shaped
+        out.masks = move drawn
+        out.stamps = move stamped
+    } else if masks.bytes < FEW_MASKS { out.masks = masks.clone() }
+    f.words = move words
+    f.masks = move masks
+    f.stamps = move stamps
+    out
+}
+
+/// So many bytes are copied quicker than drawn again.
+priv const FEW_MASKS: u64 = 4_000_000
+
+/// How many bytes the files have together.
+pub fn Fonts.weight(f: Fonts) -> u64 {
+    let sum: u64 = 0
+    for x in f.fonts { sum += x.data.len() + x.letters.bytes.len() }
+    sum
+}
+
+/// Stands for all that says how text looks: with the same one, a copy still draws the same letters, and asked for nothing new. `weight` grows with each font,
+/// and with the letters that come later for a large one.
+pub fn Fonts.stage(f: Fonts) -> [u64; 10] {
+    [f.version, f.faces.len(), f.weight(), f.queries.len(), f.settings.len(), f.paints.len(), f.wanted.len(), f.strays.len(), f.lists.len(), 2 * f.palettes.len() + if f.masks.lacks { 1 } else { 0 }]
+}
+
+/// The page is put away, and the files of its fonts lie in `files` until one that has them gets to work. They can have 20 MB, so all pages of a
+/// process share them.
+pub fn Fonts.put_down(mut f: Fonts, mut files: Vec<Vec<u8>>) {
+    for x in mut f.fonts {
+        let i = x.place ?? files.len()
+        x.place = .Some(i)
+        if i == files.len() { files.push(std.mem.take(mut x.data)) } else { std.mem.swap(mut x.data, mut files[i]) }
+    }
+}
+
+/// The page gets to work.
+pub fn Fonts.take_up(mut f: Fonts, mut files: Vec<Vec<u8>>) { for x in mut f.fonts { if x.place is .Some(i) { std.mem.swap(mut x.data, mut files[i]) } } }
+
+/// Whether one of `files` is for this page.
+pub fn Fonts.has_file(f: Fonts, i: u64) -> bool { f.fonts.any({ x => x.place == .Some(i) }) }
+
+/// Whether nobody asked for anything yet.
+pub fn Fonts.is_new(f: Fonts) -> bool { f.queries.is_empty() && f.sources.is_empty() && f.lists.len() == 1 }
+
+/// Nothing keeps a stack number across a whole new layout. Glyphs keep their face numbers.
+pub fn Fonts.forget_stacks(mut f: Fonts) {
+    f.queries = Map.new()
+    f.stacks = []
+    f.waits = Map.new()
+    f.words = Words.new()
+    f.strays = []
+    f.version += 1
+}
+
+/// Lets go of what was shaped, drawn and stamped: pages that nobody sees make it again when they show.
+pub fn Fonts.let_go(mut f: Fonts) {
+    f.forget_stacks()
+    f.masks = Masks.new()
+    f.stamps = Stamps.new()
+    f.raster = paint.Raster.new()
+    f.run.pieces.clear()
+}
+
+/// Lists of features and axes after which close values share a number, and after which there are no more. An animation
+/// along an axis goes through a new one with every frame.
+priv const MANY_SETTINGS: u64 = 500
+priv const MOST_SETTINGS: u64 = 2000
+
+/// The number for a list of features or of axes. Equal lists share one, and the empty list has 0.
+pub fn Fonts.settings(mut f: Fonts, move list: Vec<Feature>) -> u16 {
+    if f.settings.len() >= MANY_SETTINGS { for x in mut list { x.value = f32.from_bits(x.value.to_bits() & 0xFFFF_0000) } }
+    if f.settings.len() >= MOST_SETTINGS && !f.settings.contains(list) { return 0 }
+    f.settings.ensure(move list, ()).to_u16()
+}
+
+/// The list that `settings` gave this number.
+pub fn Fonts.settings_at(f: Fonts, i: u16) -> Vec<Feature> { known_list(f.settings, i).to_owned() }
+
+/// The same to look at. A number that nobody gave out here stands for the empty list: `drawn_outside` in `layout` asks for styles that
+/// have theirs from other fonts.
+@inline
+fn known_list(settings: Map<Vec<Feature>, ()>, i: u16) -> view Vec<Feature> from { settings } {
+    let all = settings.keys_view()
+    all[if i < all.len() { i } else { 0 }]
+}
+
+/// The number for a list with one more feature turned on, unless that says something about it.
+pub fn Fonts.settings_plus(mut f: Fonts, list: u16, name: str) -> u16 { f.settings_with([Feature { tag: tag(name), value: 1.0 }], list) }
+
+/// The number for the settings of a face together with those that were asked for, which count more.
+fn Fonts.settings_with(mut f: Fonts, own: Vec<Feature>, asked: u16) -> u16 {
+    if own.is_empty() { return asked }
+    let list = f.settings_at(asked)
+    for x in own { if !list.any({ y => y.tag == x.tag }) { list.push(x) } }
+    js.sort_by(mut list, { a, b => a.tag.cmp(b.tag) })
+    f.settings(move list)
+}
+
+/// The features that are on or off where a query uses a face.
+fn Fonts.features_at(mut f: Fonts, stack: u64, face: u32) -> u16 {
+    let own = f.settings_at(f.faces[face].look.features)
+    f.settings_with(own, f.stacks[stack].query.features)
+}
+
+/// Whether the first face that `q` finds has a character itself.
+pub fn Fonts.first_has(mut f: Fonts, q: Query, size: f32, c: u32) -> bool {
+    let face = f.first_face(q, size)
+    f.fonts[f.faces[face].look.font].glyph(c) != 0
+}
+
+/// Metrics of the first face that `q` finds. Unless it is `shown`, nothing goes by them until somebody calls `want`, and no font of the page comes for them.
+pub fn Fonts.metrics(mut f: Fonts, q: Query, size: f32, shown: bool = true) -> Metrics {
+    let stack = if shown { f.shown_stack(q, size) } else { f.stack(q, size) }
+    let first = f.face_for_lines(stack, shown)
+    let face = if f.swell(first, size) is .Some((other, _, _)) { other } else { first }
+    // Every line asks for them, and some fonts say how high an x is only by its outline.
+    if f.stacks[stack].metrics.find({ x => x.0 == size && x.1 == (f.grid, f.fine) && x.2.face == face }) is .Some(known) { return known.2 }
+    let font = f.fonts[f.faces[face].look.font]
+    let m = Metrics { face, ..font.measure(f.faces[face], size, f.grid, f.fine) }
+    // Another one has them where this one may not show them.
+    let (zero, water) = (f.face_for_letter(stack, 0x30) ?? face, f.face_for_letter(stack, 0x6C34) ?? face)
+    if zero != face { m.zero_width = f.fonts[f.faces[zero].look.font].measure(f.faces[zero], size, f.grid).zero_width }
+    if water != face { m.water_width = f.fonts[f.faces[water].look.font].measure(f.faces[water], size, f.grid).water_width }
+    if q.down {
+        let own = f.fonts[f.faces[zero].look.font]
+        m.zero_width = if own.glyph('0') == 0 { size } else { own.fall(f.faces[zero], own.glyph('0'), size * f.faces[zero].look.adjust, f.grid).0 }
+    }
+    if f.stacks[stack].metrics.len() == MANY_SIZES { f.stacks[stack].metrics.clear() }
+    f.stacks[stack].metrics.push((size, (f.grid, f.fine), m))
+    m
+}
+
+/// A stack knows the metrics for as many. What grows by an animation goes through a new one with every frame.
+priv const MANY_SIZES: u64 = 16
+
+/// The same where `grid` pixels of what it is drawn on are one here.
+pub fn Fonts.metrics_on(mut f: Fonts, grid: f32, q: Query, size: f32) -> Metrics {
+    let own = std.mem.replace(mut f.grid, if grid > 0.0 && grid.is_finite() { grid } else { 1.0 })
+    let m = f.metrics(q, size)
+    f.grid = own
+    m
+}
+
+/// `Fonts.shape_line` in the same way.
+pub fn Fonts.shape_on(mut f: Fonts, grid: f32, q: Query, size: f32, text: str, back: bool, mut out: Vec<Glyph>) {
+    let own = std.mem.replace(mut f.grid, grid)
+    f.shape_line(q, size, text, back, mut out)
+    f.grid = own
+}
+
+/// The first face of these that may show a letter, even if it doesn't have it.
+priv fn Fonts.face_for_letter(mut f: Fonts, stack: u64, c: u32) -> Option<u32> {
+    let i = f.stacks[stack].picks.find_index({ p => p.face != NO_FACE && !p.stand_in && within(f.sources[p.source].ranges, c) })?
+    f.stacks[stack].needs(i)
+    .Some(f.stacks[stack].picks[i].face)
+}
+
+/// See `Font.baseline`, for the font of a glyph.
+pub fn Fonts.baseline(f: Fonts, face: u32, name: str, size: f32) -> Option<f32> { f.fonts[f.faces[face].look.font].baseline(tag(name), size * f.faces[face].look.adjust) }
+
+/// What `font-size-adjust: from-font` stands for: how large the first font has it by itself.
+pub fn Fonts.aspect(mut f: Fonts, q: Query, size: f32) -> f32 {
+    let face = f.first_face(Query { size_adjust: .None, ..q }, size)
+    f.fonts[f.faces[face].look.font].aspect(f.faces[face], q.size_adjust)
+}
+
+/// How far the font of a glyph reaches above and below the baseline, and the space between its lines. The built-in font,
+/// which stands in for others, asks for nothing.
+pub fn Fonts.heights(f: Fonts, face: u32, size: f32) -> (f32, f32, f32) {
+    let font = f.faces[face].look.font
+    if font == 0 { (0.0, 0.0, 0.0) } else { f.fonts[font].heights(f.faces[face], size * f.faces[face].look.adjust, f.grid, f.fine) }
+}
+
+/// `Metrics.em` for the font of a glyph.
+pub fn Fonts.em(f: Fonts, face: u32, size: f32) -> (f32, f32) { f.fonts[f.faces[face].look.font].em(size * f.faces[face].look.adjust) }
+
+/// See `face_for_lines`. Asks for the fonts on the way.
+priv fn Fonts.first_face(mut f: Fonts, q: Query, size: f32, shown: bool = true) -> u32 {
+    let stack = if shown { f.shown_stack(q, size) } else { f.stack(q, size) }
+    f.face_for_lines(stack, shown)
+}

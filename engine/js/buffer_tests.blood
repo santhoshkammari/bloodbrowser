@@ -1,0 +1,278 @@
+namespace js
+
+/// `new class(...args)`
+priv fn make(mut p: page.Page, class: Proto, args: [Value]) -> Value fails { Throw } {
+    let ctor = p.vm.ctor(class)
+    let .Native(f) = p.vm.objs[ctor.id].kind else { return UNDEFINED }
+    for i in 0..args.len() { p.vm.exec.stack[p.vm.exec.top.to_u64() + i] = args[i] }
+    call_native(mut p, f.call, UNDEFINED, Args { base: p.vm.exec.top, len: args.len().to_u32(), new_target: ctor.value(), data: UNDEFINED })?
+}
+
+/// The elements of a typed array as text.
+priv fn shown(mut p: page.Page, v: Value) -> str fails { Throw } { to_text(mut p, call_on(mut p, v, "join", [])?)? }
+
+priv fn typed_of(mut p: page.Page, class: Proto, numbers: [f64]) -> Value fails { Throw } {
+    let v = make(mut p, class, [Value.int(numbers.len())])?
+    for i in 0..numbers.len() { view_set(mut p, v.as_obj(), i, Value.num(numbers[i]))? }
+    v
+}
+
+test "each kind of element keeps what fits, the way the standard rounds and wraps" {
+    let p = page.Page.new()
+    let inputs: [f64; 8] = [300.7, -1.5, 2.5, 3.5, 4294967298.0, 1.0e300, std.f64.NAN, std.f64.NEG_INFINITY]
+    for (class, want) in [
+        (Proto.Int8Array, "44,-1,2,3,2,0,0,0"), (.Uint8Array, "44,255,2,3,2,0,0,0"), (.Uint8ClampedArray, "255,0,2,4,255,255,0,0"),
+        (.Int16Array, "300,-1,2,3,2,0,0,0"), (.Uint16Array, "300,65535,2,3,2,0,0,0"), (.Int32Array, "300,-1,2,3,2,0,0,0"),
+        (.Uint32Array, "300,4294967295,2,3,2,0,0,0"), (.Float16Array, "300.75,-1.5,2.5,3.5,Infinity,Infinity,NaN,-Infinity"),
+        (.Float32Array, "300.70001220703125,-1.5,2.5,3.5,4294967296,Infinity,NaN,-Infinity"),
+        (.Float64Array, "300.7,-1.5,2.5,3.5,4294967298,1e+300,NaN,-Infinity"),
+    ] {
+        let v = typed_of(mut p, class, inputs)?
+        assert shown(mut p, v)? == want
+    }
+}
+
+test "a half rounds once, straight from a double" {
+    let p = page.Page.new()
+    // Halfway between two halves but for one bit far to the right, which rounding to a float first
+    // would lose.
+    let v = typed_of(mut p, .Float16Array, [1.00048828125, 1.0004882812500002, 2.9802322387695312e-8, 2.980232238769532e-8, 65519.99, 65520.0])?
+    assert shown(mut p, v)? == "1,1.0009765625,0,5.960464477539063e-8,65504,Infinity"
+}
+
+test "BigInt arrays wrap at 64 bits and refuse numbers" {
+    let p = page.Page.new()
+    let v = make(mut p, .BigInt64Array, [Value.int(2)])?
+    let big = p.vm.new_bigint(std.bigint.BigInt.from_u64(std.u64.MAX - 1))
+    view_set(mut p, v.as_obj(), 0, big)?
+    assert shown(mut p, v)? == "-2,0"
+    assert (try view_set(mut p, v.as_obj(), 1, ZERO)).is_err()
+    let other = make(mut p, .BigUint64Array, [v])?
+    assert shown(mut p, other)? == "18446744073709551614,0"
+    assert (try make(mut p, .Int8Array, [v])).is_err()
+}
+
+test "views follow a buffer that changes its length" {
+    let p = page.Page.new()
+    let options = p.vm.new_object()
+    p.vm.put(options, "maxByteLength", Value.int(16))
+    let b = make(mut p, .ArrayBuffer, [Value.int(8), options.value()])?
+    let all = make(mut p, .Uint16Array, [b])?
+    let part = make(mut p, .Uint16Array, [b, Value.int(2), Value.int(2)])?
+    let lengths: Vec<u64> = [p.vm.view_length(all.as_obj()), p.vm.view_length(part.as_obj())]
+    for n in [5u64, 6, 16, 1] {
+        let _ = call_on(mut p, b, "resize", [Value.int(n)])?
+        lengths.push(p.vm.view_length(all.as_obj()))
+        lengths.push(p.vm.view_length(part.as_obj()))
+    }
+    assert lengths == [4, 2, 2, 0, 3, 2, 8, 2, 0, 0]
+    assert get(mut p, part.as_obj(), Key.from_index(0))? == UNDEFINED
+    assert (try call_on(mut p, part, "fill", [ZERO])).is_err()
+    assert (try call_on(mut p, b, "resize", [Value.int(17)])).is_err()
+}
+
+test "a transferred buffer leaves its views empty, and what it had moves on" {
+    let p = page.Page.new()
+    let v = typed_of(mut p, .Uint8Array, [1.0, 2.0, 3.0])?
+    let b = get_name(mut p, v.as_obj(), .Buffer)?
+    let next = call_on(mut p, b, "transfer", [Value.int(5)])?
+    assert p.vm.view_length(v.as_obj()) == 0 && !has(mut p, v.as_obj(), Key.from_index(0))?
+    set(mut p, v.as_obj(), Key.from_index(0), TRUE)?
+    assert (try call_on(mut p, b, "slice", [])).is_err() && (try make(mut p, .Uint8Array, [b])).is_err()
+    let moved = make(mut p, .Uint8Array, [next])?
+    assert shown(mut p, moved)? == "1,2,3,0,0"
+}
+
+test "sizes nobody can have are refused" {
+    let p = page.Page.new()
+    for n in [1.0e15f64, 9.0e18, -1.0, 2147483649.0, std.f64.INFINITY] {
+        assert (try make(mut p, .ArrayBuffer, [Value.num(n)])).is_err()
+        assert (try make(mut p, .Uint8Array, [Value.num(n)])).is_err()
+    }
+    assert (try make(mut p, .Float64Array, [Value.num(268435457.0)])).is_err()
+    let b = make(mut p, .ArrayBuffer, [Value.int(8)])?
+    for args in [[b, Value.int(1), UNDEFINED], [b, Value.int(16), UNDEFINED], [b, Value.int(4), Value.int(2)], [b, ZERO, Value.num(9.0e15)]] {
+        assert (try make(mut p, .Uint32Array, args)).is_err()
+    }
+}
+
+test "all buffers together have a limit, which counts those that are in use" {
+    let p = page.Page.new()
+    p.vm.buffer_bytes = MAX_BUFFERS - 10
+    assert (try make(mut p, .ArrayBuffer, [Value.int(11)])).is_err()
+    let b = make(mut p, .ArrayBuffer, [Value.int(8)])?
+    assert (try call_on(mut p, b, "transfer", [Value.int(11)])).is_err()
+    let (longer, size) = (call_on(mut p, b, "transfer", [Value.int(9)])?, p.vm.key("byteLength"))
+    assert get_value(mut p, longer, size)? == Value.int(9)
+    collect(mut p)
+    assert p.vm.buffer_bytes < 100 && (try make(mut p, .ArrayBuffer, [Value.int(11)])).is_ok()
+}
+
+test "a builtin that can't get rid of garbage gives up before the memory is gone" {
+    let p = page.Page.new()
+    p.vm.debt_limit = 4 * MAX_DEBT
+    p.vm.debt = 2 * MAX_DEBT
+    // What was there before it began is no reason.
+    assert eval_text(mut p, "[3, 1, 2].sort((a, b) => a - b).join()") == "1,2,3"
+    // As if it had begun with nothing.
+    p.vm.exec.nesting = 1
+    p.vm.exec.had = 0
+    assert eval_text(mut p, "new Uint8Array({ [Symbol.iterator]: () => ({ next: () => ({ value: 1 }) }) })") == "Uncaught RangeError: Out of memory"
+}
+
+test "a number is an element of a typed array or nothing" {
+    let p = page.Page.new()
+    let v = typed_of(mut p, .Uint8Array, [7.0])?.as_obj()
+    let proto = p.vm.proto(.Uint8Array)
+    for name in ["1", "-0", "1.5", "Infinity", "NaN", "-1", "1e+21"] {
+        p.vm.put(proto, name, TRUE)
+        let k = p.vm.key(name)
+        assert get(mut p, v, k)? == UNDEFINED && !has(mut p, v, k)? && delete(mut p, v, k)?
+        set(mut p, v, k, TRUE)?
+        assert !define_own(mut p, v, k, Desc.data(TRUE, OPEN))? && own_keys(mut p, v)?.len() == 1
+    }
+    // These are spelled differently from what `String` would give, so they are names.
+    for name in ["01", "1.0", "+1", "1e21", "-", "In"] {
+        let k = p.vm.key(name)
+        set(mut p, v, k, TRUE)?
+        assert get(mut p, v, k)? == TRUE
+    }
+    assert define_own(mut p, v, Key.from_index(0), Desc.data(Value.int(9), OPEN))? && view_get(mut p, v, 0) == Value.int(9)
+    assert !define_own(mut p, v, Key.from_index(0), Desc.data(Value.int(9), WRITABLE))? && !delete(mut p, v, Key.from_index(0))?
+}
+
+test "parts of one buffer are copied as if there were two" {
+    let p = page.Page.new()
+    let v = typed_of(mut p, .Uint8Array, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let _ = call_on(mut p, v, "copyWithin", [Value.int(2), ZERO, Value.int(4)])?
+    assert shown(mut p, v)? == "1,2,1,2,3,4"
+    let b = get_name(mut p, v.as_obj(), .Buffer)?
+    let wide = make(mut p, .Uint16Array, [b])?
+    let bytes = make(mut p, .Uint8Array, [b, ZERO, Value.int(3)])?
+    let _ = call_on(mut p, wide, "set", [bytes])?
+    assert shown(mut p, wide)? == "1,2,1"
+}
+
+test "sorting puts -0 before 0 and NaN last" {
+    let p = page.Page.new()
+    for class in [Proto.Float16Array, .Float32Array, .Float64Array] {
+        let v = typed_of(mut p, class, [3.0, std.f64.NAN, 0.0, std.f64.INFINITY, -0.0, -2.5, std.f64.NEG_INFINITY])?
+        if p.vm.objs[v.index()].kind is .View(w) { p.vm.typed_sort(w) }
+        assert shown(mut p, v)? == "-Infinity,-2.5,0,0,3,Infinity,NaN"
+        assert view_get(mut p, v.as_obj(), 2).bits == Value.num(-0.0).bits && view_get(mut p, v.as_obj(), 3) == ZERO
+    }
+    let v = typed_of(mut p, .Int16Array, [5.0, -300.0, 299.0, -1.0])?
+    if p.vm.objs[v.index()].kind is .View(w) { p.vm.typed_sort(w) }
+    assert shown(mut p, v)? == "-300,-1,5,299"
+}
+
+test "a DataView reads both byte orders and checks its bounds" {
+    let p = page.Page.new()
+    let b = make(mut p, .ArrayBuffer, [Value.int(8)])?
+    let d = make(mut p, .DataView, [b, Value.int(1)])?
+    let _ = call_on(mut p, d, "setInt32", [ZERO, Value.int(0x01020304)])?
+    assert call_on(mut p, d, "getInt32", [ZERO])? == Value.int(0x01020304) && call_on(mut p, d, "getInt32", [ZERO, TRUE])? == Value.int(0x04030201)
+    assert call_on(mut p, d, "getUint16", [Value.int(1)])? == Value.int(0x0203)
+    let bytes = make(mut p, .Uint8Array, [b])?
+    assert shown(mut p, bytes)? == "0,1,2,3,4,0,0,0"
+    for i in [-1.0f64, 4.0, 9.0e15] { assert (try call_on(mut p, d, "getInt32", [Value.num(i)])).is_err() }
+    p.vm.put(d.as_obj(), "0", TRUE)
+    assert own_keys(mut p, d.as_obj())?.len() == 1
+}
+
+test "base64 and hexadecimal go both ways" {
+    let p = page.Page.new()
+    let ctor = p.vm.ctor(.Uint8Array).value()
+    for (text, want) in [("", ""), ("Zg==", "102"), ("Zm8=", "102,111"), ("Zm9v", "102,111,111"), (" Z m9v\nYg", "102,111,111,98"), ("/+8=", "255,239")] {
+        let s = p.vm.new_str(text.clone()).value()
+        let v = call_on(mut p, ctor, "fromBase64", [s])?
+        assert shown(mut p, v)? == want
+        let back = to_text(mut p, call_on(mut p, v, "toBase64", [])?)?
+        assert text.contains(" ") || back == text
+    }
+    for text in ["Z", "Zg=", "Zg===", "Z===", "Zm9v=", "Zm9$", "Zmé=", "-_8="] {
+        let s = p.vm.new_str(text.clone()).value()
+        assert (try call_on(mut p, ctor, "fromBase64", [s])).is_err()
+    }
+    let s = p.vm.new_str("00ffA0").value()
+    let v = call_on(mut p, ctor, "fromHex", [s])?
+    assert shown(mut p, v)? == "0,255,160"
+    assert to_text(mut p, call_on(mut p, v, "toHex", [])?)? == "00ffa0"
+    // What came before a mistake is written.
+    let odd = p.vm.new_str("0102zz").value()
+    assert (try call_on(mut p, v, "setFromHex", [odd])).is_err()
+    assert shown(mut p, v)? == "1,2,160"
+}
+
+test "Atomics work on whole numbers and give the old one" {
+    let p = page.Page.new()
+    let global = p.vm.global
+    let atomics = get(mut p, global, p.vm.key("Atomics"))?
+    let v = typed_of(mut p, .Int8Array, [100.0, 0.0])?
+    assert call_on(mut p, atomics, "add", [v, ZERO, Value.int(100)])? == Value.int(100)
+    assert call_on(mut p, atomics, "load", [v, ZERO])? == Value.num(-56.0)
+    assert call_on(mut p, atomics, "compareExchange", [v, ZERO, Value.int(200), Value.int(5)])? == Value.num(-56.0)
+    assert call_on(mut p, atomics, "store", [v, Value.int(1), Value.num(-0.5)])? == ZERO
+    assert shown(mut p, v)? == "5,0"
+    assert (try call_on(mut p, atomics, "load", [v, Value.int(2)])).is_err()
+    let floats = typed_of(mut p, .Float32Array, [1.0])?
+    assert (try call_on(mut p, atomics, "load", [floats, ZERO])).is_err()
+    // Nobody made a BigInt here before.
+    let q = page.Page.new()
+    assert eval_text(mut q, "const a = new BigInt64Array(2); [Atomics.load(a, 0), Atomics.compareExchange(a, 1, 0n, -5n), Atomics.exchange(a, 1, 7n), Atomics.load(a, 1)].join()") == "0,0,-5,7"
+}
+
+test "typed arrays run functions over their elements" {
+    let p = page.Page.new()
+    assert eval_text(mut p, r##"
+        const a = new Uint8Array([5, 1, 4]);
+        [a.map((x) => x * 100), a.filter((x) => x > 1), a.toSorted((x, y) => y - x), a.reduce((x, y) => x + y),
+            a.findLast((x) => x < 5), Uint8Array.from({ length: 3 }, (_, i) => i * 2), Float32Array.of(1.5, 2), a.sort()].join(' ')
+    "##) == "244,100,144 5,4 5,4,1 10 4 0,2,4 1.5,2 1,4,5"
+}
+
+test "many elements at once are what one after the other would be" {
+    let p = page.Page.new()
+    let _ = eval_text(mut p, "var order = [], odd = { valueOf() { order.push('odd'); return 7 } }, text = (f) => { try { return String(f()) } catch (e) { return e.name } }")
+    for (script, want) in [
+        ("[new Uint8Array(7).fill(300, 1, -2), new Float32Array(5).fill(0.5, 3), new BigInt64Array(3).fill(-2n), new Uint8Array([1, 2]).subarray(1).fill(9), new Float64Array(4).fill(-0).every((x) => Object.is(x, -0))]", "0,44,44,44,44,0,0 0,0,0,0.5,0.5 -2,-2,-2 9 true"),
+        ("[new Uint8Array([1, 300, -1, 1.9, , '5', odd, NaN]), new Uint8ClampedArray([1.5, 2.5, 300, -4, true, null]), new BigInt64Array([1n, -1n]), text(() => new Uint8Array([1, 2n])), text(() => new BigInt64Array([1]))]", "1,44,255,1,0,5,7,0 2,2,255,0,1,0 1,-1 TypeError TypeError"),
+        ("[new Uint8Array(new Set([3, 4])), Uint8Array.from([5, 6, '7']), Uint8Array.from('123'), Uint8Array.from([1, 2], (x) => x * 2), Uint8Array.from({ length: 2, 0: 8, 1: 9 }), text(() => Uint8Array.from(null))]", "3,4 5,6,7 1,2,3 2,4 8,9 TypeError"),
+        // From each kind to each, also where the bytes stay as they are.
+        ("((all, wrong) => { for (const A of all) for (const B of all) { const from = new A([-1, 200, 70000, 3.5]), to = new B(5), one = new B(5); to.set(from, 1); from.forEach((x, i) => one[i + 1] = x); if (to.join() !== one.join() || new B(from).join() !== one.subarray(1).join()) wrong.push(A.name + B.name) } return [all.length, ...wrong] })([Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array], [])", "10"),
+        ("((a) => { a.set([1, 70000, 'x', odd], 1); return [a, text(() => new Uint8Array(2).set([1, 2, 3])), order] })(new Int16Array(5))", "0,1,4464,0,7 RangeError odd,odd"),
+        ("[new Uint8Array([1, 2, 1]).indexOf(1, 1), new Uint8Array([1]).indexOf('1'), new Uint8Array([44]).indexOf(300), new Uint8Array([9, 0, 7, 0]).subarray(1).indexOf(-0, 1), new Uint8Array([1]).indexOf(1.5), new Float32Array([0.5, NaN, -0]).indexOf(0), new BigInt64Array([1n, 2n]).indexOf(2n)]", "2 -1 -1 2 -1 2 1"),
+        ("[new Float32Array([NaN]).indexOf(NaN), new Float32Array([1, NaN]).includes(NaN), new Uint8Array([1]).includes(NaN), new BigInt64Array([1n]).includes(1)]", "-1 true false false"),
+        ("['ab'.repeat(3), 'x'.padStart(6, 'abc'), 'x'.padEnd(4, 'ab'), 'banana'.lastIndexOf('an'), 'banana'.lastIndexOf('an', 2), 'banana'.lastIndexOf(''), 'ab'.lastIndexOf('b', 0)]", "ababab abcabx xaba 3 1 6 -1"),
+    ] { assert eval_text(mut p, "$script.join(' ')") == want }
+}
+
+test "a callback may take the elements away" {
+    let p = page.Page.new()
+    assert eval_text(mut p, r##"
+        const b = new ArrayBuffer(4, { maxByteLength: 8 }), a = new Uint8Array(b), seen = []
+        a.fill(7)
+        a.forEach((x, i) => { seen.push(x); if (i === 1) b.resize(1) })
+        const c = new Uint8Array([3, 2, 1])
+        c.sort((x, y) => { if (!c.buffer.detached) c.buffer.transfer(); return x - y })
+        String(seen) + ' ' + a.length + ' ' + c.length
+    "##) == "7,7,, 1 0"
+}
+
+test "a buffer may name more room than it can get" {
+    let p = page.Page.new()
+    assert eval_text(mut p, r##"
+        const b = new ArrayBuffer(3, { maxByteLength: 2 ** 34 }), tries = f => { try { return f() } catch (e) { return e.name } }
+        b.resize(9);
+        [b.byteLength, b.maxByteLength, tries(() => b.resize(2 ** 33)), b.byteLength, tries(() => new ArrayBuffer(3, { maxByteLength: 2 ** 34 + 1 }))].join()
+    "##) == "9,17179869184,RangeError,9,RangeError"
+}
+
+test "loops up to the length of a typed array end where it ends" {
+    let p = page.Page.new()
+    assert eval_text(mut p, r#"{ const n = x => { let k = 0; for (let i = 0; i < x.length; i++) k++; return k + '/' + x.length };
+        const b = new Uint8Array(16), grows = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 })), own = new Uint8Array(5); Object.defineProperty(own, 'length', { value: 3 });
+        const said = [b, new Float64Array(b.buffer), b, new Uint8Array(b.buffer, 3, 2), { length: 2 }, [1], 'abc', new DataView(b.buffer), own, b, grows].map(n); grows.buffer.resize(8); said.push(n(grows)); b.buffer.transfer(); said.push(n(b));
+        const all = Object.getPrototypeOf(Uint8Array.prototype), was = Object.getOwnPropertyDescriptor(all, 'length'); Object.defineProperty(all, 'length', { get() { return 1 }, configurable: true }); said.push(n(new Uint8Array(5))); Object.defineProperty(all, 'length', was); said.push(n(new Uint8Array(5))); said.join(' ') }"#)
+        == "16/16 2/2 16/16 2/2 2/2 1/1 3/3 0/undefined 3/3 16/16 4/4 8/8 0/0 1/1 5/5"
+}

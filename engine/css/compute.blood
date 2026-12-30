@@ -1,0 +1,596 @@
+namespace css
+
+/// The number of a style. Equal styles have the same.
+pub fn Cascade.number(mut k: Cascade, mut c: Css, s: Style) -> u32 {
+    let hash = s.hash()
+    if k.known_styles.get_cloned(hash) is .Some(i) && c.styles[i] == s { return i }
+    let i = c.styles.len().to_u32()
+    c.styles.push(s)
+    k.known_styles.insert(hash, i)
+    i
+}
+
+/// The part of a style that children see, unless a rule says `inherit` for more. It is a style of its
+/// own, with everything else at its initial value.
+pub fn Cascade.seen_by_children(mut k: Cascade, mut c: Css, style: u32) -> u32 {
+    while k.seen.len() < c.styles.len() { k.seen.push(NOTHING) }
+    if k.seen[style] != NOTHING { return k.seen[style] }
+    let s = Style.inherit(c.styles[style])
+    s.vars = k.vars.sets[s.vars].inherited
+    // Items of a flex or grid container turn into blocks.
+    let display = c.styles[style].display
+    if display is .Flex | .InlineFlex | .Grid | .InlineGrid || display.is_math() { s.display = .Flex }
+    if c.styles[style].keeps_lines() { s.display = .RubyText }
+    s.old_box = c.styles[style].old_box && display is .Flex | .InlineFlex
+    let i = k.number(mut c, s)
+    k.seen[style] = i
+    i
+}
+
+/// What a style is known by: the one around it, the list of what matched, and which `Pseudo` it is for.
+fn made_key(from: u32, list: u32, pseudo: Pseudo) -> u64 { from.to_u64() << 32 | (list.to_u64() * (LISTS + 1) + pseudo.index()) }
+
+/// The style of `n`, or of a pseudo-element of it, from the list of what matched and the style around.
+pub fn Cascade.style_for(
+    mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, list: u32, pseudo: Pseudo, from: u32,
+) -> u32 {
+    k.look_at(d, n)
+    let hinted = pseudo == .None && may_have_hints(d, n)
+    // What is in a drawing gets larger with it, so that its lengths stay as they are.
+    let is_drawn = c.styles[from].zoom != 1.0 && d.nodes[n.i].space == .Svg && d.nodes[d.nodes[n.i].parent.i].space == .Svg
+    let key = made_key(from, list, pseudo)
+    // In a drawing only its own attributes count, and pages have the same icon many times.
+    let alike = !is_drawn && (!hinted || d.nodes[n.i].space == .Svg && n != d.html())
+    if hinted && alike { key = hints_key(c, d, n, key) }
+    let m = k.lists[list]
+    if alike && m.flags & MEASURES == 0 && k.made.get_cloned(key) is .Some(i) { return i }
+    let end = k.ranks.len()
+    let ranks = k.ranks_of(m, pseudo, c.styles[from])
+    let s = k.compute(mut c, d, mut fonts, if hinted { n } else { dom.NONE }, ranks, c.styles[from], pseudo, n == d.html(), m.flags, if is_drawn { 1.0 / c.styles[from].zoom } else { 0.0 })
+    k.ranks.truncate(end)
+    // The page as a whole scrolls with the bars of the root or the body.
+    if pseudo == .None && m.at[7] < m.at[10] && (s.overflow_x is .Scroll | .Auto || s.overflow_y is .Scroll | .Auto || n == d.html() || d.nodes[n.i].parent == d.html()) {
+        k.old_bars(mut c, d, mut fonts, m, mut s)
+    }
+    let i = k.number(mut c, s)
+    // What is a share of a container isn't the same in another one.
+    if std.mem.replace(mut k.shares, false) { k.note_measures(list) } else if alike { k.made.insert(key, i) }
+    i
+}
+
+/// The style that a pseudo-element would have, for scripts that ask about one that isn't there.
+pub fn Css.style_unseen(mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, pseudo: Pseudo) -> Style {
+    if n.i >= c.of_node.len() || c.of_node[n.i] == 0 { return Style.inherit(c.style(n)) }
+    let k = c.take_cascade()
+    let _ = k.find_again(mut c, d, mut fonts, n)
+    let s = k.part_style(mut c, d, mut fonts, n, pseudo, c.of_node[n.i])
+    c.cascade = move k
+    s
+}
+
+/// The style of a pseudo-element from what `find_again` found for `n`, which has the style `own`.
+priv fn Cascade.part_style(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, pseudo: Pseudo, own: u32) -> Style {
+    let start = k.ranks.len()
+    let flags = k.keep_ranks(pseudo.index())
+    if pseudo.is_button() {
+        flags |= k.keep_ranks(pseudo.by_lines(c.styles[own]).index())
+        sort_ranks(mut k.ranks, start)
+    }
+    let around = c.styles[if flags & PEEKS == 0 { k.seen_by_children(mut c, own) } else { own }]
+    k.around = k.container_at(d, n)
+    let s = k.compute(mut c, d, mut fonts, dom.NONE, span(start, k.ranks.len()), around, pseudo, false, 0)
+    k.ranks.truncate(start)
+    k.shares = false
+    s
+}
+
+/// The style that scripts may know of `n`, or of a part of it. In a link that the user followed that is as if nobody had, and elsewhere
+/// there is none, for it is no other.
+// shortcut: of a pseudo-element that moves, the colours are those that it has at rest; have `shown_as` for them, too, when a page shows that
+pub fn Css.style_as_new(mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, pseudo: Pseudo) -> Option<Style> {
+    // Whatever is in the outermost of these links can have a colour from there.
+    let path: Vec<dom.NodeId> = []
+    let links: u64 = 0
+    let at = n
+    while at.is_some() && at.i < c.of_node.len() && c.of_node[at.i] != 0 {
+        path.push(at)
+        if is_link(d, at) && is_followed(d, at) { links = path.len() }
+        at = flat_parent(d, at)
+    }
+    if links == 0 { return .None }
+    let real: Option<Style> = if pseudo == .None { .None } else if c.pseudo(n, pseudo) is .Some(i) { .Some(c.styles[i]) } else { .Some(c.style_unseen(d, mut fonts, n, pseudo)) }
+    let k = c.take_cascade()
+    k.as_new = true
+    let up = flat_parent(d, path[links - 1])
+    let style = if up.is_some() { c.of_node[up.i] } else { 0 }
+    for i in 0..links {
+        let x = path[links - 1 - i]
+        let list = k.find_again(mut c, d, mut fonts, x)
+        k.around = k.container_at(d, flat_parent(d, x))
+        let from = k.around(mut c, d, x, list, style, style)
+        let plain = k.style_for(mut c, d, mut fonts, x, list, .None, from)
+        style = k.shown_as(mut c, d, mut fonts, x, list, from, plain)
+    }
+    let out = if real is .Some(s) {
+        let part = k.part_style(mut c, d, mut fonts, n, pseudo, style)
+        c.colored_as(s, part)
+    } else { c.styles[style] }
+    k.as_new = false
+    c.cascade = move k
+    .Some(out)
+}
+
+/// Finds out where `n` stands among its siblings and what its attributes say, if any declaration asks for that.
+fn Cascade.look_at(mut k: Cascade, d: dom.Dom, n: dom.NodeId) {
+    if k.scratch.quotes {
+        k.said = [dom.Attr { name: if a.is_plain() { a.name.clone() } else { dom.split_prefix(a.name).1 }, value: a.value.clone(), space: a.space } for a in d.nodes[n.i].attrs]
+        k.says_html = d.folds_names(n)
+    }
+    if !k.scratch.counts { return }
+    let nth = Nth { a: 0, b: 0, from_end: false, of_type: false, list: NO_LIST }
+    let (before, after) = (k.sel.place(d, mut k.m, nth, 0, n), k.sel.place(d, mut k.m, Nth { from_end: true, ..nth }, 0, n))
+    k.place = .Some((before, before + after - 1))
+    k.who = n.i
+}
+
+/// What `::-webkit-scrollbar` and its parts say, in the words of `scrollbar-width` and `scrollbar-color`. As in Chrome nothing, where the page has one of these.
+priv fn Cascade.old_bars(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, m: Matched, mut s: Style) {
+    let bar = c.scrollings[s.scrolling]
+    if bar.bar != .Auto || s.bar_thumb.is_some() { return }
+    let parts: [Pseudo; 3] = [.Scrollbar, .ScrollbarThumb, .ScrollbarTrack]
+    let found = [k.compute(mut c, d, mut fonts, dom.NONE, Span { from: m.at[p.index()], to: m.at[p.index() + 1] }, s, p, false, 0) for p in parts]
+    let width = if found[0].width is .Length(l) && !l.is_share() { l.px } else { 15.0 }
+    let height = if found[0].height is .Length(l) && !l.is_share() { l.px } else { 15.0 }
+    // In whole pixels of the screen, and one that has less is none.
+    let (width, height) = ((width * c.scale).floor() / c.scale, (height * c.scale).floor() / c.scale)
+    bar.bar = if found[0].display == .None || width <= 0.0 || height <= 0.0 { .None } else if width <= 10.0 { .Thin } else { .Auto }
+    if bar.bar != .None && m.at[7] < m.at[8] { bar.old_size = (width, height) }
+    if found[1].background_color.rgba & 255 != 0 { bar.old_colors = .Some((found[1].background_color, found[2].background_color)) }
+    s.scrolling = intern(mut c.scrollings, mut c.known, 18, bar)
+}
+
+/// Works out a style. `hinted` is the element whose attributes count, or `NONE`, and `flags` those of the list. `zoom` is 0 as long as
+/// nobody knows what the declarations say about that.
+pub fn Cascade.compute(
+    mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, hinted: dom.NodeId, ranks: Span, around: Style, pseudo: Pseudo, root: bool,
+    flags: u16, zoom: f32 = 0.0,
+) -> Style {
+    let parent = if zoom == 0.0 { around } else { c.zoomed(around, zoom) }
+    // They take after their element, but stand elsewhere.
+    if pseudo.is_lead() {
+        parent.display = .Block
+        parent.old_box = false
+    }
+    let x = Cx.new(parent, k.view ?? k.scratch.view)
+    // A marker doesn't take these from its item. Inside of that its spaces are like those of other text.
+    if pseudo == .Marker {
+        x.s = Style { text_transform: .None, text_indent: px(0.0), text_align: .End, text_align_last: .Auto, unicode_bidi: .Isolate, font_numbers: TABULAR, ..x.s }
+        if !x.s.list_inside { x.s.white_space = .Pre }
+    }
+    if pseudo == .DetailsContent { x.s.display = .Block }
+    x.quirks = d.quirks
+    x.place = k.place
+    x.who = (k.who.to_u64() + 1) << 16 | pseudo.index()
+    x.root = root
+    x.is_dark = c.is_dark
+    x.root_size = (if root { 16.0 } else { k.root_size }) * parent.zoom
+    x.root_line = (if root { 19.2 } else { k.root_line }) * parent.zoom
+    if !root { x.root_metrics = enlarged(k.root_metrics, parent.zoom) }
+    if !k.containers.outer.is_empty() { x.room = k.room_in(c, k.around, x.view) }
+    let order = k.ranks.slice(ranks.from.to_u64(), ranks.to.to_u64())
+    if flags & STARTS != 0 && !k.starts { order = [r for r in order if k.block(r).flags & STARTS == 0] }
+    if k.pose is .Some(_) {
+        order.push(POSE)
+        sort_ranks(mut order, 0)
+    }
+    x.s.vars = k.vars_for(mut c, order, parent.vars, x)
+    if pseudo == .Highlight { x.s = x.s.lit_by(parent) }
+    let colored: u8 = 0
+    for step in 0..3 {
+        let phase: u8 = step.to_u8()
+        x.theme = .None
+        let level = BROWSER
+        let layer: u64 = 0
+        // What `revert`, `revert-layer` and `revert-rule` go back to, if some rule does.
+        let browser = x.s
+        let below = x.s
+        let before = x.s
+        for i in 0..=order.len() {
+            // The page's rules start here, if it has any.
+            if level == BROWSER && (i == order.len() || order[i] >> LEVEL != BROWSER) {
+                level = PAGE
+                if root && phase == Prop.phase(.ColorScheme) {
+                    for text in k.schemes { apply_text(mut c, mut x, .ColorScheme, text) }
+                    c.is_dark = x.s.scheme.dark
+                    x.is_dark = c.is_dark
+                    x.s.scheme.said = 0
+                }
+                if k.scratch.reverts > 0 { browser = x.so_far(mut c, mut fonts) }
+                if phase != 0 && x.view.forced is .Some(f) && c.adjusts(x.s) {
+                    // The browser knows which text belongs to a link and which background belongs to a button.
+                    let ground = if x.s.background_color.rgba & 255 == 0 { opaque(f.canvas) } else { x.s.background_color }
+                    x.theme = if pseudo == .Highlight { .Some((opaque(f.selected_text), opaque(f.selected))) } else { .Some((x.s.color, ground)) }
+                }
+                if hinted.is_some() { if x.s.zoom == 1.0 { hints(mut c, mut k, d, hinted, mut x, phase) } else { enlarged_hints(mut c, mut k, d, hinted, mut x, phase) } }
+            }
+            if i == order.len() { break }
+            let rank = order[i]
+            if k.scratch.reverts > 0 && rank >> LAYER != layer { below = x.so_far(mut c, mut fonts) }
+            layer = rank >> LAYER
+            let block = k.block(rank)
+            if block.phases >> phase & 1 == 0 { continue }
+            if k.scratch.reverts > 1 { before = x.so_far(mut c, mut fonts) }
+            let important = rank >> LEVEL >= PAGE_IMPORTANT
+            // Important ones have their trees in the other order.
+            let tree = if important { rank >> TREE & 7 ^ 7 } else { rank >> TREE & 7 }
+            let of_page = tree > OWN_TREE
+            x.tree = tree.to_u8()
+            for j in block.decls.from..block.decls.to {
+                let decl = k.sheets[block.sheet].decls[j]
+                if decl.important != important || decl.prop == .Custom || decl.prop != .All && decl.prop.phase() != phase && !(decl.prop == .Font && phase == 1) { continue }
+                if flags & CUED != 0 && of_page && !decl.prop.is_for_cues(flags) || !pseudo.takes(decl.prop) { continue }
+                if pseudo == .Highlight && block.share != .NoColors { colored = decl.colors(colored) }
+                if block.share != .Colors && !(rank >> LEVEL is BROWSER | BROWSER_IMPORTANT) {
+                    if decl.prop.dresses() && !(decl.value is .Common(.Revert)) { x.s.dressed = true }
+                    match decl.prop {
+                        .Margin | .MarginBlock => { x.s.own_margins = 3 }
+                        .MarginTop | .MarginBlockStart => x.s.own_margins |= 1
+                        .MarginBottom | .MarginBlockEnd => x.s.own_margins |= 2
+                        .ContentVisibility => { x.s.own_visibility = true }
+                        _ => {}
+                    }
+                }
+                // The size goes by the letters of the parent, if by any, and the height of a line by the lines of the parent.
+                if decl.prop is .FontSize | .Font | .LineHeight && k.sheets[block.sheet].uses_font {
+                    if phase == 0 { x.metrics = fonts.metrics(x.parent.standing_font(), x.parent.font_size) }
+                    let by = if zoom == 0.0 { 1.0 } else { zoom }
+                    let size = x.parent.font_size / by
+                    x.parent_line = .Some(if x.parent.line_height is .Px(h) { h } else { line_px(x.parent.line_height, size, fonts.metrics(x.parent.standing_font(), size)) * by })
+                }
+                // Of `font` only the line is left to do in the second round.
+                let done: Option<Style> = if decl.prop == .Font && phase == 1 || block.share != .All { .Some(x.s) } else { .None }
+                k.put(mut c, mut x, block, decl, phase, pseudo, browser, below, before)
+                if done is .Some(s) { x.s = if block.share == .Colors { c.colored_as(s, x.s) } else if decl.prop == .Font && phase == 1 { Style { line_height: x.s.line_height, ..s } } else { c.colored_as(x.s, s) } }
+            }
+        }
+        if phase == 0 {
+            if x.view.forced.is_some() && c.adjusts(x.s) { x.s.scheme = Scheme { dark: x.view.dark, said: 3 } }
+            if k.forced_em is .Some((_, forced)) { x.zoom = forced }
+            if zoom == 0.0 && x.zoom != 1.0 { return k.compute(mut c, d, mut fonts, hinted, ranks, around, pseudo, root, flags, x.zoom) }
+            if x.zoom != 1.0 { c.keep_extra(mut x.s, .Zoom, Extra { zoom: x.zoom, ..c.extra(x.s, .Zoom) }) }
+            if x.family != 0 {
+                x.s.font_family = fonts.family_list(c.families[x.family])
+                x.s.monospace = c.families[x.family] == ["monospace"]
+            }
+            // In all browsers this one is smaller than others, as long as nobody asks for a length.
+            if x.s.size_word != 0 && (x.s.monospace != parent.monospace || x.by_word && x.s.monospace) {
+                x.s.font_size = size_named(x.s.size_word, x.s.monospace) * x.s.zoom
+            } else if x.s.monospace != parent.monospace && !x.s.fixed_size {
+                x.s.font_size *= if x.s.monospace { 13.0 / 16.0 } else { 16.0 / 13.0 }
+            }
+            if x.by_depth && x.s.math_depth != parent.math_depth {
+                x.s.font_size = (x.s.font_size * depth_scale(mut fonts, parent, x.s.math_depth)).min(MAX_FONT_SIZE)
+                k.by_font = true
+            }
+            if k.forced_em is .Some((size, _)) { x.s.font_size = size * x.s.zoom }
+            c.settle_font(mut fonts, mut x.s)
+            c.space_again(mut x.s)
+            if x.s.size_adjust.value() < 0.0 {
+                x.s.size_adjust = x.s.size_adjust.with(fonts.aspect(x.s.standing_font(), x.s.font_size))
+                x.measures = true
+            }
+            x.metrics = fonts.metrics(x.s.standing_font(), x.s.font_size, false)
+            x.s.line_height = parent.line_height
+            x.settled_size = .Some(x.s.font_size)
+            if root {
+                x.root_size = x.s.font_size
+                x.root_metrics = x.metrics
+            }
+            if std.mem.replace(mut k.vars.waits, false) { x.s.vars = k.vars_for(mut c, order, parent.vars, x) }
+        } else if phase == 1 {
+            if k.forced_ink is .Some(ink) { x.s.color = ink }
+            // These start as `currentcolor`.
+            x.s.border_color = all_edges(x.s.color)
+            x.s.outline_color = x.s.color
+            x.s.decoration_color = if pseudo == .Highlight && parent.decoration_color != parent.color { parent.decoration_color } else { x.s.color }
+            // Typed ones know the size and colour of the text only now.
+            if k.vars.syntaxes.len() > 1 { x.s.vars = k.vars_for(mut c, order, parent.vars, x) }
+        }
+    }
+    if x.theme.is_some() {
+        x.s.text_shadow = 0
+        x.s.box_shadow = 0
+        x.s.bar_thumb = .None
+        x.s.bar_track = .None
+        x.s.accent_color = .None
+        if x.s.background != 0 && !c.backgrounds[x.s.background].any({ b => b.image is .Url(_) | .Fade { .. } }) { x.s.background = 0 }
+    }
+    if flags & ON_TOP != 0 && pseudo is .None | .Backdrop {
+        if x.s.position != .Fixed { x.s.position = .Absolute }
+        // What is on top always has a box.
+        if x.s.display == .Contents { x.s.display = .Block }
+    }
+    if pseudo == .None && flags & (CONTROL | SHOWN) != 0 { x.s.display = shown_as(x.s.display, flags) }
+    // A legend is never a part of a line, wherever it is.
+    if pseudo == .None && flags & (CONTROL | CHECK) == LEGEND { x.s.display = x.s.display.as_block() }
+    x.s.overlay = flags & (ON_TOP | LEAVES) == ON_TOP && pseudo == .None
+    if x.s.content_visibility == .Auto {
+        x.s.own_width.auto = true
+        x.s.own_height.auto = true
+        c.keeps_sizes = true
+    }
+    // Pages that give all inputs a border and padding don't mean these, unless they draw them themselves.
+    if pseudo == .None && flags & (CONTROL | CHECK) == CONTROL | CHECK && x.s.appearance != .None {
+        x.s.border_style = all_edges(.None)
+        x.s.padding = all_edges(px(0.0))
+    }
+    // As in Chrome the look of the system has lines as high as its letters need, but not where a page says `appearance: button`, as many do.
+    if pseudo == .None && flags & (CONTROL | PUSHED) == CONTROL | PUSHED && x.s.appearance == .Auto && !x.s.dressed { x.s.line_height = .Normal }
+    if pseudo == .Highlight { x.s.dressed = parent.dressed || colored != 0 }
+    if x.s.letter_size != 0.0 { x.raise_letter(mut fonts, pseudo) }
+    if x.s.display == .Contents && flags & (CONTROL | BUTTON) == MATHML && pseudo == .None { x.s.display = .None }
+    // Nothing else can be a part of a formula.
+    if x.s.display.is_math() && (flags & (CONTROL | BUTTON) != MATHML || pseudo != .None) { x.s.display = if x.s.display == .Math { .Inline } else { .Block } }
+    finish(mut c, mut x)
+    // Whatever is in a group, nothing around it moves, and nothing in it gets out.
+    if pseudo == .ScrollMarkerGroup { x.s.contain |= if x.s.position is .Absolute | .Fixed { CONTAIN_LAYOUT } else { CONTAIN_LAYOUT | CONTAIN_SIZE } }
+    k.add_tries(mut c, mut x, pseudo)
+    x.s.feature_set = fonts.settings(c.features_of(x.s, fonts.families[x.s.font_family]))
+    x.s.plain_font = x.s.plain_font & ~font.EXACT | if x.s.extra.kept != 0 && c.says(x.s, .TextRendering, "geometricprecision") { font.EXACT } else { 0 }
+    k.shares = k.shares || x.shares || std.mem.replace(mut k.vars.shares, false)
+    // Even if no text is in it.
+    if std.mem.replace(mut k.vars.measures, false) || x.measures {
+        fonts.want(x.s.standing_font(), x.s.font_size)
+        k.by_font = true
+    }
+    if root { k.take_root(x.s, x.metrics) }
+    x.s
+}
+
+/// Notes what `rem` and its kin mean.
+fn Cascade.take_root(mut k: Cascade, s: Style, m: font.Metrics) {
+    k.root_size = s.font_size / s.zoom
+    k.root_line = line_px(s.line_height, s.font_size, m) / s.zoom
+    k.root_metrics = enlarged(m, 1.0 / s.zoom)
+}
+
+/// What a font says about letters `k` times as large.
+priv fn enlarged(m: font.Metrics, k: f32) -> font.Metrics { font.Metrics { x_height: m.x_height * k, cap_height: m.cap_height * k, zero_width: m.zero_width * k, water_width: m.water_width * k, ..m } }
+
+/// Puts attributes into effect where `zoom` enlarges things: they count in pixels of CSS, and so does all that their lengths are shares of.
+@cold
+priv fn enlarged_hints(mut c: Css, mut k: Cascade, d: dom.Dom, n: dom.NodeId, mut x: Cx, phase: u8) {
+    let (z, parent, metrics, root_size, root_line, root_metrics) = (x.s.zoom, x.parent, x.metrics, x.root_size, x.root_line, x.root_metrics)
+    x.s = c.zoomed(x.s, 1.0 / z)
+    x.parent = c.zoomed(parent, 1.0 / z)
+    x.metrics = enlarged(metrics, 1.0 / z)
+    x.root_size /= z
+    x.root_line /= z
+    x.root_metrics = enlarged(root_metrics, 1.0 / z)
+    hints(mut c, mut k, d, n, mut x, phase)
+    x.s = c.zoomed(x.s, z)
+    x.parent = parent
+    x.metrics = metrics
+    x.root_size = root_size
+    x.root_line = root_line
+    x.root_metrics = root_metrics
+}
+
+/// Asks fonts for their numbers of the axes and the colours that a style names.
+fn Css.settle_font(c: Css, mut fonts: font.Fonts, mut s: Style) {
+    s.axis_set = fonts.settings(c.features[s.font_variations].clone())
+    s.palette_set = if s.font_palette == 0 { 0 } else { fonts.palette(c.palettes[s.font_palette].clone()) }
+}
+
+/// `initial-letter`: a first letter stands beside the text like a float, and its capitals reach from the tops of those in the
+/// first line down to a later baseline. One that floats anyway only gets that size, and doesn't sink.
+priv fn Cx.raise_letter(mut x: Cx, mut fonts: font.Fonts, pseudo: Pseudo) {
+    if pseudo != .FirstLetter || x.s.position is .Absolute | .Fixed {
+        x.s.letter_size = -x.s.letter_size.abs()
+        x.s.letter_sink = -x.s.letter_sink.abs()
+        return
+    }
+    x.measures = true
+    let m = fonts.metrics(x.parent.font(), x.parent.font_size)
+    let own = measured(x.metrics.cap_height / x.s.font_size.max(1.0e-3), 0.7).to_f32()
+    x.s.font_size = ((x.s.letter_size - 1.0) * line_px(x.parent.line_height, x.parent.font_size, m) + m.cap_height) / own
+    if x.s.float == .None { x.s.float = if x.parent.direction == .Rtl { .Right } else { .Left } } else { x.s.letter_sink = 0.0 }
+}
+
+/// What an element is that shows something else than the boxes in it.
+priv fn nature(d: dom.Dom, n: dom.NodeId) -> u16 {
+    if d.nodes[n.i].space == .Math { return MATHML }
+    if d.nodes[n.i].space == .Svg { return if d.nodes[n.i].tag == .Svg && d.nodes[d.nodes[n.i].parent.i].space != .Svg { SHOWN } else { 0 } }
+    match d.nodes[n.i].tag {
+        .Button => CONTROL | BUTTON
+        .Input => match d.input_type(n) { .Image => SHOWN, .Checkbox | .Radio => CONTROL | CHECK, .Submit | .Reset | .Button => CONTROL | PUSHED, _ => CONTROL }
+        .Textarea | .Select | .Progress | .Meter => CONTROL
+        .Legend => LEGEND
+        .Img | .Video | .Audio | .Canvas | .Iframe | .Frame | .Object | .Embed | .Br | .Wbr => SHOWN
+        _ => 0
+    }
+}
+
+/// How such an element is shown: it can't be a part of a table, and without a box of its own there is nothing left of it.
+priv fn shown_as(display: Display, flags: u16) -> Display {
+    match display {
+        .Contents => if flags & BUTTON != 0 { .Contents } else { .None }
+        .Table | .ListItem if flags & CONTROL != 0 => .Block
+        .Inline | .InlineItem | .InlineTable | .TableRow | .TableCell | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup | .TableCaption
+            if flags & CONTROL != 0 => .InlineBlock
+        _ => display
+    }
+}
+
+/// Whether rules can say something about a property for this pseudo-element.
+@inline
+fn Pseudo.takes(p: Pseudo, prop: Prop) -> bool {
+    match p {
+        .Marker => prop.is_for_markers()
+        .FirstLine => prop.is_for_first_lines()
+        .FirstLetter => prop.is_for_first_letters()
+        .Highlight => prop.is_for_highlights()
+        .Placeholder => !(prop is .WritingMode | .Direction | .TextOrientation)
+        _ => true
+    }
+}
+
+/// Whether a `::marker` can have it: what text inherits, what it says, and how it moves.
+priv fn Prop.is_for_markers(p: Prop) -> bool {
+    let i = Prop.index(p)
+    p.is_inherited() && !(p is .ListStyle | .ListStyleType | .ListStyleImage | .ListStylePosition | .TextIndent | .TextAlign | .TextAlignLast) || p is .Content | .UnicodeBidi | .All | .Transition | .Animation | .AnimationRange
+        || i >= Prop.index(.TransitionProperty) && i <= Prop.index(.AnimationRangeEnd)
+}
+
+/// Whether a `::first-line` can have it: how its letters look, and what is behind them.
+priv fn Prop.is_for_first_lines(p: Prop) -> bool {
+    let i = Prop.index(p)
+    i >= Prop.index(.FontFamily) && i <= Prop.index(.WordSpacing) || i >= Prop.index(.FontFeatureSettings) && i <= Prop.index(.FontKerning)
+        || i >= Prop.index(.FontSynthesisWeight) && i <= Prop.index(.TextDecorationSkipInk) || i >= Prop.index(.VerticalAlign) && i <= Prop.index(.TextDecorationThickness)
+        || i >= Prop.index(.BackgroundColor) && i <= Prop.index(.Opacity) || i >= Prop.index(.AnimationName) && i <= Prop.index(.AnimationRangeEnd)
+        || p is .All | .Color | .TextJustify | .TextUnderlineOffset | .TextTransform | .TextShadow | .Visibility | .RubyPosition | .FontSmoothing | .TextDecorationInset | .Font
+        | .FontVariant | .FontSynthesis | .TextDecoration | .Background | .BackgroundPosition | .Animation | .AnimationRange
+}
+
+/// The same for a `::first-letter`, which can have edges of its own, too, and float.
+priv fn Prop.is_for_first_letters(p: Prop) -> bool {
+    let i = Prop.index(p)
+    p.is_for_first_lines() || i >= Prop.index(.MarginTop) && i <= Prop.index(.BorderImageRepeat) || i >= Prop.index(.CornerTopLeftShape) && i <= Prop.index(.CornerBottomLeftShape)
+        || i >= Prop.index(.MarginInlineStart) && i <= Prop.index(.BorderEndEndRadius) || i >= Prop.index(.Margin) && i <= Prop.index(.PaddingBlock)
+        || i >= Prop.index(.Border) && i <= Prop.index(.BorderRadius) || i >= Prop.index(.CornerShape) && i <= Prop.index(.CornerLeftShape) || p is .InitialLetter | .Float
+}
+
+/// Whether pages can set this for a part of a subtitle, as its flags say.
+priv fn Prop.is_for_cues(p: Prop, flags: u16) -> bool {
+    let i = Prop.index(p)
+    if i >= Prop.index(.BackgroundColor) && i <= Prop.index(.BackgroundAttachment) || p is .Background | .BackgroundPosition { return flags & CUE_BOX == 0 }
+    if flags & CUE_TEXT != 0 { return false }
+    p is .Color | .Opacity | .Visibility | .TextShadow | .WhiteSpace | .WhiteSpaceCollapse | .TextWrapMode | .Outline | .OutlineWidth | .OutlineStyle | .OutlineColor
+        | .TextDecoration | .TextDecorationLine | .TextDecorationStyle | .TextDecorationColor | .TextDecorationThickness | .Font | .FontVariant
+        || i >= Prop.index(.FontFamily) && i <= Prop.index(.LineHeight) || i >= Prop.index(.FontFeatureSettings) && i <= Prop.index(.FontKerning)
+        || i >= Prop.index(.TransitionProperty) && i <= Prop.index(.AnimationRangeEnd) || p is .Transition | .Animation | .AnimationRange
+}
+
+/// Puts one declaration into effect.
+fn Cascade.put(
+    mut k: Cascade, mut c: Css, mut x: Cx, block: Block, decl: Decl, phase: u8, pseudo: Pseudo, browser: Style, below: Style, before: Style,
+) {
+    // A highlight inherits all that it can have.
+    let unset: Common = if pseudo == .Highlight { .Inherit } else { .Unset }
+    match decl.value {
+        .Plain => {
+            let v: [Token] = k.sheets[block.sheet].tokens.view_of()[decl.tokens.from..decl.tokens.to]
+            // It was tried when its sheet was read.
+            let _ = put_value(mut c, mut x, decl.prop, v, pseudo, true)
+            if decl.prop is .BreakBefore | .BreakAfter {
+                let old: Break = if old_break(c.words.text(decl.name)) == "column" { .Column } else { .Page }
+                if x.s.break_before == .Always { x.s.break_before = old }
+                if x.s.break_after == .Always { x.s.break_after = old }
+            }
+        }
+        .Common(word) => put_common(mut c, mut x, decl.prop, if word == .Unset { unset } else { word }, phase, browser, below, before)
+        .Open => {
+            let out = Known { text: "", tokens: [] }
+            k.scope = VarScope { parent: x.parent.vars, start: x.s.vars }
+            let ok = k.fill_decl(mut c, x, block.sheet, block.text, decl, mut out)
+            let (a, b) = trim(out.tokens, 0, out.tokens.len())
+            let v: [Token] = out.tokens.view_of()[a..b]
+            if ok && v.len() == 1 && v[0].kind == .Name && keyword<Common>(c.words.text(v[0].word)) is .Some(word) {
+                put_common(mut c, mut x, decl.prop, if word == .Unset { unset } else { word }, phase, browser, below, before)
+            } else if !ok || sends_secrets(c, v) || !put_value(mut c, mut x, decl.prop, v, pseudo) {
+                put_common(mut c, mut x, decl.prop, unset, phase, browser, below, before)
+            }
+            if decl.prop is .Fill | .Stroke { x.s.keep_paint(mut c, decl.prop, k.sheets[block.sheet].text_of(block.text, decl.tokens)) }
+        }
+    }
+}
+
+/// Keeps how a `fill` or `stroke` with a `var()` is written.
+fn Style.keep_paint(mut s: Style, mut c: Css, p: Prop, move text: str) {
+    let i = intern(mut c.strings, mut c.known, 1, move text)
+    c.fills_by_vars = true
+    if p == .Fill { s.fill_text = i } else { s.stroke_text = i }
+}
+
+/// Remembers what a value hangs on besides the style.
+fn Cx.note(mut x: Cx, c: Css, t: Token) {
+    if t.kind == .Function && x.place.is_some() && is_counting(c.words.text(t.word)) { x.shares = true }
+    if t.kind != .Dimension { return }
+    x.shares = x.shares || t.unit.is_of_container()
+    x.measures = x.measures || t.unit.is_of_letters()
+}
+
+priv fn put_value(mut c: Css, mut x: Cx, p: Prop, v: [Token], pseudo: Pseudo, is_valid: bool = false) -> bool {
+    for t in v { x.note(c, t) }
+    // For a highlight this is not what the one around it has.
+    if p == .Color && pseudo == .Highlight && v.len() == 1 && v[0].kind == .Name && lower(c, v[0].word) == "currentcolor" {
+        x.s.color = BELOW
+        return true
+    }
+    let ok = if is_valid { try_apply(mut c, mut x, p, v) } else { apply(mut c, mut x, p, v) }
+    // For these it means that there is nothing, which isn't the same as an empty text.
+    if p == .Content && v.len() == 1 && v[0].kind == .Name && lower(c, v[0].word) == "none" {
+        // A marker has the number of its item instead when nobody says anything.
+        if pseudo is .Before | .After { x.s.content = .None } else if pseudo == .Marker { x.s.content = .Some(0) }
+    }
+    ok
+}
+
+/// The style that the declarations so far make, with what only joins it once all of them are there.
+priv fn Cx.so_far(x: Cx, mut c: Css, mut fonts: font.Fonts) -> Style {
+    let s = x.s
+    if x.family != 0 {
+        s.font_family = fonts.family_list(c.families[x.family])
+        s.monospace = c.families[x.family] == ["monospace"]
+    }
+    if x.zoom != 1.0 { c.keep_extra(mut s, .Zoom, Extra { zoom: x.zoom, ..c.extra(s, .Zoom) }) }
+    if x.translate is .Some(_) || x.rotate is .Some(_) || x.scale is .Some(_) { s.turns = intern(mut c.turns, mut c.known, 17, [x.translate, x.rotate, x.scale]) }
+    if x.transition != Timing.new() { s.transition = intern(mut c.transitions, mut c.known, 12, x.transition.clone()) }
+    if x.animation != Timing.new() { s.animation = intern(mut c.animations, mut c.known, 13, x.animation.clone()) }
+    s
+}
+
+/// Puts a keyword that every property takes into effect.
+priv fn put_common(mut c: Css, mut x: Cx, p: Prop, word: Common, phase: u8, browser: Style, below: Style, before: Style) {
+    let all = p == .All
+    let parts: Vec<Prop> = if all { [Prop.at(i) for i in Prop.index(.Color)..Prop.index(.InsetInlineStart)] } else { p.longhands() }
+    for q in parts {
+        if all && (q is .Direction | .UnicodeBidi || q.phase() != phase) { continue }
+        if q == .FontFamily { x.family = 0 }
+        if q == .FontSize {
+            x.by_depth = false
+            x.by_word = false
+        }
+        let takes = word == .Inherit || word == .Unset && q.is_inherited()
+        let from = if takes { x.parent } else if word == .Revert { browser } else if word == .RevertLayer { below } else if word == .RevertRule { before } else { x.initial() }
+        if q == .Zoom { x.zoom = c.extras[from.extra.own].zoom }
+        x.copy_motion(c, q, from, takes)
+        x.copy_timelines(mut c, q, from)
+        x.copy_turn(c, q, from)
+        if !x.copy_layers(mut c, q, from) && !x.copy_border_image(mut c, q, from) && !x.copy_gap_rule(mut c, q, from) && !x.copy_offset(mut c, q, from) && !x.copy_casting(mut c, q, from) && !x.copy_extra(mut c, q, from) && !x.copy_anchoring(mut c, q, from) && !x.copy_scrolling(mut c, q, from) { copy_prop(q, from, mut x.s) }
+        if takes { follow_text(mut c, mut x, q) }
+    }
+}
+
+/// Makes an inherited colour that goes by that of the text in the parent go by the one here.
+// shortcut: styles keep `currentcolor` for borders and backgrounds only, so of the others this takes any that is the same as the text's
+priv fn follow_text(mut c: Css, mut x: Cx, p: Prop) {
+    let (color, same) = match p {
+        .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => {
+            let side = p.after(.BorderTopColor)
+            (x.parent.border_color.at(side), x.parent.own_edges >> side.to_u8() & 1 == 0)
+        }
+        .BackgroundColor => (x.parent.background_color, x.parent.own_edges & LIKE_TEXT != 0)
+        .OutlineColor => (x.parent.outline_color, true)
+        .TextDecorationColor => (x.parent.decoration_color, true)
+        .BoxShadow => {
+            let all = c.shadows[x.s.box_shadow].clone()
+            for one in mut all { if one.color == x.parent.color { one.color = x.s.color } }
+            x.s.box_shadow = intern(mut c.shadows, mut c.known, 5, move all)
+            return
+        }
+        _ => return
+    }
+    let said = c.wides[color.wide].said
+    if said != 0 { apply_text(mut c, mut x, p, c.strings[said].clone()) } else if same && color == x.parent.color { apply_text(mut c, mut x, p, "currentcolor") }
+}

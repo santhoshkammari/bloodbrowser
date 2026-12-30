@@ -1,0 +1,600 @@
+/// Pictures of films are unpacked beside the page, in other threads, so that scripts, scrolling and painting don't wait for them: that
+/// takes most of the time there is from one to the next. The page puts what has to be unpacked into `Near.packed`. Whoever runs the
+/// process has an `Unpacker` for that elsewhere, does its jobs, gives the pictures their pixels, and brings them back with
+/// `Page.unpacked`.
+namespace page
+
+/// A packed picture.
+pub struct Packed {
+    /// `Player.round`: which film it is from, and since which jump.
+    round: u32
+    /// What a new decoder has to know. Without one it goes on with the last.
+    track: Option<media.Track>
+    /// `None`: nobody wants any more of this round.
+    sample: Option<media.Sample>
+    terms: FilmTerms
+    /// The pixels of a picture that is over, whose memory can have others.
+    spare: Vec<u32>
+}
+
+/// How the page wants a picture.
+@derive(Copy)
+struct FilmTerms {
+    order: FilmOrder
+    /// From then on it is too late for it, on the page's clock: it is left out if no other needs it.
+    late: f64
+    /// As in `Player`.
+    size: (u32, u32)
+    is_read: bool
+    /// Nobody wants its pixels.
+    is_bare: bool = false
+    /// It is one of those that `FilmAim` is about, which says how large it is and when it is too late. And when it is due, in seconds of the film.
+    aimed: bool = false
+    time: f64 = 0.0
+}
+
+/// When it is due, on the page's clock. A film that stands still lets others go first.
+priv fn FilmTerms.due(t: FilmTerms, a: FilmAim) -> f64 { t.limit(a) - TOO_LATE }
+
+/// From when on it is too late for it.
+priv fn FilmTerms.limit(t: FilmTerms, a: FilmAim) -> f64 { if !t.aimed { t.late } else if a.clock.rate > 0.0 { a.clock.comes_to(t.time) + TOO_LATE } else { std.f64.INFINITY } }
+
+/// Whether there is little time left for it. As long as there is enough, fewer threads do with less work.
+priv fn FilmTerms.hurries(t: FilmTerms, now: f64, a: FilmAim) -> bool {
+    let late = t.limit(a)
+    t.order != .Shows || late == std.f64.INFINITY || now > late - TOO_LATE - ENOUGH_TIME
+}
+
+/// Whether nobody wants it any more: the film jumped, or is gone.
+priv fn FilmTerms.is_over(t: FilmTerms, round: u32, a: FilmAim) -> bool { t.aimed && round != a.clock.round }
+
+@derive(Copy, Eq)
+enum FilmOrder {
+    /// It is to be seen.
+    Shows
+    /// It was over when it was sent: somebody comes back to a film. Some of these show, so that it moves again at once.
+    CatchesUp
+    /// It only helps to unpack others.
+    Helps
+}
+
+/// An unpacked picture.
+pub struct FilmShot {
+    /// Without its planes, if `pixels` are all that somebody wants.
+    picture: media.Picture
+    /// Upright, and as large as they show.
+    pixels: Option<paint.Bitmap>
+    /// They are there instead.
+    tray: Option<Tray> = .None
+    /// At this size the page wanted it in case the small window closed.
+    later: Option<(u32, u32)> = .None
+}
+
+/// What became of a sample.
+pub enum Upshot {
+    Shot(FilmShot)
+    /// It is broken or left out, or only helps to unpack others.
+    Nothing
+    /// Nobody here can unpack these.
+    Strange
+}
+
+pub struct Unpacked {
+    pub round: u32
+    made: Upshot
+    terms: FilmTerms
+    /// By how many quarters it has to be turned to the right.
+    turn: u8
+    is_broken: bool = false
+}
+
+/// What the other threads have. One of them reads samples, which can't be shared, and another one makes the pictures of that meanwhile, with the
+/// help of more. So a large picture holds up the others only if many of them come in a row.
+pub struct Unpacker {
+    pub reads: FilmIn = FilmIn {}
+    pub makes: FilmOut = FilmOut {}
+}
+
+/// What the one that reads hears from the page, and from the other one.
+pub enum FilmWord {
+    Sample(Packed)
+    /// What became of a sample of this round is known, and the memory of what was read, for the next one.
+    Done(u32)
+    Memory(u32, media.FilmPlan)
+    /// The page wants pictures otherwise than before: whoever waits for that looks again.
+    Changed
+}
+
+/// Reads samples: of several films the one that is due first.
+pub struct FilmIn {
+    /// Of each film its round, and what reads it: nothing for one that nobody can unpack.
+    films: Vec<(u32, Vec<media.FilmReader>)> = []
+    waits: Vec<Packed> = []
+    /// How many samples of each round were read that aren't done yet.
+    ahead: Vec<(u32, u32)> = []
+    /// Rounds that nobody wants any more, which the others have to hear. 0 is none: they only look again.
+    over: Vec<u32> = []
+    /// What is read right now.
+    turn: Option<Read> = .None
+}
+
+/// What was read of a sample.
+pub struct Read {
+    round: u32
+    /// A film begins with it, whose pictures have to be turned to the right by so many quarters.
+    begins: Option<u8>
+    /// Nothing when it is broken.
+    pub plan: Option<media.FilmPlan>
+    is_strange: bool = false
+    /// `None`: nobody wants any more of this round.
+    terms: Option<FilmTerms>
+    /// Of the sample, in bytes.
+    size: u64 = 0
+    spare: Vec<u32> = []
+}
+
+/// Takes some 25 milliseconds to read.
+priv const LARGE_SAMPLE: u64 = 150_000
+/// So many samples of a film are read before their pictures are made. Each takes some megabytes when they are large.
+priv const READ_AHEAD: u32 = 3
+
+/// Takes one more. What nobody wants any more doesn't have to be unpacked.
+pub fn FilmIn.take(mut f: FilmIn, move x: Packed) {
+    if x.sample.is_some() { return f.waits.push(move x) }
+    f.waits.retain { o => o.round != x.round }
+    f.films.retain { o => o.0 != x.round }
+    f.ahead.retain { o => o.0 != x.round }
+    f.over.push(x.round)
+}
+
+pub fn FilmIn.hear(mut f: FilmIn, move w: FilmWord) {
+    match move w {
+        .Sample(x) => f.take(move x)
+        .Memory(round, plan) => if f.films.find_index({ o => o.0 == round }) is .Some(i) && !f.films[i].1.is_empty() { f.films[i].1[0].take_back(move plan) }
+        .Done(round) => {
+            for o in mut f.ahead { if o.0 == round { o.1 = o.1.saturating_sub(1) } }
+            f.ahead.retain { o => o.1 > 0 }
+        }
+        .Changed => if !f.over.contains(0) { f.over.push(0) }
+    }
+}
+
+/// Whether something that was read isn't done yet.
+pub fn FilmIn.is_ahead(f: FilmIn) -> bool { !f.ahead.is_empty() }
+
+/// The sample to read next. Of each film that is the first one, unless enough of it was read already, so that one which waits for something holds
+/// up no other.
+priv fn FilmIn.choice(f: FilmIn, aim: FilmAim) -> Option<u64> {
+    let (out, soonest, seen): (Option<u64>, f64, Vec<u32>) = (.None, std.f64.INFINITY, [])
+    for k in 0..f.waits.len() {
+        let round = f.waits[k].round
+        if seen.contains(round) { continue }
+        seen.push(round)
+        if f.ahead.any({ o => o.0 == round && o.1 >= READ_AHEAD }) { continue }
+        let due = f.waits[k].terms.due(aim)
+        if out.is_none() || due < soonest {
+            out = .Some(k)
+            soonest = due
+        }
+    }
+    out
+}
+
+/// Reads the next sample, which can take many milliseconds when it is large. `None` when there is none to read now. `now` is on the page's clock.
+pub fn FilmIn.next(mut f: FilmIn, now: f64, aim: FilmAim) -> Option<Read> {
+    if !f.open(now, aim) { return .None }
+    loop {
+        let parts = f.begin()
+        if parts.is_empty() { return f.close() }
+        for t in mut parts { f.read_part(mut t) }
+        f.end(move parts)
+    }
+}
+
+/// The same in steps: see `media.FilmReader`. Answers whether there is one.
+pub fn FilmIn.open(mut f: FilmIn, now: f64, aim: FilmAim) -> bool {
+    if f.over.try_remove(0) is .Some(round) {
+        f.turn = .Some(Read { round, begins: .None, plan: .None, terms: .None })
+        return true
+    }
+    let next = f.waits.try_remove(f.choice(aim) ?? return false)
+    let .Some(x) = move next else { return false }
+    let Packed { round, track, sample, terms, spare } = move x
+    if f.ahead.find_index({ o => o.0 == round }) is .Some(i) { f.ahead[i].1 += 1 } else { f.ahead.push((round, 1)) }
+    let begins: Option<u8> = .None
+    if track is .Some(t) {
+        f.films.retain { o => o.0 != round }
+        f.films.push((round, []))
+        if (try media.FilmReader.new(t)) is .Ok(r) { f.films[f.films.len() - 1].1.push(r) }
+        begins = .Some(t.turn)
+    }
+    let (is_strange, size) = (true, 0u64)
+    if f.films.find_index({ o => o.0 == round }) is .Some(i) && sample is .Some(s) && !f.films[i].1.is_empty() {
+        is_strange = false
+        size = s.data.len()
+        f.films[i].1[0].open(s, terms.order != .Shows || now > terms.limit(aim) || terms.is_over(round, aim))
+    }
+    f.turn = .Some(Read { round, begins, plan: .None, is_strange, terms: .Some(terms), size, spare: move spare })
+    true
+}
+
+/// The place of the film that is read, if something of it can be read.
+priv fn FilmIn.place(f: FilmIn) -> Option<u64> {
+    let t = f.turn?
+    if t.is_strange || t.terms.is_none() { return .None }
+    f.films.find_index({ o => o.0 == t.round })
+}
+
+pub fn FilmIn.begin(mut f: FilmIn) -> Vec<media.FilmPart> {
+    let i = f.place() ?? return []
+    f.films[i].1[0].begin()
+}
+
+/// Whether many threads should share the parts: when there is little time, or much to read.
+pub fn FilmIn.hurries(f: FilmIn, now: f64, aim: FilmAim) -> bool { f.turn is .Some(t) && (t.size > LARGE_SAMPLE || t.terms is .Some(x) && x.hurries(now, aim)) }
+
+pub fn FilmIn.read_part(f: FilmIn, mut t: media.FilmPart) { if f.place() is .Some(i) { f.films[i].1[0].read_part(mut t) } }
+
+pub fn FilmIn.end(mut f: FilmIn, move parts: Vec<media.FilmPart>) {
+    let i = f.place() ?? return
+    f.films[i].1[0].end(move parts)
+}
+
+pub fn FilmIn.close(mut f: FilmIn) -> Option<Read> {
+    let i = f.place()
+    let out = std.mem.replace(mut f.turn, .None)?
+    if i is .Some(i) { out.plan = (try f.films[i].1[0].close()).ok() }
+    .Some(move out)
+}
+
+/// Makes the pictures: the films, what waits, and memory for pixels.
+pub struct FilmOut {
+    films: Vec<Bench> = []
+    waits: Vec<Read> = []
+    /// Pictures that are made, but have no place yet: at the most one of a film, whose others wait behind it.
+    aside: Vec<Unpacked> = []
+    spares: Vec<Vec<u32>> = []
+    pub trays: Trays = Trays {}
+}
+
+/// Where the pictures of a film are made.
+struct Bench {
+    round: u32
+    /// How they have to be turned.
+    turn: u8
+    /// One makes the brightness, and one the colours.
+    makers: Vec<Maker>
+    /// When a picture that was late had its pixels made last, on the page's clock.
+    showed: f64
+}
+
+pub struct Maker {
+    maker: media.FilmMaker
+    picture: Option<media.Picture>
+}
+
+/// A picture that is to be made: if there is a plan, each step of it by all of the makers.
+pub struct Job {
+    pub round: u32
+    pub makers: Vec<Maker>
+    pub plan: Option<media.FilmPlan>
+    /// Somebody will see it.
+    pub wants: bool
+    /// It is worth more work if it is done sooner.
+    pub hurries: bool
+    terms: FilmTerms
+    turn: u8
+    is_strange: bool
+    is_broken: bool
+}
+
+/// Takes what was read.
+pub fn FilmOut.take(mut o: FilmOut, move x: Read) {
+    if !x.spare.is_empty() { o.spares.push(std.mem.take(mut x.spare)) }
+    if x.terms.is_some() { return o.waits.push(move x) }
+    o.waits.retain { r => r.round != x.round }
+    o.films.retain { f => f.round != x.round }
+    o.aside.retain { a => a.round != x.round }
+    if o.films.is_empty() { o.spares = [] }
+}
+
+/// Keeps a picture until there is a place for it.
+pub fn FilmOut.put_aside(mut o: FilmOut, move x: Unpacked) { o.aside.push(move x) }
+
+/// Those, to try them again.
+pub fn FilmOut.take_aside(mut o: FilmOut) -> Vec<Unpacked> { std.mem.take(mut o.aside) }
+
+/// The next picture: of each film that is the first one, and of those the one that is due first. `None` when there is none to make now. `now` is on
+/// the page's clock.
+pub fn FilmOut.begin(mut o: FilmOut, now: f64, aim: FilmAim) -> Option<Job> {
+    let (next, soonest, seen): (Option<u64>, f64, Vec<u32>) = (.None, std.f64.INFINITY, [x.round for x in o.aside])
+    for k in 0..o.waits.len() {
+        let round = o.waits[k].round
+        if seen.contains(round) { continue }
+        seen.push(round)
+        let due = if o.waits[k].terms is .Some(t) { t.due(aim) } else { std.f64.INFINITY }
+        if next.is_none() || due < soonest {
+            next = .Some(k)
+            soonest = due
+        }
+    }
+    let Read { round, begins, plan, is_strange, terms, .. } = o.waits.try_remove(next?)?
+    if begins is .Some(turn) {
+        o.films.retain { f => f.round != round }
+        o.films.push(Bench { round, turn, makers: [Maker { maker: media.FilmMaker.new(c), picture: .None } for c in [false, true]], showed: NEVER })
+    }
+    let i = o.films.find_index({ f => f.round == round })?
+    let terms = terms?
+    let is_late = terms.order == .CatchesUp || now > terms.limit(aim)
+    // It is soonest on time again if few of those that are late are made ready to be seen.
+    let wants = terms.order != .Helps && !(is_late && now < o.films[i].showed + LATE_EVERY) && !terms.is_over(round, aim)
+    if wants && is_late { o.films[i].showed = now }
+    let is_broken = plan.is_none()
+    .Some(Job { round, makers: std.mem.take(mut o.films[i].makers), plan: move plan, wants, hurries: terms.hurries(now, aim), terms, turn: o.films[i].turn, is_strange, is_broken })
+}
+
+/// See `media.FilmMaker`.
+pub fn Maker.make(mut m: Maker, plan: media.FilmPlan, step: u64, wants: bool) { m.picture = m.maker.make_step(plan, step, wants, std.mem.replace(mut m.picture, .None)) }
+
+pub fn Maker.lend_strips(mut m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64) -> Vec<media.Strip9> { m.maker.lend_strips(plan, step, late, plane) }
+
+pub fn Maker.make_strip(m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64, mut t: media.Strip9) { m.maker.make_strip(plan, step, late, plane, mut t) }
+
+pub fn Maker.take_strips(mut m: Maker, plane: u64, move all: Vec<media.Strip9>) { m.maker.take_strips(plane, move all) }
+
+pub fn Maker.lend(mut m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64) -> Option<media.Lent> { m.maker.lend(plan, step, late, plane) }
+
+pub fn Maker.make_band(m: Maker, plan: media.FilmPlan, step: u64, late: bool, plane: u64, band: u64, mut out: [u8]) { m.maker.make_band(plan, step, late, plane, band, mut out) }
+
+pub fn Maker.give_back(mut m: Maker, plane: u64, move all: Vec<u8>) { m.maker.give_back(plane, move all) }
+
+pub fn Maker.lend_chunks(mut m: Maker, plan: media.FilmPlan, step: u64) -> Option<media.Chunks> { m.maker.lend_chunks(plan, step) }
+
+pub fn Maker.make_chunk<T: media.Dot>(m: Maker, plan: media.FilmPlan, step: u64, k: u64, mut out: [T], mut band: media.Band1) { m.maker.make_chunk(plan, step, k, mut out, mut band) }
+
+pub fn Maker.take_chunks(mut m: Maker, move c: media.Chunks) { m.maker.take_chunks(move c) }
+
+pub fn Maker.lend_picture(mut m: Maker, plan: media.FilmPlan, step: u64, wants: bool) -> Option<media.Picture> { m.maker.lend_picture(plan, step, wants) }
+
+pub fn Maker.make_rows(m: Maker, plan: media.FilmPlan, step: u64, plane: u64, from: u64, mut out: [u8]) { m.maker.make_rows(plan, step, plane, from, mut out) }
+
+/// Takes the picture that is to be seen.
+pub fn Maker.take_picture(mut m: Maker, move p: media.Picture) { m.picture = .Some(p) }
+
+pub fn Maker.finish(mut m: Maker, plan: media.FilmPlan, step: u64, late: bool, wants: bool) {
+    m.picture = m.maker.finish(plan, step, late, wants, std.mem.replace(mut m.picture, .None))
+}
+
+/// Takes a job that is done, and answers what became of the sample. A picture still wants its pixels.
+pub fn FilmOut.end(mut o: FilmOut, move j: Job) -> Unpacked {
+    let Job { round, makers, wants, terms, turn, is_strange, is_broken, .. } = move j
+    let out = Unpacked { round, made: if is_strange { .Strange } else { .Nothing }, terms, turn, is_broken }
+    let i = o.films.find_index({ f => f.round == round }) ?? return out
+    let (y, uv) = (std.mem.replace(mut makers[0].picture, .None), std.mem.replace(mut makers[1].picture, .None))
+    o.films[i].makers = move makers
+    let made = media.whole_picture(move y, move uv)
+    if move made is .Some(picture) && wants {
+        let later: Option<(u32, u32)> = if terms.is_bare && turn == 0 && terms.size.0 > 0 && terms.size.1 > 0 { .Some(terms.size) } else { .None }
+        out.made = .Shot(FilmShot { picture: move picture, pixels: .None, later })
+    }
+    out
+}
+
+/// Memory for the pixels of a picture. Empty when it wants none.
+pub fn FilmOut.room_for(mut u: FilmOut, x: Unpacked) -> Vec<u32> {
+    let (w, h) = x.wants()
+    let n = w.to_u64() * h.to_u64()
+    if n == 0 { return [] }
+    let k = u.spares.find_index({ s => s.len() == n })
+    if k is .Some(i) && u.spares.try_remove(i) is .Some(s) { return s }
+    u.spares.clear()
+    Vec.filled(n, 0)
+}
+
+/// How many pixels a row has, and how many rows there are. 0 when it isn't a picture.
+pub fn Unpacked.wants(x: Unpacked) -> (u32, u32) {
+    let .Shot(s) = x.made else { return (0, 0) }
+    // One that is turned keeps its size.
+    if x.terms.size.0 == 0 || x.terms.size.1 == 0 || x.turn != 0 { (s.picture.width, s.picture.height) } else { x.terms.size }
+}
+
+/// How they are made: once for all rows. Nothing when it isn't a picture.
+pub fn Unpacked.sizes(x: Unpacked) -> Option<media.Sizes> {
+    let (w, h) = x.wants()
+    if x.made is .Shot(s) { .Some(s.picture.sizes(w, h)) } else { .None }
+}
+
+/// Makes pixels for the rows from `from` on, as many as there are in `out`. Several threads can share that.
+pub fn Unpacked.rows(x: Unpacked, sizes: media.Sizes, from: u32, mut out: [u32]) { if x.made is .Shot(s) { s.picture.rows_of(sizes, from, mut out) } }
+
+/// The picture as it was unpacked.
+pub fn Unpacked.picture(x: Unpacked) -> Option<view media.Picture> from { x } { if x.made is .Shot(s) { .Some(s.picture) } else { .None } }
+
+/// Where the pixels of a picture go.
+pub enum Goes {
+    /// Nobody wants them.
+    Nowhere
+    /// Into memory of the page: `FilmOut.room_for`.
+    Page
+    /// Into this tray, by its number, and then this belongs into the table: `Unpacked.lies_in`.
+    Tray(u64, Tray)
+    /// That can't be said yet. Ask again after so many milliseconds, or once there is another aim if that is infinite.
+    Later(f64)
+}
+
+/// `done`: which pictures in trays the browser has done with.
+pub fn FilmOut.place(mut o: FilmOut, mut x: Unpacked, now: f64, aim: FilmAim, done: [u32]) -> Goes {
+    if x.made is .Nothing | .Strange || x.terms.is_bare { return .Nowhere }
+    if !x.terms.aimed { return .Page }
+    if x.terms.is_over(x.round, aim) {
+        x.made = .Nothing
+        return .Nowhere
+    }
+    x.terms.size = (aim.width, aim.height)
+    let is_plain = x.turn == 0 && x.made is .Shot(s) && s.picture.alpha.is_empty()
+    if aim.trays && is_plain && o.trays.room > 0 {
+        // The desktop makes them larger, and those that shall be smaller are better made here.
+        let planes = aim.planes && aim.width == 0 && x.made is .Shot(s) && s.picture.is_usual()
+        let (width, height) = x.wants()
+        if o.trays.take(Tray { round: x.round, time: if x.made is .Shot(s) { s.picture.time } else { 0.0 }, width, height, planes }, done) is .Some((k, t)) { return .Tray(k, t) }
+        return .Later(if aim.clock.rate > 0.0 { TRAY_WAIT } else { std.f64.INFINITY })
+    }
+    // Those would take too much memory if all came at once.
+    let at = aim.clock.comes_to(x.terms.time) - SHOT_AHEAD * 1000.0
+    if now >= at { .Page } else { .Later(at - now) }
+}
+
+/// The browser gives a tray back at the end of a picture, so it needn't be looked at more often.
+priv const TRAY_WAIT: f64 = 8.0
+
+/// Its pixels are in a tray. The planes stay, for whoever looks at the page elsewhere than in its window.
+pub fn Unpacked.lies_in(mut x: Unpacked, t: Tray) {
+    let made = std.mem.replace(mut x.made, .Nothing)
+    let .Shot(s) = move made else { return }
+    s.tray = .Some(t)
+    x.made = .Shot(move s)
+}
+
+/// Takes all of its pixels.
+pub fn Unpacked.finish(mut x: Unpacked, move pixels: Vec<u32>) {
+    let (width, height) = x.wants()
+    let made = std.mem.replace(mut x.made, .Nothing)
+    let .Shot(s) = move made else { return }
+    let opaque = s.picture.alpha.is_empty()
+    s.pixels = .Some(if x.turn == 0 { paint.Bitmap { width, height, pixels: move pixels, opaque } } else { upright(s.picture, move pixels, x.turn, false) })
+    if !x.terms.is_read {
+        s.picture.y = []
+        s.picture.u = []
+        s.picture.v = []
+        s.picture.alpha = []
+    }
+    x.made = .Shot(move s)
+}
+
+/// The film that has this number in the other thread.
+fn Page.film_of_round(p: Page, round: u32) -> Option<u64> {
+    for i in 0..p.films.players.len() { if p.films.players[i].round == round { return .Some(i) } }
+    .None
+}
+
+/// The numbers of all films of a page there.
+fn Page.film_rounds(p: Page) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..p.films.players.len() { if p.films.players[i].round != 0 { out.push(p.films.players[i].round) } }
+    out
+}
+
+/// Takes what the other thread made, for whichever page here it is.
+pub fn Page.unpacked(mut p: Page, move x: Unpacked) {
+    for realm in 0..p.near.seats.len() {
+        if web.has_reader(p.of_realm(realm.to_u8()), x.round) {
+            js.turn(mut p, realm.to_u8())
+            let (serial, is_broken): (f64, bool) = (x.terms.time, x.is_broken || x.made is .Strange)
+            let picture: Option<media.Picture> = if move x.made is .Shot(s) { .Some(s.picture) } else { .None }
+            web.film_was_read(mut p, x.round, serial, move picture, is_broken)
+            js.turn(mut p, 0)
+            return
+        }
+        if !p.near.seats[realm].held { continue }
+        let i = p.of_realm(realm.to_u8()).film_of_round(x.round) ?? continue
+        js.turn(mut p, realm.to_u8())
+        p.films.players[i].away = p.films.players[i].away.saturating_sub(1)
+        p.films.players[i].rests = 0.0
+        let (now, counts) = (p.films.players[i].now(p.step_at(p.now)), p.is_loss(i))
+        match move x.made {
+            .Shot(s) => {
+                if s.tray is .Some(t) { p.note_tray(i, t) }
+                // The browser counts those in trays.
+                if counts && x.terms.order == .Shows && p.now > x.terms.late && s.tray.is_none() { p.films.players[i].dropped += 1 }
+                p.films.players[i].add(move s, now, counts)
+                p.look_below(i)
+            }
+            .Nothing => if counts && x.terms.order == .Shows { p.films.players[i].dropped += 1 }
+            .Strange => {
+                p.films.players[i].trouble = STRANGE
+                p.films.players[i].is_news = true
+            }
+        }
+        js.turn(mut p, 0)
+        return
+    }
+}
+
+/// A picture is too late after so many milliseconds.
+priv const TOO_LATE: f64 = 60.0
+/// With so many milliseconds left there is no hurry.
+priv const ENOUGH_TIME: f64 = 120.0
+/// Of pictures that are late one shows as often as that.
+priv const LATE_EVERY: f64 = 40.0
+
+/// Whether another thread unpacks the pictures of a film.
+fn Page.is_aside(p: Page, i: u64) -> bool { p.near.has_hands && p.is_watched(i) }
+
+/// The other thread can forget what it has of a film. Whoever unpacks its next picture begins anew.
+fn Page.call_back(mut p: Page, i: u64) {
+    let round = std.mem.replace(mut p.films.players[i].round, 0)
+    if round == 0 { return }
+    p.films.players[i].by_chip = false
+    if std.mem.replace(mut p.films.players[i].has_chip, false) { p.out.push(.Chip(.End(round))) }
+    p.return_trays(i, .None)
+    p.films.players[i].away = 0
+    p.films.players[i].seen = NEVER
+    p.near.forget_round(round)
+}
+
+fn Near.forget_round(mut n: Near, round: u32) { n.packed.push(Packed { round, track: .None, sample: .None, terms: FilmTerms { order: .Helps, late: 0.0, size: (0, 0), is_read: false }, spare: [] }) }
+
+/// A number for something else whose samples go there, for as long as nobody gives it back.
+pub fn Page.film_round(mut p: Page) -> u32 {
+    p.near.rounds += 1
+    p.near.rounds
+}
+
+pub fn Page.forget_film(mut p: Page, round: u32) { p.near.forget_round(round) }
+
+/// Sends it a sample that a script has. `track` is for the first one. `web.film_was_read` hears what became of it. Without another thread that is known at once.
+pub fn Page.unpack_one(mut p: Page, round: u32, move track: Option<media.Track>, serial: f64, move data: Vec<u8>) {
+    let s = media.Sample { track: 0, time: serial, decode: serial, lasts: 0.0, is_key: true, data: move data }
+    p.near.packed.push(Packed { round, track: move track, sample: .Some(move s), terms: FilmTerms { order: .Shows, late: std.f64.INFINITY, size: (0, 0), is_read: true, is_bare: true, time: serial }, spare: [] })
+}
+
+/// Sends the next sample to the other thread.
+fn Page.send_packed(mut p: Page, i: u64, now: f64, ahead: f64) -> bool {
+    if p.films.players[i].round == 0 { p.films.players[i].seen = NEVER }
+    let (r, k, begins) = p.next_sample(i, now, ahead) ?? return false
+    if begins {
+        p.call_back(i)
+        p.near.rounds += 1
+        p.films.players[i].round = p.near.rounds
+        p.films.players[i].begun = p.now
+        p.films.players[i].shots = []
+        // Before its first picture, or that would be one of a film that is gone.
+        p.tell_below()
+    }
+    let (time, decode) = (p.films.reels.cells[r].pictures.samples[k].time, p.films.reels.cells[r].pictures.samples[k].decode)
+    if begins { p.films.players[i].opens = time } else if time < p.films.players[i].opens && p.needs_chip(i) {
+        // Unpacked after the first one, but to be seen before it: such are made of others that are missing, and nobody else needs them.
+        p.films.players[i].seen = decode
+        return true
+    }
+    let s = p.films.reels.cells[r].pictures.samples[k].clone()
+    let (round, size, is_read, moves, rate) = (p.films.players[i].round, p.films.players[i].size, p.is_read(i), p.films.players[i].moves, p.films.players[i].rate)
+    // On the way to a place where it stands still, only the picture there is to be seen.
+    let order: FilmOrder = if !moves && p.film_shot(i) is .Some(due) && s.time < due.time { .Helps } else if moves && s.time + s.lasts < now { .CatchesUp } else { .Shows }
+    let late = if moves { p.now + (s.time - now) / rate * 1000.0 + TOO_LATE } else { std.f64.INFINITY }
+    let (track, was): (Option<media.Track>, bool) = (.None, p.films.players[i].by_chip)
+    if s.is_key { p.films.players[i].by_chip = p.wants_chip(i, p.films.reels.cells[r].tracks[s.track].clone(), s.data, begins && s.time + s.lasts <= now) }
+    if begins || p.films.players[i].setup != (r, s.track) || p.films.players[i].by_chip != was { track = .Some(p.films.reels.cells[r].tracks[s.track].clone()) }
+    p.films.players[i].setup = (r, s.track)
+    p.films.players[i].seen = s.decode
+    p.films.players[i].away += 1
+    if p.films.players[i].by_chip {
+        p.films.players[i].has_chip = true
+        p.send_to_chip(round, track, move s, order == .Shows)
+        return true
+    }
+    let spare = std.mem.take(mut p.films.players[i].spare)
+    let terms = FilmTerms { order, late, size, is_read, is_bare: p.dom.floating == p.films.players[i].node, aimed: p.is_below(i), time: s.time }
+    p.near.packed.push(Packed { round, track, sample: .Some(move s), terms, spare: move spare })
+    true
+}

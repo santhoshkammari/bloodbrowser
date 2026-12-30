@@ -1,0 +1,631 @@
+/// Addresses for the built-in scripts, and their requests to the network. The page hands what comes
+/// back to `got_head`, `got_body` and `got_failed`.
+namespace web
+
+@derive(Copy, js.Builtins)
+pub enum NetHelper {
+    /// `(text, base)`: the parts of an address in the order of `UrlPart`, or `undefined`.
+    ParseUrl
+    /// `(text)`: the same, for an address in this document.
+    /// `(text, inPage, forScript)`: an address in the document, which is in its encoding if `inPage` is true. With
+    /// `forScript` it is one in the document whose script began all that runs now.
+    ResolveUrl
+    /// `(address, part, value)`: the parts with one of them set, as far as the standard lets it.
+    SetUrlPart
+    /// `(text)`: the names and values of a query, in turn.
+    ParseQuery
+    /// `(list)`: the other way round.
+    FormatQuery
+    /// The origin of this page.
+    Origin
+    /// `(origin, other)`: whether both belong to one site.
+    SameSite
+    /// `(function, method, address, headers, body, mode, credentials, cache, redirect, referrer,
+    /// policy, integrity, blob, keepalive, by, streams, asks)`: sends a request and answers with its number. `Page.requests` says
+    /// what the function gets. `headers` has names and values in turn, `referrer` can be `client`, and
+    /// `blob` is what a `blob:` address stood for. A last one says who asks, if it isn't `fetch`: `xmlhttprequest`, or `script` for a script.
+    Send
+    /// `(function, data)`: has the browser read what a Blob has, parts of the user's files among it. It comes like the answer to a request; without a function
+    /// the script stands still for it.
+    ReadData
+    /// `(number)`: nobody waits for that request any more.
+    AbortRequest
+    /// `(number, on)`: stop or resume delivery to the reader of a response.
+    HoldBody
+    /// `(waiting)`: look for discarded responses if another request still waits too.
+    CollectBodies
+    /// `(method, address, headers, body, credentials, blob)`: sends a request that the script stands
+    /// still for.
+    SendSync
+    /// `(address, known)`: the same for a script, from anywhere. `known`: only for one that this service worker has already, or it answers 0.
+    LoadSync
+    /// `(number)`: the answer to it: status, its text, address, whether it was redirected, headers,
+    /// visibility and body. `null` when it failed, `undefined` as long as it isn't there.
+    SyncAnswer
+    /// `(value)`: the text of a Document and its media type, or `undefined` for anything else.
+    DocumentText
+    /// `(bytes, charset, type, address, modified)`: a Document, or `null` if it is broken. What is known of it stands in its
+    /// attributes, which no script sees.
+    MakeDocument
+}
+
+/// The parts of an address as `URL` and `location` show them.
+@derive(Copy, Eq, js.Builtins)
+pub enum UrlPart { Href, Origin, Protocol, Username, Password, Host, Hostname, Port, Pathname, Search, Hash }
+
+/// What a script that stands still waits for.
+pub struct Standing {
+    /// The request, or 0 for a dialog.
+    pub id: u32
+    pub head: Option<page.Head> = .None
+    pub body: Vec<u8> = []
+    /// What the user answered.
+    pub text: Option<str> = .None
+    pub done: bool = false
+    pub failed: bool = false
+}
+
+priv fn net_help(mut p: page.Page, f: NetHelper, a: js.Args) -> js.Value fails { js.Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .ParseUrl => {
+            let text = text_arg(mut p, a, 0)?
+            let base = p.vm.arg(a, 1)
+            let found: Option<url.Url> = .None
+            if base.is_undefined() {
+                found = parse_url(text)
+            } else if parse_url(p.vm.text(base.as_str())) is .Some(b) {
+                found = try { .Some(url.parse(text, .Some(b))?) } catch { url.BadUrl { .. } => .None }
+            }
+            url_parts(mut p, found)
+        }
+        .ResolveUrl => {
+            let text = text_arg(mut p, a, 0)?
+            let by_script = p.vm.arg(a, 2) == js.TRUE
+            url_parts(mut p, if by_script { resolve(p.of_realm(p.vm.entry_realm()), text) } else if p.vm.arg(a, 1) == js.TRUE { resolve(p, text) } else { resolve_plain(p, text) })
+        }
+        .SetUrlPart => {
+            let u = parse_url(text_arg(mut p, a, 0)?) ?? return js.UNDEFINED
+            let part = UrlPart.at(js.to_uint32(mut p, p.vm.arg(a, 1))?.to_u64())
+            set_url_part(mut u, part, text_arg(mut p, a, 2)?)
+            url_parts(mut p, .Some(move u))
+        }
+        .ParseQuery => {
+            let pairs = url.parse_query(text_arg(mut p, a, 0)?)
+            let out: Vec<js.Value> = Vec.with_capacity(pairs.len() * 2)
+            for (name, value) in move pairs {
+                out.push(text_value(mut p, move name))
+                out.push(text_value(mut p, move value))
+            }
+            p.vm.new_array(move out).value()
+        }
+        .FormatQuery => {
+            let pairs = text_pairs(mut p, x)?
+            text_value(mut p, url.format_query(pairs))
+        }
+        .Origin => text_value(mut p, page_origin(p))
+        .SameSite => js.Value.bool(url.is_same_site(text_arg(mut p, a, 0)?, text_arg(mut p, a, 1)?))
+        .Send => {
+            let blob = p.vm.arg(a, 12)
+            let by = if p.vm.arg(a, 14).is_undefined() { "fetch" } else { text_arg(mut p, a, 14)? }
+            let (body, lent) = load_in(mut p, p.vm.arg(a, 4))
+            let r = page.Request {
+                id: p.take_id(), url: text_arg(mut p, a, 2)?, method: text_arg(mut p, a, 1)?,
+                headers: text_pairs(mut p, p.vm.arg(a, 3))?, body: move body, lent: move lent, purpose: if by == "script" { .Script } else { .Fetch },
+                mode: match text_arg(mut p, a, 5)? { "same-origin" => .SameOrigin, "no-cors" => .NoCors, _ => .Cors },
+                credentials: credentials_of(text_arg(mut p, a, 6)?),
+                cache: match text_arg(mut p, a, 7)? {
+                    "no-store" => .NoStore
+                    "reload" => .Reload
+                    "no-cache" => .NoCache
+                    "force-cache" => .ForceCache
+                    "only-if-cached" => .OnlyIfCached
+                    _ => .Default
+                },
+                redirect: match text_arg(mut p, a, 8)? { "error" => .Error, "manual" => .Manual, _ => .Follow },
+                referrer: text_arg(mut p, a, 9)?, referrer_policy: text_arg(mut p, a, 10)?, integrity: text_arg(mut p, a, 11)?,
+                keepalive: p.vm.to_bool(p.vm.arg(a, 13)), streams: p.vm.to_bool(p.vm.arg(a, 15)), asks: p.vm.to_bool(p.vm.arg(a, 16)),
+            }
+            if r.referrer == "client" { r.referrer = own_referrer(p) }
+            let id = r.id
+            p.requests.insert(id, x)
+            request(mut p, move r, blob, by)
+            js.Value.int(id.to_u64())
+        }
+        .ReadData => {
+            let (id, (data, lent)) = (p.take_id(), load_in(mut p, p.vm.arg(a, 1)))
+            if x.is_undefined() { p.web.api.standing = .Some(Standing { id }) } else { p.requests.insert(id, x) }
+            ask_browser(mut p, page.Made { type: "", data: move data, lent: move lent }.request(id, "blob:"))
+            js.Value.int(id.to_u64())
+        }
+        .AbortRequest => {
+            let id = js.to_uint32(mut p, x)?
+            if p.requests.remove(id).is_some() { p.out.push(.Abort(id)) }
+            js.UNDEFINED
+        }
+        .HoldBody => {
+            let id = js.to_uint32(mut p, x)?
+            if p.requests.contains(id) { p.out.push(.HoldBody { id, on: p.vm.arg(a, 1) == js.TRUE }) }
+            js.UNDEFINED
+        }
+        .CollectBodies => {
+            let others = p.requests.len() > js.to_uint32(mut p, x)?
+            if others { p.vm.look_at_all() }
+            js.Value.bool(others)
+        }
+        .SendSync => {
+            let (blob, (body, lent)) = (p.vm.arg(a, 5), load_in(mut p, p.vm.arg(a, 3)))
+            let r = page.Request {
+                id: p.take_id(), url: text_arg(mut p, a, 1)?, method: text_arg(mut p, a, 0)?,
+                headers: text_pairs(mut p, p.vm.arg(a, 2))?, body: move body, lent: move lent, purpose: .Fetch,
+                mode: .Cors, credentials: credentials_of(text_arg(mut p, a, 4)?), redirect: .Follow, cache: .Default,
+                referrer: own_referrer(p), referrer_policy: "", integrity: "",
+            }
+            let id = r.id
+            p.web.api.standing = .Some(Standing { id })
+            request(mut p, move r, blob, "xmlhttprequest")
+            js.Value.int(id.to_u64())
+        }
+        .LoadSync => {
+            let address = text_arg(mut p, a, 0)?
+            let known = p.opening.kept_file(address)
+            if known.is_none() && p.vm.to_bool(p.vm.arg(a, 1)) { return js.ZERO }
+            let id = p.take_id()
+            p.web.api.standing = .Some(Standing { id })
+            if known is .Some((type, data)) {
+                let head = page.Head { id, url: address.clone(), redirected: false, status: 200, status_text: "", headers: [("content-type", type.clone())], visibility: .Basic }
+                p.web.api.standing = .Some(Standing { id, head: .Some(head), body: data.clone(), done: true })
+                return js.Value.int(id.to_u64())
+            }
+            let blob = blob_value(p, address)
+            request(mut p, page.Request {
+                id, url: move address, method: "GET", headers: [], body: [], purpose: .Script, mode: .NoCors, credentials: .Include, redirect: .Follow,
+                cache: if p.opening.service is .Some(r) && r.imports == "none" { .NoCache } else { .Default },
+                referrer: own_referrer(p), referrer_policy: "", integrity: "",
+            }, blob, "script")
+            js.Value.int(id.to_u64())
+        }
+        .SyncAnswer => sync_answer(mut p, js.to_uint32(mut p, x)?)
+        .DocumentText => {
+            let n = node_of(p, x)
+            if n.is_none() || p.dom.kind(n) != .Document { return js.UNDEFINED }
+            let is_html = p.dom.nodes[n.i].text.is_empty()
+            let text = text_value(mut p, if is_html { htm.serialize(p.dom, n, false) } else { p.dom.to_xml(n) })
+            let type = text_value(mut p, if is_html { "text/html;charset=UTF-8" } else { "application/xml;charset=UTF-8" })
+            p.vm.new_array([text, type]).value()
+        }
+        .MakeDocument => {
+            let (charset, type) = (p.vm.arg(a, 1), text_arg(mut p, a, 2)?)
+            let (text, encoding) = htm.decode_loaded(bytes_in(p, x) ?? [], if charset.is_str() { .Some(p.vm.text(charset.as_str())) } else { .None })
+            let doc = p.dom.new_document(if type == "text/html" { "" } else { type })
+            for (name, value) in [("encoding", encoding), ("address", text_arg(mut p, a, 3)?), ("modified", text_arg(mut p, a, 4)?)] { p.dom.add_attr(doc, dom.Attr { name: name.clone(), value: value.clone() }) }
+            if type == "text/html" { write_to(mut p, doc, text, false) } else if (try parse_xml(mut p, doc, text)) is .Err(_) { return js.NULL }
+            wrap(mut p, doc)
+        }
+    }
+}
+
+/// The texts in an array, two by two.
+priv fn text_pairs(mut p: page.Page, list: js.Value) -> Vec<(str, str)> fails { js.Throw } {
+    let o = list.obj_or_none()
+    let out: Vec<(str, str)> = []
+    for i in 0..p.vm.objs[o.id].items.len() / 2 {
+        let name = js.to_text(mut p, p.vm.element(o, i * 2))?
+        let value = js.to_text(mut p, p.vm.element(o, i * 2 + 1))?
+        out.push((move name, move value))
+    }
+    out
+}
+
+priv fn credentials_of(word: str) -> page.Credentials {
+    match word { "omit" => .Omit, "include" => .Include, _ => .SameOrigin }
+}
+
+// --- Requests -----------------------------------------------------------------------------------
+
+/// Sends a request, or answers it here: the browser doesn't know what is behind a `blob:` of this page, and `data:`
+/// needs nobody.
+priv fn request(mut p: page.Page, move r: page.Request, blob: js.Value, by: str) {
+    let id = r.id
+    r.url = p.upgraded(r.url)
+    let ask = page.PolicyAsk { directive: page.directive_for(if r.purpose is .Script { .Script } else { .Fetch }), address: r.url.clone(), by_script: true }
+    if !p.allows(ask) {
+        let _ = got_failed(mut p, id, "The Content-Security-Policy of the page doesn't allow it")
+        return
+    }
+    r.rules = p.rules_for(ask)
+    let u = parse_url(r.url) ?? return fail_request(mut p, id)
+    if p.take_ahead(r) { return }
+    if u.scheme == "http" || u.scheme == "https" || u.scheme == "blob" && r.method == "GET" && !is_blob(p, blob) {
+        p.note_request(id, r.url, by)
+        if r.method != "GET" && !r.keepalive { p.web.logins.sent_at = p.vm.now }
+        return ask_browser(mut p, move r)
+    }
+    let found: Option<(str, Vec<u8>)> = .None
+    if u.scheme == "blob" && r.method == "GET" && is_blob(p, blob) {
+        let page.Made { type, data, lent } = blob_made(mut p, blob)
+        // Only the browser reads files of the user.
+        if !lent.is_empty() {
+            let range = r.headers.find({ h => h.0.eq_ignore_ascii_case("range") })
+            let r = page.Made { type, data: move data, lent: move lent }.request(id, r.url)
+            if range is .Some(x) { r.headers.push(("range", x.1.clone())) }
+            return ask_browser(mut p, move r)
+        }
+        found = .Some((move type, move data))
+    } else if u.scheme == "data" {
+        found = try { .Some(url.data(u)?) } catch { url.BadUrl { .. } => .None }
+    }
+    let .Some(answer) = move found else { return fail_request(mut p, id) }
+    let (type, bytes) = move answer
+    let headers: Vec<(str, str)> = []
+    let is_part = false
+    if u.scheme == "blob" {
+        if r.headers.find_index({ h => h.0.eq_ignore_ascii_case("range") }) is .Some(i) {
+            let size = bytes.len()
+            let (from, to) = range_in(r.headers[i].1, size) ?? return fail_request(mut p, id)
+            bytes = bytes[from..to].to_vec()
+            headers.push(("content-range", "bytes $from-${to - 1}/$size"))
+            is_part = true
+        }
+        headers.push(("content-length", "${bytes.len()}"))
+    } else if r.method == "HEAD" { bytes = [] }
+    if type != "" || u.scheme == "blob" { headers.push(("content-type", move type)) }
+    let _ = got_head(mut p, page.Head {
+        id, url: r.url.clone(), redirected: false, status: if is_part { 206 } else { 200 }, status_text: if is_part { "Partial Content" } else { "OK" }, headers, visibility: .Basic,
+    })
+    let _ = got_body(mut p, id, move bytes, true)
+}
+
+/// Where the part of `size` bytes begins and ends that a `Range` header asks for: `bytes=5-10`, `bytes=5-` or `bytes=-10`.
+pub fn range_in(text: str, size: u64) -> Option<(u64, u64)> {
+    if !text.starts_with("bytes") { return .None }
+    let rest = text[5..].clone().trim_matches(" \t")
+    let middle = rest.find("-") ?? return .None
+    if !rest.starts_with("=") { return .None }
+    let from = rest[1..middle].clone().trim_matches(" \t")
+    let to = rest[middle + 1..].clone().trim_matches(" \t")
+    let digits: [u8] = "$from$to"
+    if digits.any({ c => !std.text.is_ascii_digit(c) }) { return .None }
+    // A number that is too long lies behind the end.
+    let last = std.num.min(std.num.parse_u64(to) ?? size, size)
+    if from == "" { return if to == "" || last == 0 { .None } else { .Some((size - last, size)) } }
+    let first = std.num.parse_u64(from) ?? size
+    if first >= size || to != "" && last < first { return .None }
+    .Some((first, if to == "" { size } else { std.num.min(last + 1, size) }))
+}
+
+/// Answers a request with something that was loaded ahead of its time.
+pub fn hand_over(mut p: page.Page, id: u32, head: Option<page.Head>, data: Vec<u8>) {
+    let .Some(h) = head else { return fail_request(mut p, id) }
+    let _ = got_head(mut p, page.Head { id, ..h.clone() })
+    let _ = got_body(mut p, id, data.clone(), true)
+}
+
+/// Has it sent, unless there is too much in it.
+priv fn ask_browser(mut p: page.Page, move r: page.Request) {
+    if r.body.len() <= page.MOST_HANDED { return p.out.push(.Fetch(move r)) }
+    p.say(.Error, "A request with more than ${page.MOST_HANDED >> 20} MB that the page made itself can't go out: ${r.url}")
+    fail_request(mut p, r.id)
+}
+
+priv fn fail_request(mut p: page.Page, id: u32) { let _ = got_failed(mut p, id, "Failed to fetch") }
+
+/// Takes the beginning of the answer to a request of a script. Answers `false` for a request that
+/// no script waits for.
+pub fn got_head(mut p: page.Page, move h: page.Head) -> bool {
+    if p.web.api.standing is .Some(s) && s.id == h.id {
+        if h.visibility is .Opaque { p.web.api.muted.insert(h.url.clone()) }
+        p.web.api.standing = .Some(Standing { id: h.id, head: .Some(move h) })
+        return true
+    }
+    let f = p.requests.get_cloned(h.id) ?? return false
+    let args: Vec<js.Value> = [text_value(mut p, "head")]
+    args.append_move(head_parts(mut p, h))
+    p.later(.Call { f, this: js.UNDEFINED, args })
+    true
+}
+
+/// Status, its text, the address, whether it was redirected, headers and visibility, for a script.
+priv fn head_parts(mut p: page.Page, h: page.Head) -> Vec<js.Value> {
+    let headers: Vec<js.Value> = []
+    for (name, value) in h.headers {
+        headers.push(text_value(mut p, name.clone()))
+        headers.push(text_value(mut p, value.clone()))
+    }
+    let visibility = match h.visibility {
+        .Basic => "basic"
+        .Cors => "cors"
+        .Opaque => "opaque"
+        .OpaqueRedirect => "opaqueRedirect"
+    }
+    [
+        js.Value.int(h.status.to_u64()), text_value(mut p, h.status_text.clone()), text_value(mut p, h.url.clone()),
+        js.Value.bool(h.redirected), p.vm.new_array(move headers).value(), text_value(mut p, visibility),
+    ]
+}
+
+/// More of the body, and the end of it when `done`.
+pub fn got_body(mut p: page.Page, id: u32, move data: Vec<u8>, done: bool) -> bool {
+    if p.web.api.standing is .Some(s) && s.id == id {
+        if move std.mem.replace(mut p.web.api.standing, .None) is .Some(s) {
+            s.body.append_copy(data)
+            s.done = done
+            p.web.api.standing = .Some(move s)
+        }
+        return true
+    }
+    let f = p.requests.get_cloned(id) ?? return false
+    if !data.is_empty() {
+        let what = text_value(mut p, "body")
+        let bytes = new_bytes(mut p, move data)
+        p.later(.Call { f, this: js.UNDEFINED, args: [what, bytes] })
+    }
+    if done {
+        let _ = p.requests.remove(id)
+        let what = text_value(mut p, "done")
+        p.later(.Call { f, this: js.UNDEFINED, args: [what] })
+    }
+    true
+}
+
+/// So much of the body of a request is on its way: `In.Sent`.
+pub fn got_sent(mut p: page.Page, id: u32, sent: u64) {
+    let f = p.requests.get_cloned(id) ?? return
+    let args: Vec<js.Value> = [text_value(mut p, "sent"), js.Value.num(sent.to_f64())]
+    p.later(.Call { f, this: js.UNDEFINED, args })
+}
+
+pub fn got_failed(mut p: page.Page, id: u32, message: str) -> bool {
+    if p.web.api.standing is .Some(s) && s.id == id {
+        p.web.api.standing = .Some(Standing { id, done: true, failed: true })
+        return true
+    }
+    let f = p.requests.remove(id) ?? return false
+    let args: Vec<js.Value> = [text_value(mut p, "failed"), text_value(mut p, message.clone())]
+    p.later(.Call { f, this: js.UNDEFINED, args })
+    true
+}
+
+/// Whether a script stands still in this page for something that isn't there yet: `Page.stands_still`.
+pub fn stands_still(p: page.Page) -> bool { if p.web.api.standing is .Some(s) { !s.done } else { p.web.api.awaits_fonts && p.fonts.awaited > 0 && p.now < p.fonts_due() } }
+
+/// What a script of this page stands still for won't come.
+pub fn give_up(mut p: page.Page) {
+    if p.web.api.standing is .Some(s) && !s.done { p.web.api.standing = .Some(Standing { id: s.id, done: true, failed: true }) }
+    p.web.api.awaits_fonts = false
+}
+
+priv fn sync_answer(mut p: page.Page, id: u32) -> js.Value {
+    let .Some(s) = p.web.api.standing else { return js.NULL }
+    if s.id != id { return js.NULL }
+    if !s.done { return js.UNDEFINED }
+    let got = std.mem.replace(mut p.web.api.standing, .None) ?? return js.NULL
+    p.web.api.pauses = 0
+    let .Some(head) = got.head else { return js.NULL }
+    let parts = head_parts(mut p, head)
+    parts.push(new_bytes(mut p, std.mem.take(mut got.body)))
+    p.vm.new_array(move parts).value()
+}
+
+// --- Addresses ----------------------------------------------------------------------------------
+
+/// The address of the document.
+pub fn page_address(p: page.Page) -> str { p.opening.url.clone() }
+
+/// The same, or that of the page that made it: the text of `srcdoc` has no address of its own, nor has an empty page.
+pub fn known_address(p: page.Page) -> str { if p.opening.url.starts_with("about:") && p.opening.referrer != "" { p.opening.referrer.clone() } else { page_address(p) } }
+
+pub fn page_origin(p: page.Page) -> str {
+    if p.opening.origin != "" { return p.opening.origin.clone() }
+    if is_forbidden(p, "allow-same-origin") { return "null" }
+    if parse_url(known_address(p)) is .Some(u) { u.origin() } else { "null" }
+}
+
+/// The origins that a page in a frame of this one has around it.
+pub fn ancestors_with(p: page.Page) -> Vec<str> {
+    let out: Vec<str> = [page_origin(p)]
+    for x in p.opening.ancestors { out.push(x.clone()) }
+    out
+}
+
+/// Whether an address has the origin of this page.
+pub fn has_own_origin(p: page.Page, address: str) -> bool { parse_url(address) is .Some(u) && u.origin() == page_origin(p) }
+
+/// What this page tells others about where a request came from. The browser shortens it.
+pub fn own_referrer(p: page.Page) -> str {
+    let .Some(u) = parse_url(if p.opening.url == "about:srcdoc" { known_address(p) } else { page_address(p) }) else { return "" }
+    if u.scheme == "http" || u.scheme == "https" { u.without_fragment() } else { "" }
+}
+
+priv fn parse_url(text: str) -> Option<url.Url> {
+    try { .Some(url.parse(text, .None)?) } catch { url.BadUrl { .. } => .None }
+}
+
+/// An address in the document. What is behind its `?` goes out in the encoding of the document.
+pub fn resolve(p: page.Page, text: str) -> Option<url.Url> {
+    let name = p.encoding()
+    // In mail's encoding even ASCII can be something else.
+    if name == "UTF-8" || text.is_ascii() && name != "ISO-2022-JP" { return resolve_plain(p, text) }
+    let end = text.find("#") ?? text.len()
+    let start = text[..end].find("?") ?? return resolve_plain(p, text)
+    // Only addresses of the web do that, and those relative to one.
+    let colon = text[..start].find(":") ?? 0
+    if colon > 0 && text[..colon].is_ascii() && !text[..colon].contains("/") && !(text[..colon].trim().ascii_lower_str() is "http" | "https" | "file" | "ftp") { return resolve_plain(p, text) }
+    resolve_plain(p, "${text[..start + 1]}${p.encoded_query(text[start + 1..end].clone())}${text[end..]}")
+}
+
+/// The same for `fetch` and others that always send UTF-8.
+priv fn resolve_plain(p: page.Page, text: str) -> Option<url.Url> {
+    let base = parse_url(base_address(p)) ?? return parse_url(text)
+    try { .Some(url.parse(text, .Some(base))?) } catch { url.BadUrl { .. } => .None }
+}
+
+/// A part of an address as scripts see it.
+pub fn url_part(u: url.Url, part: UrlPart) -> str {
+    match part {
+        .Href => u.text()
+        .Origin => u.origin()
+        .Protocol => "${u.scheme}:"
+        .Username => u.username.clone()
+        .Password => u.password.clone()
+        .Host => u.authority()
+        .Hostname => u.host.clone() ?? ""
+        .Port => if u.port is .Some(n) { "$n" } else { "" }
+        .Pathname => u.path.clone()
+        .Search => after_mark("?", u.query)
+        .Hash => after_mark("#", u.fragment)
+    }
+}
+
+priv fn after_mark(mark: str, part: Option<str>) -> str {
+    match part {
+        .Some("") | .None => ""
+        .Some(text) => "$mark$text"
+    }
+}
+
+priv fn url_parts(mut p: page.Page, u: Option<url.Url>) -> js.Value {
+    let .Some(found) = u else { return js.UNDEFINED }
+    let out: Vec<js.Value> = []
+    for i in 0..UrlPart.count() { out.push(text_value(mut p, url_part(found, UrlPart.at(i)))) }
+    p.vm.new_array(move out).value()
+}
+
+/// Sets one part of an address, or leaves it as it is when the standard doesn't let `value` in.
+///
+/// The parser does the work: it gets the whole address again, with whatever would end the part
+/// escaped, or cut off where the standard stops reading.
+pub fn set_url_part(mut u: url.Url, part: UrlPart, value: str) {
+    let has_host = u.host is .Some(h) && h != "" && u.scheme != "file"
+    match part {
+        .Href | .Origin => {}
+        .Protocol => {
+            let to = value.find(":") ?? value.len()
+            let word = value[..to].clone()
+            let scheme = std.text.lower(strip(word))
+            if !is_scheme(scheme) || is_special(scheme) != is_special(u.scheme) { return }
+            if scheme == "file" && (u.username != "" || u.password != "" || u.port.is_some()) { return }
+            if u.scheme == "file" && (u.host ?? "") == "" { return }
+            u.scheme = move scheme
+            let _ = reparse(mut u, u.text())
+        }
+        .Username => { if has_host { u.username = escape_user(value) } }
+        .Password => { if has_host { u.password = escape_user(value) } }
+        .Host | .Hostname => {
+            if u.opaque { return }
+            let host = strip(value)
+            let end = host.len()
+            let inside = false
+            for i in 0..host.len() {
+                let b = host.byte(i)
+                if b == '[' { inside = true }
+                if b == ']' { inside = false }
+                if b == '/' || b == '?' || b == '#' || b == '\\' && is_special(u.scheme) || b == ':' && !inside {
+                    end = i
+                    break
+                }
+            }
+            // `hostname` doesn't take a port at all, a file has none, and a host needs something before its port.
+            if end < host.len() && host.byte(end) == ':' && (part == .Hostname || u.scheme == "file" || end == 0) { return }
+            let name = host[..end].clone()
+            if name == "" && (is_special(u.scheme) && u.scheme != "file" || u.username != "" || u.password != "" || u.port.is_some()) { return }
+            if name.contains("@") { return }
+            let old = std.mem.replace(mut u.host, .Some(move name))
+            let port = u.port
+            if part == .Host && end < host.len() && host.byte(end) == ':' {
+                if read_port(host[end + 1..]) is .Some(n) { port = .Some(n) }
+            }
+            u.port = port
+            if !reparse(mut u, u.text()) { u.host = move old }
+        }
+        .Port => {
+            if !has_host { return }
+            if value == "" {
+                u.port = .None
+            } else if read_port(strip(value)) is .Some(n) {
+                u.port = .Some(n)
+                let _ = reparse(mut u, u.text())
+            }
+        }
+        .Pathname => {
+            if u.opaque { return }
+            let path = escape(value, "?#")
+            let slash = path.starts_with("/") || path.starts_with("\\") && is_special(u.scheme)
+            u.path = if slash || path == "" && !is_special(u.scheme) { path } else { "/$path" }
+            let _ = reparse(mut u, u.text())
+        }
+        .Search | .Hash => {
+            let mark = if part == .Search { "?" } else { "#" }
+            let rest = if value.starts_with(mark) { value[1..].clone() } else { value.clone() }
+            let new: Option<str> = if value == "" { .None } else { .Some(escape(rest, if part == .Search { "#" } else { "" })) }
+            if part == .Search { u.query = move new } else { u.fragment = move new }
+            let _ = reparse(mut u, u.text())
+        }
+    }
+}
+
+/// Reads `u` again from text, unless that isn't an address.
+priv fn reparse(mut u: url.Url, text: str) -> bool {
+    let .Some(new) = parse_url(text) else { return false }
+    u = move new
+    true
+}
+
+/// Whether addresses with this scheme look like those of the web.
+pub fn is_special(scheme: str) -> bool {
+    match scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" | "file" => true
+        _ => false
+    }
+}
+
+priv fn is_scheme(text: str) -> bool {
+    if text.is_empty() || !std.text.is_ascii_alpha(text.byte(0)) { return false }
+    let bytes: [u8] = text
+    bytes.all({ b => std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' })
+}
+
+/// The number that the digits at the start of `text` spell, if it can be a port.
+priv fn read_port(text: str) -> Option<u16> {
+    let n: u32 = 0
+    let i: u64 = 0
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) {
+        n = n * 10 + (text.byte(i) - '0').to_u32()
+        if n > 65535 { return .None }
+        i += 1
+    }
+    if i == 0 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Without tabs and line breaks, which addresses ignore.
+priv fn strip(text: str) -> str { text.replace("\t", "").replace("\n", "").replace("\r", "") }
+
+/// Escapes control characters, spaces, and what is in `more`. The parser escapes the rest.
+priv fn escape(text: str, more: str) -> str {
+    let clean = strip(text)
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let bytes: [u8] = clean
+    for b in bytes {
+        if b <= ' ' || b < 128 && more.contains(std.text.from_scalar(b.to_u32())) { push_escaped(mut out, b) } else { out.push_byte(b) }
+    }
+    out.into_str() ?? ""
+}
+
+/// Escapes as user names and passwords need it.
+priv fn escape_user(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    for b in bytes {
+        let is_plain = match b {
+            '"' | '#' | '<' | '>' | '?' | '`' | '{' | '}' | '/' | ':' | ';' | '=' | '@' | '[' | '\\' | ']' | '^' | '|' => false
+            _ => b > ' ' && b < 0x7F
+        }
+        if is_plain { out.push_byte(b) } else { push_escaped(mut out, b) }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_hex(b.to_u64(), 2, .Upper)
+}

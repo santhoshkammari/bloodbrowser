@@ -1,0 +1,377 @@
+namespace css
+
+/// Points that a polygon may have.
+priv const MAX_POINTS: u64 = 5000
+
+/// Reads `clip-path` and answers its number in `Css.clips`.
+pub fn Reader.clip(mut r: Reader, mut c: Css) -> u32 fails { Bad } {
+    if r.eat(c, "none") { return 0 }
+    if r.peek().kind == .Url {
+        let image = ImageSource.Url(c.string(r.peek().word))
+        r.next()
+        let .Url(address) = c.readable(image) else { fail Bad {} }
+        return c.clip(ClipPath { shape: .Url(address), area: .BorderBox })
+    }
+    let area: Option<BoxArea> = .None
+    let shape: ClipShape = .Box
+    let shaped = false
+    while !r.done() {
+        if r.at_function() {
+            if shaped { fail Bad {} }
+            shaped = true
+            shape = r.clip_shape(mut c)?
+        } else {
+            if area is .Some(_) { fail Bad {} }
+            area = .Some(if r.eat(c, "margin-box") { .MarginBox } else { r.area(c, true)? })
+        }
+    }
+    c.clip(ClipPath { shape: move shape, area: area ?? .BorderBox })
+}
+
+/// Reads `shape-outside`: a shape, the box that it is in, or both. Answers its number in `Css.clips`.
+fn Reader.outside(mut r: Reader, mut c: Css) -> Option<u32> fails { Bad } {
+    if r.eat(c, "none") { return .None }
+    let area: Option<BoxArea> = .None
+    let shape: Option<ClipShape> = .None
+    while !r.done() {
+        if r.at_function() && shape.is_none() { shape = .Some(r.clip_shape(mut c)?) } else {
+            if area is .Some(_) { fail Bad {} }
+            area = .Some(if r.eat(c, "margin-box") { .MarginBox } else { r.area(c, false)? })
+            if area == .Some(.Text) { fail Bad {} }
+        }
+    }
+    if area.is_none() && shape.is_none() { fail Bad {} }
+    .Some(intern(mut c.clips, mut c.known, 15, ClipPath { shape: shape ?? .Box, area: area ?? .MarginBox }))
+}
+
+/// Reads `object-view-box`, a rectangle without round corners.
+fn Reader.view_box(mut r: Reader, mut c: Css) -> u32 fails { Bad } {
+    if r.eat(c, "none") { return 0 }
+    let shape = r.clip_shape(mut c)?
+    let fits = if shape is .Inset { radius, .. } { radius == SQUARE } else { false }
+    if !fits { fail Bad {} }
+    c.clip(ClipPath { shape: move shape, area: .BorderBox })
+}
+
+/// Reads `clip`, the older way to cut a positioned box: `rect(1px, 2px, auto, 0)`, with places from the top left
+/// corner of the border box. `auto` is `ZERO_PERCENT`, which nobody can write there.
+pub fn Reader.old_clip(mut r: Reader, mut c: Css) -> u32 fails { Bad } {
+    if r.eat(c, "auto") { return 0 }
+    if r.function(c) != "rect" { fail Bad {} }
+    let outer = r.enter()?
+    let v = [px(0.0); 4]
+    let commas = false
+    for i in 0..4 {
+        let far = i == 1 || i == 2
+        let auto = r.eat(c, "auto")
+        let at = if auto { ZERO_PERCENT } else { r.length(mut c, ANY)? }
+        v[i] = if far && !auto { rest_of(at) } else { at }
+        // Commas are between all of them or between none.
+        if i < 3 {
+            let comma = r.comma()
+            if i > 0 && comma != commas { fail Bad {} }
+            commas = comma
+        }
+    }
+    r.leave(outer)?
+    c.clip(ClipPath { shape: .Inset { edges: Edges { top: v[0], right: v[1], bottom: v[2], left: v[3] }, radius: SQUARE }, area: .BorderBox })
+}
+
+/// Its entry 0 is for `none`.
+fn Css.clip(mut c: Css, move p: ClipPath) -> u32 { intern(mut c.clips, mut c.known, 15, move p) }
+
+priv const SQUARE: Corners = Corners { x: [Length {}; 4], y: [Length {}; 4] }
+
+fn Reader.clip_shape(mut r: Reader, mut c: Css) -> ClipShape fails { Bad } {
+    let name = r.function(c)
+    let outer = r.enter()?
+    let half = percent(50.0)
+    let out: ClipShape = match name {
+        "inset" => {
+            let edges = r.four_edges(mut c)?
+            .Inset { edges, radius: r.rounding(mut c)? }
+        }
+        // Edges as places, and as a corner with a size.
+        "rect" => {
+            let v = [px(0.0); 4]
+            for i in 0..4 {
+                let auto = r.eat(c, "auto")
+                let far = i == 1 || i == 2
+                let at = if auto { percent(if far { 100.0 } else { 0.0 }) } else { r.length(mut c, ANY)? }
+                v[i] = if far { rest_of(at) } else { at }
+            }
+            .Inset { edges: Edges { top: v[0], right: v[1], bottom: v[2], left: v[3] }, radius: r.rounding(mut c)? }
+        }
+        "xywh" => {
+            let x = r.length(mut c, ANY)?
+            let y = r.length(mut c, ANY)?
+            let width = r.length(mut c, 0.0)?
+            let height = r.length(mut c, 0.0)?
+            let (right, bottom) = (rest_of(plus(x, width)), rest_of(plus(y, height)))
+            .Inset { edges: Edges { top: y, right, bottom, left: x }, radius: r.rounding(mut c)? }
+        }
+        "circle" => {
+            let radius = if r.done() || r.word(c) == "at" { ClipRadius.ClosestSide } else { r.clip_radius(mut c)? }
+            let placed = r.eat(c, "at")
+            let (x, y) = if placed { r.position(mut c, 4)? } else { (half, half) }
+            .Circle { r: radius, x, y, placed }
+        }
+        "ellipse" => {
+            let bare = r.done() || r.word(c) == "at"
+            let across = if bare { ClipRadius.ClosestSide } else { r.clip_radius(mut c)? }
+            let down = if bare { ClipRadius.ClosestSide } else { r.clip_radius(mut c)? }
+            let placed = r.eat(c, "at")
+            let (x, y) = if placed { r.position(mut c, 4)? } else { (half, half) }
+            .Ellipse { across, down, x, y, placed }
+        }
+        "polygon" => {
+            let even_odd = r.eat(c, "evenodd")
+            let begins = even_odd || r.eat(c, "nonzero")
+            let round = 0.0f32
+            if r.eat(c, "round") {
+                round = r.px(mut c, 0.0)?
+                begins = true
+            }
+            if begins && !r.comma() { fail Bad {} }
+            let points: Vec<(Length, Length)> = []
+            loop {
+                let x = r.length(mut c, ANY)?
+                points.push((x, r.length(mut c, ANY)?))
+                if points.len() > MAX_POINTS { fail Bad {} }
+                if !r.comma() { break }
+            }
+            .Polygon { even_odd, round, points }
+        }
+        "path" => {
+            let even_odd = r.fill_rule(c)?
+            if r.peek().kind != .String { fail Bad {} }
+            let data = c.words.text(r.peek().word).to_owned()
+            r.next()
+            if paint.usual_path(data) is .None { fail Bad {} }
+            .Path { even_odd, data }
+        }
+        "shape" => {
+            let even_odd = r.eat(c, "evenodd")
+            if !even_odd { let _ = r.eat(c, "nonzero") }
+            if !r.eat(c, "from") { fail Bad {} }
+            let (x, y) = r.position(mut c, 4)?
+            let steps: Vec<ShapeStep> = []
+            while r.comma() {
+                steps.push(r.shape_step(mut c)?)
+                if steps.len() > MAX_POINTS { fail Bad {} }
+            }
+            if steps.is_empty() { fail Bad {} }
+            .Shape { even_odd, x, y, steps }
+        }
+        _ => { fail Bad {} }
+    }
+    r.leave(outer)?
+    out
+}
+
+/// Reads a command of `shape()`: `curve to 100% 0 with 5px 5px / 9px 9px from end`.
+priv fn Reader.shape_step(mut r: Reader, mut c: Css) -> ShapeStep fails { Bad } {
+    let names = ["close", "move", "line", "hline", "vline", "curve", "smooth", "arc"]
+    let word = r.word(c)
+    let s = ShapeStep { letter: "ZMLHVQTA".byte(names.find_index({ x => x == word }) ?? fail Bad {}) }
+    r.next()
+    if s.letter == 'Z' { return s }
+    s.by = r.eat(c, "by")
+    if !s.by && !r.eat(c, "to") { fail Bad {} }
+    if s.letter is 'H' | 'V' {
+        let edges = if s.letter == 'H' { ["left", "center", "right", "x-start", "center", "x-end"] } else { ["top", "center", "bottom", "y-start", "center", "y-end"] }
+        let edge = r.word(c)
+        let at = if !s.by && edges.find_index({ x => x == edge }) is .Some(i) {
+            r.next()
+            percent((i % 3).to_f32() * 50.0)
+        } else { r.length(mut c, ANY)? }
+        if s.letter == 'H' { s.x = at } else { s.y = at }
+        return s
+    }
+    if s.by {
+        s.x = r.length(mut c, ANY)?
+        s.y = r.length(mut c, ANY)?
+    } else {
+        let (x, y) = r.position(mut c, 4)?
+        s.x = x
+        s.y = y
+    }
+    if s.letter is 'Q' | 'T' && r.eat(c, "with") {
+        s.one = r.shape_point(mut c, s.by)?
+        if s.letter == 'T' { s.letter = 'S' } else if r.slash() {
+            s.letter = 'C'
+            s.two = r.shape_point(mut c, s.by)?
+        }
+    } else if s.letter == 'Q' { fail Bad {} }
+    if s.letter != 'A' { return s }
+    // Each of them once, in any order. Only the radii have to be there.
+    let (held, swept, sized, turned) = (false, false, false, false)
+    loop {
+        if !held && r.eat(c, "of") {
+            s.one.x = r.length(mut c, ANY)?
+            s.round = !r.at_number(c)
+            s.one.y = if s.round { s.one.x } else { r.length(mut c, ANY)? }
+            held = true
+        } else if !swept && r.word(c) is "cw" | "ccw" {
+            s.clockwise = r.word(c) == "cw"
+            swept = true
+            r.next()
+        } else if !sized && r.word(c) is "large" | "small" {
+            s.large = r.word(c) == "large"
+            sized = true
+            r.next()
+        } else if !turned && r.eat(c, "rotate") {
+            s.turn = r.angle(mut c, ANGLE)?
+            turned = true
+        } else if held { return s } else { fail Bad {} }
+    }
+}
+
+/// Reads a place that pulls at a curve. Numbers can say what they count from.
+priv fn Reader.shape_point(mut r: Reader, mut c: Css, by: bool) -> ShapePoint fails { Bad } {
+    if !by && !r.at_number(c) {
+        let (x, y) = r.position(mut c, 4)?
+        return ShapePoint { x, y }
+    }
+    let x = r.length(mut c, ANY)?
+    let y = r.length(mut c, ANY)?
+    ShapePoint { x, y, from: if r.eat(c, "from") { r.keyword(c)? } else if by { .Start } else { .Origin } }
+}
+
+/// Reads `evenodd,` or `nonzero,` if it is there.
+priv fn Reader.fill_rule(mut r: Reader, c: Css) -> bool fails { Bad } {
+    let odd = r.eat(c, "evenodd")
+    if (odd || r.eat(c, "nonzero")) && !r.comma() { fail Bad {} }
+    odd
+}
+
+priv fn Reader.clip_radius(mut r: Reader, mut c: Css) -> ClipRadius fails { Bad } {
+    if r.eat(c, "closest-side") { .ClosestSide } else if r.eat(c, "farthest-side") { .FarthestSide } else { .Length(r.length(mut c, 0.0)?) }
+}
+
+/// Reads one to four lengths for the sides from the top on.
+priv fn Reader.four_edges(mut r: Reader, mut c: Css) -> Edges<Length> fails { Bad } {
+    let top = r.length(mut c, ANY)?
+    let right = if r.at_number(c) { r.length(mut c, ANY)? } else { top }
+    let bottom = if r.at_number(c) { r.length(mut c, ANY)? } else { top }
+    let left = if r.at_number(c) { r.length(mut c, ANY)? } else { right }
+    Edges { top, right, bottom, left }
+}
+
+/// Reads `round` and the corners, if it is there.
+priv fn Reader.rounding(mut r: Reader, mut c: Css) -> Corners fails { Bad } {
+    if !r.eat(c, "round") { return SQUARE }
+    let x = r.four_lengths(mut c)?
+    Corners { x, y: if r.slash() { r.four_lengths(mut c)? } else { x } }
+}
+
+// shortcut: `min()` and the like count as nothing in these
+priv fn plus(a: Length, b: Length) -> Length { Length { px: a.px + b.px, percent: a.percent + b.percent } }
+
+/// `100% - a`
+priv fn rest_of(a: Length) -> Length { Length { px: -a.px, ..percent(100.0 - a.percent) } }
+
+/// What lies between two values of `clip`. The right and the bottom count from the left and the top there, and `auto` is a word.
+fn mix_old_clips(a: ClipPath, b: ClipPath, t: f32) -> Option<ClipPath> {
+    let .Inset { edges, .. } = a.shape else { return .None }
+    let .Inset { edges: goal, .. } = b.shape else { return .None }
+    let out = edges
+    for i in 0..4u64 {
+        let (x, y) = (edges.at(i), goal.at(i))
+        if (x == ZERO_PERCENT) != (y == ZERO_PERCENT) { return .None }
+        if x != ZERO_PERCENT { out.put(i, if i == 1 || i == 2 { rest_of(css.Mix.mix(rest_of(x), rest_of(y), t)) } else { css.Mix.mix(x, y, t) }) }
+    }
+    .Some(ClipPath { shape: .Inset { edges: out, radius: SQUARE }, area: .BorderBox })
+}
+
+/// What lies between two shapes of the same kind.
+pub fn mix_clips(a: ClipPath, b: ClipPath, t: f32) -> Option<ClipPath> {
+    if a.area != b.area { return .None }
+    let shape: ClipShape = match a.shape {
+        .Inset { edges, radius } => {
+            let .Inset { edges: other, radius: rounder } = b.shape else { return .None }
+            let corners = css.Mix.mix(radius, rounder, t)
+            for i in 0..4 {
+                corners.x[i] = corners.x[i].not_below_zero()
+                corners.y[i] = corners.y[i].not_below_zero()
+            }
+            .Inset { edges: css.Mix.mix(edges, other, t), radius: corners }
+        }
+        .Circle { r, x, y, placed } => {
+            let .Circle { r: size, x: across, y: down, placed: other } = b.shape else { return .None }
+            if !r.is_like(size) { return .None }
+            .Circle { r: css.Mix.mix(r, size, t).held(), x: css.Mix.mix(x, across, t), y: css.Mix.mix(y, down, t), placed: placed || other }
+        }
+        .Ellipse { across, down, x, y, placed } => {
+            let .Ellipse { across: wide, down: high, x: left, y: top, placed: other } = b.shape else { return .None }
+            if !across.is_like(wide) || !down.is_like(high) { return .None }
+            .Ellipse { across: css.Mix.mix(across, wide, t).held(), down: css.Mix.mix(down, high, t).held(), x: css.Mix.mix(x, left, t), y: css.Mix.mix(y, top, t), placed: placed || other }
+        }
+        .Polygon { even_odd, round, points } => {
+            let .Polygon { even_odd: other, round: rounder, points: goal } = b.shape else { return .None }
+            if even_odd != other || points.len() != goal.len() { return .None }
+            let out: Vec<(Length, Length)> = []
+            for i in 0..points.len() { out.push((css.Mix.mix(points[i].0, goal[i].0, t), css.Mix.mix(points[i].1, goal[i].1, t))) }
+            .Polygon { even_odd, round: css.Mix.mix(round, rounder, t).max(0.0), points: out }
+        }
+        .Path { even_odd, data } => {
+            let .Path { even_odd: other, data: goal } = b.shape else { return if b.shape is .Shape { .. } { mix_clips(a.as_steps(), b, t) } else { .None } }
+            // They don't add up.
+            if even_odd != other || t >= ADD { return .None }
+            .Path { even_odd, data: paint.mix_paths(data, goal, t)? }
+        }
+        .Shape { even_odd, x, y, steps } => {
+            let .Shape { even_odd: other, x: left, y: top, steps: goal } = b.shape else { return if b.shape is .Path { .. } { mix_clips(a, b.as_steps(), t) } else { .None } }
+            if even_odd != other || steps.len() != goal.len() { return .None }
+            let out: Vec<ShapeStep> = []
+            for i in 0..steps.len() {
+                let (p, q) = (steps[i], goal[i])
+                if p.letter != q.letter || p.by != q.by || p.one.from != q.one.from || p.two.from != q.two.from { return .None }
+                out.push(ShapeStep {
+                    x: css.Mix.mix(p.x, q.x, t), y: css.Mix.mix(p.y, q.y, t), one: mix_points(p.one, q.one, t), two: mix_points(p.two, q.two, t),
+                    round: p.round && q.round, clockwise: if t <= 0.0 { p.clockwise } else if t >= 1.0 { q.clockwise } else { p.clockwise || q.clockwise },
+                    // On the way it is large and goes clockwise if one of them is and does.
+                    large: if t <= 0.0 { p.large } else if t >= 1.0 { q.large } else { p.large || q.large }, turn: css.Mix.mix(p.turn, q.turn, t), ..p
+                })
+            }
+            .Shape { even_odd, x: css.Mix.mix(x, left, t), y: css.Mix.mix(y, top, t), steps: out }
+        }
+        _ => return .None
+    }
+    .Some(ClipPath { shape: move shape, area: a.area })
+}
+
+/// A `path()` as the `shape()` that has the same commands.
+priv fn ClipPath.as_steps(p: ClipPath) -> ClipPath {
+    let .Path { even_odd, data } = p.shape else { return p.clone() }
+    let (at, steps): ((f32, f32), Vec<ShapeStep>) = ((0.0, 0.0), [])
+    let all = paint.path_steps(data, true)
+    for i in 0..all.len() {
+        let v = all[i].v
+        if i == 0 {
+            at = (v[0], v[1])
+            continue
+        }
+        let by = all[i].letter >= 'a'
+        let from: ShapeOrigin = if by { .Start } else { .Origin }
+        let (one, two) = (ShapePoint { x: px(v[0]), y: px(v[1]), from }, ShapePoint { x: px(v[2]), y: px(v[3]), from })
+        let s = ShapeStep { letter: std.text.ascii_upper(all[i].letter), by: by && all[i].letter != 'z' }
+        steps.push(match s.letter {
+            'Z' => s
+            'H' => ShapeStep { x: px(v[0]), ..s }
+            'V' => ShapeStep { y: px(v[0]), ..s }
+            'S' | 'Q' => ShapeStep { x: two.x, y: two.y, one, ..s }
+            'C' => ShapeStep { x: px(v[4]), y: px(v[5]), one, two, ..s }
+            'A' => ShapeStep { x: px(v[5]), y: px(v[6]), one: ShapePoint { x: one.x, y: one.y }, turn: v[2] * std.f32.PI / 180.0, large: v[3] != 0.0, clockwise: v[4] != 0.0, ..s }
+            _ => ShapeStep { x: one.x, y: one.y, ..s }
+        })
+    }
+    ClipPath { shape: .Shape { even_odd, x: px(at.0), y: px(at.1), steps }, area: p.area }
+}
+
+priv fn mix_points(a: ShapePoint, b: ShapePoint, t: f32) -> ShapePoint { ShapePoint { x: css.Mix.mix(a.x, b.x, t), y: css.Mix.mix(a.y, b.y, t), ..a } }
+
+priv fn ClipRadius.held(r: ClipRadius) -> ClipRadius { if r is .Length(l) { .Length(l.not_below_zero()) } else { r } }
+
+// Shapes don't move while a word says how large they are.
+priv fn ClipRadius.is_like(a: ClipRadius, b: ClipRadius) -> bool { a is .Length(_) && b is .Length(_) }

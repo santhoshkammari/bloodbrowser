@@ -1,0 +1,818 @@
+/// From the document to boxes: what `display` asks for, the boxes CSS puts around stray content, and
+/// the inline content of each block as a `Passage`.
+namespace layout
+
+/// Boxes nest no deeper than this. What is deeper gets none, so that no walk over boxes runs out of
+/// stack.
+pub const MAX_DEPTH: u32 = 400
+
+/// What an element passes on to its content.
+@derive(Copy)
+pub struct Around {
+    /// The style that text has here.
+    style: u32
+    /// The containing blocks of absolute and fixed boxes.
+    absolute: BoxId
+    fixed: BoxId
+    depth: u32
+}
+
+/// A box that is being filled with the content of an element.
+pub struct Fill {
+    priv box: BoxId
+    /// The inline content since the last block.
+    priv passage: Passage
+    /// The inline elements around, outermost first, by their latest piece.
+    priv open: Vec<BoxId>
+    /// So many of these pieces hold the block that came last. Another right after it goes there too.
+    priv held: u64
+    /// There are blocks in it, or it can only hold boxes: lines get a box of their own.
+    priv blocks: bool
+    /// A flex or grid container: whatever is in it becomes a block.
+    priv items: bool
+    /// It is part of a table, or a part of a table is in it.
+    priv parts: bool
+    /// A part of a formula where text by itself doesn't show.
+    priv wordless: bool = false
+    /// The style of the first line, from `::first-line`, until something is in it.
+    priv lead: u32 = 0
+    /// The text in the innermost `<ruby>` around that waits for its reading, in `Passage.rubies`.
+    priv ruby: Option<u32> = .None
+    /// The tables around parts of tables that stand in inline elements, and the item after the last one, or 0 once a block came.
+    priv tables: Vec<BoxId> = []
+    priv loose: u64 = 0
+    /// Among items the last character of the text before something out of the flow, or 0, and whether spaces came behind that.
+    priv behind: u8 = 0
+    priv spaced: bool = false
+}
+
+/// Makes the boxes of the whole document, below `PAGE`.
+pub fn Work.build(mut w: Work) {
+    w.t.of_node = Vec.filled<BoxId>(w.d.nodes.len(), NO_BOX)
+    let _ = w.add_box(NO_BOX, .Block, dom.NONE, .None, 0)
+    let _ = w.add_box(NO_BOX, .Block, dom.NONE, .None, 0)
+    let f = Fill {
+        box: PAGE, passage: Passage.new(0, []), open: [], held: 0, blocks: true, items: true, parts: false,
+    }
+    w.filling = PAGE
+    if w.turns { w.info[PAGE.i].mode = w.page_way() }
+    if w.view.gone { return }
+    let html = w.d.html()
+    let a = Around { style: 0, absolute: PAGE, fixed: PAGE, depth: 0 }
+    if html.is_some() { w.element(html, mut f, a) }
+    for i in 0..w.d.top.len() { if w.d.top[i].node != html { w.on_top(w.d.top[i].node, mut f, a) } }
+    if w.d.curtain_shows && html.is_some() && w.c.style(html).display != .None { w.node(w.d.nodes[w.d.curtain.i].first, mut f, a) }
+}
+
+/// Whether an element of `Dom.top` is shown: everything around it is, and so is it in its slot.
+fn is_shown_on_top(d: dom.Dom, c: css.Css, n: dom.NodeId) -> bool {
+    let (up, last) = (n, dom.NONE)
+    while up.is_some() {
+        if up.i >= c.of_node.len() || c.style(up).display == .None || up != n && (c.style(up).skips() || kind_of(d, up) is .Frame | .Image | .Video | .Audio | .Canvas || c.style(up).display is .TableColumn | .TableColumnGroup) { return false }
+        last = up
+        up = css.flat_parent(d, up)
+    }
+    last == d.html()
+}
+
+/// Adds an element of `Dom.top` behind everything else, with its `::backdrop`.
+priv fn Work.on_top(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    if !is_shown_on_top(w.d, w.c, n) { return }
+    let style = w.c.of_node[n.i]
+    w.pseudo(n, .Backdrop, mut f, a)
+    w.count_element(n, style, a.depth + 1)
+    w.boxed(n, .None, style, mut f, a)
+    w.counts.leave(a.depth + 1)
+}
+
+// --- Walking the document -----------------------------------------------------------------------
+
+/// Adds what is inside element `n`, as shown: with shadow trees, slots and pseudo-elements.
+priv fn Work.children(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    if a.depth >= MAX_DEPTH { return }
+    let tag = w.d.nodes[n.i].tag
+    if n == w.d.html() { w.add_leads(n, false, mut f, a) }
+    if tag == .Option { w.pseudo(n, .Sign, mut f, a) }
+    w.pseudo(n, .Before, mut f, a)
+    if tag == .Optgroup && !w.d.is_tag(w.d.first_element(n), .Legend) { w.pseudo(n, .Sign, mut f, a) }
+    let shadow = w.d.nodes[n.i].shadow
+    let at = w.d.nodes[if shadow.is_some() { shadow.i } else { n.i }].first
+    if w.d.is_tag(n, .Slot) && w.slotted(n, mut f, a) { at = dom.NONE }
+    if w.d.is_tag(n, .Details) && shadow.is_none() {
+        w.details(n, mut f, a)
+        at = dom.NONE
+    }
+    // In a list that the page styles the label of an option stands for what is in it.
+    if tag == .Option && w.d.is_base(n) && w.d.attr_or_empty(n, "label") != "" {
+        w.add_text(mut f, w.d.attr_or_empty(n, "label"), n, a.style)
+        at = dom.NONE
+    }
+    while at.is_some() {
+        w.node(at, mut f, a)
+        at = w.d.nodes[at.i].next
+    }
+    w.pseudo(n, .After, mut f, a)
+    if tag == .Select { w.pseudo(n, .Sign, mut f, a) }
+    if n == w.d.html() { w.add_leads(n, true, mut f, a) }
+}
+
+/// Adds the summary of `<details>`, or one of our own, and the rest in a box of its own. While they are closed that box is empty, but no margin
+/// goes through it.
+priv fn Work.details(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    let open = w.d.has_attr(n, "open")
+    let summary = w.summary_of(n)
+    if summary.is_some() { w.element(summary, mut f, a) } else { w.pseudo(n, .Sign, mut f, a) }
+    if w.c.pseudo(n, .DetailsContent) is .Some(style) { return w.boxed(n, .DetailsContent, style, mut f, a) }
+    let b = w.add_box(w.block_parent(mut f), .Block, dom.NONE, .None, 0)
+    w.info[b.i].role = if open { .Block } else { .FlowRoot }
+    w.info[b.i].text_style = a.style
+    if open || w.opens { w.fill_rest(b, n, a) }
+}
+
+/// Fills that box.
+fn Work.fill_rest(mut w: Work, b: BoxId, n: dom.NodeId, a: Around) {
+    let rest = Fill { box: b, passage: Passage.new(a.style, []), open: [], held: 0, blocks: false, items: false, parts: false }
+    w.behind_summary(n, mut rest, a)
+    let _ = w.end_passage(mut rest, true)
+    if rest.parts { w.mend_table(b) }
+}
+
+priv fn Work.summary_of(w: Work, n: dom.NodeId) -> dom.NodeId {
+    let at = w.d.nodes[n.i].first
+    while at.is_some() && !w.d.is_tag(at, .Summary) { at = w.d.nodes[at.i].next }
+    at
+}
+
+/// Adds what is in `<details>` besides their summary.
+priv fn Work.behind_summary(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    let (summary, at) = (w.summary_of(n), w.d.nodes[n.i].first)
+    while at.is_some() {
+        if at != summary { w.node(at, mut f, a) }
+        at = w.d.nodes[at.i].next
+    }
+}
+
+/// Adds the children of the host that chose this slot. Without any, the slot shows its own, and that for the button of a `<select>`
+/// what is chosen.
+priv fn Work.slotted(mut w: Work, slot: dom.NodeId, mut f: Fill, a: Around) -> bool {
+    let shown = w.d.assigned(slot)
+    let select = w.d.shown_by(slot)
+    if select.is_some() && shown.is_empty() { w.add_text(mut f, w.d.option_label(w.d.selected_option(select)), select, a.style) }
+    for n in shown { w.node(n, mut f, a) }
+    !shown.is_empty()
+}
+
+priv fn Work.node(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    match w.d.kind(n) {
+        .Text => if !f.wordless { w.add_text(mut f, w.d.nodes[n.i].text, n, a.style) }
+        .Element => w.element(n, mut f, a)
+        _ => {}
+    }
+}
+
+/// Adds text. Its first letter may be that of a block with a style for it.
+fn Work.add_text(mut w: Work, mut f: Fill, text: str, n: dom.NodeId, style: u32) {
+    let veil = w.c.veil(w.c.styles[style])
+    if veil != "" && !text.trim().is_empty() { return f.passage.add_veiled(text, n, style, veil) }
+    if w.c.styles[style].text_transform != .None || w.letter.is_some() { f.passage.tongue = tongue_of(w.d, n) }
+    f.spaced = f.items && text != ""
+    if w.letter is .Some(x) && first_letter(text, w.c.styles[style].white_space) is .Some(part) {
+        let (owner, own) = x
+        w.letter = .None
+        // In an element that the block begins with it takes after that.
+        own = letter_style(w.c, w.d, n) ?? own
+        let s = w.c.styles[own]
+        let floats = s.float != .None && !f.items
+        let b = w.add_box(NO_BOX, if floats { .Block } else { .Inline }, owner, .FirstLetter, own)
+        f.passage.add_part(text, 0, part.0, n, w.c.styles[style], style)
+        if floats {
+            w.info[b.i].role = .Block
+            f.passage.add(.Float, b, false)
+            let p = Passage { tongue: f.passage.tongue, ..Passage.new(own, []) }
+            p.add_part(text, part.0, part.1, n, s, own)
+            f.passage.in_word = p.in_word
+            w.keep(b, move p)
+        } else {
+            f.passage.add(.Open, b, w.takes_room(b, true))
+            f.passage.add_part(text, part.0, part.1, n, s, own)
+            f.passage.add(.Close, b, w.takes_room(b, false))
+        }
+        f.passage.add_part(text, part.1, text.len(), n, w.c.styles[style], style)
+        return
+    }
+    f.passage.add_text(text, n, w.c.styles[style], style)
+}
+
+priv fn Work.element(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    let style: u32 = if n.i < w.c.of_node.len() { w.c.of_node[n.i] } else { 0 }
+    let display = w.c.styles[style].display
+    if display == .None || w.d.is_on_top(n) || w.images.left_out.contains(n.i) { return }
+    let leads = n != w.d.html()
+    if leads { w.add_leads(n, false, mut f, a) }
+    w.count_element(n, style, a.depth + 1)
+    if w.d.is_tag(n, .Br) {
+        let b = w.add_box(NO_BOX, .Inline, n, .None, style)
+        w.t.of_node[n.i] = b
+        f.passage.add_break(b, n, 0, style)
+        // What comes now isn't on the first line.
+        w.letter = .None
+    } else if w.d.is_tag(n, .Wbr) {
+        f.passage.add(.Wrap, NO_BOX, true)
+    } else {
+        w.boxed(n, .None, style, mut f, a)
+    }
+    if display == .Contents { w.counts.hand_over(a.depth + 1) } else { w.counts.leave(a.depth + 1) }
+    if leads { w.add_leads(n, true, mut f, a) }
+}
+
+/// `::before`, `::after`, `::backdrop` and what `add_leads` adds.
+fn Work.pseudo(mut w: Work, n: dom.NodeId, which: css.Pseudo, mut f: Fill, a: Around) {
+    let .Some(style) = w.c.pseudo(n, which) else { return }
+    if w.c.styles[style].display == .None || !(which is .Backdrop | .ScrollMarkerGroup) && w.c.styles[style].content is .None { return }
+    w.count_changes(style, a.depth + 1, 0)
+    w.boxed(n, which, style, mut f, a)
+    w.counts.leave(a.depth + 1)
+}
+
+/// Makes the box of an element or pseudo-element, and what is inside.
+fn Work.boxed(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, style: u32, mut f: Fill, a: Around) {
+    if w.c.styles[style].display == .Contents { return w.content(n, pseudo, mut f, Around { style, depth: a.depth + 1, ..a }) }
+    let x = w.new_box(n, pseudo, style, mut f, a)
+    let (b, within) = (x.box, x.within)
+    if x.kind == .Inline {
+        let ruby = f.ruby
+        if x.is_ruby { f.ruby = .Some(f.passage.add_base()) }
+        if w.c.styles[style].display == .InlineItem { w.add_marker(n, pseudo, mut f, within) }
+        w.content(n, pseudo, mut f, within)
+        if x.is_ruby { f.ruby = ruby }
+        let _ = f.open.try_pop()
+        f.held = std.num.min(f.held, f.open.len())
+        f.passage.add(.Close, b, x.closes)
+        f.passage.items[f.passage.items.len() - 1].style = a.style
+        return
+    }
+    // A first letter is in the first line of a block, which can be in a block inside of it but not in anything else.
+    let letter = w.letter
+    let shares = !x.moves && !x.in_line && x.display is .Block | .ListItem
+    if !shares { w.letter = .None }
+    if !(pseudo == .None && w.adopt(b, n, within)) {
+        let (before, crossed) = (w.counts.watch(), w.crossings - if w.is_crossed(b) { 1 } else { 0 })
+        let leads = w.leads
+        if x.kind != .Replaced { w.fill(b, n, pseudo, x.display, within) } else if !x.is_picture { w.fill_replaced(b, n, within) }
+        w.note_size(b, within, before, crossed)
+        w.info[b.i].lettered = shares && letter.is_some() && w.letter.is_none() || w.leads != leads
+    }
+    // Without a letter in this one, what comes after it isn't on the first line any more.
+    w.letter = if x.moves { letter } else { Option<(dom.NodeId, u32)>.None }
+}
+
+/// A new box, as those who fill it want to know it.
+@derive(Copy)
+priv struct NewBox {
+    box: BoxId
+    kind: BoxKind
+    display: css.Display
+    within: Around
+    /// Floats, and what is placed on its own.
+    moves: bool
+    in_line: bool
+    is_ruby: bool
+    is_picture: bool
+    /// Whether the end of an inline element takes room.
+    closes: bool
+}
+
+/// Makes a box without what is inside. Apart from `boxed`, since what this has on the stack would be there once for every
+/// element around another one.
+priv fn Work.new_box(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, style: u32, mut f: Fill, a: Around) -> NewBox {
+    let within = Around { style, depth: a.depth + 1, ..a }
+    let display = w.c.styles[style].display
+    // Readings are text like any other where they aren't right in a `<ruby>`.
+    let reads = display == .RubyText && !f.items && w.c.styles[a.style].display.is_ruby()
+    let is_ruby = display == .Ruby
+    if is_ruby || display == .InlineItem || display == .RubyText && !reads { display = .Inline }
+    if display == .BlockRuby { display = .Block }
+    let instead = if pseudo == .None { instead_of(w.d, w.c, n, w.c.styles[style]) } else { Option<css.ImageSource>.None }
+    // Buttons and fieldsets are never cut by a line, nor are they tables or parts of them.
+    if pseudo == .None && (w.d.nodes[n.i].tag is .Button | .Input | .Fieldset || instead.is_some()) {
+        if display is .Inline | .InlineTable { display = .InlineBlock } else if is_table(display) || is_part_of_table(display) || display == .ListItem { display = .Block }
+        // The label of one made with `<input>` stands in the middle whatever that says, as in Chrome.
+        if w.d.is_tag(n, .Input) && w.d.input_type(n) is .Submit | .Reset | .Button { display = if display.is_inline() { .InlineBlock } else { .Block } }
+    }
+    // A picture is no part of a table.
+    if pseudo == .None && is_part_of_table(display) && is_replaced(w.d, n) { display = .Inline }
+    // The words for one that is missing are one thing, too, with the sign beside them.
+    let is_said = pseudo == .None && w.missed_text(n, style) != ""
+    if is_said { display = if display.is_inline() { .InlineBlock } else { .FlowRoot } }
+    let position = w.c.styles[style].position
+    let out = position is .Absolute | .Fixed
+    let floats = !out && !f.items && w.c.styles[style].float != .None && !w.info[f.box.i].role.is_math()
+    let in_line = !out && !floats && !f.items && display.is_inline()
+    // In an inline element parts of tables stand between the text.
+    let loose = is_part_of_table(display) && !out && !floats && !f.items && !f.open.is_empty()
+    let kind: BoxKind = if instead.is_some() || pseudo == .None && draws_as(w.d, n, w.c.styles[style].appearance == .None) && !is_said { .Replaced } else if in_line && display == .Inline { .Inline } else { .Block }
+    // Beside items it isn't part of the text around it.
+    if out && f.items { let _ = w.end_passage(mut f, false) }
+    // The text before and after the legend of a fieldset is one.
+    let hangs = kind == .Block && !out && !floats && f.open.is_empty() && pseudo == .None && w.d.is_tag(n, .Legend) && w.awaits_legend(f.box)
+    if hangs { f.blocks = true }
+    let parent = if out { if position == .Fixed { a.fixed } else { a.absolute } } else if floats || in_line { NO_BOX } else if loose { w.loose_table(mut f, a.style) } else if hangs { f.box } else { w.block_parent(mut f) }
+    // Between the parts of a table it stands in a cell of its own, as any other stray does.
+    let stray = out && f.passage.items.is_empty() && f.open.is_empty() && holds_parts(w.info[f.box.i].role)
+    let origin = if stray { w.add_box(f.box, .Block, dom.NONE, .None, 0) } else { f.place() }
+    if stray {
+        w.info[origin.i].role = .Block
+        w.info[origin.i].text_style = a.style
+    }
+    let b = w.add_box(parent, kind, n, pseudo, style)
+    if out && w.opened.is_none() { w.out.push(b) }
+    w.info[b.i].role = display
+    if instead is .Some(source) { w.info[b.i].natural = .Some(w.picture_size(n, source, style) ?? Natural { width: SPECK, height: SPECK, ratio: 0.0 }) }
+    if w.turns { w.put_way(b, style, in_line, out) }
+    if is_part_of_table(display) && !f.items && !loose { f.parts = true }
+    if pseudo == .None { w.t.of_node[n.i] = b }
+    let root = w.t.boxes[b.i].node == w.d.html()
+    if holds_placed(w.c.styles[style], root, kind == .Inline, false) { within.absolute = b }
+    if holds_placed(w.c.styles[style], root, kind == .Inline, true) { within.fixed = b }
+    let made = NewBox { box: b, kind, display, within, moves: out || floats, in_line, is_ruby, is_picture: instead.is_some(), closes: false }
+    if kind == .Inline {
+        made.closes = w.takes_room(b, false)
+        f.passage.add(.Open, b, w.takes_room(b, true))
+        f.open.push(b)
+        return made
+    }
+    if out && f.passage.items.is_empty() && (f.items || f.parts) { w.find_absolute(origin, b) }
+    else if out {
+        w.leave_absolute(mut f)
+        f.passage.add(.Absolute, b, false)
+    } else if floats {
+        w.leave_absolute(mut f)
+        f.passage.add(.Float, b, false)
+    }
+    else if reads {
+        f.passage.add_reading(f.ruby, b, w.c.styles[a.style], w.c.styles[a.style].extra.kept != 0 && w.c.says(w.c.styles[a.style], .RubyOverhang, "spaces"))
+        f.ruby = .Some(f.passage.add_base())
+    } else if in_line { f.passage.add(.Atom, b, true) }
+    made
+}
+
+/// Behind a block only the last absolutely positioned box before some text goes with that, as in Chrome. One that came last until now stands alone.
+priv fn Work.leave_absolute(mut w: Work, mut f: Fill) {
+    if !f.blocks || f.passage.items.len() != 1 || f.passage.items[0].kind != .Absolute { return }
+    let b = f.passage.items[0].box
+    f.passage.items.clear()
+    w.find_absolute(f.place(), b)
+}
+
+/// Whether `b` is a fieldset without a legend so far.
+priv fn Work.awaits_legend(w: Work, b: BoxId) -> bool {
+    let x = w.t.boxes[b.i]
+    x.node.is_some() && x.pseudo == .None && w.d.is_tag(x.node, .Fieldset) && legend_in(w.t, w.d, w.c, x) is .None
+}
+
+/// Fills the new box `b`.
+fn Work.fill(mut w: Work, b: BoxId, n: dom.NodeId, pseudo: css.Pseudo, display: css.Display, a: Around) {
+    // Of a drawing only the whole can do that.
+    if w.c.styles[a.style].skips() && !w.opens && (w.d.nodes[n.i].space != .Svg || css.outermost(w.d, n) == n) { return }
+    let maths: Option<MathKind> = if pseudo == .None && w.d.nodes[n.i].space == .Math && (display.is_math() || display == .TableCell && w.d.tag_name(n) == "mtd") { .Some(math_kind(w.d.tag_name(n))) } else { .None }
+    if maths == .Some(.Space) { return }
+    let wordless = maths.is_some() && !(maths is .Some(.Token | .Operator))
+    let items = wordless || display is .Flex | .InlineFlex | .Grid | .InlineGrid
+    let table = is_table(display) || is_part_of_table(display) && !(display is .TableCell | .TableCaption)
+    // In the flex box of old, words and elements in a line stay together as one item.
+    let f = Fill { box: b, passage: Passage.new(a.style, []), open: [], held: 0, blocks: items || table, items: items && !w.c.styles[a.style].old_box, parts: table, wordless }
+    let around = std.mem.replace(mut w.letter, .None)
+    let (filling, columned) = (std.mem.replace(mut w.filling, b), w.fills_columns)
+    w.fills_columns = columned || has_columns(w.c.styles[a.style])
+    if pseudo == .None { f.lead = w.c.pseudo(n, .FirstLine) ?? 0 }
+    if w.c.styles[a.style].display == .BlockRuby { f.ruby = .Some(f.passage.add_base()) }
+    if display == .ListItem { w.add_marker(n, pseudo, mut f, a) }
+    let own: Option<u32> = if pseudo == .None { w.c.pseudo(n, .FirstLetter) } else { Option<u32>.None }
+    w.letter = if own is .Some(style) { .Some((n, style)) } else { around }
+    if display != .TableColumn { w.content(n, pseudo, mut f, a) }
+    // Where there was no letter, the one of the block around may still come.
+    if own.is_some() && w.letter.is_some() { w.letter = around }
+    let _ = w.end_passage(mut f, true)
+    if pseudo is .Before | .After && is_table(display) && w.t.boxes[b.i].first.is_none() {
+        // What is generated stands in a cell even if it is nothing. In a table of old pages, the room beside that cell is there, too.
+        let c = w.add_box(b, .Block, dom.NONE, .None, 0)
+        w.info[c.i].role = .TableCell
+        w.info[c.i].text_style = a.style
+    }
+    if f.parts { w.mend_table(b) }
+    if pseudo == .None && w.d.is_tag(n, .Fieldset) { w.info[b.i].legend = legend_in(w.t, w.d, w.c, w.t.boxes[b.i]) ?? NO_BOX }
+    if maths is .Some(.Sqrt | .Root) { w.add_root_sign(b, n, a.style) }
+    if wordless && display == .TableCell { w.wrap_in_row(b, a.style) }
+    w.filling = filling
+    w.fills_columns = columned
+}
+
+priv fn Work.content(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, mut f: Fill, a: Around) {
+    if pseudo == .DetailsContent { if w.c.styles[a.style].own_visibility || w.d.has_attr(n, "open") || w.opens { w.behind_summary(n, mut f, a) } }
+    else if pseudo == .ScrollMarkerGroup { w.add_scroll_markers(n, mut f, a) }
+    else if pseudo != .None { w.generate(n, pseudo, mut f, a) }
+    // A button made with `<input>` is an ordinary box with its label inside, and a check box what the page makes of it.
+    else if is_check(w.d, n) {
+        w.pseudo(n, .Before, mut f, a)
+        w.pseudo(n, .After, mut f, a)
+    } else if w.d.is_tag(n, .Input) { f.passage.add_text(control_text(w.d, w.c, n).text, n, w.c.styles[a.style], a.style) }
+    else if w.d.is_tag(n, .Img) { w.add_missed(n, mut f, a) }
+    else if kept_in(w.c.styles[a.style]) & css.CONTAIN_STYLE != 0 && w.c.styles[a.style].display != .Contents {
+        let (quotes, floor) = (w.counts.quotes, w.counts.floor)
+        w.counts.floor = w.counts.list.len()
+        w.children(n, mut f, a)
+        w.counts.quotes = quotes
+        w.counts.floor = floor
+    }
+    else { w.children(n, mut f, a) }
+}
+
+/// What stands for a picture that is missing: a sign at the left, and the text around it.
+@cold
+priv fn Work.add_missed(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    let sign = w.add_box(NO_BOX, .Replaced, n, .Before, 0)
+    let side = 16.0 * w.c.styles[a.style].zoom
+    w.info[sign.i].natural = .Some(Natural { width: side, height: side, ratio: 0.0 })
+    w.put_way(sign, 0, false, false)
+    f.passage.add(.Float, sign, false)
+    f.passage.add_text(w.missed_text(n, a.style), n, w.c.styles[a.style], a.style)
+}
+
+/// The text of an `<img>` whose picture isn't there and isn't on its way: its `alt`, or else its `title`. Without one, or
+/// if it has a size of its own in an old page, there is only a sign, and this is empty.
+fn Work.missed_text(w: Work, n: dom.NodeId, style: u32) -> str {
+    if !w.is_missing(n) { return "" }
+    let s: view css.Style = w.c.styles[style]
+    let says = w.d.has_attr(n, "alt")
+    if (w.d.quirks || !says) && has_size(w.d, s) { return "" }
+    w.d.attr_or_empty(n, if says { "alt" } else { "title" }).trim()
+}
+
+/// Whether `n` is an `<img>` whose picture isn't there and isn't on its way.
+fn Work.is_missing(w: Work, n: dom.NodeId) -> bool {
+    n.is_some() && w.d.is_tag(n, .Img) && !w.images.awaited.contains(n.i) && w.images.of(n).is_missing() && instead_of(w.d, w.c, n, w.c.style(n)) is .None
+}
+
+/// Whether somebody asked for the picture of an `<img>` that is missing.
+fn Work.is_broken(w: Work, n: dom.NodeId) -> bool { w.is_missing(n) && (w.d.has_attr(n, "src") || w.d.has_attr(n, "srcset")) }
+
+/// The picture that shows in the place of an element and all that is in it: its `content`, when that is nothing else.
+pub fn instead_of(d: dom.Dom, c: css.Css, n: dom.NodeId, s: css.Style) -> Option<css.ImageSource> {
+    let all: view Vec<css.Content> = c.contents[s.content ?? 0]
+    if all.is_empty() || all.len() > 1 && !(all[1] is .Said) || s.display == .Contents || !d.is_tag(n, .Img) && (is_replaced(d, n) || d.nodes[n.i].tag is .Button | .Input | .Fieldset) { return .None }
+    if all[0] is .Image(source) { .Some(source) } else { .None }
+}
+
+/// Whether a picture that is missing keeps the room that its style gives it: one side is enough with a ratio, or in old pages.
+fn has_size(d: dom.Dom, s: css.Style) -> bool {
+    let (across, down) = (!(s.width is .Auto), !(s.height is .Auto))
+    across && down || (across || down) && (d.quirks || s.aspect_ratio.is_some())
+}
+
+/// Adds what shows in a box that draws itself: the text of a form control, the HTML in a drawing, or the controls over
+/// a video, which are its shadow tree.
+fn Work.fill_replaced(mut w: Work, b: BoxId, n: dom.NodeId, a: Around) {
+    if w.d.nodes[n.i].tag is .Video | .Audio | .Svg && w.t.skips(w.c, b) && !w.opens { return }
+    if w.d.nodes[n.i].tag is .Video | .Audio {
+        if w.d.nodes[n.i].shadow.is_none() { return }
+        let x = w.add_box(b, .Block, dom.NONE, .None, 0)
+        w.info[x.i].role = .Block
+        w.info[x.i].text_style = a.style
+        w.set_way(x, .HorizontalTb, .HorizontalTb)
+        w.fill(x, n, .None, .Block, Around { absolute: x, fixed: x, ..a })
+        return
+    }
+    let s: view css.Style = w.c.styles[a.style]
+    if w.d.is_tag(n, .Input) && w.d.input_type(n) is .Range | .Color || (w.d.is_tag(n, .Progress) || w.d.is_tag(n, .Meter)) && (s.appearance == .None || s.dressed) {
+        let around = std.mem.replace(mut w.filling, b)
+        w.fill_groove(b, n)
+        w.filling = around
+        return
+    }
+    if !w.d.is_tag(n, .Svg) { return w.fill_control(b, n, a) }
+    let _ = want_drawn_fonts(w.d, w.c, mut w.fonts, n)
+    let .Some(name) = w.d.words.find("foreignObject") else { return }
+    let at = w.d.following(n, n)
+    while at.is_some() {
+        // What is in a part that doesn't show may still have the styles from before.
+        if w.d.kind(at) == .Element && w.c.style(at).display == .None {
+            at = w.d.after(at, n)
+            continue
+        }
+        if w.d.kind(at) != .Element || w.d.nodes[at.i].name != name {
+            at = w.d.following(at, n)
+            continue
+        }
+        let style = if at.i < w.c.of_node.len() { w.c.of_node[at.i] } else { 0 }
+        let up = w.d.parent_element(at)
+        if style != 0 && w.c.styles[style].display != .None && !(w.d.tag_name(up) == "switch" && paint.switched(w.d, up, true) != at) {
+            let x = w.add_box(b, .Block, at, .None, style)
+            w.info[x.i].role = .Block
+            w.set_way(x, w.c.styles[style].writing_mode, .HorizontalTb)
+            w.t.of_node[at.i] = x
+            let within = Around { style, absolute: x, fixed: x, depth: a.depth + 1 }
+            if !w.adopt(x, at, within) {
+                let (before, crossed) = (w.counts.watch(), w.crossings)
+                w.fill(x, at, .None, .Block, within)
+                w.note_size(x, within, before, crossed)
+            }
+        }
+        at = w.d.after(at, n)
+    }
+}
+
+/// The groove of a slider and the handle in it, which draws itself unless the page does, or the same of a progress bar or a meter
+/// that the page draws. A colour has a frame and itself.
+priv fn Work.fill_groove(mut w: Work, b: BoxId, n: dom.NodeId) {
+    let up = b
+    for part in [css.Pseudo.Groove, .Handle] {
+        let style = w.c.pseudo(n, part) ?? return
+        if w.c.styles[style].display == .None { return }
+        let is_groove = part == .Groove
+        up = w.add_box(up, if is_groove || w.c.styles[style].appearance == .None { .Block } else { .Replaced }, n, part, style)
+        // Margins of the handle stay in the groove.
+        w.info[up.i].role = if is_groove { .FlowRoot } else { .Block }
+    }
+}
+
+/// The text a form control shows, and what a field has beside it.
+priv fn Work.fill_control(mut w: Work, b: BoxId, n: dom.NodeId, a: Around) {
+    if w.d.is_tag(n, .Input) {
+        let around = std.mem.replace(mut w.filling, b)
+        if w.d.input_type(n) == .File { w.fill_file(b, n) } else { w.fill_parts(b, n, a) }
+        w.filling = around
+        if w.d.input_type(n) == .File { return }
+    }
+    let shown = control_text(w.d, w.c, n)
+    if shown.text.is_empty() { return }
+    let style = w.t.boxes[b.i].style
+    if shown.placeholder { style = w.c.of_pseudo.get_cloned((n.i, 4)) ?? style }
+    let p = Passage { one_line: !shown.wraps, gaps: control_gaps(w.d, w.c, n), ..Passage.new(style, []) }
+    if kind_of(w.d, n) != .List { p.add_text(shown.text, n, w.c.styles[style], style) } else {
+        // Each row has its own style: names of groups are bold, and options that nobody can choose gray.
+        let at: u64 = 0
+        for row in list_rows(w.d, w.c, n) {
+            if at > 0 { p.add(.Break, NO_BOX, true) }
+            let to = at + row_text(w.d, row).len()
+            let own = w.c.of_node.get_cloned(row.i.to_u64()) ?? 0
+            if own == 0 { own = style }
+            p.add_part(shown.text, at, to, n, w.c.styles[own], own)
+            at = to + 1
+        }
+    }
+    w.keep(b, move p)
+}
+
+/// The button of a file control, and the names of its files behind that.
+priv fn Work.fill_file(mut w: Work, b: BoxId, n: dom.NodeId) {
+    let style = w.t.boxes[b.i].style
+    let p = Passage { one_line: true, ..Passage.new(style, []) }
+    let own = w.c.pseudo(n, .Button) ?? 0
+    if own != 0 && w.c.styles[own].display != .None {
+        let button = w.add_box(NO_BOX, .Block, n, .Button, own)
+        w.info[button.i].role = .InlineBlock
+        if w.turns { w.put_way(button, own, true, false) }
+        let label = Passage.new(own, [])
+        label.add_text(choose_text(w.d, n), n, w.c.styles[own], own)
+        w.keep(button, move label)
+        p.add(.Atom, button, true)
+    }
+    p.add_text(control_text(w.d, w.c, n).text, n, w.c.styles[style], style)
+    w.keep(b, move p)
+}
+
+/// The arrows of a number or the cross of a search, and the sign of a date or a list. Numbers have their arrows at the very end.
+priv fn Work.fill_parts(mut w: Work, b: BoxId, n: dom.NodeId, a: Around) {
+    let parts: [css.Pseudo; 2] = if w.d.input_type(n) == .Number { [.Sign, .Button] } else { [.Button, .Sign] }
+    for part in parts {
+        let style = w.c.pseudo(n, part) ?? continue
+        let s: view css.Style = w.c.styles[style]
+        if s.display == .None { continue }
+        let (is_out, is_fixed) = (s.position is .Absolute | .Fixed, s.position == .Fixed)
+        let x = w.add_box(if !is_out { b } else if is_fixed { a.fixed } else { a.absolute }, .Block, n, part, style)
+        w.info[x.i].role = .FlowRoot
+        w.info[x.i].size = 1
+        if !is_out { continue }
+        if w.opened.is_none() { w.out.push(x) }
+        w.find_absolute(b, x)
+    }
+}
+
+/// Whether an inline element takes room where it begins (`first`) or ends, even with nothing inside. Its box may have lost its style to one
+/// for blocks by now.
+fn Work.takes_room(w: Work, b: BoxId, first: bool) -> bool {
+    let s: view css.Style = w.c.styles[w.info[b.i].text_style]
+    let side = side_on_page(if first != (s.direction == .Rtl) { 3 } else { 1 }, w.info[b.i].now).to_u64()
+    s.border.at(side) != 0.0 || !is_zero(s.padding.at(side)) || (if s.margin.at(side) is .Length(l) { !is_zero(l) } else { false })
+}
+
+priv fn is_zero(l: css.Length) -> bool { l.px == 0.0 && l.percent == 0.0 && l.expr == 0 }
+
+/// Whether transforms and the like are for such a box. Inline elements have several, and readings stay with their text.
+fn can_turn(s: css.Style, kind: BoxKind) -> bool { kind != .Inline && s.display != .RubyText }
+
+/// Whether absolutely positioned boxes inside belong to a box, or also `fixed` ones, which are the window's otherwise.
+/// Filters of the outermost element, `root`, are for all that there is.
+pub fn holds_placed(s: css.Style, root: bool, is_inline: bool, fixed: bool) -> bool {
+    if !fixed && (s.position != .Static || s.will & css.WILL_HOLD != 0) || !root && (s.filter != 0 || s.backdrop_filter != 0 || s.will & css.WILL_HOLD_AS_FILTER != 0) { return true }
+    !is_inline && (s.transform != 0 || s.perspective.is_some() || s.keeps_depth || s.will & css.WILL_HOLD_ALL != 0 || kept_in(s) & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0)
+}
+
+/// What stays inside of a box, in the bits of `css.Style.contain`. `content-visibility` and being a container add to that.
+fn kept_in(s: css.Style) -> u8 {
+    let out = s.contain
+    if s.content_visibility != .Visible { out |= css.CONTAIN_LAYOUT | css.CONTAIN_STYLE | css.CONTAIN_PAINT }
+    if s.holds_back() { out |= css.CONTAIN_SIZE }
+    out |= match s.container {
+        .Normal | .ScrollState => 0
+        .InlineSize | .InlineSizeScrollState => css.CONTAIN_INLINE_SIZE | css.CONTAIN_STYLE
+        .Size | .SizeScrollState => css.CONTAIN_SIZE | css.CONTAIN_STYLE
+    }
+    if out == 0 { return 0 }
+    // Readings and parts of tables hold nothing in, and tables and cells are as large as it takes.
+    if s.display == .RubyText || is_part_of_table(s.display) && !(s.display is .TableCell | .TableCaption) { return out & css.CONTAIN_STYLE }
+    if is_table(s.display) || s.display == .TableCell { out & ~(css.CONTAIN_SIZE | css.CONTAIN_INLINE_SIZE) } else { out }
+}
+
+/// Whether `content-visibility` keeps what is in a box from showing. One that draws itself is no part of a line, whatever its style says.
+pub fn Tree.skips(t: Tree, c: css.Css, b: BoxId) -> bool {
+    let s: view css.Style = c.styles[t.boxes[b.i].style]
+    s.skips() || t.boxes[b.i].kind == .Replaced && s.holds_back()
+}
+
+/// Whether what is in a box has no say in how wide it is, or in how high.
+fn hides_width(s: css.Style) -> bool { kept_in(s) & (css.CONTAIN_SIZE | css.CONTAIN_INLINE_SIZE) != 0 }
+
+/// Whether nothing but `contain-intrinsic-width` says how wide such a box is. A grid has its tracks and a block its columns, even if
+/// nothing is in them.
+fn Work.is_blank(w: Work, b: BoxId, s: css.Style) -> bool {
+    hides_width(s) && (w.own_size(b, s).0.is_some() || !(w.info[b.i].role is .Grid | .InlineGrid) && !has_columns(s))
+}
+
+/// How wide such a box is by itself.
+fn Work.own_widths(w: Work, b: BoxId, s: css.Style) -> Widths {
+    let wide = w.own_size(b, s).0 ?? 0.0
+    Widths { min: wide, max: wide }
+}
+
+/// `contain-intrinsic-width` and `-height`. With `auto`, what is skipped is as large as when it was laid out last.
+fn Work.own_size(w: Work, b: BoxId, s: css.Style) -> (Option<f32>, Option<f32>) {
+    let x: view Box = w.t.boxes[b.i]
+    let (wide, high) = (s.own_width.px, s.own_height.px)
+    if !(s.own_width.auto || s.own_height.auto) || !w.t.skips(w.c, b) || x.node.is_none() || x.pseudo != .None { return (wide, high) }
+    let .Some(kept) = w.d.kept_sizes.get_cloned(x.node.i) else { return (wide, high) }
+    let (across, down) = if w.turns && w.info[b.i].now.is_vertical() != w.c.styles[x.style].writing_mode.is_vertical() { (kept.1, kept.0) } else { kept }
+    if s.own_width.auto && across.is_some() { wide = across }
+    if s.own_height.auto && down.is_some() { high = down }
+    (wide, high)
+}
+
+fn hides_height(s: css.Style) -> bool { kept_in(s) & css.CONTAIN_SIZE != 0 }
+
+// --- Lines among blocks -------------------------------------------------------------------------
+
+/// Where the next block goes, as long as no line comes before it.
+priv fn Fill.place(f: Fill) -> BoxId { if f.held > 0 { f.open[f.held - 1] } else { f.box } }
+
+/// Where a block goes that comes now: into the box itself or, inside inline elements, into a piece of
+/// the innermost one. These pieces are as wide as the box and stack like blocks.
+priv fn Work.block_parent(mut w: Work, mut f: Fill) -> BoxId {
+    let fresh = w.end_passage(mut f, false)
+    f.behind = 0
+    f.blocks = true
+    let parent = f.place()
+    for i in f.held..f.open.len() {
+        let piece = f.open[i]
+        if i + fresh < f.open.len() { piece = w.another_piece(piece) }
+        w.t.boxes[piece.i].begins = false
+        w.t.boxes[piece.i].ends = false
+        w.info[piece.i].parts_line = true
+        // Backgrounds and borders don't go around blocks, but opacity and position do.
+        let s = w.style(piece)
+        if s.opacity == 1.0 && s.filter == 0 && s.position == .Static { w.t.boxes[piece.i].style = 0 }
+        w.link(parent, piece)
+        f.open[i] = piece
+        parent = piece
+    }
+    f.held = f.open.len()
+    f.passage.open = f.open.clone()
+    f.lead = 0
+    parent
+}
+
+/// The table around a part of one in an inline element. Neighbours share it.
+priv fn Work.loose_table(mut w: Work, mut f: Fill, style: u32) -> BoxId {
+    if f.loose > 0 && f.passage.drop_blank(f.loose) { return f.tables[f.tables.len() - 1] }
+    let b = w.add_box(NO_BOX, .Block, dom.NONE, .None, 0)
+    w.info[b.i].role = .InlineTable
+    w.info[b.i].text_style = style
+    f.passage.add(.Atom, b, true)
+    f.loose = f.passage.items.len()
+    f.tables.push(b)
+    b
+}
+
+/// A further piece of an inline element, after `last`.
+pub fn Work.another_piece(mut w: Work, last: BoxId) -> BoxId {
+    let was = w.t.boxes[last.i]
+    let (node, pseudo, more) = (was.node, was.pseudo, was.more)
+    let style = w.info[last.i].text_style
+    let b = w.add_box(NO_BOX, .Inline, node, pseudo, style)
+    w.set_way(b, w.info[last.i].mode, w.info[last.i].mode)
+    w.t.boxes[b.i].begins = false
+    w.t.boxes[b.i].more = more
+    w.t.boxes[last.i].more = b
+    b
+}
+
+/// Ends the inline content of a box, because a block comes or nothing at all does. Answers how many
+/// of the inline elements around have no place for their box yet.
+priv fn Work.end_passage(mut w: Work, mut f: Fill, last: bool) -> u64 {
+    if last { for t in std.mem.take(mut f.tables) { w.mend_table(t) } }
+    if last && f.passage.solid == 0 && (!f.blocks || f.items && w.t.boxes[f.box.i].first.is_none()) { w.open_editor(mut f) }
+    // Items and parts of tables are never made of spaces alone, even where these are kept, but for those that something out of the flow parts from text without one at
+    // its end. As in Chrome they are an item with nothing in it.
+    let space = w.c.styles[f.passage.style].white_space
+    let (blank, behind) = ((f.items || f.parts) && f.passage.is_blank(), f.behind)
+    let remains = blank && f.spaced && behind != 0 && (behind != ' ' || keeps_spaces(space) || space == .PreLine)
+    f.spaced = false
+    if remains { f.behind = ' ' } else if !blank && f.items { f.behind = if f.passage.text.is_empty() { 0 } else { f.passage.text.byte(f.passage.text.len() - 1) } }
+    if f.passage.items.is_empty() && !remains { return 0 }
+    let p = std.mem.replace(mut f.passage, Passage.new(f.passage.style, []))
+    f.loose = 0
+    f.ruby = .None
+    if blank && !(remains && keeps_spaces(space)) { p.solid = 0 }
+    // Elements that begin here, and those that end here as well. What is placed on its own in one of them stands on a line.
+    let (begun, ended, stands) = (0u64, 0u64, false)
+    for item in p.items {
+        if item.kind == .Open { begun += 1 }
+        if item.kind == .Close && begun > ended { ended += 1 }
+        if item.kind == .Absolute && begun > 0 { stands = true }
+    }
+    if p.solid == 0 && ended == 0 && !stands && !remains && !(last && !f.blocks) {
+        // In the innermost element around that a block has a piece of. It may have ended since.
+        let depth = p.open.len()
+        for item in p.items {
+            let place = if depth > 0 { p.open[depth - 1] } else { f.box }
+            if item.kind == .Close && depth > 0 { depth -= 1 }
+            if item.kind == .Float { w.link(place, item.box) }
+            if item.kind == .Absolute { w.find_absolute(place, item.box) }
+        }
+        return begun
+    }
+    let b = f.box
+    if f.blocks || !last {
+        b = w.add_box(b, .Block, dom.NONE, .None, 0)
+        w.info[b.i].role = .Block
+        w.info[b.i].text_style = p.style
+        p.beside = true
+        f.held = 0
+    }
+    if f.lead != 0 && p.solid > 0 { w.keep_lead(b, w.t.boxes[f.box.i].node, f.lead, p) }
+    f.lead = 0
+    w.keep(b, move p)
+    0
+}
+
+/// An editor with nothing in it still has a line, and in that a box of nobody, where the caret stands.
+@cold
+priv fn Work.open_editor(mut w: Work, mut f: Fill) {
+    let (n, pseudo) = (w.t.boxes[f.box.i].node, w.t.boxes[f.box.i].pseudo)
+    if n.is_none() || pseudo != .None || !w.d.has_attr(n, "contenteditable") || !(w.d.editable(n) ?? false) || (w.d.editable(w.d.nodes[n.i].parent) ?? false) { return }
+    let b = w.add_box(NO_BOX, .Inline, dom.NONE, .None, 0)
+    w.info[b.i].text_style = f.passage.style
+    w.info[f.box.i].is_blank = !f.passage.items.any({ x => x.kind == .Open })
+    f.passage.add(.Break, b, true)
+}
+
+/// Gives `b` what its first line has instead of `p`, in the style of the `::first-line` of `n`.
+// Not in one of the functions that call each other for every box inside of another. `MAX_DEPTH` times what they take has to fit
+// on the stack, and it nearly fills it.
+@cold
+priv fn Work.keep_lead(mut w: Work, b: BoxId, n: dom.NodeId, style: u32, p: Passage) {
+    let piece = w.add_box(NO_BOX, .Inline, n, .FirstLine, style)
+    w.set_way(piece, w.info[b.i].mode, w.info[b.i].mode)
+    let q = w.lead(p, style, piece)
+    q.drop_space()
+    w.shape(mut q)
+    w.info[b.i].lead = .Some(w.passages.len().to_u32())
+    w.passages.push(move q)
+    w.leads += 1
+}
+
+/// Gives `b` its inline content.
+pub fn Work.keep(mut w: Work, b: BoxId, move p: Passage) {
+    p.drop_space()
+    w.shape(mut p, w.d.quirks && w.info[b.i].role == .TableCell && w.c.styles[w.t.boxes[b.i].style].width is .Auto)
+    for item in p.items { if item.kind == .Absolute { w.find_absolute(b, item.box) } }
+    w.info[b.i].passage = .Some(w.passages.len().to_u32())
+    w.passages.push(move p)
+}
+
+/// Notes that the absolutely positioned box `b` was found in `origin`.
+fn Work.find_absolute(mut w: Work, origin: BoxId, b: BoxId) {
+    let last = w.info[origin.i].found_last
+    if last.is_some() { w.info[last.i].after = b } else { w.info[origin.i].found = b }
+    w.info[origin.i].found_last = b
+    w.info[b.i].origin = origin
+}

@@ -1,0 +1,2210 @@
+/// Scripts in a page, with a small stand-in for the browser: it answers requests, sockets and dialogs,
+/// and lets time pass once nothing else is left to do.
+namespace web
+
+priv struct Stage {
+    p: page.Page
+    /// What the page wrote to the console, and what it asked of the browser.
+    said: Vec<str>
+    /// Its databases and their versions.
+    databases: Vec<(str, u64)> = []
+    /// The font that the system has for any name.
+    font: Vec<u8> = []
+    /// What it copied last with a picture in it.
+    clip: page.Clip = page.Clip { text: "" }
+}
+
+priv fn Stage.new(document: str) -> Stage {
+    let p = page.Page.new()
+    // The same keys on every computer.
+    p.view.mac = false
+    p.opening.url = "https://a.example/dir/page?q#top"
+    p.opening.languages = ["en-US", "de"]
+    p.opening.user_agent = "Hemoglobin"
+    p.started = 1.0e12
+    p.now = p.started
+    p.vm.now = p.started
+    p.since = p.started
+    seed(mut p, b"tests")
+    opened(mut p)
+    let parser = htm.Parser.new()
+    parser.feed("<!DOCTYPE html>$document")
+    parser.end()
+    let _ = parser.run(mut p.dom, true)
+    p.web.api.moments[Moment.index(.Shown)] = 1.0
+    Stage { p: move p, said: [] }
+}
+
+/// Runs a script and whatever comes of it, for up to ten seconds.
+priv fn Stage.run(mut s: Stage, source: str) {
+    let made = try js.compile_script(mut s.p, source, "https://a.example/test.js", 1)
+    match made {
+        .Ok(f) => s.call(f, js.UNDEFINED, [])
+        .Err(e) => s.after(.Threw(e.value))
+    }
+    let end = s.p.vm.now + 10_000.0
+    while s.turn(end) {}
+}
+
+priv fn Stage.call(mut s: Stage, f: js.Value, this: js.Value, args: Vec<js.Value>) { s.after(js.run(mut s.p, f, this, args)) }
+
+/// What a script ended with. One that stands still goes on once the browser has answered.
+priv fn Stage.after(mut s: Stage, r: js.Outcome) {
+    let next = r
+    loop {
+        match next {
+            .Done(_) => return
+            .Threw(e) => {
+                let _ = js.run(mut s.p, s.p.web.hooks[Hook.index(.Failed)], js.UNDEFINED, [e])
+                return
+            }
+            .Paused => {
+                s.serve()
+                s.p.vm.exec.fuel = 1_000_000
+                next = js.resume(mut s.p)
+            }
+        }
+    }
+}
+
+/// Does the next thing. Answers whether there was one before `end`.
+priv fn Stage.turn(mut s: Stage, end: f64) -> bool {
+    // Nobody paints here, so nothing waits for a frame to begin.
+    begin_moves(mut s.p)
+    while js.run_job(mut s.p) is .Some(r) { s.after(r) }
+    s.serve()
+    if s.p.first.pop_front() is .Some(.Call { f, this, args }) {
+        s.call(f, this, args)
+        return true
+    }
+    if s.p.tasks.pop_front() is .Some(.Call { f, this, args }) {
+        s.call(f, this, args)
+        return true
+    }
+    let due = next_due(s.p) ?? std.f64.INFINITY
+    if wants_frame(s.p) && due > s.p.vm.now {
+        s.pass(s.p.vm.now + 16.0)
+        let time = js.Value.num(s.p.vm.now - s.p.started)
+        s.p.web.api.wakes = false
+        s.p.screen.calls = take_frames(mut s.p)
+        while s.p.screen.calls.try_remove(0) is .Some(f) { s.call(f.call, js.UNDEFINED, [time]) }
+        return true
+    }
+    if due > end { return false }
+    s.pass(due)
+    if take_due(mut s.p) is .Some((f, args)) {
+        s.call(f, s.p.vm.global.value(), args)
+        timer_done(mut s.p)
+    }
+    true
+}
+
+priv fn Stage.pass(mut s: Stage, now: f64) {
+    s.p.vm.now = s.p.vm.now.max(now)
+    s.p.now = s.p.vm.now
+    s.p.since = s.p.now
+}
+
+priv fn Stage.serve(mut s: Stage) {
+    for x in std.mem.take(mut s.p.out) {
+        match x {
+            .Console(m) => s.said.push(m.text.clone())
+            .Fetch(r) => s.answer(r)
+            .Font { id, .. } => s.p.fonts.loaded(id, s.font.clone())
+            .Abort(_) => s.said.push("(abort)")
+            .HoldBody { on, .. } => s.said.push(if on { "(wait)" } else { "(more)" })
+            .Dialog { kind, message, initial } => {
+                s.said.push("(dialog: $message)")
+                got_answer(mut s.p, if kind == .Prompt { .Some("$initial!") } else { .Some("") })
+            }
+            .SocketOpen { id, protocols, .. } => socket_opened(mut s.p, id, protocols.get_cloned(0) ?? "")
+            .SocketText { id, text } => socket_text(mut s.p, id, "you said $text")
+            .SocketData { id, data } => socket_data(mut s.p, id, data.clone())
+            .SocketClose { id, code, reason } => socket_closed(mut s.p, id, code, reason, true)
+            .Navigate(n) => s.said.push("(go to ${n.url}${if n.asks { ", if the user agrees" } else { "" }})")
+            .Left { may } => s.said.push(if may { "(left)" } else { "(stay)" })
+            .Wants(what) => s.said.push("(wants $what)")
+            .Copy(clip) => if !clip.image.is_empty() {
+                s.said.push("(copies a picture)")
+                s.clip = clip.clone()
+            }
+            .Notify { id, title, text, tag, picture, .. } => s.said.push("(shows $id $title, $text, $tag${if picture.across != 0 { ", ${picture.across} x ${picture.pixels.len() / picture.across.to_u64()}" } else { "" }})")
+            .NotifyEnds(id) => s.said.push("(ends $id)")
+            .History { url, replace, .. } => s.said.push("(${if replace { "replace" } else { "push" }} $url)")
+            .Go(n) => s.said.push("(go $n)")
+            .DbTake { name, seen } => {
+                let version: u64 = 0
+                for (known, last) in s.databases { if known == name { version = last } }
+                s.hear(.DbYours { name: name.clone(), count: seen, version, schema: .None, room: 100_000, shared: false })
+            }
+            .DbChange { name, version, .. } => {
+                s.databases.retain { d => d.0 != name }
+                if version != 0 { s.databases.push((name.clone(), version)) }
+            }
+            .DbList(id) => s.hear(.DbNames { id, all: s.databases.clone(), used: 5 })
+            _ => {}
+        }
+    }
+}
+
+priv fn Stage.hear(mut s: Stage, m: page.In) {
+    if m is .Leave(what) { s.call(s.p.web.hooks[Hook.index(.Leave)], js.UNDEFINED, [text_value(mut s.p, match what { .Ask => "ask", .Go => "go", .Rest => "rest", .Back => "back", .Done => "done" })]) }
+    else if user_did(mut s.p, m) is .Some(r) { s.after(r) }
+    s.serve()
+}
+
+/// `/echo` tells what was asked, `/two` comes in two parts, and `/none` never comes.
+priv fn Stage.answer(mut s: Stage, r: page.Request) {
+    let .Some(to) = parse_url(r.url) else { return }
+    let path = url_part(to, .Pathname)
+    if path == "/none" { return }
+    if path == "/fails" {
+        let _ = got_failed(mut s.p, r.id, "nobody there")
+        return
+    }
+    let (status, type, body) = match path {
+        "/echo" => {
+            let names = [("$name=$value") for (name, value) in r.headers]
+            (200u16, "text/plain", "${r.method} ${std.text.join(names, "&")} ${std.text.from_utf8_lossy(r.body)}")
+        }
+        "/json" => (200u16, "application/json", "{\"list\": [1, 2]}")
+        "/two" => (200u16, "text/plain;charset=utf-8", "one two")
+        "/events" => (200u16, "text/event-stream", "retry: 50\nid: 7\ndata: first\ndata: lines\n\nevent: own\ndata: second\n\n")
+        _ => (404u16, "text/html", "<title>no</title>")
+    }
+    let headers: Vec<(str, str)> = [("content-type", type.clone()), ("x-own", "yes")]
+    let _ = got_head(mut s.p, page.Head { id: r.id, url: r.url.clone(), redirected: false, status, status_text: "Fine", headers, visibility: .Basic })
+    let bytes: [u8] = body
+    let half = if path == "/two" { bytes.len() / 2 } else { 0 }
+    if half > 0 { let _ = got_body(mut s.p, r.id, bytes[..half].to_vec(), false) }
+    let _ = got_body(mut s.p, r.id, bytes[half..].to_vec(), true)
+}
+
+priv fn says_in(document: str, source: str) -> str {
+    let s = Stage.new(document)
+    s.run(source)
+    std.text.join(s.said, "\n")
+}
+
+/// What a page without content says when it runs a script.
+priv fn says(source: str) -> str { says_in("<body>", source) }
+
+test "built-in scripts run, and offer what the table says" {
+    // Some of it only on pages that nobody could change on their way, and where somebody could answer for a security key.
+    let s = Stage.new("")
+    let p = move s.p
+    p.opening.has_keys = true
+    let known: Set<str> = Set.new()
+    for (name, _) in helpers() { assert known.insert(name.clone()) }
+    let missing: Vec<str> = []
+    for i in 0..PARTS.len() {
+        let offers = use_part(mut p, i).obj_or_none()
+        let names = [name.clone() for name in PARTS[i].globals.split_whitespace()]
+        for method in PARTS[i].methods.split_whitespace() {
+            let sign = sign_of(method)
+            let name = method[(method.find(".") ?? 0) + 1..method.len() - (if sign == 0 { 0 } else { 1 })].clone()
+            names.push(if sign == ':' || sign == '=' { "get $name" } else { name })
+        }
+        for name in names { if p.vm.own_slot(offers, p.vm.key(name)).is_none() { missing.push("${PARTS[i].name}: $name") } }
+    }
+    assert std.text.join(missing, ", ") == ""
+}
+
+test "timers, jobs and frames in their order" {
+    assert says(r##"
+        setTimeout(() => console.log('later'), 5)
+        setTimeout(x => console.log('timer', x), 0, 7)
+        queueMicrotask(() => console.log('job'))
+        requestAnimationFrame(t => console.log('frame', typeof t))
+        cancelAnimationFrame(requestAnimationFrame(() => console.log('never')))
+        let n = 0
+        const id = setInterval(() => { if (++n === 3) { clearInterval(id); console.log('three') } }, 10)
+        setTimeout("console.log('text', this === window)")
+        console.log('now')
+    "##) == "now\njob\ntimer 7\ntext true\nframe number\nlater\nthree"
+}
+
+test "errors that nobody catches" {
+    assert says(r##"
+        addEventListener('error', e => { console.log(e.message, e.filename, e.lineno); if (e.error.quiet) e.preventDefault() })
+        window.onerror = (...x) => console.log(x.length, x[4] instanceof Error)
+        setTimeout(() => { throw Object.assign(new Error('hidden'), { quiet: true }) })
+        setTimeout(() => { null.x })
+    "##).starts_with("Uncaught Error: hidden https://a.example/test.js 4\n5 true\nUncaught TypeError: Cannot read properties of null (reading 'x') https://a.example/test.js 5\n5 true\nUncaught TypeError: Cannot read")
+    // What a listener for them puts off can fail, too.
+    assert says(r##"
+        addEventListener('error', e => { e.preventDefault(); console.log(e.message); if (e.error === 1) queueMicrotask(() => { throw 2 }) })
+        const r = new XMLHttpRequest
+        r.onload = () => { throw 1 }
+        r.open('GET', '/json')
+        r.send()
+    "##) == "Uncaught 1\nUncaught 2"
+}
+
+test "fetch" {
+    assert says(r##"
+        (async () => {
+            const r = await fetch('/json')
+            console.log(r.status, r.ok, r.statusText, r.url, r.type, r.headers.get('X-Own'), await r.json())
+            console.log(r.bodyUsed, await r.text().catch(e => e.name))
+            const sent = await fetch('../echo', { method: 'post', headers: { 'X-A': 1 }, body: new URLSearchParams({ a: 'b c' }) })
+            console.log(await sent.text())
+            const parts = []
+            for await (const part of (await fetch('/two')).body) parts.push(new TextDecoder().decode(part))
+            console.log(parts)
+            console.log((await fetch('/nothing')).status, await fetch('/fails').catch(e => `${e}`))
+            const stop = new AbortController
+            const never = fetch('/none', { signal: stop.signal })
+            setTimeout(() => stop.abort(), 5)
+            console.log(await never.catch(e => e.name))
+            console.log(await fetch('/none', { signal: AbortSignal.timeout(5) }).catch(e => e.name))
+            console.log(await (await fetch('data:text/plain,a%20b')).text())
+        })()
+    "##) == "200 true Fine https://a.example/json basic yes {list: [1, 2]}\ntrue TypeError\nPOST X-A=1&Content-Type=application/x-www-form-urlencoded;charset=UTF-8 a=b+c\n['one', ' two']\n404 TypeError: Failed to fetch\n(abort)\nAbortError\n(abort)\nTimeoutError\na b"
+}
+
+test "fetch waits for a reader, not for both readers of a clone" {
+    let s = Stage.new("")
+    s.run("let a, b; fetch('/none').then(r => { a = r; b = r.clone() })")
+    let kept = s.p.requests.keys()[0]
+    s.run("fetch('/none').then(r => r.ok)")
+    for id in s.p.requests.keys() {
+        assert got_head(mut s.p, page.Head { id, url: "https://a.example/none", redirected: false, status: 200, status_text: "OK", headers: [], visibility: .Basic })
+    }
+    s.run("")
+    js.collect(mut s.p)
+    for id in s.p.requests.keys() {
+        for _ in 0..2 { assert got_body(mut s.p, id, Vec.filled<u8>(1024 * 1024, 65), false) }
+    }
+    s.run("")
+    assert s.said == ["(wait)", "(wait)"]
+    // Even the answer that was there at the last collection must let go of its connection.
+    assert s.p.vm.live_limit != 1
+    s.run("fetch('/none')")
+    assert s.p.vm.live_limit == 1
+    js.collect(mut s.p)
+    s.run("")
+    assert s.said == ["(wait)", "(wait)", "(abort)"] && s.p.requests.contains(kept)
+    s.said.clear()
+    s.run("a.arrayBuffer().then(x => console.log(x.byteLength))")
+    assert s.said == ["(more)"]
+    assert got_body(mut s.p, kept, [66], true)
+    s.run("")
+    s.run("b.text().then(x => console.log(x.length, x.at(-1)))")
+    assert s.said == ["(more)", "2097153", "2097153 B"]
+}
+
+test "XMLHttpRequest" {
+    assert says(r##"
+        const r = new XMLHttpRequest
+        const seen = []
+        r.onreadystatechange = () => seen.push(r.readyState)
+        for (const type of ['loadstart', 'progress', 'load', 'loadend']) r.addEventListener(type, e => seen.push(type))
+        r.open('PUT', '/echo')
+        r.setRequestHeader('X-B', '2')
+        r.send('body')
+        r.onloadend = () => {
+            console.log(seen.join(), r.status, r.responseText, r.getResponseHeader('content-type'))
+            const now = new XMLHttpRequest
+            now.open('GET', '/json', false)
+            now.send()
+            console.log(now.responseText)
+            const failed = new XMLHttpRequest
+            failed.open('GET', '/fails')
+            failed.responseType = 'json'
+            failed.onerror = e => console.log(e.type, failed.status, failed.response)
+            failed.send()
+        }
+    "##) == "1,loadstart,2,3,progress,4,load,loadend 200 PUT X-B=2&Content-Type=text/plain;charset=UTF-8 body text/plain\n{\"list\": [1, 2]}\nerror 0 null"
+}
+
+test "scripts wait for dialogs" {
+    assert says(r##"
+        alert('hello')
+        console.log(confirm('sure?'), prompt('name', 'x'))
+    "##) == "(dialog: hello)\n(dialog: sure?)\n(dialog: name)\ntrue x!"
+}
+
+test "the size of a detached picture needs no layout of the page" {
+    let s = Stage.new("<img width=32 height=20 style='width: 80px; height: 50px'>")
+    s.run("const pic = document.images[0]; console.log(pic.width, pic.height)")
+    assert s.said == ["80 50"]
+    let before = s.p.laid_out
+    s.run("pic.remove(); console.log(pic.width, pic.height, new Image().width)")
+    assert s.said == ["80 50", "32 20 0"]
+    assert s.p.laid_out == before && s.p.dom.version != before.0
+    s.run("document.body.append(pic); console.log(pic.width, pic.height)")
+    assert s.said == ["80 50", "32 20 0", "80 50"]
+}
+
+test "the viewport needs no layout and does not shrink with CSS zoom" {
+    for quirks in [false, true] {
+        let s = Stage.new("<div id=box style='height: 50px'></div>")
+        s.p.dom.quirks = quirks
+        s.run("const root = document.scrollingElement; console.log(box.clientHeight)")
+        let before = s.p.laid_out
+        s.run("root.style.zoom = '2'; box.style.height = '70px'; console.log(root.clientWidth === innerWidth, root.clientHeight === innerHeight)")
+        assert s.said == ["50", "true true"]
+        assert s.p.laid_out == before && s.p.dom.version != before.0
+        s.run("console.log(box.clientHeight)")
+        assert s.said == ["50", "true true", "70"]
+    }
+}
+
+test "what a script measures first has the fonts of the system" {
+    let s = Stage.new("<p id=p style='display: inline-block; font: 20px Any'>four</p>")
+    s.font = layout.even_font(500, 900)
+    s.run(r##"
+        console.log(p.offsetWidth, p.getBoundingClientRect().height)
+        p.style.fontFamily = 'Early'
+        console.log(getComputedStyle(p).width)
+        p.style.fontFamily = 'Earlier'
+        console.log(getComputedStyle(p).getPropertyValue('width'), 'width' in getComputedStyle(p))
+        const pen = document.createElement('canvas').getContext('2d')
+        pen.font = '10px Other'
+        console.log(pen.measureText('12345').width)
+        pen.fillText('漢字', 0, 10)
+        // Also in what another function calls for the script.
+        class Ruler { constructor(family) { p.style.fontFamily = family; this.wide = p.offsetWidth } }
+        const measured = family => { p.style.fontFamily = family; return p.offsetWidth }
+        console.log(Reflect.construct(Ruler, ['Fourth']).wide, Reflect.apply(measured, null, ['Fifth']), measured.call(null, 'Sixth'), measured.apply(null, ['Seventh']))
+        // Nothing can be waited for in here.
+        const [first] = [2, 1].sort((a, b) => {
+            p.style.fontFamily = 'Third'
+            return p.offsetWidth > 0 ? a - b : 0
+        })
+        console.log(first, p.offsetWidth)
+    "##)
+    assert s.said == ["40 23", "40px", "40px true", "25", "40 40 40 40", "1 40"] && s.p.fonts.awaited == 0
+}
+
+test "a colour that goes by the page is read anew each time" {
+    let s = Stage.new("<canvas id=c></canvas>")
+    s.run(r##"
+        const pen = c.getContext('2d'), said = []
+        const set = (from, to, x) => {
+            c.style.color = from
+            pen.fillStyle = pen.strokeStyle = '#123'
+            pen.fillStyle = x
+            c.style.color = to
+            pen.strokeStyle = x
+            said.push(pen.fillStyle + ' ' + pen.strokeStyle)
+        }
+        for (const x of ['currentColor', 'rgb(1 2 3 / 50%)', 'nothing', 'rgb(1 2 3 / 50%)']) set('lime', 'blue', x)
+        console.log(said.join())
+    "##)
+    assert s.said == ["#00ff00 #0000ff,rgba(1, 2, 3, 0.5) rgba(1, 2, 3, 0.5),#112233 #112233,rgba(1, 2, 3, 0.5) rgba(1, 2, 3, 0.5)"]
+}
+
+test "what a script scrolls first goes as far as it says, though the font of the system comes late" {
+    let s = Stage.new("<div id=a style='font: 20px Any; height: 100px; overflow: auto'></div><div id=b style='font: 20px Any; height: 100px; overflow: auto'></div>")
+    s.font = layout.even_font(500, 900)
+    s.run(r##"
+        for (const box of [a, b]) box.innerHTML = '<p>x'.repeat(99)
+        a.scrollTop = 1000
+        b.scrollTo(0, 1000)
+        console.log(a.scrollTop, b.scrollTop, a.scrollHeight > 4000)
+    "##)
+    assert s.said == ["1000 1000 true"]
+}
+
+test "the address of an SVG element counts under any prefix" {
+    assert says(r##"
+        const X = 'http://www.w3.org/1999/xlink', u = document.createElementNS('http://www.w3.org/2000/svg', 'use')
+        u.setAttributeNS(X, 'href', '#a')
+        const a = u.attributes[0]
+        console.log(a.value, u.href.baseVal, u.outerHTML)
+        a.value = '#b'
+        console.log(u.getAttributeNS(X, 'href'), u.attributes.length, u.cloneNode().attributes[0].nodeValue)
+        const l = document.createElementNS('http://www.w3.org/2000/svg', 'a')
+        console.log(l.matches(':link'), (l.setAttributeNS(X, 'x:href', '#a'), l.matches(':link')))
+    "##) == "#a #a <use xlink:href=\"#a\"></use>\n#b 1 #b\nfalse true"
+}
+
+test "WebSocket and EventSource" {
+    assert says(r##"
+        const s = new WebSocket('wss://a.example/chat', ['p1', 'p2'])
+        s.binaryType = 'arraybuffer'
+        s.onopen = () => { console.log('open', s.protocol, s.readyState); s.send('hi'); s.send(new Uint8Array([1, 2])) }
+        s.onmessage = e => {
+            if (typeof e.data === 'string') return console.log(e.data, e.origin)
+            console.log(new Uint8Array(e.data))
+            s.close(3001, 'bye')
+        }
+        s.onclose = e => console.log('closed', e.code, e.reason, e.wasClean)
+    "##) == "open p1 1\nyou said hi wss://a.example\nUint8Array(2) [1, 2]\nclosed 3001 bye true"
+    assert says(r##"
+        const s = new EventSource('/events')
+        let n = 0
+        s.onmessage = e => console.log([e.data, e.lastEventId])
+        s.addEventListener('own', e => { console.log(e.data); if (++n === 2) s.close() })
+        s.onerror = () => console.log('again', s.readyState)
+    "##) == "['first\\nlines', '7']\nsecond\nagain 0\n['first\\nlines', '7']\nsecond"
+}
+
+test "a signal keeps only followers with something to do" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const c = new AbortController()
+        AbortSignal.any([c.signal]).onabort = () => console.log('heard')
+        function follow() { return new Request('/x', { signal: c.signal }) }
+        follow()
+        """)
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 50; i++) follow()")
+    js.collect(mut s.p)
+    assert s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+    s.run("c.abort()")
+    assert s.said == ["heard"]
+}
+
+test "the priority of a task keeps only followers with listeners" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const c = new TaskController()
+        function follow() { return TaskSignal.any([], { priority: c.signal }) }
+        follow().onprioritychange = e => console.log(e.target.priority)
+        """)
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 50; i++) follow()")
+    js.collect(mut s.p)
+    assert s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+    s.run("c.setPriority('background')")
+    assert s.said == ["background"]
+}
+
+test "only channels with listeners stay open on their own" {
+    let s = Stage.new("<body>")
+    s.run("new BroadcastChannel('news').onmessage = e => console.log(e.data)")
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 50; i++) new BroadcastChannel('news')")
+    js.collect(mut s.p)
+    assert s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+    s.run("new BroadcastChannel('news').postMessage('heard')")
+    assert s.said == ["heard"]
+}
+
+test "the WebGL context keeps only the objects it still uses" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const g = document.createElement('canvas').getContext('webgl')
+        for (let i = 0; i < 10; i++) {
+            g.deleteTexture(g.createTexture())
+            g.createBuffer()
+            g.bindTexture(g.TEXTURE_2D, g.createTexture())
+        }
+        g.getParameter(g.TEXTURE_BINDING_2D).mine = 42
+        """)
+    js.collect(mut s.p)
+    assert s.p.web.api.drawing.scenes.cells.any({ all => !all.is_empty() && all[0].things.len() == 1 })
+    s.run("console.log(g.getParameter(g.TEXTURE_BINDING_2D).mine)")
+    assert s.said == ["42"]
+}
+
+test "the names of closed channels go with them" {
+    let s = Stage.new("<body>")
+    s.run("function use(name) { const c = new BroadcastChannel(name); c.close(); c.close() }; use('a')")
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let i = 0; i < 100; i++) use(i)")
+    js.collect(mut s.p)
+    assert s.said.is_empty() && s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+}
+
+test "messages, copies and channels" {
+    assert says(r##"
+        addEventListener('message', e => console.log('window', e.data, e.origin, e.source === window))
+        postMessage({ a: [new Date(0), /x/g] }, '*')
+        const { port1, port2 } = new MessageChannel
+        port1.onmessage = e => console.log('port', e.data, e.data instanceof Map)
+        port2.postMessage(new Map([['k', new Set([1])]]))
+        const [a, b] = [new BroadcastChannel('c'), new BroadcastChannel('c')]
+        b.onmessage = e => { console.log('all', e.data); a.close(); b.close() }
+        a.postMessage(1n)
+        const self = { list: [] }
+        self.list.push(self)
+        const copy = structuredClone(self)
+        console.log(copy !== self, copy.list[0] === copy)
+        const bytes = new Uint8Array([1, 2]).buffer
+        console.log(structuredClone(bytes, { transfer: [bytes] }).byteLength, bytes.byteLength)
+        try { structuredClone(() => 1) } catch (e) { console.log(e.name, e.code) }
+    "##) == "true true\n2 0\nDataCloneError 25\nwindow {\n  a: [Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time), /x/g]\n} https://a.example true\nport Map(1) {'k' => Set(1) {1}} true\nall 1n"
+}
+
+test "history and location" {
+    assert says(r##"
+        console.log(location.href, location.origin, location.search, location.hash, `${location}` === document.URL)
+        history.pushState({ n: 1 }, '', '/new')
+        console.log(history.length, history.state, location.pathname)
+        try { history.pushState(null, '', 'https://b.example/') } catch (e) { console.log(e.name) }
+        addEventListener('hashchange', e => console.log(e.oldURL, e.newURL))
+        location.hash = 'here'
+        history.back()
+        location.href = '/away'
+        location = 'javascript:console.log("ran")'
+    "##) == "https://a.example/dir/page?q#top https://a.example ?q #top true\n(push https://a.example/new)\n2 {n: 1} /new\nSecurityError\n(push https://a.example/new#here)\n(go -1)\n(go to https://a.example/away)\nhttps://a.example/new https://a.example/new#here\nran"
+    // Behind a # can be nothing, which is a place in this document, too. And an empty address is the same one.
+    assert says(r##"
+        location.hash = 'x'
+        location.hash = ''
+        location.hash = ''
+        console.log(location.hash, location.href.endsWith('#'))
+        location.hash = 'y'
+        history.replaceState(1, '', '')
+        console.log(location.hash)
+    "##) == "(push https://a.example/dir/page?q#x)\n(push https://a.example/dir/page?q#)\n true\n(push https://a.example/dir/page?q#y)\n(replace https://a.example/dir/page?q#y)\n#y"
+}
+
+test "scripts hear that the page is left" {
+    let s = Stage.new("<body>")
+    s.run(r##"
+        const say = e => console.log(e.type, e.target === document, e.cancelable, e.bubbles, document.visibilityState)
+        for (const type of ['beforeunload', 'pagehide']) addEventListener(type, say)
+        document.addEventListener('visibilitychange', say)
+        addEventListener('beforeunload', e => { location.href = '/never'; e.returnValue = 'wait' })
+        location.href = '/b'
+        console.log('after')
+    "##)
+    s.p.web.input.pressed = s.p.vm.now
+    s.run("location.href = '/c'")
+    s.hear(.Leave(.Ask))
+    s.hear(.Leave(.Go))
+    assert std.text.join(s.said, "\n") == "beforeunload true true false visible\n(go to https://a.example/b)\nafter\nbeforeunload true true false visible\n(go to https://a.example/c, if the user agrees)\nbeforeunload true true false visible\n(stay)\npagehide true true true visible\nvisibilitychange true false true hidden\n(left)"
+    s = Stage.new("<body>")
+    s.p.web.input.pressed = s.p.vm.now
+    s.run("onbeforeunload = () => 'unsaved'; location.href = '/c'")
+    assert std.text.join(s.said, "\n") == "(go to https://a.example/c, if the user agrees)"
+    // One that somebody may come back to sleeps in between.
+    s = Stage.new("<body>")
+    s.run("for (const type of ['pagehide', 'visibilitychange', 'freeze', 'resume', 'pageshow']) (type[0] === 'p' ? window : document).addEventListener(type, () => console.log(type, document.visibilityState))")
+    s.hear(.Leave(.Rest))
+    s.hear(.Leave(.Back))
+    assert std.text.join(s.said, "\n") == "pagehide visible\nvisibilitychange hidden\nfreeze hidden\n(left)\nresume hidden\nvisibilitychange visible\npageshow visible"
+}
+
+test "what other browsers have, too, though there is little behind it here" {
+    assert says(r##"
+        console.log(webkitURL === URL, webkitRequestAnimationFrame === requestAnimationFrame, menubar.visible && menubar !== toolbar && typeof external.AddSearchProvider, navigator.getGamepads().length, typeof captureEvents)
+        console.log(Notification.permission, new Notification('a', { body: 'b' }).body, ClipboardItem.supports('text/plain'), document.queryCommandState('bold'), document.queryCommandValue('formatBlock') === '')
+        document.body.innerHTML = '<ul><li><h2>big</h2><i>slanted</i></li></ul>'
+        const at = selector => { getSelection().setPosition(document.querySelector(selector).firstChild, 1); return ['bold', 'italic', 'insertUnorderedList', 'justifyLeft'].map(x => document.queryCommandState(x)) + document.queryCommandValue('formatBlock') + document.queryCommandValue('fontSize') }
+        console.log(at('h2'), at('i'))
+        navigator.storage.estimate().then(x => console.log(x))
+        navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob(['<b>x</b>y']) })]).then(() => console.log('copied'))
+        navigator.webkitTemporaryStorage.queryUsageAndQuota((used, room) => console.log(used, room))
+        navigator.userAgentData.getHighEntropyValues(['bitness', 'x']).then(x => console.log(navigator.connection.effectiveType, Object.keys(x), x.brands.length === navigator.userAgentData.brands.length && Object.isFrozen(x.brands) && /Not.A.Brand/.test(x.brands.at(-1).brand)))
+    "##) == "true true function 4 function\ndenied b true false true\ntrue,false,true,trueh25 false,true,true,true3\n4g ['brands', 'mobile', 'platform', 'bitness'] true\ncopied\n{quota: 10737418245, usage: 5}\n5 10737418245"
+}
+
+test "navigator.mediaCapabilities says what plays, and what was wrong with a question" {
+    let source = r##"
+        const { mediaCapabilities: mc } = navigator, film = (contentType, more) => ({ contentType, width: 1920, height: 1080, bitrate: 2e6, framerate: 30, ...more }), H264 = 'video/mp4; codecs="avc1.64001F"'
+        const ask = (how, what) => mc[how](what).then(x => [x.supported, x.smooth, x.powerEfficient].map(Number).join(''), e => e.name)
+        const play = (type, video, audio) => ask('decodingInfo', { type, video, audio }), hear = (type, contentType) => play(type, undefined, { contentType })
+        const all = [
+          play('media-source', film(H264)), play('file', film('video/webm; codecs=vp9', { width: 3840, height: 2160, framerate: 60 })), play('file', film('video/mp4; codecs="hvc1.1.6.L93.B0"')),
+          play('file', film(H264, { transferFunction: 'pq' })), hear('file', 'audio/mpeg'), hear('media-source', 'audio/webm; codecs="opus"'), play('webrtc', film('video/AV1; profile=0')),
+          play('webrtc', film('video/VP9; profile-id=0')), play('webrtc', film('video/VP9; profile-id=2')), ...[['VP8', 'L1T3'], ['H264', 'L1T2'], ['VP8', 'L3T3']].map(([x, scalabilityMode]) => ask('encodingInfo', { type: 'webrtc', video: film('video/' + x, { scalabilityMode }) })), ask('encodingInfo', { type: 'webrtc', audio: { contentType: 'audio/opus' } }),
+          ask('encodingInfo', { type: 'record', audio: { contentType: 'audio/webm; codecs=opus' } }), ask('encodingInfo', { type: 'record', video: film('video/webm; codecs=vp8') }), mc.decodingInfo(), play('tape', film(H264)), play('file'), play('file', film('video/mp4')), play('file', film('video/webm; codecs="vp9, opus"')),
+          play('file', film(H264, { framerate: 0 })), play('webrtc', film('video/VP9', { colorGamut: 'srgb' })), hear('file', 'audio/webm; codecs=opus; a=b'), hear('file', 'video/mp4; codecs=opus'),
+          mc.decodingInfo({ type: 'file', video: film(H264), keySystemConfiguration: { keySystem: 'x' } }).then(x => `${x.supported} ${x.keySystemAccess} ${x.configuration.video.width}`),
+        ]
+        Promise.all(all.map(x => x.catch(e => e.name))).then(x => console.log(x.join(' ')))
+    "##
+    // A Mac has a chip for the first two.
+    for (mac, films) in [(false, "110 100"), (true, "111 111")] {
+        let s = Stage.new("<body>")
+        s.p.view.mac = mac
+        s.run(source)
+        assert std.text.join(s.said, "\n") == "$films 000 000 111 111 000 110 000 110 110 000 111 111 110${" TypeError".repeat(9)} false null 1920"
+    }
+}
+
+test "what is put into another document comes without the fragment around it, and a node can take its own place" {
+    assert says(r##"
+        const other = document.implementation.createHTMLDocument(''), part = other.createDocumentFragment(), root = document.createElement('p').attachShadow({ mode: 'open' })
+        part.append('x')
+        root.append('y')
+        document.body.appendChild(part)
+        document.body.appendChild(root)
+        console.log(part.ownerDocument === other, document.body.lastChild.ownerDocument === document, document.body.textContent, root.childNodes.length)
+        const seen = new MutationObserver(() => {}), y = document.body.lastChild
+        seen.observe(document.body, { childList: true })
+        document.body.replaceChild(y, y)
+        console.log(seen.takeRecords().map(x => [x.removedNodes.length, x.addedNodes.length, x.previousSibling.data]).join(' '), document.body.textContent)
+        document.body.replaceChildren(y)
+        document.body.replaceChildren()
+        console.log(seen.takeRecords().map(x => [x.removedNodes.length, x.addedNodes.length]).join(' '))
+        // Nor does an element take a name away that every object has.
+        document.body.innerHTML = '<i id=constructor></i><i id=toString></i><i id=own></i>'
+        console.log(constructor === Window, typeof toString, window.own === document.body.lastChild)
+    "##) == "true true xy 0\n1,0,x 0,1,x xy\n2,1 1,0\ntrue function true"
+}
+
+test "websites may ask to open some links, and say where nobody should suggest words" {
+    assert says(r##"
+        const ask = (scheme, url) => { try { return `${navigator.registerProtocolHandler(scheme, url)}` } catch (e) { return e.name } }
+        console.log(ask('web+coffee', '?q=%s'), ask('MAILTO', location.href + '%s'), ask('https', '%s'), ask('web+\u212A', '%s'), ask('web+', '%s'), ask('tel', '?q='), ask('tel', 'https://%s.example/'), ask('tel', 'https://b.example/%s'), ask('tel', 'mailto:%s'))
+        document.body.innerHTML = '<p writingsuggestions=FALSE><b><i writingsuggestions=x></i></b></p>'
+        const p = document.querySelector('p'), b = p.firstChild
+        console.log(document.body.writingSuggestions, p.writingSuggestions, b.writingSuggestions, b.firstChild.writingSuggestions, (b.writingSuggestions = 'no', b.getAttribute('writingsuggestions')))
+    "##) == "undefined undefined SecurityError SecurityError SecurityError SyntaxError SyntaxError SecurityError SecurityError\ntrue false false true no"
+}
+
+test "styles as objects" {
+    assert says_in("<style>#a { width: 50%; margin: 1px }</style><p id=a style='color: red; transform: translate(10px, 5%) rotate(45deg)'>", r##"
+        const map = a.attributeStyleMap, show = v => v && v.constructor.name + ' ' + v
+        console.log(map.size, show(map.get('color')), show(map.get('transform')), map.get('transform').length, map === a.attributeStyleMap)
+        map.set('width', CSS.px(3))
+        map.set('opacity', 0.5)
+        map.set('height', new CSSUnitValue(-1, 'em'))
+        console.log(a.style.width, show(map.get('opacity')), a.style.height, show(map.get('height')), show(a.computedStyleMap().get('width')))
+        const fails = f => { try { f(); return 'taken' } catch (e) { return e.name } }
+        console.log([() => map.set('width', CSS.s(1)), () => map.set('width', CSS.number(0)), () => map.set('width', 'x'), () => map.set('nothing', '1'), () => map.append('width', '1px'), () => CSS.px(1).add(CSS.s(1))].map(fails).join())
+        const other = document.createElement('p').attributeStyleMap
+        console.log([() => other.set('baseline-shift', CSS.number(0)), () => other.set('r', CSS.number(2)), () => other.set('shape-image-threshold', CSS.percent(5)), () => other.set('line-height', CSS.number(2)), () => other.set('opacity', CSS.percent(50)), () => other.set('stroke-width', CSS.number(2))].map(fails).join())
+        map.delete('width')
+        console.log(show(a.computedStyleMap().get('width')), show(a.computedStyleMap().get('margin-top')), show(document.styleSheets[0].cssRules[0].styleMap.get('width')), map.get('width'))
+        console.log(show(CSS.px(1).add(CSS.em(2)).mul(3)), Math.round(CSS.cm(1).to('mm').value), JSON.stringify(CSS.px(1).add(CSS.percent(2)).type()), show(CSSNumericValue.parse('calc(1px - (2em + 3%) * 2)')))
+        map.set('left', 'var(--x, 1px)')
+        const left = map.get('left')
+        console.log(show(left), left.length, left[0].variable, show(left[0].fallback), [...map].map(x => x[0]).join())
+        console.log(new CSSUnparsedValue(['a', 'b ', left[0]]) + '', left.forEach === [].forEach, fails(() => CSS.px(1).add.call(null, 1)))
+        const turn = new CSSTransformValue([new CSSTranslate(CSS.px(5), CSS.px(6)), new CSSScale(2, 2)])
+        turn[2] = new CSSSkewX(CSS.deg(0))
+        console.log(turn.length, String(turn), String(turn.toMatrix()), turn.is2D, show(CSSStyleValue.parseAll('transition-duration', '1s, 200ms')[1]))
+        map.clear()
+        console.log(map.size, a.style.cssText === '')
+    "##) == "2 CSSStyleValue red CSSTransformValue translate(10px, 5%) rotate(45deg) 2 true\n3px CSSUnitValue 0.5 calc(-1em) CSSMathSum calc(-1em) CSSUnitValue 3px\nTypeError,TypeError,TypeError,TypeError,TypeError,TypeError\nTypeError,TypeError,TypeError,taken,taken,taken\nCSSUnitValue 50% CSSUnitValue 1px CSSUnitValue 50% undefined\nCSSMathProduct calc((1px + 2em) * 3) 10 {\"length\":1,\"percentHint\":\"length\"} CSSMathSum calc(1px - ((2em + 3%) * 2))\nCSSUnparsedValue var(--x,1px) 1 --x CSSUnparsedValue 1px color,height,left,opacity,transform\na/**/b var(--x,1px) true TypeError\n3 translate(5px, 6px) scale(2, 2) skewX(0deg) matrix(2, 0, 0, 2, 5, 6) true CSSUnitValue 200ms\n0 true"
+}
+
+test "a field is wrong for the user only once the user was done with it" {
+    assert says_in("<form id=f><input id=a required><input id=b><input id=c type=checkbox required></form>", r##"
+        const who = () => [...f.elements].map(x => x.id + (x.matches(':user-valid') ? '+' : x.matches(':user-invalid') ? '-' : '')).join('')
+        console.log(who(), document.querySelector('form:user-invalid'))
+        c.click()
+        console.log(who())
+        f.requestSubmit()
+        a.value = 'x'
+        console.log(who())
+        f.reset()
+        console.log(who())
+    "##) == "abc null\nabc+\na+b+c+\nabc"
+}
+
+test "what a page first asks for at the end of a recursion is there" {
+    assert says("let n = 0; const f = () => { try { f() } catch { n += new CompressionStream('gzip') instanceof CompressionStream } }; f(); console.log(n > 0)") == "true"
+}
+
+test "listeners can make a button send the form, labels pass the focus on, and shadow roots hear of their slots" {
+    assert says_in("<form id=f><button type=button id=b>b</button><label id=l>l<input id=i></label></form><div id=h></div>", r##"
+        f.onsubmit = e => { e.preventDefault(); console.log(e.type, e.submitter === b) }
+        b.click()
+        b.onclick = () => b.type = 'submit'
+        b.click()
+        l.focus()
+        console.log(document.activeElement.id)
+        const root = h.attachShadow({ mode: 'open' })
+        root.innerHTML = '<slot></slot>'
+        root.onslotchange = e => console.log(e.type, e.target.localName)
+        h.append('x')
+    "##) == "submit true\ni\nslotchange slot"
+}
+
+test "a page sees that PDF files open here" {
+    assert says(r##"
+        const { plugins, mimeTypes } = navigator, first = plugins[0]
+        console.log(navigator.pdfViewerEnabled, plugins.length, first.name, plugins['WebKit built-in PDF'].filename, plugins.item(9), first instanceof Plugin, Object.keys(plugins).join())
+        console.log([...mimeTypes].map(x => x.type), mimeTypes['text/pdf'].enabledPlugin === first, first.namedItem('application/pdf') === mimeTypes[0], first[1].suffixes, typeof plugins.refresh)
+        try { new Plugin } catch (e) { console.log(e.message) }
+    "##) == "true 5 PDF Viewer internal-pdf-viewer null true 0,1,2,3,4\n['application/pdf', 'text/pdf'] true true pdf function\nIllegal constructor"
+}
+
+test "storage, cookies and databases" {
+    assert says(r##"
+        localStorage.a = 1
+        localStorage.setItem('b', 'two')
+        console.log(localStorage.length, localStorage.getItem('a'), localStorage.none, Object.keys(localStorage), 'a' in localStorage)
+        document.cookie = 'x=1; path=/'
+        document.cookie = 'y=2'
+        console.log(document.cookie)
+        const open = indexedDB.open('db', 2)
+        open.onupgradeneeded = e => {
+            const store = open.result.createObjectStore('people', { keyPath: 'id', autoIncrement: true })
+            store.createIndex('name', 'name')
+            console.log(e.oldVersion, e.newVersion)
+        }
+        open.onsuccess = () => {
+            const t = open.result.transaction('people', 'readwrite'), store = t.objectStore('people')
+            for (const name of ['bo', 'al', 'cy']) store.add({ name })
+            store.index('name').getAll(IDBKeyRange.upperBound('bo')).onsuccess = e => console.log(e.target.result.map(x => x.name + x.id))
+            store.add({ id: 1 }).onerror = e => { console.log(e.target.error.name); e.preventDefault() }
+            t.oncomplete = () => console.log('done')
+        }
+    "##) == "2 1 undefined ['a', 'b'] true\ny=2; x=1\n0 2\n['al2', 'bo1']\nConstraintError\ndone"
+}
+
+test "the page forgets databases after deletion and after the last connection closes" {
+    let s = Stage.new("<body>")
+    s.run("""
+        let done = 0
+        function tryBoth(n) {
+            indexedDB.deleteDatabase('gone' + n).onsuccess = () => done++
+            indexedDB.open('kept' + n).onsuccess = e => {
+                const close = () => { e.target.result.close(); done++ }
+                if (n % 2) setTimeout(close, 100); else close()
+            }
+        }
+        tryBoth(0)
+        """)
+    js.collect(mut s.p)
+    let before = s.p.vm.objs.len() - s.p.vm.free_objs.len()
+    s.run("for (let n = 1; n <= 40; n++) tryBoth(n)")
+    s.run("console.log(done)")
+    assert s.said == ["82"] && s.databases.len() == 41
+    js.collect(mut s.p)
+    assert s.p.vm.objs.len() - s.p.vm.free_objs.len() < before + 10
+}
+
+test "hundreds of transactions wait in line, but not for what they don't share" {
+    assert says(r##"
+        const open = indexedDB.open('db'), order = []
+        open.onupgradeneeded = () => { for (const name of ['a', 'b', 'c']) open.result.createObjectStore(name) }
+        open.onsuccess = () => {
+            const run = (names, mode, note) => {
+                const t = open.result.transaction(names, mode)
+                t.objectStore([names].flat()[0]).get(1).onsuccess = () => order.push(note)
+                return t
+            }
+            for (let i = 0; i < 400; i++) run('a', 'readwrite', i)
+            run('b', 'readonly', 'b')
+            run(['b', 'a'], 'readonly', 'both')
+            run('b', 'readonly', 'more')
+            run('b', 'readwrite', 'last').oncomplete = () => console.log(order.slice(0, 4), order.slice(-3), order.length)
+        }
+    "##) == "[0, 'b', 'more', 1] [399, 'both', 'last'] 404"
+}
+
+test "text and bytes in their many forms" {
+    assert says(r##"
+        console.log(new TextEncoder().encode('é€').join(), new TextDecoder('latin1').decode(new Uint8Array([0xE9, 0x80])), atob(btoa('ab')))
+        const u = new URL('../x?a=1&a=2#h', 'https://user:pw@b.example:8080/y/z')
+        u.searchParams.append('b', 'c d')
+        console.log(u.href, u.port, u.searchParams.getAll('a'), URL.canParse('nope'))
+        const f = new FormData
+        f.append('t', 'v')
+        f.append('f', new File(['abc'], 'n.txt', { type: 'text/plain' }))
+        ;(async () => {
+            const back = await new Response(f).formData()
+            console.log([...back.keys()], back.get('f').name, await back.get('f').text())
+            const small = new Blob(['x'.repeat(1000)]).stream().pipeThrough(new CompressionStream('gzip'))
+            const packed = await new Response(small).arrayBuffer()
+            console.log(packed.byteLength < 100, (await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))).text()).length)
+            const reader = new FileReader
+            reader.onload = () => console.log(reader.result)
+            reader.readAsDataURL(new Blob(['hi'], { type: 'text/plain' }))
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc'))
+            console.log(new Uint8Array(hash).toHex().slice(0, 16), /^[\da-f-]{36}$/.test(crypto.randomUUID()))
+        })()
+    "##) == "195,169,226,130,172 é€ ab\nhttps://user:pw@b.example:8080/x?a=1&a=2&b=c+d#h 8080 ['1', '2'] false\n['t', 'f'] n.txt abc\ntrue 1000\nba7816bf8f01cfea true\ndata:text/plain;base64,aGk="
+}
+
+test "relative addresses start from the first <base> that has one" {
+    assert says_in("<head><base target=_blank><base id=b href='/one/'><base href='/other/'></head><body><a id=a href=x>1</a>", r##"
+        const said = [a.href]
+        b.removeAttribute('href'); said.push(a.href)
+        b.nextSibling.remove(); said.push(a.href, document.baseURI === document.URL)
+        document.body.append(b); b.href = '/last/'; said.push(a.href)
+        b.remove(); said.push(a.href)
+        console.log(said.join(' ').replaceAll(location.origin, ''))
+    "##) == "/one/x /other/x /dir/x true /last/x /dir/x"
+}
+
+test "patterns of addresses" {
+    assert says(r##"
+        const shop = new URLPattern('/books/:id(\\d+)/:page?', 'https://shop.example/x?y'), { hostname, pathname, search, port, hasRegExpGroups } = shop
+        console.log([hostname, pathname, search, port, hasRegExpGroups].join(' '))
+        const found = shop.exec('/books/12?a#b', 'https://shop.example')
+        console.log(found.pathname.input, found.pathname.groups, found.search.groups[0], shop.test('https://shop.example/books/x'), shop.test('nonsense'))
+        console.log(new URLPattern({ hostname: '{*.}?a.example', pathname: ':foo\\bar' }).pathname, new URLPattern('https://a.example').test('https://a.example:81/'))
+        console.log(new URLPattern({ pathname: '/A/*' }, { ignoreCase: true }).exec({ pathname: '/a/ü/../b' }).pathname.groups)
+        for (const bad of [['/x'], [{ pathname: '(' }], [{ pathname: '/:a/:a' }], [{ hostname: 'a b' }], [{ port: '99999' }], [{}, 'https://a.example']])
+            try { new URLPattern(...bad); console.log('no') } catch (e) { console.log(e.name) }
+    "##) == "shop.example /books/:id(\\d+)/:page? *  true\n/books/12 {id: '12', page: undefined} a false false\n{:foo}bar false\n{0: 'b'}\nTypeError\nTypeError\nTypeError\nTypeError\nTypeError\nTypeError"
+}
+
+test "what a range can't take" {
+    assert says(r##"
+        const r = document.createRange(), c = document.createComment('abc'), of = f => { try { f(); return 'ok' } catch (e) { return e.name } }
+        document.body.append(c, 'x')
+        r.setStart(c, 1)
+        r.setEnd(document.body, document.body.childNodes.length)
+        console.log(of(() => r.surroundContents(document.createElement('b'))), of(() => r.extractContents()), c.data)
+        r.setStart(document, 0)
+        r.setEnd(document, 1)
+        console.log(of(() => r.extractContents()), of(() => r.cloneContents()), of(() => r.surroundContents(document.createElement('b'))), r.endOffset, document.doctype.name)
+    "##) == "InvalidStateError ok a\nHierarchyRequestError HierarchyRequestError HierarchyRequestError 1 html"
+}
+
+test "text becomes nodes and back as XML in a document of XML" {
+    assert says(r##"
+        const doc = new DOMParser().parseFromString('<a xmlns="x:a" xmlns:p="x:p"><p:b/></a>', 'text/xml'), b = doc.documentElement.firstChild
+        b.innerHTML = '<c>1</c><p:d q="&lt;"/><!--e-->'
+        console.log(b.firstChild.namespaceURI, b.children[1].namespaceURI, b.innerHTML)
+        b.children[1].outerHTML = '<template xmlns="http://www.w3.org/1999/xhtml"><i>x</i></template>'
+        console.log(b.children[1].content.firstChild.localName, b.children[1].childNodes.length, b.children[1].outerHTML)
+        try { b.innerHTML = '<c>' } catch (e) { console.log(e.name, b.childNodes.length) }
+        console.log(doc.createElementNS('http://www.w3.org/1999/xhtml', 'br').outerHTML, document.createElement('br').outerHTML)
+        try { document.append(document.documentElement) } catch (e) { console.log(e.name) }
+    "##) == "x:a x:p <c xmlns=\"x:a\">1</c><p:d xmlns:p=\"x:p\" q=\"&lt;\"/><!--e-->\ni 0 <template xmlns=\"http://www.w3.org/1999/xhtml\"><i>x</i></template>\nSyntaxError 3\n<br xmlns=\"http://www.w3.org/1999/xhtml\" /> <br>\nHierarchyRequestError"
+}
+
+test "what autocomplete says" {
+    assert says(r##"
+        const i = document.createElement('input'), of = text => { i.setAttribute('autocomplete', text); return i.autocomplete }
+        console.log([' ON\t', 'nonsense', 'name', 'section-A shipping work tel webauthn', 'work name', 'webauthn', 'off name', 'billing  cc-number', ''].map(of).join('|'))
+        i.type = 'hidden'
+        console.log(of('on') + '.')
+    "##) == "on||name|section-a shipping work tel webauthn||webauthn||billing cc-number|\n."
+}
+
+test "which options belong to a select, and which of them it shows" {
+    assert says_in("<body><select id=s><option selected>1</option><option>2</option></select><base href='/b/'>", r##"
+        const make = (text, chosen) => Object.assign(document.createElement('option'), { textContent: text, selected: chosen }), said = () => `${s.value} ${s.options.length} ${s.selectedOptions.length}`
+        s.append(make('3', true))
+        const before = said(), div = document.createElement('div')
+        div.append(make('4', true))
+        s.prepend(div)
+        console.log(before, said())
+        s.lastChild.append(make('5', true))
+        s.append(document.createElement('hr'))
+        s.lastChild.append(make('6', true))
+        console.log(said())
+        const all = () => `${s.length} ${s.options.length} ${s.selectedIndex} ${s.options.selectedIndex} ${s[3]?.value} ${s[4]}`, seen = [all()]
+        s.add(make('7', true)), seen.push(all()), s.remove(1), seen.push(all()), s.remove(9), s.remove(-1), s.selectedIndex = -1, seen.push(all()), s.length = 1, seen.push(all())
+        console.log(seen.join())
+        console.log(new DOMParser().parseFromString('<a>', 'text/html').baseURI, document.baseURI, new Document().createElement('a:b').localName)
+        for (const x of [' x', '', ':', 'x!']) try { location.protocol = x } catch (e) { console.log(e.name) }
+        try { location.reload.call(null) } catch (e) { console.log(e.name, Object.getOwnPropertyDescriptor(DOMPoint.prototype, 'x').get.name) }
+    "##) == "3 3 1 4 4 1\n4 4 1\n4 4 0 0 35 undefined,5 5 4 4 35 [object HTMLOptionElement],4 4 3 3 7 undefined,4 4 -1 -1 7 undefined,1 1 0 0 undefined undefined\nhttps://a.example/dir/page?q#top https://a.example/b/ a:b\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nTypeError get x"
+}
+
+test "the options of a list of suggestions are counted, too, as they come and go" {
+    assert says_in("<body><datalist id=l><option value=1></option><div><option value=2></option></div></datalist>", r##"
+        const all = l.options, said = () => `${all.length} ${[...all].map(x => x.value)} ${all[1]?.value}`
+        console.log(said()), l.append(Object.assign(document.createElement('option'), { value: 3 })), console.log(said()), l.firstChild.remove(), console.log(said()), l.replaceChildren(), console.log(said())
+    "##) == "2 1,2 2\n3 1,2,3 2\n2 2,3 3\n0  undefined"
+}
+
+test "a fieldset has an image button among its elements, and its form doesn't" {
+    assert says_in("<body><form id=f><fieldset id=s><input type=image id=i><input id=a><fieldset id=n><button id=b></button></fieldset><img><label></label></fieldset></form>", r##"
+        const ids = l => [...l].map(x => x.id).join('')
+        console.log(ids(s.elements), ids(n.elements), ids(f.elements), s.elements.namedItem('i') === i, f.elements.namedItem('i'))
+    "##) == "ianb b sanb true null"
+}
+
+test "functions of the window are for windows" {
+    assert says(r##"
+        for (const f of [close, open, print, setTimeout, atob]) try { f.call({}, 'YQ==') } catch (e) { console.log(e.name) }
+        console.log(atob.call(null, 'YQ=='), atob.call(window, 'YQ=='), (0, atob)('YQ=='))
+        try { navigation.reload.call({}) } catch (e) { console.log(e.name, navigation.canGoBack, navigation.transition) }
+        try { Object.getOwnPropertyDescriptor(window, 'toolbar').set.call({}, 1) } catch (e) { console.log(e.name, toolbar.visible, Object.getOwnPropertyDescriptor(window, 'length').get.call(undefined)) }
+    "##) == "TypeError\nTypeError\nTypeError\nTypeError\nTypeError\na a a\nTypeError false null\nTypeError true 0"
+}
+
+test "a part of a Blob" {
+    assert says(r##"
+        (async () => {
+            const at = URL.createObjectURL(new Blob(['hello world']))
+            for (const range of ['bytes=-5', 'bytes = 2 - 99999999999999999999', 'bytes=0-0', 'bytes=11-', 'bytes=5-2', 'bytes=-', 'bytes=1-2,4-', '5-'])
+                await fetch(at, { headers: { range } }).then(async r => console.log(r.status, r.headers.get('content-range'), await r.text()), e => console.log(e.name))
+            const plain = await fetch('data:,x', { method: 'HEAD' })
+            console.log(plain.headers.get('content-length'), (await plain.text()).length)
+        })()
+    "##) == "206 bytes 6-10/11 world\n206 bytes 2-10/11 llo world\n206 bytes 0-0/11 h\nTypeError\nTypeError\nTypeError\nTypeError\nTypeError\nnull 0"
+}
+
+test "keys sign, hide, agree and travel" {
+    // Node says the same.
+    assert says(r##"
+        (async () => {
+            const { subtle } = crypto, text = new TextEncoder().encode('some text'), hex = x => new Uint8Array(x).toHex(), all = ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']
+            const iv = new Uint8Array(16), of = async f => { try { return await f() } catch (e) { return e.name } }
+            for (const params of [{ name: 'aes-cbc', iv }, { name: 'AES-CTR', counter: iv, length: 64 }, { name: 'AES-GCM', iv }, { name: 'AES-GCM', iv: iv.slice(4), tagLength: 96 }]) {
+                const key = await subtle.generateKey({ name: params.name, length: 256 }, true, all), sealed = await subtle.encrypt(params, key, text)
+                const inner = await subtle.wrapKey('jwk', key, key, params), again = await subtle.unwrapKey('jwk', inner, key, params, params.name, false, ['decrypt'])
+                const back = await subtle.decrypt(params, again, sealed)
+                console.log(key.algorithm.name, sealed.byteLength, hex(back) === hex(text), again.extractable, await of(() => subtle.exportKey('raw', again)), await of(() => subtle.encrypt(params, again, text)))
+            }
+            for (const namedCurve of ['P-256', 'P-384', 'P-521']) {
+                const how = { name: 'ECDSA', namedCurve, hash: 'SHA-256' }, pair = await subtle.generateKey(how, true, ['sign', 'verify']), mark = await subtle.sign(how, pair.privateKey, text)
+                const out = []
+                for (const format of ['raw', 'spki', 'jwk', 'pkcs8']) {
+                    const from = format === 'pkcs8' ? pair.privateKey : pair.publicKey, key = await subtle.importKey(format, await subtle.exportKey(format, from), how, true, from.usages)
+                    out.push(format === 'pkcs8' ? await subtle.verify(how, pair.publicKey, await subtle.sign(how, key, text), text) : await subtle.verify(how, key, mark, text))
+                }
+                console.log(namedCurve, mark.byteLength, out.join(), await subtle.verify(how, pair.publicKey, mark, iv), await of(() => subtle.importKey('raw', iv, how, true, ['verify'])))
+                const mine = await subtle.generateKey({ name: 'ECDH', namedCurve }, false, ['deriveBits']), other = structuredClone(await subtle.generateKey({ name: 'ECDH', namedCurve }, false, ['deriveBits', 'deriveKey']))
+                console.log(hex(await subtle.deriveBits({ name: 'ECDH', public: other.publicKey }, mine.privateKey, 128)) === hex(await subtle.deriveBits({ name: 'ECDH', public: mine.publicKey }, other.privateKey, 128)), other.privateKey instanceof CryptoKey, other.privateKey.usages.join())
+            }
+            const signer = await subtle.generateKey('Ed25519', false, ['sign', 'verify']), a = await subtle.generateKey('X25519', false, ['deriveBits']), b = await subtle.generateKey('X25519', false, ['deriveBits'])
+            console.log(await subtle.verify('Ed25519', signer.publicKey, await subtle.sign('Ed25519', signer.privateKey, text), text), hex(await subtle.deriveBits({ name: 'X25519', public: b.publicKey }, a.privateKey)) === hex(await subtle.deriveBits({ name: 'X25519', public: a.publicKey }, b.privateKey)))
+            // RFC 5869 and RFC 6070.
+            const ikm = await subtle.importKey('raw', new Uint8Array(22).fill(11), 'HKDF', false, ['deriveBits', 'deriveKey'])
+            console.log(hex(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: Uint8Array.from({ length: 13 }, (_, i) => i), info: Uint8Array.from({ length: 10 }, (_, i) => 240 + i) }, ikm, 336)))
+            const word = await subtle.importKey('raw', new TextEncoder().encode('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey']), salt = new TextEncoder().encode('salt')
+            console.log(hex(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-1', salt, iterations: 2 }, word, 160)), hex(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-384', salt, iterations: 2 }, word, 64)))
+            const made = await subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 1 }, word, { name: 'AES-KW', length: 128 }, true, ['wrapKey'])
+            console.log(hex(await subtle.exportKey('raw', made)), (await subtle.wrapKey('raw', made, made, 'AES-KW')).byteLength, await of(() => subtle.importKey('raw', iv, 'HKDF', true, ['deriveBits'])), await of(() => subtle.generateKey('ROT13', true, [])))
+        })()
+    "##) == "AES-CBC 16 true false InvalidAccessError InvalidAccessError\nAES-CTR 9 true false InvalidAccessError InvalidAccessError\nAES-GCM 25 true false InvalidAccessError InvalidAccessError\nAES-GCM 21 true false InvalidAccessError InvalidAccessError\nP-256 64 true,true,true,true false DataError\ntrue true deriveKey,deriveBits\nP-384 96 true,true,true,true false DataError\ntrue true deriveKey,deriveBits\nP-521 132 true,true,true,true false DataError\ntrue true deriveKey,deriveBits\ntrue true\n3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865\nea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957 54f775c6d790f219\n120fb6cffcf8b32c43e7225256c4f837 24 SyntaxError NotSupportedError"
+}
+
+test "RSA keys sign and hide" {
+    // Node says the same.
+    assert says(r##"
+        (async () => {
+            const { subtle } = crypto, text = new TextEncoder().encode('some text'), hex = x => new Uint8Array(x).toHex(), publicExponent = new Uint8Array([1, 0, 1])
+            for (const how of [{ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-1' }, { name: 'RSA-PSS', hash: 'SHA-256', saltLength: 20 }]) {
+                const pair = await subtle.generateKey({ ...how, modulusLength: 1024, publicExponent }, true, ['sign', 'verify']), mark = await subtle.sign(how, pair.privateKey, text), out = []
+                for (const format of ['spki', 'jwk', 'pkcs8']) {
+                    const from = format === 'pkcs8' ? pair.privateKey : pair.publicKey, key = await subtle.importKey(format, await subtle.exportKey(format, from), how, true, from.usages)
+                    out.push(await subtle.verify(how, format === 'pkcs8' ? pair.publicKey : key, format === 'pkcs8' ? await subtle.sign(how, key, text) : mark, text))
+                }
+                const { algorithm } = pair.privateKey
+                console.log(algorithm.name, algorithm.modulusLength, algorithm.publicExponent.join(), mark.byteLength, out.join(), await subtle.verify(how, pair.publicKey, mark, publicExponent), await subtle.verify({ ...how, saltLength: 95 }, pair.publicKey, mark, publicExponent), await subtle.verify({ ...how, saltLength: 65536 }, pair.publicKey, mark, publicExponent))
+            }
+            const how = { name: 'RSA-OAEP', hash: 'SHA-256', label: text }, { publicKey, privateKey } = await subtle.generateKey({ ...how, modulusLength: 1024, publicExponent }, false, ['encrypt', 'decrypt'])
+            const sealed = await subtle.encrypt(how, publicKey, text), jwk = await subtle.exportKey('jwk', publicKey)
+            console.log(hex(await subtle.decrypt(how, privateKey, sealed)) === hex(text), sealed.byteLength, jwk.alg, jwk.e, await subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, sealed).catch(e => e.name), await subtle.encrypt(how, publicKey, new Uint8Array(63)).catch(e => e.name))
+        })()
+    "##) == "RSASSA-PKCS1-v1_5 1024 1,0,1 128 true,true,true false false false\nRSA-PSS 1024 1,0,1 128 true,true,true false false false\ntrue 128 RSA-OAEP-256 AQAB OperationError OperationError"
+}
+
+test "sound is made, heard and looked at" {
+    assert says(r##"
+        (async () => {
+            const offline = new OfflineAudioContext(1, 4800, 48000), tone = offline.createOscillator(), gain = new GainNode(offline, { gain: 0.5 }), look = offline.createAnalyser()
+            tone.frequency.value = 1000
+            gain.gain.setValueAtTime(0.5, 0)
+            gain.gain.linearRampToValueAtTime(0, 0.1)
+            tone.connect(gain).connect(look).connect(offline.destination)
+            tone.onended = e => console.log(e.type, e.target === tone)
+            offline.oncomplete = e => console.log(e.type, e.renderedBuffer.duration, offline.state)
+            tone.start()
+            tone.stop(0.05)
+            const all = (await offline.startRendering()).getChannelData(0)
+            console.log(all.length, all[12].toFixed(4), all[1212].toFixed(4), all[2401], gain.gain.value.toFixed(3), look.frequencyBinCount)
+            const live = new AudioContext, buffer = live.createBuffer(2, 480, 48000), rest = [live.sampleRate, live.destination.maxChannelCount, buffer.duration]
+            for (const wrong of [() => tone.start(), () => gain.connect(live.destination), () => live.createBuffer(1, 0, 48000), () => gain.gain.exponentialRampToValueAtTime(0, 1), () => new AudioNode, () => gain.disconnect(tone)]) try { wrong() } catch (e) { rest.push(e.name) }
+            console.log(...rest, await live.decodeAudioData(new ArrayBuffer(20)).catch(e => e.name))
+            const wav = new Uint8Array(44 + 9600), view = new DataView(wav.buffer), words = [[0, 0x52494646], [8, 0x57415645], [12, 0x666d7420], [36, 0x64617461]]
+            for (const [at, word] of words) view.setUint32(at, word)
+            for (const [at, size, n] of [[4, 4, 9636], [16, 4, 16], [20, 2, 1], [22, 2, 1], [24, 4, 24000], [28, 4, 48000], [32, 2, 2], [34, 2, 16], [40, 4, 9600]]) size === 4 ? view.setUint32(at, n, true) : view.setUint16(at, n, true)
+            for (let i = 0; i < 4800; i++) view.setInt16(44 + 2 * i, 16384, true)
+            const clip = await offline.decodeAudioData(wav.buffer)
+            console.log(clip.length, clip.sampleRate, clip.numberOfChannels, clip.getChannelData(0)[5000].toFixed(3), wav.byteLength)
+        })()
+    "##) == "ended true\n4800 0.4988 0.3738 0 0.000 1024\ncomplete 0.1 closed\n48000 2 0.01 InvalidStateError InvalidAccessError NotSupportedError RangeError TypeError InvalidAccessError EncodingError\n9600 48000 1 0.500 0"
+}
+
+test "the silence that an encoder put around a song is gone once it is unpacked" {
+    let song = media.SONG.replace("\n", "").replace(" ", "")
+    let ogg = media.OGG_TONE.replace("\n", "").replace(" ", "")
+    for (data, want) in [(song, "6400 0.4"), (ogg, "4800 0.3")] {
+        assert says("new OfflineAudioContext(1, 1, 16000).decodeAudioData(Uint8Array.from(atob('$data'), c => c.charCodeAt()).buffer).then(b => console.log(b.length, b.duration))") == want
+    }
+}
+
+test "a sound can be shorter than a frame, but not longer than a buffer" {
+    assert says(r##"
+        (async () => {
+            const wav = (rate, frames) => {
+                const view = new DataView(new ArrayBuffer(44 + frames))
+                for (const [at, word] of [[0, 0x52494646], [8, 0x57415645], [12, 0x666d7420], [36, 0x64617461]]) view.setUint32(at, word)
+                for (const [at, n] of [[4, 36 + frames], [16, 16], [20, 0x10001], [24, rate], [28, rate], [32, 0x80001], [40, frames]]) view.setUint32(at, n, true)
+                return view.buffer
+            }
+            const room = new OfflineAudioContext(1, 128, 3000), echo = room.createConvolver()
+            echo.buffer = await room.decodeAudioData(wav(1000000, 1))
+            echo.connect(room.destination)
+            console.log(echo.buffer.length, (await room.startRendering()).length)
+            console.log(await new OfflineAudioContext(1, 1, 768000).decodeAudioData(wav(100, 1000000)).catch(e => e.name))
+        })()
+    "##) == "1 128\nEncodingError"
+}
+
+test "streams" {
+    assert says(r##"
+        (async () => {
+            let n = 0
+            const numbers = new ReadableStream({ pull(c) { ++n > 3 ? c.close() : c.enqueue(n) } })
+            const doubled = numbers.pipeThrough(new TransformStream({ transform(x, c) { c.enqueue(x * 2) } }))
+            const [a, b] = doubled.tee()
+            const got = []
+            await a.pipeTo(new WritableStream({ write(x) { got.push(x) }, close() { got.push('end') } }))
+            console.log(got, await Array.fromAsync(b))
+        })()
+    "##) == "[2, 4, 6, 'end'] [2, 4, 6]"
+}
+
+test "streams go along with messages" {
+    assert says(r##"
+        const failure = f => { try { f() } catch (e) { return e.name } }
+        const words = new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue('b'); c.close() } }), got = []
+        const louder = new TransformStream({ transform(x, c) { c.enqueue(x.toUpperCase()) } })
+        const end = new WritableStream({ write(x) { got.push(x) }, close() { console.log(got) } })
+        addEventListener('message', ({ data, ports }) => {
+            console.log(ports.length, words.locked, data.words !== words)
+            data.words.pipeThrough(data.louder).pipeTo(data.end)
+        })
+        postMessage({ words, louder, end }, '*', [end, louder, words])
+        console.log(failure(() => structuredClone(words, { transfer: [words] })), failure(() => structuredClone(new ReadableStream)))
+        let source
+        const original = new ReadableStream({ start(c) { source = c } }), copy = structuredClone(original, { transfer: [original] })
+        source.enqueue(() => 1)
+        copy.getReader().read().catch(e => console.log(e.name, failure(() => source.enqueue(1))))
+    "##) == "DataCloneError DataCloneError\n0 true true\nDataCloneError TypeError\n['A', 'B']"
+}
+
+test "setHTML takes out what a Sanitizer says" {
+    assert says(r##"
+        const div = document.createElement('div')
+        const show = (html, sanitizer, how = 'setHTML') => { div[how](html, { sanitizer }); console.log(div.innerHTML) }
+        show('<p onclick="x" title=a class=b>a<!-- --><script>1</' + 'script>b<a href="java&Tab;script:1">c</a><img src=x><svg><use/><g/></svg>')
+        show('<b><i><div>Text</b></div>', { replaceWithChildrenElements: ['i'] })
+        show('<p>a<em>b</em>c<table>d</table>', { elements: ['p', 'table'], replaceWithChildrenElements: ['em'] })
+        show('<p onclick=1 onTouchStart=1 onfoo=1 data-x=1><script></' + 'script><iframe></iframe>', {})
+        show('<p onclick=1><b id=x title=y>', { attributes: [], elements: ['p', { name: 'b', attributes: ['id'] }] }, 'setHTMLUnsafe')
+        const s = new Sanitizer({ elements: ['p'], attributes: ['id'] })
+        console.log(s.allowElement('b'), s.allowElement('b'), s.removeAttribute('id'), s.setComments(false), JSON.stringify(s.get()))
+        show('<p id=a><b>b</b><i>c', s)
+        const failure = f => { try { f() } catch (e) { return e.name } }
+        console.log(failure(() => new Sanitizer({ elements: [], removeElements: [] })), failure(() => new Sanitizer('x')), failure(() => document.documentElement.beforeHTML('')))
+        div.firstChild.firstChild.beforeHTML('<i>1</i><script></' + 'script>')
+        div.firstChild.afterHTML('2')
+        div.lastChild.replaceWithHTML('4')
+        div.prependHTML('3')
+        console.log(div.innerHTML, Document.parseHTML('<title>a</title><body onload=1><p>b<script></' + 'script>').documentElement.outerHTML)
+        globalThis.ran = 0
+        document.body.appendHTMLUnsafe('<script>ran++</' + 'script>')
+        document.body.appendHTMLUnsafe('<script>ran++</' + 'script>', { runScripts: true })
+        console.log(ran)
+        const writer = div.streamHTML().getWriter()
+        writer.write('<p onclick=1>a<b')
+        writer.write('>b</b><script>ran++</' + 'script>').then(() => console.log(div.innerHTML))
+        writer.close().then(async () => {
+            const more = div.firstChild.streamAppendHTMLUnsafe({ runScripts: true }).getWriter()
+            document.body.append(div)
+            more.write('<i>c<script>ran++; document.querySelector("i").id = ran</' + 'script>')
+            await more.close()
+            console.log(div.innerHTML)
+        })
+    "##) == "<p title=\"a\">ab<a>c</a><svg><g></g></svg></p>\n<b></b><div><b>Text</b></div>\n<p>abc</p>d<table></table>\n<p onfoo=\"1\" data-x=\"1\"></p>\n<p><b id=\"x\"></b></p>\ntrue false true true {\"attributes\":[],\"comments\":false,\"dataAttributes\":true,\"elements\":[{\"name\":\"b\",\"namespace\":\"http://www.w3.org/1999/xhtml\",\"removeAttributes\":[]},{\"name\":\"p\",\"namespace\":\"http://www.w3.org/1999/xhtml\",\"removeAttributes\":[]}],\"javascriptURLs\":true,\"removeProcessingInstructions\":[]}\n<p><b>b</b></p>\nTypeError TypeError HierarchyRequestError\n3<p><i>1</i><b>b</b></p>4 <html><head><title>a</title></head><body><p>b</p></body></html>\n1\n<p>a<b>b</b></p>\n<p>a<b>b</b><i id=\"2\">c<script>ran++; document.querySelector(\"i\").id = ran</script></i></p>"
+}
+
+test "names with line breaks in a Sanitizer cannot make rules of their own" {
+    assert says(r##"
+        const div = document.createElement('div')
+        const s = new Sanitizer({ elements: ['p', 'a', 'x\n+script'], attributes: ['id', 'href', 'x\n@onclick', 'y\ncode'] })
+        div.setHTML('<p id=1 onclick="ran=1">t</p><a id=2 href="javascript:ran=2">u</a><script>ran=3</' + 'script>', { sanitizer: s })
+        console.log(div.innerHTML)
+    "##) == "<p id=\"1\">t</p><a id=\"2\">u</a>"
+    assert says(r##"
+        const div = document.createElement('div')
+        const s = new Sanitizer({ elements: ['p'], attributes: ['id'], processingInstructions: ['x\n@onclick'] })
+        div.setHTML('<p id=1 onclick="ran=1">t</p>', { sanitizer: s })
+        console.log(div.innerHTML)
+    "##) == "<p id=\"1\">t</p>"
+}
+
+test "remembering fields does not keep old forms alive" {
+    let s = Stage.new("<body>")
+    for _ in 0..10 {
+        s.run("document.body.innerHTML = '<form><input type=email><input type=password></form>'; document.querySelector('input').focus()")
+        offer_fields(mut s.p, .None)
+        s.run("document.querySelector('[type=password]').focus()")
+        let _ = login_texts(mut s.p, "name", "text")
+    }
+    js.collect(mut s.p)
+    assert s.p.dom.nodes.filter({ n => n.tag == .Input }).len() == 2
+    assert s.p.web.logins.given.len() == 2 && s.p.web.cards.fields.len() == 1
+}
+
+test "a signal does not keep the elements its listeners were on" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const c = new AbortController()
+        function listen() {
+            const el = document.createElement('p')
+            el.addEventListener('x', () => console.log(el.id), { signal: c.signal })
+            return el
+        }
+        const kept = listen()
+        for (let i = 0; i < 10; i++) listen()
+        """)
+    js.collect(mut s.p)
+    assert s.p.dom.nodes.filter({ n => n.tag == .P }).len() == 1
+    s.run("kept.id = 'still here'; kept.dispatchEvent(new Event('x')); c.abort(); kept.dispatchEvent(new Event('x'))")
+    assert s.said == ["still here"]
+}
+
+test "a mutation observer can go with the last element that it watches" {
+    let s = Stage.new("<body>")
+    s.run("""
+        function watch() {
+            const el = document.createElement('p')
+            new MutationObserver(() => console.log(el.id)).observe(el, { attributes: true })
+            return el
+        }
+        const kept = watch()
+        for (let i = 0; i < 10; i++) watch()
+        0
+        """)
+    js.collect(mut s.p)
+    assert s.p.web.watchers.len() == 1
+    s.run("kept.id = 'still here'")
+    assert s.said == ["still here"]
+}
+
+test "each mutation observer hears at its turn, in the order in which they were made, what there is for it by then" {
+    assert says_in("<body><p id=a></p><p id=b></p>", """
+        let k = 0
+        const see = (name, then) => new MutationObserver(all => { console.log(name, all.length); then?.() })
+        const one = see('one', () => { if (!k++) { b.title = 'x'; ended.disconnect(); console.log('took', taken.takeRecords().length) } })
+        const two = see('two'), ended = see('ended'), taken = see('taken')
+        for (const x of [taken, ended, two, one]) x.observe(x === two ? b : a, { attributes: true })
+        a.title = b.lang = 'y'
+        """) == "one 1\ntook 1\ntwo 2"
+}
+
+test "observers and forms" {
+    let page_text = "<body><form id=f><input name=a value=1><select name=s><option>x<option selected>y</select></form><div id=d></div>"
+    assert says_in(page_text, r##"
+        new MutationObserver(list => console.log(list.map(x => x.type + (x.attributeName ?? x.addedNodes.length)))).observe(d, { attributes: true, childList: true })
+        d.title = 't'
+        d.append('a', 'b')
+        console.log([...new FormData(f)], new URLSearchParams(new FormData(f)).toString())
+        f.onsubmit = e => { console.log('submit', e.submitter); e.preventDefault() }
+        f.requestSubmit()
+        class Own extends HTMLElement {
+            static formAssociated = true
+            static observedAttributes = ['x']
+            #inner = this.attachInternals()
+            connectedCallback() { this.#inner.setFormValue('own'); console.log('connected', this.#inner.form === f) }
+            attributeChangedCallback(...x) { console.log(x) }
+        }
+        customElements.define('own-field', Own)
+        f.insertAdjacentHTML('beforeend', '<own-field name=o x=1></own-field>')
+        console.log(new FormData(f).get('o'))
+    "##) == "[['a', '1'], ['s', 'y']] a=1&s=y\nsubmit null\n['x', null, '1', null]\nconnected true\nown\n['attributestitle', 'childList2']"
+}
+
+test "measuring time and animations" {
+    assert says(r##"
+        performance.mark('a')
+        const seen = new PerformanceObserver(list => console.log(list.getEntries().map(e => `${e.entryType} ${e.name} ${e.duration}`)))
+        seen.observe({ entryTypes: ['measure'] })
+        setTimeout(() => { performance.measure('m', 'a'); console.log(performance.now() >= 20, Date.now() - performance.timeOrigin >= 20) }, 20)
+    "##) == "true true\n['measure m 20']"
+}
+
+test "timeOrigin and getStats timestamps are in tenths, and the clock never runs backwards" {
+    let s = Stage.new("")
+    s.p.started = 1.0e12 + 0.037
+    s.p.now = s.p.started
+    s.p.vm.now = s.p.started
+    s.p.since = s.p.started
+    s.run(r##"
+        var origin = performance.timeOrigin, first = origin + performance.now(), stats = []
+        var tenths = Math.abs(origin * 10 - Math.round(origin * 10)) < 0.01
+        new RTCPeerConnection().getStats().then(all => {
+            const at = all.get('P').timestamp
+            stats = [Math.abs(at * 10 - Math.round(at * 10)) < 0.01, at >= origin]
+        })
+    "##)
+    assert s.p.vm.now == s.p.started
+    s.pass(s.p.started + 0.04)
+    s.run("var same = origin + performance.now(); console.log(same === first)")
+    s.pass(s.p.started + 0.19)
+    s.run("var second = origin + performance.now(); console.log(tenths, origin === 1000000000000, same === first, second > same, Math.abs(second - same - 0.1) < 0.01, Math.abs(Date.now() - second) <= 1, performance.timeOrigin === origin, stats.join())")
+    assert std.text.join(s.said, "\n") == "true\ntrue true true true true true true true,true"
+}
+
+test "what styles have in motion can be asked for" {
+    let page_text = "<style>#a { transition: opacity 100ms } .x { opacity: 0 } @keyframes k { to { opacity: 0.5 } } #b { animation: k 1s linear 20ms 2 }</style><div id=a></div><p id=b></p>"
+    assert says_in(page_text, r##"
+        const look = el => getComputedStyle(el).opacity, a = document.getElementById('a'), b = document.getElementById('b')
+        look(a)
+        a.className = 'x'
+        const [x] = a.getAnimations(), [, y] = document.getAnimations()
+        console.log(x instanceof CSSTransition, x.transitionProperty, x.playState, x.effect.getTiming().duration, x === document.getAnimations()[0], x.effect.target === a)
+        console.log(y instanceof CSSAnimation, y.animationName, y.effect.getTiming().delay, y.effect.getTiming().iterations, y.effect.getTiming().easing)
+        y.finished.catch(e => console.log(e.name, look(b), b.getAnimations().length))
+        y.currentTime = 520
+        console.log(look(b))
+        y.pause()
+        x.finished.then(() => {
+          console.log(look(a), a.getAnimations().length, look(b), y.playState)
+          y.cancel()
+        })
+    "##) == "true opacity running 100 true true\ntrue k 20 2 linear\n0.75\n0 0 0.75 paused\nAbortError 1 0"
+}
+
+test "a shadow tree knows its own animations" {
+    assert says(r##"
+        const root = document.body.attachShadow({ mode: 'open' })
+        root.innerHTML = '<p>x</p>'
+        const move = root.firstChild.animate({ opacity: 0 }, 1000)
+        console.log(root.getAnimations()[0] === move, document.getAnimations().length)
+    "##) == "true 0"
+}
+
+test "scripts move pseudo-elements, and never the element instead" {
+    assert says_in("<p id=a>text</p><input id=b placeholder=x>", r##"
+        const sheet = new CSSStyleSheet
+        sheet.replaceSync("#a::first-letter { color: black } #a::before { content: 'x' }")
+        document.adoptedStyleSheets = [sheet]
+        for (const [el, pseudoElement] of [[a, '::before'], [a, '::first-letter'], [b, '::placeholder'], [b, '::file-selector-button']]) {
+          const x = el.animate({ opacity: [0, 0.8] }, { pseudoElement, duration: 100, delay: -50 })
+          console.log(pseudoElement, getComputedStyle(el, pseudoElement).opacity, getComputedStyle(el).opacity)
+          x.cancel()
+        }
+    "##) == "::before 0.4 1\n::first-letter 0.4 1\n::placeholder 0.4 1\n::file-selector-button 1 1"
+}
+
+test "animations of scripts keep time" {
+    assert says(r##"
+        const look = () => getComputedStyle(document.body).opacity
+        const move = document.body.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 100, fill: 'forwards' })
+        console.log(move.playState, look(), document.getAnimations().length)
+        setTimeout(() => {
+          console.log(move.currentTime, look(), move.effect.getComputedTiming().progress)
+          move.pause()
+          setTimeout(() => {
+            console.log(move.playState, move.currentTime, look())
+            move.reverse()
+            setTimeout(() => { console.log(look()); move.reverse() }, 25)
+          }, 40)
+        }, 50)
+        move.onfinish = () => console.log('finish', move.playState, look())
+        move.finished.then(x => { console.log(x === move, look()); x.cancel(); console.log(look(), move.playState) })
+    "##) == "running 0 1\n50 0.25 0.5\npaused 50 0.25\n0.125\ntrue 0.5\n1 idle"
+}
+
+test "what later animations cover makes way" {
+    assert says(r##"
+        const el = document.body, all = [{ opacity: [0, 0.5] }, { left: ['1px', '2px'], opacity: 0.25 }, { opacity: 0.75, composite: 'add' }].map(x => el.animate(x, { duration: 10, fill: 'forwards' }))
+        all[0].onremove = e => console.log('remove', e.currentTime)
+        const look = () => console.log(all.map(x => x.replaceState).join(), document.getAnimations().length, getComputedStyle(el).opacity)
+        setTimeout(() => {
+          look()
+          all[2].cancel()
+          all[0].persist()
+          look()
+        }, 30)
+    "##) == "remove 10\nremoved,active,active 2 1\npersisted,active,active 2 0.25"
+}
+
+test "what is covered goes by the longhands and the way of the lines, and doesn't come back" {
+    assert says(r##"
+        const el = document.body, how = { duration: 10, fill: 'forwards' }, log = []
+        const all = [{ marginInlineStart: '1px' }, { marginTop: '2px' }, { margin: '3px' }, { marginLeft: '4px' }].map((x, i) => {
+          const a = el.animate(x, how)
+          a.onfinish = () => log.push(i)
+          a.onremove = () => log.push('gone ' + i)
+          return a
+        })
+        setTimeout(() => {
+          all[0].play()
+          console.log(log.join(), all.map(x => x.replaceState).join(), getComputedStyle(el).margin)
+        }, 30)
+    "##) == "0,1,2,3,gone 0,gone 1 removed,removed,active,active 3px 3px 3px 4px"
+}
+
+test "commitStyles writes down what an animation makes of the element with those below it" {
+    assert says_in("<p id=a style='opacity: 0.1; margin: 1px'>", r##"
+        const look = (...all) => { for (const x of all) x.cancel(); console.log(a.getAttribute('style')); a.style.cssText = 'opacity: 0.1; margin: 1px' }
+        const one = a.animate({ opacity: 0.2 }, 1)
+        one.finish()
+        one.commitStyles()
+        look(one)
+        const low = a.animate({ opacity: 0.2 }, 100), middle = a.animate({ opacity: 0.3, composite: 'add', marginInlineStart: '5px' }, 100), high = a.animate({ opacity: 0.9 }, 100)
+        for (const x of [low, middle, high]) { x.pause(); x.currentTime = 50 }
+        middle.commitStyles()
+        look(low, middle, high)
+        const late = a.animate({ opacity: 1 }, { duration: 10, delay: 10 })
+        late.pause()
+        late.commitStyles()
+        look(late)
+    "##) == "opacity: 0.2; margin: 1px;\nopacity: 0.3; margin: 1px 1px 1px 3.5px;\nopacity: 0.1; margin: 1px;"
+}
+
+test "frames of animations are read as values, and effects can be copied" {
+    assert says(r##"
+        const x = new KeyframeEffect(document.body, { opacity: [0, 1, 0], left: 'x', easing: ['ease', 'linear'], color: 'RGB(1,2,3)', get animationName() { throw 1 } }, { duration: 5, composite: 'add', pseudoElement: ':before' })
+        const y = new KeyframeEffect(x), show = x => x.getKeyframes().map(({ composite, computedOffset, easing, offset, ...x }) => [offset, computedOffset, easing, composite, ...Object.entries(x).flat()].join(' '))
+        console.log(show(y).join('; '))
+        console.log(y.target === document.body, y.composite, y.pseudoElement, y.getTiming().duration, y !== x)
+        for (const f of [() => x.pseudoElement = 'x', () => new KeyframeEffect(null, { composite: 'x' }), () => new KeyframeEffect(null, [{ composite: 'x' }])]) try { f(); console.log('no') } catch (e) { console.log(e.name) }
+        const a = new Animation(x), b = new Animation(x)
+        console.log(a.effect, b.effect === x)
+        const given = (what, f) => { try { return f() } catch (e) { return e.name } }
+        console.log(...['0.5', 'calc(1 / 4)', '50%', 'calc(5% + 5%)', ' 1e-1 ', '', '1px', 'calc(2)', true, null].map(offset => given(offset, () => new KeyframeEffect(null, [{ offset, left: 0 }]).getKeyframes()[0].offset)))
+        console.log(...['::highlight(aB)', '::BEFORE', ':after', '::abc', '::part(a)', ':hover', ''].map(pseudoElement => given(pseudoElement, () => new KeyframeEffect(null, null, { pseudoElement }).pseudoElement)))
+    "##) == " 0 ease auto opacity 0;  0.5 linear auto opacity 1;  1 ease auto color rgb(1, 2, 3) opacity 0\ntrue add ::before 5 true\nSyntaxError\nTypeError\nTypeError\nnull true\n0.5 0.25 0.5 0.1 0.1 TypeError TypeError TypeError TypeError null\n::highlight(aB) ::before ::after SyntaxError SyntaxError SyntaxError SyntaxError"
+}
+
+test "frames of a style sheet's animation have what is computed, and not what that comes to" {
+    assert says_in("<style>@keyframes m { to { transform: translate(10%, 2em) scale(0); line-height: 2; min-width: auto; width: 5em } } #a { animation: m 1s; font-size: 10px; zoom: 2 }</style><p id=a>", r##"
+        // Here the sheet is read with the first change.
+        a.className = 'x'
+        const [from, to] = a.getAnimations()[0].effect.getKeyframes()
+        console.log(from.transform, from.lineHeight, to.transform, to.lineHeight, to.minWidth, to.width, String(a.computedStyleMap().get('min-width')))
+    "##) == "none normal translate(10%, 20px) scale(0) 2 auto 50px auto"
+    assert says_in("<style>@keyframes m { 60% { left: 0 } } #a { animation: m 1s }</style><p id=a>", "a.className = 'x'; console.log(a.getAnimations()[0].effect.getKeyframes().map(x => x.offset).join())") == "0,0.6,1"
+}
+
+test "each of many animations of a style is about its element, whatever becomes of the others" {
+    assert says_in("<style>@keyframes m { from { opacity: 0 } to { opacity: 1 } } i, b::before { animation: m 10s paused linear; content: '' }</style>", r##"
+        document.body.innerHTML = '<i></i>'.repeat(90) + '<b></b>'
+        const all = document.getAnimations(), els = [...document.querySelectorAll('i')], b = document.querySelector('b')
+        for (const [i, a] of all.entries()) a.currentTime = i * 100
+        console.log(all.length, getComputedStyle(els[50]).opacity, getComputedStyle(b, '::before').opacity, all.every((a, i) => a.currentTime === i * 100 && a.playState === 'paused'))
+        for (const i of [3, 4]) els[i].style.animation = 'none'
+        all[7].effect.target = b
+        els[9].style.animationName = 'x'
+        console.log(all[4].playState, all[3].currentTime, all[9].playState, all[7].playState, all[7].currentTime, all[8].currentTime, document.getAnimations().length, els[7].getAnimations().length, b.getAnimations().length)
+        els[4].style.animation = ''
+        console.log(els[4].getAnimations()[0] === all[4], all[4].playState, els[4].getAnimations()[0].playState, all[90].playState, document.getAnimations().length)
+        all[7].effect.target = els[7]
+        all[7].currentTime = 5000
+        console.log(getComputedStyle(els[7]).opacity, els[7].getAnimations()[0] === all[7])
+    "##) == "91 0.5 0.9 true\nidle null idle paused 700 800 88 0 1\nfalse idle paused paused 89\n0.5 true"
+}
+
+test "getAnimations() has those that show something now or will by themselves, and of a pseudo-element" {
+    assert says(r##"
+        const el = document.body, all = (target, options) => target.getAnimations(options).length
+        const back = el.animate({ opacity: [0, 1] }, { duration: 1000, fill: 'backwards' })
+        back.playbackRate = -1
+        console.log(all(el))
+        back.effect.updateTiming({ fill: 'forwards' })
+        console.log(all(el))
+        back.cancel()
+        const slow = el.animate({ opacity: [0, 1] }, { duration: 1000, delay: 500 })
+        console.log(all(el))
+        slow.playbackRate = 0
+        console.log(all(el))
+        slow.cancel()
+        const other = el.animate({ opacity: [0, 1] }, { duration: 1000, pseudoElement: '::before' })
+        console.log(all(el), all(el, { subtree: true }), all(el, { pseudoElement: ':before' }), all(el, { pseudoElement: '::after', subtree: true }), all(document))
+        try { all(el, { pseudoElement: 'x' }) } catch (e) { console.log(e.name) }
+    "##) == "1\n0\n1\n0\n0 1 1 0 1\nSyntaxError"
+}
+
+test "an animation is ready before it is finished, and gives each promise once" {
+    assert says(r##"
+        const move = () => document.body.animate({ opacity: [0, 1] }, 100), log = []
+        const watch = (x, name) => { for (const k of ['finished', 'ready']) x[k].then(() => log.push(name + ' ' + k), e => log.push(name + ' ' + k + ' ' + e.name)) }
+        const a = move(), b = move(), c = move()
+        watch(a, 'a'); a.finish()
+        watch(b, 'b'); b.cancel()
+        c.ready.then(() => { const { ready } = c; c.cancel(); log.push('c ' + (ready === c.ready)) })
+        setTimeout(() => console.log(log.join()), 50)
+    "##) == "a ready,a finished,b ready AbortError,b finished AbortError,c true"
+}
+
+test "pixels of a canvas" {
+    assert says_in("<canvas id=c width=2 height=1></canvas>", r##"
+        const x = c.getContext('2d')
+        x.putImageData(new ImageData(new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 0, 0]), 2), 0, 0)
+        console.log(x.getImageData(0, 0, 2, 1).data, c.getContext('webgl'), x === c.getContext('2d'))
+        x.font = ' BOLD 2em "Open Sans", serif'
+        x.fillStyle = ' rebeccapurple '
+        x.letterSpacing = '1em'
+        console.log(x.font, x.fillStyle, x.letterSpacing)
+        const back = new Image
+        createImageBitmap(new Blob([Uint8Array.from(atob(c.toDataURL().split(',')[1]), x => x.charCodeAt(0))])).then(b => console.log(b.width, b.height))
+        c.width = 3
+        console.log(x.getImageData(0, 0, 1, 1).data[3], x.font, Object.keys(new ImageData(1, 1)).join())
+        x.fillRect(0, 0, 9, 9)
+        const seen = () => { const o = new OffscreenCanvas(1, 1).getContext('2d'); o.drawImage(c, 0, 0); return o.getImageData(0, 0, 1, 1).data[3] }
+        console.log(seen(), c.setAttribute('title', 'x'), seen(), c.setAttribute('width', '3'), seen())
+    "##) == "Uint8ClampedArray(8) [255, 0, 0, 255, 0, 0, 0, 0] null true\nbold 32px \"Open Sans\", serif #663399 1em\n0 10px sans-serif data\n255 undefined 255 undefined 0\n2 1"
+}
+
+/// The module of `engine/wasm/wasm_tests.blood`.
+priv const SMALL_WASM: str = "AGFzbQEAAAABIQZgAn9/AX9gAX8Bf2ADf39/AX9gAX4BfmABfAJ/fGAAAAIMAQRwYWdlA2FzawABAwoJAAACAwABBAEFBAQBcAAEBQQBAQECBgYBfwFBAAsHSwoFYnl0ZXMCAAVjb3VudAMABXRhYmxlAQAEcGljawADA2ZhYwAEA3N1bQAFBXR3aWNlAAYFcGFydHMABwRncm93AAgFbmV2ZXIACQkJAQBBAAsDAQIACocBCQcAIAAgAWoLBwAgACABawsLACABIAIgABEAAAsVACAAUAR+QgEFIAAgAEIBfRAEfgsLKwEBfwJAA0AgAUUNASACIAAtAABqIQIgAEEBaiEAIAFBAWshAQwACwsgAgsQACMAQQFqJAAgABAAQQJsCwsAIACqIAAgAJ2hCwYAIABAAAsDAAALCwoBAEEICwRoZW1v"
+
+test "a memory of WebAssembly counts once, and can be a shared one" {
+    let s = Stage.new("<body>")
+    let before = s.p.vm.buffer_bytes
+    s.run(r##"
+        const m = new WebAssembly.Memory({ initial: 2 })
+        for (let i = 0; i < 5; i++) m.grow(1) && m.buffer
+        const one = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }), all = new Int32Array(one.buffer)
+        try { new WebAssembly.Memory({ initial: 1, shared: true }) } catch (e) { console.log(e.name) }
+        console.log(m.buffer.byteLength / 65536, String(one.buffer), one.buffer instanceof ArrayBuffer, one.buffer.byteLength, Atomics.add(all, 0, 5), all[0], all.buffer === one.buffer, typeof SharedArrayBuffer)
+    "##)
+    assert s.p.vm.buffer_bytes - before < 65536
+    assert std.text.join(s.said, "\n") == "TypeError\n7 [object SharedArrayBuffer] false 65536 0 5 true undefined"
+}
+
+test "WebAssembly rests while it computes" {
+    let s = Stage.new("<body>")
+    // The first rest gives it more, see `Stage.after`.
+    s.p.vm.exec.fuel = 20_000
+    s.run("""
+        const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$SMALL_WASM'), c => c.charCodeAt(0))), { page: { ask: x => e.sum(0, 50000) } })
+        const failure = f => { try { return f() } catch (e) { return `$${e}` } }
+        console.log(e.sum(0, 60000), [e.sum(0, 50000), e.twice(1)].map(x => x + e.sum(0, 50000)).join(), failure(() => e.sum(65000, 60000)))
+        console.log(Object.values(e).filter(f => typeof f === 'function').map(f => f.name).join())
+        """)
+    assert s.said == ["425 850,1275 RuntimeError: memory access out of bounds", "3,4,5,6,7,8,9"] && s.p.vm.exec.fuel < 1_000_000
+}
+
+/// The other module there.
+priv const LATER_WASM: str = "AGFzbQEAAAABKghOAVAAXwJ/AGMAAV54AWABfwF/YAF/AGABbwFvYAJ+fgF+YAFvAGAAAAIYAgRwYWdlA2FzawAGBHBhZ2UDdGFnBAAGAwoJAgICBQQCAgMEBQMBBAENAwEAAwdMCgRsaXN0AAEFYnl0ZXMAAgVsYW5lcwADBHdpZGUABARob2xkAAUGY2F1Z2h0AAYFb2xkZXIABwZ0aHJvd3MACANhc2sACQNvd24EAQqHAglGAgFjAAF/AkADQCAARQ0BIAAgAfsAACEBIABBAWshAAwACwsCQANAIAHRDQEgAiAB+wIAAGohAiAB+wIAASEBDAALCyACCxcBAWMBQcgBIAD7BgEiASAAQQFr+wwBCzUBAXsgAP0R/QwBAAAAAgAAAAMAAAAEAAAA/bUBASIB/RsAIAH9GwFqIAH9GwJqIAH9GwNqCw4AIAAgATcDACAAKQMACxgBAX9B4KcSIQEDQCABQQFrIgENAAsgAAsVAAJ/H0ABAAEAIAAQCAtBAAtBAWoLGAAGfwZ/IAAQCEEABwEaCQALBwFBAmoLCwYAIAAIAQsSAAJvH0ABAAAAIAAQAAvQbwsL"
+
+test "WebAssembly holds what scripts have, and the other way round" {
+    let s = Stage.new("<body>")
+    // Every rest looks for what nobody needs any more.
+    s.p.vm.exec.fuel = 20_000
+    s.p.vm.debt_limit = 0
+    s.p.vm.live_limit = 0
+    s.run("""
+        const theirs = WebAssembly.JSTag, page = { ask: x => { throw x }, tag: theirs }
+        const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$LATER_WASM'), c => c.charCodeAt(0))), { page })
+        const held = e.hold({ name: 'held' }), more = [{ name: 'other' }, { name: 'another' }]
+        console.log(held.name, e.list(3000), e.ask(page) === page, e.wide(8n, -1n), theirs === WebAssembly.JSTag)
+        try { e.throws(3) } catch (x) { console.log(x instanceof WebAssembly.Exception, x.is(e.own), x.getArg(e.own, 0), x.is(theirs), `$${x}`) }
+        page.tag = new WebAssembly.Tag({ parameters: ['externref'] })
+        const mine = new WebAssembly.Exception(page.tag, ['mine'])
+        console.log(mine.stack, new WebAssembly.Exception(page.tag, ['mine'], { traceStack: true }).stack.includes('test.js'))
+        const { exports: f } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$LATER_WASM'), c => c.charCodeAt(0))), { page })
+        console.log(f.ask(mine))
+        try { f.ask(page) } catch (x) { console.log(x === page) }
+        """)
+    assert s.said == ["held 4501500 true -1n true", "true true 3 false [object WebAssembly.Exception]", "undefined true", "mine", "true"]
+}
+
+test "what nobody can reach of WebAssembly goes, and all else stays" {
+    let s = Stage.new("<body>")
+    s.p.vm.debt_limit = 0
+    s.p.vm.live_limit = 0
+    s.run("""
+        const bytes = Uint8Array.from(atob('$SMALL_WASM'), c => c.charCodeAt(0)), { Module, Instance, Table, Global } = WebAssembly
+        const module = new Module(bytes), make = (ask = x => x + 1) => new Instance(module, { page: { ask } }).exports
+        // One that is left of an instance leads to all that it needs: a function, a table, the bytes.
+        const sub = make().table.get(1), { table } = make(x => ({ valueOf: () => x * 3 })), { buffer } = make().bytes
+        const other = new Table({ element: 'anyfunc', initial: 2 }), held = new Global({ value: 'anyfunc', mutable: true }, make().fac)
+        const marked = make()
+        marked.twice.mark = 'marked'
+        other.set(0, marked.twice)
+        other.set(1, make().table.get(2))
+        for (let i = 0; i < 20; i++) new Instance(new Module(new Uint8Array([...bytes, 0, 2, 1, 65 + i])), { page: { ask: make().twice } })
+        // Nothing isn't one of those that are gone.
+        try { new Module(new Uint8Array) } catch (e) { console.log(e.name) }
+        console.log(sub(7, 2), table.get(2)(5), String.fromCharCode(...new Uint8Array(buffer, 8, 4)), held.value(5n), other.get(0).mark, other.get(0)(4), other.get(1)(6))
+        """)
+    assert s.said == ["CompileError", "5 15 hemo 120n marked 10 7"]
+    js.collect(mut s.p)
+    let store: view wasm.Store = s.p.web.api.wasm.store
+    // Five instances with a page and four places each, the bytes of another one, and `other`.
+    assert store.used == 6 * 65536 + 5 * 32 + 2 * 8 && store.instances.len() < 12 && store.funcs.len() < 120 && store.modules.len() < 5
+}
+
+test "what a callback of a promise throws after a rest goes to the promise alone" {
+    let s = Stage.new("<body>")
+    s.p.vm.exec.fuel = 500
+    s.run("""
+        onerror = m => { console.log('window:', m) }
+        Promise.resolve().then(() => { for (let i = 0; i < 9999; i++); throw new Error('late') }).catch(e => console.log(e.message))
+        """)
+    assert s.said == ["late"]
+}
+
+test "functions that WebAssembly calls can rest, throw, and call other modules that fail" {
+    let s = Stage.new("<body>")
+    s.p.vm.exec.fuel = 500
+    s.run("""
+        const module = new WebAssembly.Module(Uint8Array.from(atob('$SMALL_WASM'), c => c.charCodeAt(0)))
+        const make = ask => new WebAssembly.Instance(module, { page: { ask } }).exports.twice, failure = f => { try { return f() } catch (e) { return e.name ?? e } }
+        const slow = make(n => { let x = 0; for (let i = 0; i < 9999; i++) x += n; return x }), wrong = make(() => Symbol()), throws = make(n => { throw 'thrown ' + n })
+        // The errors of an inner one are for the function that called it.
+        const outer = make(n => (failure(() => wrong(n)) + failure(() => throws(n)) + slow(n)).length)
+        const deep = make(n => n ? deep(n - 1) : 1), endless = make(n => endless(n))
+        console.log(slow(1), failure(() => wrong(1)), failure(() => throws(2)), outer(3), deep(10), failure(() => endless(1)), make(Math.abs)(-4), make(slow)(1))
+        """)
+    assert s.said == ["19998 TypeError thrown 2 44 2048 RangeError 8 39996"]
+}
+
+test "a page can make more memories of WebAssembly than it could have at once" {
+    let s = Stage.new("<body>")
+    s.run("for (let i = 0; i < 100; i++) new WebAssembly.Memory({ initial: 1000 }); console.log('made')")
+    assert s.said == ["made"]
+}
+
+test "WebAssembly can wait for promises" {
+    let s = Stage.new("<body>")
+    s.p.vm.debt_limit = 0
+    s.p.vm.live_limit = 0
+    s.run("""
+        const waits = [], ask = new WebAssembly.Suspending(x => new Promise((ok, no) => { waits.push([ok, no, x]) }))
+        const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$LATER_WASM'), c => c.charCodeAt(0))), { page: { ask, tag: WebAssembly.JSTag } })
+        const run = WebAssembly.promising(e.ask), log = name => x => console.log(name, x?.name ?? x)
+        run({ name: 'one' }).then(log('first'), log('failed'))
+        run({ name: 'two' }).then(log('second'), log('failed'))
+        // Others can work meanwhile, and the calls go on in any order.
+        console.log(waits.length, waits.map(w => w[2].name).join(), e.list(100), run.length)
+        waits[1][1]({ name: 'thrown' })
+        waits[0][0]()
+        // Without a promise nobody can wait. That is an error of the page's function, which `ask` gives back.
+        log('not')(e.ask(1))
+        """)
+    assert std.text.join(s.said, "; ") == "2 one,two 5050 1; not SuspendError; second thrown; first null"
+}
+
+/// A function `rec(i32) -> i32` with 30 locals: with 0 it calls `page.ask` with 20 zeros, otherwise `rec(i - 1)`. Called with
+/// 33823 its frame reaches the top of the stack.
+priv const DEEP_WASM: str = "AGFzbQEAAAABHgJgFH9/f39/f39/f39/f39/f39/f39/AX9gAX8BfwIMAQRwYWdlA2FzawAAAwIBAQcHAQNyZWMAAQo+ATwBHn8gAEUEf0EAQQBBAEEAQQBBAEEAQQBBAEEAQQBBAEEAQQBBAEEAQQBBAEEAQQAQAAUgAEEBaxABCws="
+
+test "WebAssembly waits with its places at the top of the stack" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const waits = [], ask = new WebAssembly.Suspending(() => new Promise(ok => waits.push(ok)))
+        const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$DEEP_WASM'), c => c.charCodeAt(0))), { page: { ask } })
+        WebAssembly.promising(e.rec)(33823).then(v => console.log('done', v), err => console.log('failed', err?.name ?? err))
+        console.log(waits.length)
+        waits[0](7)
+        """)
+    assert s.said == ["1", "done 7"]
+}
+
+/// Imports `page.ask` as `(i32) -> (i32)` and exports it again.
+priv const REEXPORT_WASM: str = "AGFzbQEAAAABBgFgAX8BfwIMAQRwYWdlA2FzawAABwcBA2FzawAA"
+
+test "WebAssembly.promising wraps an imported function too" {
+    let s = Stage.new("<body>")
+    s.run("""
+        const waits = [], ask = new WebAssembly.Suspending(x => new Promise((ok, no) => waits.push([ok, no])))
+        const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$REEXPORT_WASM'), c => c.charCodeAt(0))), { page: { ask } })
+        const run = WebAssembly.promising(e.ask)
+        run(41).then(v => console.log('got', v), err => console.log('failed', err))
+        run(2).then(v => console.log('got', v), err => console.log('failed', err))
+        console.log(waits.length)
+        waits[0][0](41.9)
+        waits[1][1]('bang')
+        """)
+    assert s.said == ["2", "got 41", "failed bang"]
+}
+
+/// Has the tag `t` taking a `v128` and an `i32`, and `boom()`, which throws both.
+priv const V128_TAG_WASM: str = "AGFzbQEAAAABCQJgAnt/AGAAAAMCAQENAwEAAAcMAgF0BAAEYm9vbQAAChoBGAD9DAEAAAACAAAAAwAAAAQAAABBKggACw=="
+
+test "an exception keeps what a 128-bit value takes behind it" {
+    assert says(r##"
+        const { Module, Instance } = WebAssembly, bytes = Uint8Array.from(atob('V128_TAG_WASM'), c => c.charCodeAt(0))
+        const { exports: e } = new Instance(new Module(bytes))
+        try { e.boom() } catch (x) {
+            let a = ''
+            try { x.getArg(e.t, 0) } catch (err) { a = err.name }
+            console.log(a, x.getArg(e.t, 1))
+        }
+    "##.replace("V128_TAG_WASM", V128_TAG_WASM)) == "TypeError 42"
+}
+
+test "a call that promises its result can take long" {
+    let s = Stage.new("<body>")
+    s.p.vm.exec.fuel = 2_000
+    s.run("""
+        const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$LATER_WASM'), c => c.charCodeAt(0))), { page: { ask: x => x, tag: WebAssembly.JSTag } })
+        WebAssembly.promising(e.list)(3000).then(x => console.log(x))
+        console.log(e.list(100))
+        """)
+    assert std.text.join(s.said, "; ") == "5050; 4501500"
+}
+
+/// Has `greet(x)`, the text 'hé, ' in front of `x`, with the functions for strings and that text as a constant from the module '#'.
+/// `long(x)` is its length, and `add(x, y)` puts two together.
+priv const TEXT_WASM: str = "AGFzbQEAAAABEgNgAm9vAWRvYAFvAX9gAW8BbwI9Aw53YXNtOmpzLXN0cmluZwZjb25jYXQAAA53YXNtOmpzLXN0cmluZwZsZW5ndGgAAQEjBWjDqSwgA2RvAAMDAgIBBxYDBWdyZWV0AAIEbG9uZwADA2FkZAAAChUCCAAjACAAEAALCgAjACAAEAAQAQs="
+
+test "modules work with strings and are copied, and buffers follow a memory" {
+    assert says(r##"
+        const { Module, Instance, Memory } = WebAssembly, options = { builtins: ['js-string'], importedStringConstants: '#' }
+        const bytes = Uint8Array.from(atob('TEXT'), c => c.charCodeAt(0)), failure = f => { try { return f() } catch (e) { return `${e}` } }
+        const copy = structuredClone([new Module(bytes, options)])[0], { exports: e } = new Instance(copy)
+        console.log(e.greet('du'), e.long('😀'), e.add('a', 'b'), Module.imports(copy).length, Module.imports(new Module(bytes)).length)
+        console.log(failure(() => e.long(1)), WebAssembly.validate(bytes, { ...options, importedStringConstants: 'wasm:js-string' }))
+        console.log(failure(() => history.replaceState(copy, '')))
+        const memory = new Memory({ initial: 1, maximum: 3 }), old = memory.buffer, buffer = memory.toResizableBuffer()
+        buffer.resize(131072)
+        console.log(old.detached, memory.grow(1), buffer.byteLength, buffer.maxByteLength, memory.buffer === buffer, failure(() => buffer.resize(65536)))
+        const wide = new Memory({ initial: 1n, address: 'i64' })
+        console.log(wide.grow(1n), wide.buffer.byteLength, failure(() => wide.grow(1)))
+        // Copies of buffers that can get longer, and of views that follow them, still do.
+        const [array, view] = structuredClone([new ArrayBuffer(4, { maxByteLength: 8 })].flatMap(b => [b, new Uint8Array(b, 1)]))
+        array.resize(8)
+        console.log(array.maxByteLength, view.length, view.buffer === array)
+        array.transfer()
+        console.log(failure(() => structuredClone(array)), failure(() => structuredClone(view)))
+        class Builtin { toString() { return 'js-string' } }
+        const named = structuredClone(new Module(bytes, { ...options, builtins: [new Builtin()] }))
+        console.log(new Instance(named).exports.greet('a'))
+        const huge = new Memory({ initial: 1, maximum: 65536 }).toResizableBuffer(), hugeCopy = structuredClone(huge)
+        console.log(huge.maxByteLength, hugeCopy.resizable, hugeCopy.maxByteLength)
+    "##.replace("TEXT", TEXT_WASM)) == std.text.join([
+        "hé, du 6 ab 0 3", "RuntimeError: illegal cast false", "DataCloneError: #<Module> could not be cloned.",
+        "true 2 196608 196608 true RangeError: ArrayBuffer.prototype.resize: a WebAssembly.Memory only grows, and by whole pages",
+        "1n 131072 TypeError: Cannot convert 1 to a BigInt", "8 7 true",
+        "DataCloneError: #<ArrayBuffer> could not be cloned. DataCloneError: #<Uint8Array> could not be cloned.",
+        "hé, a", "4294967296 true 4294967296",
+    ], "\n")
+}
+
+/// The third module there.
+priv const THREADS_WASM: str = "AGFzbQEAAAABHwVgAn9/AX9gAX8Bf2ADf35+AX5gAn9+AGADf39+AX8DBwYAAQIDBAAFBAEDAQIHNQcDYWRkAAAEbG9hZAABBHN3YXAAAgVzdG9yZQADBHdhaXQABAZub3RpZnkABQVieXRlcwIACkgGCgAgACAB/h4CAAsIACAA/hACBAsMACAAIAEgAv5MAAALCgAgACAB/hwBAAsMACAAIAEgAv4BAgALDQAgACAB/gACAP4DAAs="
+
+test "a memory for threads has a SharedArrayBuffer, which stays in this page" {
+    assert says(r##"
+        const { Module, Instance, Memory } = WebAssembly, failure = f => { try { return f() } catch (e) { return `${e}` } }
+        const { exports: e } = new Instance(new Module(Uint8Array.from(atob('THREADS'), c => c.charCodeAt(0)))), first = e.bytes.buffer, view = new Int32Array(first)
+        console.log(e.add(0, 5), Atomics.add(view, 0, 2), e.load(0), view[0], `${first}`, Object.isFrozen(first), first === e.bytes.buffer, typeof SharedArrayBuffer)
+        e.bytes.grow(1)
+        const second = e.bytes.buffer, all = new Int32Array(second)
+        all[0] = 9
+        console.log(first === second, first.byteLength, second.byteLength, view[0], e.add(65536, 1), all[16384], failure(() => e.load(1)))
+        const wide = e.bytes.toResizableBuffer()
+        console.log(wide.growable, wide.maxByteLength, second.growable, second.maxByteLength, wide.slice(0, 4).byteLength, failure(() => wide.grow(1)))
+        console.log(failure(() => structuredClone(first)), failure(() => postMessage(view, '*')), failure(() => first.constructor.prototype.slice.call(new ArrayBuffer(1))))
+        console.log(failure(() => new Memory({ initial: 1, shared: true })), failure(() => Atomics.wait(all, 0, 9, 1)), Atomics.notify(all, 0))
+        const made = new Memory({ initial: 1, maximum: 1, shared: true }).buffer, own = new made.constructor(8, { maxByteLength: 16 })
+        own.grow(16)
+        console.log(made.byteLength, own.byteLength, failure(() => own.grow(8)), new made.constructor(4).slice(1).byteLength, ArrayBuffer.isView(new Uint8Array(own)))
+    "##.replace("THREADS", THREADS_WASM)) == std.text.join([
+        "0 5 0 7 [object SharedArrayBuffer] true true undefined", "false 65536 131072 9 0 1 RuntimeError: operation does not support unaligned accesses",
+        "true 131072 false 131072 4 RangeError: SharedArrayBuffer.prototype.grow: Invalid length parameter",
+        "DataCloneError: SharedArrayBuffer transfer requires self.crossOriginIsolated. DataCloneError: SharedArrayBuffer transfer requires self.crossOriginIsolated. TypeError: Method SharedArrayBuffer.prototype.slice called on incompatible receiver #<ArrayBuffer>",
+        "TypeError: WebAssembly.Memory(): If shared is true, maximum property should be defined. TypeError: Atomics.wait cannot be called in this context 0",
+        "65536 16 RangeError: SharedArrayBuffer.prototype.grow: Invalid length parameter 3 true",
+    ], "\n")
+}
+
+test "a memory that another thread made longer is as long here once something comes from there" {
+    let s = Stage.new("<body>")
+    take_commons(mut s.p, js.new_commons(4 * js.PIECE))
+    s.run("globalThis.memory = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true }); globalThis.view = new Int32Array(memory.buffer)")
+    let theirs = s.p.vm.buffers.cells[s.p.web.api.wasm.shown[0].cell].common.clone() ?? js.Common {}
+    assert js.with_commons(s.p.vm.commons, { c => c.grow(mut theirs, js.PIECE, true) }) == .Some(.Some(js.PIECE))
+    s.run("console.log(memory.buffer.byteLength, Atomics.load(view, 0), memory.buffer.byteLength)")
+    assert s.said == ["65536 0 131072"]
+}
+
+test "elements of a shared memory are the same numbers as in one that nobody else has" {
+    let s = Stage.new("<body>")
+    take_commons(mut s.p, js.new_commons(4 * js.PIECE))
+    s.run("""
+        const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array]
+        const numbers = [0, -0, 1.5, 2.5, -1, 127.5, 255, 256, 300.7, -32769, 65535.9, 2 ** 31, 2 ** 32 + 5, -1e10, 1e300, 1 / 3, NaN, Infinity]
+        const both = (Kind, buffer) => {
+            const v = new Kind(buffer, 8, 20), out = [], bytes = new Uint8Array(buffer)
+            bytes.fill(0)
+            for (let i = 0; i < 22; i++) v[i] = numbers[i]
+            for (let i = 0; i < 22; i++) out[i] = v[i]
+            for (let i = 0; i < 180; i++) out.push(bytes[i])
+            return out.join()
+        }
+        const shared = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer
+        console.log(kinds.filter(Kind => both(Kind, shared) !== both(Kind, new ArrayBuffer(65536))).map(Kind => Kind.name).join())
+        """)
+    assert s.said == [""] && s.p.vm.buffers.cells.any({ b => b.common is .Some(x) && x.size == js.PIECE })
+}
+
+test "durations in words and on a clock, as Chrome writes them" {
+    assert says(r##"
+        const D = Intl.DurationFormat, d = { years: 1, months: 2, weeks: 3, days: 4, hours: 5, minutes: 6, seconds: 7, milliseconds: 8, microseconds: 9, nanoseconds: 10 }
+        const show = (d, o, l = 'en') => { try { return new D(l, o).format(d) } catch (e) { return `${e}` } }
+        console.log(show(d, { style: 'long' }), '|', show(d, { style: 'narrow' }), '|', show(d, { style: 'digital' }))
+        console.log(show({ hours: 5, nanoseconds: 999999999 }, { style: 'digital', fractionalDigits: 2 }), show({ seconds: 5, milliseconds: 60 }, { seconds: 'narrow', milliseconds: 'numeric' }), show({ hours: -1, minutes: -30 }), show({ minutes: -1 }, { hoursDisplay: 'always' }), `(${show({ hours: 0 })})`)
+        console.log(show('-P1Y2M10DT2H30.5M'), '|', show('PT1.5H', { style: 'digital' }, 'da'), show({ hours: 1, minutes: 2, seconds: 3 }, { style: 'digital' }, 'ar-EG'), show({ years: 1, days: 2, hours: 3 }, { style: 'long' }, 'de'))
+        console.log(JSON.stringify(new D('en', { style: 'digital' }).formatToParts({ days: -1, minutes: -6 }).map(x => [x.type, x.value, x.unit ?? ''].join(' '))))
+        for (const x of [{}, { years: 1.5 }, 'x', 'PT', 'PT1.5H2M', 5, { years: 1, days: -1 }, { years: 2 ** 32 }]) console.log(show(x))
+        for (const o of [{ style: 'x' }, { hours: 'numeric', minutes: 'long' }, { milliseconds: 'numeric', millisecondsDisplay: 'always' }, { fractionalDigits: 10 }, 5]) console.log(show(d, o).split(':')[0])
+        const all = new D('ar-EG-u-nu-latn', { style: 'digital', fractionalDigits: 2 }).resolvedOptions()
+        console.log(all.locale, all.numberingSystem, all.hours, all.minutes, all.milliseconds, all.millisecondsDisplay, all.fractionalDigits, Object.keys(all).length)
+        console.log(Object.getOwnPropertyNames(Intl).includes('DurationFormat'), Object.keys(Intl).length, `${new D}`, D.length, D.name, D.supportedLocalesOf(['de', 'xx']))
+    "##) == std.text.join([
+        "1 year, 2 months, 3 weeks, 4 days, 5 hours, 6 minutes, 7 seconds, 8 milliseconds, 9 microseconds, 10 nanoseconds | 1y 2m 3w 4d 5h 6m 7s 8ms 9μs 10ns | 1 yr, 2 mths, 3 wks, 4 days, 5:06:07.00800901",
+        "5:00:00.99 5.06s -1 hr, 30 min -0 hr, 1 min ()", "-1 yr, 2 mths, 10 days, 2 hr, 30 min, 30 sec | 1.30.00 ١:٠٢:٠٣ 1 Jahr, 2 Tage und 3 Stunden",
+        r##"["minusSign - day","integer 1 day","literal   day","unit day day","literal ,  ","integer 0 hour","literal : ","integer 06 minute","literal : ","integer 00 second"]"##,
+        "TypeError: Temporal error: Did not provide any valid Duration fields.", "RangeError: Temporal error: Expected finite integer.", "RangeError: Temporal error: Invalid duration designator.",
+        "RangeError: Temporal error: Invalid duration designator.", "RangeError: Temporal error: Invalid duration designator.", "TypeError: Temporal error: Duration argument must be Duration or string.",
+        "RangeError: Temporal error: Duration was not valid.", "RangeError: Temporal error: Duration was not valid.",
+        "RangeError", "RangeError", "RangeError", "RangeError", "TypeError",
+        "ar-EG-u-nu-latn latn numeric 2-digit numeric auto 2 24", "true 0 [object Intl.DurationFormat] 0 DurationFormat ['de']",
+    ], "\n")
+}
+
+test "the names on a window are complete before somebody uses what is behind them" {
+    for start in ["", "Intl; new WebSocket('ws://a.example/');"] {
+        assert says("$start console.log(['Intl', 'WebSocket', 'JSON'].map(x => Object.getOwnPropertyNames(window).filter(y => y === x).length).join())") == "1,1,1"
+    }
+}
+
+test "each class of Temporal can be made from numbers" {
+    assert says(r##"
+        const T = Temporal, say = f => { try { return String(f()) } catch (e) { return e.name } }, day = new T.PlainDate(2000, 1, 31)
+        console.log(...[() => day, () => new T.PlainDate(2000, 2, 30), () => new T.PlainDate(2000, 13, 1), () => new T.PlainDate(2000, 5, 2, 'hebrew'), () => new T.PlainDateTime(2000, 5, 2, 12, 34), () => new T.PlainDateTime(2001, 2, 29)].map(say))
+        console.log(...[() => new T.PlainYearMonth(2000, 5), () => new T.PlainYearMonth(2000, 0), () => new T.PlainMonthDay(2, 29), () => new T.PlainMonthDay(2, 30), () => new T.PlainTime(1, 2, 3), () => new T.Instant(5n), () => new T.ZonedDateTime(0n, 'Europe/Stockholm'), () => new T.Duration(1, 2)].map(say))
+        console.log(...[() => day.add({ months: 1 }), () => day.until(new T.PlainDate(2001, 3, 1), { largestUnit: 'year' }), () => new T.PlainYearMonth(2000, 5).toPlainDate({ day: 9 }), () => new T.PlainMonthDay(2, 29).toPlainDate({ year: 2001 })].map(say))
+    "##) == "2000-01-31 RangeError RangeError 2000-05-02[u-ca=hebrew] 2000-05-02T12:34:00 RangeError\n2000-05 RangeError 02-29 RangeError 01:02:03 1970-01-01T00:00:00.000000005Z 1970-01-01T01:00:00+01:00[Europe/Stockholm] P1Y2M\n2000-02-29 P1Y1M1D 2000-05-09 2001-02-28"
+}
+
+test "dates and times of Temporal, as Chrome has them" {
+    assert says(r##"
+        const T = Temporal, say = f => { try { return `${f()}` } catch (e) { return e.name } }
+        const day = T.PlainDate.from('2024-02-29'), at = T.ZonedDateTime.from('2025-03-08T12:00[America/New_York]')
+        const console = { log(...all) { globalThis.console.log(all.map(String).join(' ')) } }
+        console.log(day.add('P1Y'), day.until('2025-04-01', { largestUnit: 'years' }), day.dayOfWeek, day.weekOfYear, say(() => day.add('P1Y', { overflow: 'reject' })), say(() => day + 1))
+        console.log(at.add('P1D'), at.add('PT24H'), at.add('P1D').hoursInDay, at.getTimeZoneTransition('next'), at.with({ day: 9, hour: 2 }))
+        console.log(T.Duration.from('PT130M').round({ largestUnit: 'hours' }), T.Duration.from('P1Y2M3DT4H').total({ unit: 'months', relativeTo: at }), T.Duration.from('P40D').round({ largestUnit: 'months', relativeTo: '2024-01-31' }))
+        console.log(T.Instant.from('2024-01-01T00:00+01:00'), T.PlainTime.from('T1214').round({ smallestUnit: 'hours' }), say(() => T.PlainTime.from('1214')), T.PlainMonthDay.from('02-29'), new Date(0).toTemporalInstant())
+        for (const c of ['gregory', 'buddhist', 'persian', 'japanese', 'roc', 'islamic-umalqura', 'hebrew', 'chinese', 'ethiopic']) {
+            const x = day.withCalendar(c)
+            console.log(x.era, x.eraYear, x.year, x.monthCode, x.day, x.dayOfYear, x.daysInMonth, x.inLeapYear, x.add('P1Y1M'), x.toPlainMonthDay())
+        }
+        const adar = T.PlainDate.from({ calendar: 'hebrew', year: 5784, monthCode: 'M05L', day: 30 }), sixth = T.PlainDate.from('2025-07-25[u-ca=chinese]')
+        console.log(adar.month, adar.add('P1Y').monthCode, say(() => adar.add('P1Y', { overflow: 'reject' })), adar.until(adar.add('P13M'), { largestUnit: 'years' }), adar.add('P40M').until(adar, { largestUnit: 'months' }), adar.with({ year: 5787 }).monthCode)
+        console.log(sixth.month, sixth.monthCode, sixth.monthsInYear, sixth.add('P1M').monthCode, sixth.until('2026-02-17[u-ca=chinese]', { largestUnit: 'years' }), T.PlainMonthDay.from({ calendar: 'chinese', monthCode: 'M06L', day: 30 }))
+        console.log(T.PlainDate.from({ calendar: 'japanese', era: 'reiwa', eraYear: 8, month: 1, day: 2 }), say(() => T.PlainDate.from({ calendar: 'roc', year: 115, monthCode: 'M05L', day: 1 })), sixth.toLocaleString('zh-u-ca-chinese'), T.PlainMonthDay.from({ calendar: 'hebrew', monthCode: 'M02', day: 30 }))
+        console.log(day.toLocaleString('en', { dateStyle: 'full' }), '|', at.toLocaleString('de'), '|', T.PlainTime.from('14:05').toLocaleString('en'), '|', new Intl.DateTimeFormat('en').format(T.PlainDateTime.from('2024-02-29T14:05')), '|', T.PlainMonthDay.from({ monthCode: 'M03', day: 9, calendar: 'gregory' }).toLocaleString('en', { dateStyle: 'long' }))
+        console.log(say(() => day.toLocaleString('en', { timeStyle: 'short' })), say(() => new Intl.DateTimeFormat('en').format(at)), T.Duration.from('P1DT2H').toLocaleString('de', { style: 'long' }), `${T}`, Object.keys(T).length, 'toTemporalInstant' in Date.prototype)
+        globalThis.console.log(day, [T.Duration.from('P1D')], say(() => structuredClone(day)))
+    "##) == std.text.join([
+        "2025-02-28 P1Y1M3D 4 9 RangeError TypeError",
+        "2025-03-09T12:00:00-04:00[America/New_York] 2025-03-09T13:00:00-04:00[America/New_York] 23 2025-03-09T03:00:00-04:00[America/New_York] 2025-03-09T03:00:00-04:00[America/New_York]",
+        "PT2H10M 14.102150537634408 P1M11D", "2023-12-31T23:00:00Z 12:00:00 RangeError 02-29 1970-01-01T00:00:00Z",
+        "ce 2024 2024 M02 29 60 29 true 2025-03-29[u-ca=gregory] 1972-02-29[u-ca=gregory]", "be 2567 2567 M02 29 60 29 true 2025-03-29[u-ca=buddhist] 1972-02-29[u-ca=buddhist]",
+        "ap 1402 1402 M12 10 346 29 false 2025-03-30[u-ca=persian] 1972-02-29[u-ca=persian]", "reiwa 6 2024 M02 29 60 29 true 2025-03-29[u-ca=japanese] 1972-02-29[u-ca=japanese]",
+        "roc 113 113 M02 29 60 29 true 2025-03-29[u-ca=roc] 1972-02-29[u-ca=roc]", "ah 1445 1445 M08 19 226 29 false 2025-03-19[u-ca=islamic-umalqura] 1972-09-27[u-ca=islamic-umalqura]",
+        "am 5784 5784 M05L 20 167 30 true 2025-04-18[u-ca=hebrew] 1970-02-26[u-ca=hebrew]", "undefined undefined 2024 M01 20 20 29 false 2025-03-19[u-ca=chinese] 1972-03-05[u-ca=chinese]",
+        "am 2016 2016 M06 21 171 30 false 2025-03-30[u-ca=ethiopic] 1972-02-29[u-ca=ethiopic]", "6 M06 RangeError P12M29D -P39M29D M05L", "7 M06L 13 M07 P7M 1941-08-22[u-ca=chinese]",
+        "2026-01-02[u-ca=japanese] RangeError 2025年闰六月1 1971-11-18[u-ca=hebrew]",
+        "Thursday, February 29, 2024 | 8.3.2025, 12:00:00 GMT-5 | 2:05:00 PM | 2/29/2024, 2:05:00 PM | March 9",
+        "TypeError TypeError 1 Tag, 2 Stunden [object Temporal] 0 true", "Temporal.PlainDate 2024-02-29 [Temporal.Duration P1D] DataCloneError",
+    ], "\n")
+}
+
+test "WebAssembly" {
+    assert says(r##"
+        const bytes = Uint8Array.from(atob('SMALL'), c => c.charCodeAt(0))
+        const failure = f => { try { return f() } catch (e) { return `${e}` } }
+        let e, ask = x => x + 1
+        WebAssembly.instantiate(bytes, { page: { ask: x => ask(x) } }).then(({ module, instance }) => {
+            e = instance.exports
+            console.log(Object.keys(e).join(' '), JSON.stringify(WebAssembly.Module.imports(module)), WebAssembly.validate(bytes.slice(0, 9)))
+            console.log(e.fac(20n), e.pick(1, 7, 9), e.twice(20), e.count.value, e.parts(-2.5).join(' '))
+            // From one world to the other and back, more than once.
+            ask = x => x > 50 ? x : e.twice(x + 40)
+            console.log(e.twice(20), e.count.value)
+            const seen = new Uint8Array(e.bytes.buffer)
+            console.log(String.fromCharCode(...seen.slice(8, 12)), e.sum(8, 4))
+            seen[8] = 1
+            console.log(e.sum(8, 1), e.grow(1), seen.length, e.bytes.buffer.byteLength, new Uint8Array(e.bytes.buffer)[8])
+            e.table.set(3, e.table.get(1))
+            console.log(e.pick(3, 5, 1), e.table.get(0)(2, 3), e.table.get(0) === e.table.get(0), e.table.length)
+            ask = () => { throw new Error('mine') }
+            const { Module, Instance } = WebAssembly
+            for (const f of [() => e.twice(1), () => e.sum(-1, 1), () => e.fac(1n << 40n), () => e.fac(1), () => new Module(new Uint8Array(4)), () => new Instance(module, { page: { ask: 1 } }), () => e.bytes.buffer.transfer(), () => structuredClone(1, { transfer: [e.bytes.buffer] })]) console.log(failure(f))
+        })
+    "##.replace("SMALL", SMALL_WASM)) == std.text.join([
+        "bytes count table pick fac sum twice parts grow never [{\"module\":\"page\",\"name\":\"ask\",\"kind\":\"function\"}] false",
+        "2432902008176640000n -2 42 1 -2 -0.5", "240 3", "hemo 425", "1 1 0 131072 1", "4 5 true 4",
+        "Error: mine", "RuntimeError: memory access out of bounds", "RangeError: Maximum call stack size exceeded", "TypeError: Cannot convert 1 to a BigInt",
+        "CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d @+0", "LinkError: WebAssembly.Instance(): Import #0 \"page\" \"ask\": function import requires a callable",
+        "TypeError: ArrayBuffer.prototype.transfer: this ArrayBuffer belongs to a WebAssembly.Memory",
+        "TypeError: The ArrayBuffer of a WebAssembly.Memory can't be transferred",
+    ], "\n")
+}
+
+test "what the window has looks like getters and methods to those who look closely" {
+    assert says(r##"
+        const look = n => { const d = Object.getOwnPropertyDescriptor(window, n); return [n, d.get?.name, d.set?.name, d.writable, d.enumerable, d.configurable].join(' ') }
+        for (const n of ['document', 'navigator', 'performance', 'customElements', 'fetch', 'setTimeout', 'getComputedStyle', 'Headers', 'CSS']) console.log(look(n))
+        // Wrappers call the getter that was there before.
+        const { get } = Object.getOwnPropertyDescriptor(window, 'navigator'), own = navigator
+        Object.defineProperty(window, 'navigator', { get() { return { real: get.call(this) } }, configurable: true })
+        console.log(navigator.real === own, get === Object.getOwnPropertyDescriptor(window, 'navigator').get, look('navigator'))
+        document = 1; screen = 2; crypto = 3; origin = 4; closed = 5
+        console.log(document.nodeType, screen, typeof crypto, origin, closed, look('screen'))
+        try { get.call({}) } catch (e) { console.log(e.name) }
+        try { (() => { 'use strict'; crypto = 3 })() } catch (e) { console.log(e.message) }
+        // Many a page has a variable of this name, and old ones write to what only says something.
+        navigation = 6; scheduler = 7; (() => { 'use strict'; document.fullscreenEnabled = 1 })()
+        console.log(navigation, scheduler, document.fullscreenEnabled, Object.keys(EventTarget.prototype).sort())
+    "##) == "document get document   true false\nnavigator get navigator   true true\nperformance get performance set performance  true true\ncustomElements get customElements   true true\nfetch   true true true\nsetTimeout   true true true\ngetComputedStyle   true true true\nHeaders   true false true\nCSS   true false true\ntrue false navigator get   true true\n9 2 object 4 false screen   true true true\nTypeError\nCannot set property crypto of #<Window> which has only a getter\n6 7 true ['addEventListener', 'dispatchEvent', 'removeEventListener']"
+}
+
+test "what isn't there is not there at all" {
+    assert says(r##"
+        console.log(['webkitSpeechRecognition', 'chrome'].filter(x => x in window))
+        console.log(['bluetooth'].filter(x => x in navigator))
+        console.log(self === window, top === window, parent === window, frames === window, length, isSecureContext, crossOriginIsolated, origin)
+        console.log(navigator.language, navigator.languages, navigator.onLine, innerWidth, matchMedia('(min-width: 1000px)').matches, CSS.supports('display', 'grid'), CSS.escape('1a'))
+    "##) == "[]\n[]\ntrue true true true 0 true false https://a.example\nen-US ['en-US', 'de'] true 1280 true true \\31 a"
+}
+
+test "after the computer slept it is as late as on the wall, and what is measured goes on" {
+    let s = Stage.new("")
+    s.run("document.cookie = 'a=1; max-age=10000'; var date = Date.now(), moment = performance.now(), origin = performance.timeOrigin")
+    s.p.vm.jumped = 3_600_000.0
+    s.run(r##"
+        const hours = x => Math.floor((x - date) / 3_600_000)
+        console.log([Date.now(), +new Date, Date.parse(Date()), Temporal.Now.instant().epochMilliseconds, new File([], 'a').lastModified, Date.parse(document.lastModified)].map(hours))
+        console.log(performance.now() - moment < 1000, performance.timeOrigin === origin)
+        document.cookie = `a=2; expires=${new Date(date + 60_000).toUTCString()}`
+        console.log(document.cookie)
+    "##)
+    assert std.text.join(s.said, "\n") == "[1, 1, 1, 1, 1, 1]\ntrue true\n"
+}
+
+test "a script doesn't see cookies that the browser refuses" {
+    assert says(r##"
+        for (const x of ['__Secure-a=1', '__Host-a=1; secure', '__host-a=1; secure; path=/; domain=a.example', 'a=1; SameSite=None', `a=${'x'.repeat(4096)}`, '__Secure-b=2; secure', '__Host-c=3; secure; path=/', 'd=4; samesite=none; secure', 'e=5; max-age=1\x0100', 'f=6; path=/no; path=/dir', '__Http-g=7; secure', '__host-http-h=8; secure; path=/']) document.cookie = x
+        console.log(document.cookie)
+        document.cookie = `d=; expires=${new Date(Date.now() - 1000).toUTCString()}`
+        document.cookie = `f=7; expires=${new Date(Date.now() + 9e6).toUTCString()}`
+        console.log(document.cookie)
+    "##) == "__Secure-b=2; d=4; f=6; __Host-c=3\n__Secure-b=2; f=7; __Host-c=3"
+}
+
+test "a frame of another website has the cookies that say they are for the pages of others" {
+    for (is_foreign, origin, want) in [(false, "https://a.example", "a=1; b=2; c=3 true given"), (true, "https://a.example", "b=2; c=3 true given"), (true, "null", " false NotAllowedError")] {
+        let s = Stage.new("")
+        s.p.opening.is_foreign = is_foreign
+        s.p.opening.origin = origin.clone()
+        s.run(r##"
+            const kept = () => {
+              for (const x of ['a=1', 'b=2; samesite=none; secure', 'c=3; samesite=none; secure; partitioned', 'd=4; samesite=none', 'e=5; partitioned']) document.cookie = x
+              return document.cookie
+            };
+            (async () => console.log(kept(), await document.hasStorageAccess(), await document.requestStorageAccess().then(() => 'given', e => e.name)))()
+        "##)
+        assert std.text.join(s.said, "\n") == want
+    }
+}
+
+test "cookies with promises" {
+    assert says(r##"
+        const show = x => JSON.stringify(x), wait = () => new Promise(r => setTimeout(r))
+        const t = async (name, f) => { try { console.log(name, show(await f()) ?? 'nothing') } catch (e) { console.log(name, e.name, e.message.replace(/.*: /, '')) } }
+        cookieStore.onchange = e => console.log('change', show(e.changed), show(e.deleted), Object.isFrozen(e.changed) && e instanceof CookieChangeEvent)
+        ;(async () => {
+            await t('none', () => cookieStore.get('a'))
+            await t('set', () => cookieStore.set('a', '1'))
+            await wait()
+            await t('get', () => cookieStore.get({ name: 'a', url: location.href + '#x' }))
+            document.cookie = 'b=2'; document.cookie = 'b=2'
+            await wait()
+            await t('all', () => cookieStore.getAll())
+            await t('delete', () => cookieStore.delete('a'))
+            await wait()
+            await t('gone', () => cookieStore.getAll('a'))
+            for (const x of [undefined, {}, { url: 'https://b.example/' }]) await t('get', () => cookieStore.get(x))
+            for (const x of [['x=y', '1'], ['x', '1;2'], ['', ''], ['x'], [{ name: 'x', value: '1', domain: '.a.example' }], [{ name: 'x', value: '1', domain: 'b.example' }], [{ name: 'x', value: '1', path: 'x' }]]) await t('set', () => cookieStore.set(...x))
+            await t('class', () => [String(cookieStore), cookieStore instanceof EventTarget, new CookieChangeEvent('x').deleted])
+        })()
+    "##) == "none null\nset nothing\nchange [{\"name\":\"a\",\"value\":\"1\"}] [] true\nget {\"name\":\"a\",\"value\":\"1\"}\nchange [{\"name\":\"b\",\"value\":\"2\"}] [] true\nall [{\"name\":\"b\",\"value\":\"2\"},{\"name\":\"a\",\"value\":\"1\"}]\ndelete nothing\nchange [] [{\"name\":\"a\"}] true\ngone []\nget TypeError CookieStoreGetOptions must not be empty\nget TypeError CookieStoreGetOptions must not be empty\nget TypeError URL must match the document URL\nset TypeError Cookie name cannot contain '='\nset TypeError Cookie was malformed and could not be stored, due to problem(s) while parsing.\nset TypeError Cookie name and value both cannot be empty\nset TypeError The provided value is not of type 'CookieInit'.\nset TypeError Cookie domain cannot start with \".\"\nset TypeError Cookie domain must domain-match current host\nset TypeError Cookie path must start with \"/\"\nclass [\"[object CookieStore]\",true,[]]"
+}
+
+test "what cookieStore takes and refuses" {
+    assert says(r##"
+        const t = async (...x) => { await cookieStore.set(...x).then(() => 0, e => console.log(e.name, e.message.replace(/.*: /, ''))) }
+        ;(async () => {
+            for (const more of [{ maxAge: 5, expires: 1 }, { domain: 'example' }, { path: '/' + 'x'.repeat(1024) }]) await t({ name: 'x', value: '1', ...more })
+            for (const name of ['__Http-x', '__host-http-x']) await t(name, '1')
+            await t({ name: 'kept', value: '1', maxAge: 60.5 }); await t({ name: 'gone', value: '1' }); await t({ name: 'gone', value: '1', maxAge: 0 })
+            await t({ name: 'wide', value: '1', domain: 'A.Example', path: '' })
+            console.log(document.cookie, (await cookieStore.get(' kept ')).value, CookieStore.prototype.set.length, await CookieStore.prototype.get.call({}, 'x').catch(e => e.name))
+            // Only spaces and tabs around a name don't count.
+            await t('\uFEFFmark\t', '1'); console.log(await cookieStore.get('mark'), (await cookieStore.get(' \uFEFFmark')).name.length)
+        })()
+    "##) == "TypeError Cookie expires and maxAge cannot both be specified\nTypeError Cookie domain must domain-match current host\nTypeError Cookie was malformed and could not be stored, due to problem(s) while parsing.\nTypeError Cookies with \"__Http-\" prefix cannot be set using the CookieStore API.\nTypeError Cookies with \"__host-http-\" prefix cannot be set using the CookieStore API.\nwide=1; kept=1 1 1 TypeError\nnull 5"
+}
+
+test "an element is found by its id, wherever that stands in the selector" {
+    assert says(r#"console.log((() => { const d = document.createElement('div'); d.innerHTML = '<p id=a class=x><b id=b><i id=c class=y></i></b></p><u id=a><i class=y id=e></i></u><s id=f></s><i class=y id=g></i>'; const q = (s, r = d) => [...r.querySelectorAll(s)].map(x => x.localName + x.id).join('') + '/' + (r.querySelector(s)?.id ?? '-'); const p = d.firstChild; return [q('#a'), q('u#a'), q('#a .y'), q('#b .y'), q('#b > .y'), q('p > #b'), q('#f + .y'), q('#f ~ i'), q('#c, #g'), q('#nope'), q('#nope .y'), q('.x #c'), q('#a .y', p), q('#b .y', p.firstChild), q('#g', p), q('#f .y', p), q(':not(#a)'), q(':is(#b, #g)'), q('#a#a'), q('#a:has(#c)'), q('#f + #g'), q('#a > #b > #c'), q('#b + * .y'), q(':scope > #a', d), q('#c', p.firstChild.firstChild)].join(' ') })())"#) == "paua/a ua/a icie/c ic/c ic/c bb/b ig/g ig/g icig/c /- /- ic/c ic/c ic/c /- /- bbiciesfig/b bbig/b paua/a pa/a ig/g ic/c /- paua/a /-"
+    assert says(r#"console.log((() => { document.body.insertAdjacentHTML('beforeend', '<div id=out><div id=h><p id=in></p></div><p id=z></p></div>'); const h = document.getElementById('h'); const s = h.attachShadow({ mode: 'open' }); s.innerHTML = '<p id=in><b class=k></b></p><slot></slot>'; const got = [document.querySelectorAll('#in').length, s.querySelector('#in').firstChild.localName, s.querySelector('#h'), s.querySelector('#h .k'), document.querySelector('#out .k'), document.querySelector('#out #in') === h.firstChild]; const z = document.getElementById('z'); z.id = 'y'; got.push(document.querySelector('#z'), document.querySelector('#y') === z); z.remove(); got.push(document.querySelector('#y')); document.getElementById('out').prepend(z); got.push(document.querySelector('#out > #y') === z); for (let i = 0; i < 40; i++) z.append(Object.assign(document.createElement('i'), { id: 'many' })); got.push(document.querySelectorAll('#many').length, document.querySelector('#many') === z.firstChild); document.getElementById('out').remove(); return got.join() })())"#) == "1,b,,,,true,,true,,true,40,true"
+}
+
+test "the styles of several elements at once, and what else changes them" {
+    assert says(r#"console.log((() => { const [a, b] = [1, 2].map(() => document.createElement('p')), out = []; a.style.top = '1px'; b.style.top = '2px'; a.style.left = '3px'; out.push(a.style.top + a.style.left + b.style.top + b.style.left); a.setAttribute('style', 'top: 9px'); b.style.color = 'red'; out.push(a.style.top + a.style.left, b.style.cssText, a.style.cssText); a.style.margin = '1px 2px'; a.style.marginTop = '5px'; out.push(a.style.margin, a.getAttribute('style')); a.removeAttribute('style'); out.push(a.style.top + a.style.length); a.style.setProperty('--x', ' 1 '); b.style.setProperty('--x', '2', 'important'); out.push(a.style.getPropertyValue('--x') + b.style.getPropertyPriority('--x')); b.style.cssText = 'top: 7px; nonsense: 1; top: 8px'; out.push(b.style.top + b.style.length, b.outerHTML); const c = b.cloneNode(); c.style.top = '4px'; out.push(b.style.top + c.style.top); return out.join('|') })())"#) == r#"1px3px2px|9px|top: 2px; color: red;|top: 9px;|5px 2px 1px|top: 9px; margin: 5px 2px 1px;|0|1important|8px1|<p style="top: 8px;"></p>|8px4px"#
+}
+
+test "the same for rules of a sheet" {
+    assert says(r#"console.log((() => { const s = document.createElement('style'); s.textContent = '.a { top: 1px } .b { top: 2px; width: 0 }'; document.head.append(s); const [x, y] = s.sheet.cssRules, e = document.createElement('p'), out = []; x.style.left = '1px'; e.style.left = '2px'; y.style.left = '3px'; x.style.top = '4px'; out.push(x.cssText, y.cssText, e.style.cssText, x.style.top + y.style.top); x.style.removeProperty('left'); s.sheet.deleteRule(0); y.style.top = '5px'; out.push(s.sheet.cssRules[0].style.top, s.sheet.cssRules.length); s.remove(); return out.join('|') })())"#) == ".a { top: 4px; left: 1px; }|.b { top: 2px; width: 0px; left: 3px; }|left: 2px;|4px2px|5px|1"
+}
+
+test "values of styles with a plain 0" {
+    assert says(r#"console.log((() => { const e = document.createElement('p'), out = []; for (const v of ['translate(0, 0)', 'translate(3px, 0) rotate(0)', 'scale(0)', 'translate3d(0, 1px, 0)', 'none']) { e.style.transform = v; out.push(e.style.transform) } e.style.margin = 0; e.style.lineHeight = 0; e.style.opacity = '50%'; e.style.width = 'calc(0px + 1em)'; e.style.boxShadow = '0 0 0 1px red'; e.style.gridTemplateColumns = 'minmax(0, 1fr) 0'; e.style.background = 'url(a) 0 0'; e.style.filter = 'blur(0)'; e.style.zIndex = 0; e.style.boxShadow = ''; e.style.flex = '1 1 0'; out.push(e.style.margin, e.style.lineHeight, e.style.opacity, e.style.boxShadow, e.style.gridTemplateColumns, e.style.filter, e.style.zIndex, e.style.flex); return out.join('|') })())"#) == "translate(0px, 0px)|translate(3px, 0px) rotate(0deg)|scale(0)|translate3d(0px, 1px, 0px)|none|0px|0|0.5||minmax(0px, 1fr) 0px|blur(0px)|0|1 1 0px"
+}
+
+test "the controls of a form, and those that name one" {
+    assert says(r#"console.log((() => { document.body.insertAdjacentHTML('beforeend', '<div id=q><form id=f><input name=a><input name=b></form><input name=c><table><form id=g><tr><td><input name=d></td></tr></form></table></div>'); const f = document.getElementById('f'), q = document.getElementById('q'), names = x => [...x.elements].map(e => e.name).join(''), out = [names(f), names(document.getElementById('g')), f.length, f.a.form === f]; q.querySelector('[name=c]').setAttribute('form', 'f'); out.push(names(f), f.c.form === f, new FormData(f).has('c')); q.querySelector('[name=c]').removeAttribute('form'); out.push(names(f)); q.remove(); out.push(names(f)); return out.join('|') })())"#) == "ab||2|true|abc|true|true|ab|ab"
+}
+
+test "lists of the page go through as arrays do" {
+    assert says(r#"console.log((() => { const d = document.createElement('div'), out = []; d.innerHTML = '<b class="x y"></b><i></i>'; out.push(Array.from(d.childNodes).map(x => x.localName).join(), [...d.children].length, [...d.firstChild.classList].join(), Array.from(d.querySelectorAll('*')).length, Array.from({ length: 2, 0: 'a', [Symbol.iterator]: [].values }).join(), Math.max(...{ length: 2, 0: 4, 1: 5, [Symbol.iterator]: [].values })); for (const x of d.childNodes) if (out.length < 9) { out.push(x.localName); d.append(document.createElement('u')) } const next = Object.getPrototypeOf([].values()).next; Object.getPrototypeOf([].values()).next = function () { const r = next.call(this); return r.done ? r : { value: 'mine' } }; const got = Array.from(d.children); Object.getPrototypeOf([].values()).next = next; out.push(got[0], Array.from(new Uint8Array([1, 2])).join()); try { [...{ length: 1, get 0() { throw new Error('no') }, [Symbol.iterator]: [].values }] } catch (e) { out.push(e.message) } return out.join('|') })())"#) == "b,i|2|x,y|2|a,|5|b|i|u|mine|1,2|no"
+}
+
+test "handlers in attributes, whenever they come and go" {
+    assert says(r#"console.log((() => { const out = [], d = document.createElement('div'); document.body.append(d); window.said = x => out.push(x); d.innerHTML = '<p onfoo="said(1)" onclick="said(this.localName + event.type)"><b></b></p>'; const b = d.querySelector('b'); b.click(); b.dispatchEvent(new Event('foo', { bubbles: true })); d.setAttribute('onfocusin', 'said(event.type)'); b.dispatchEvent(new Event('focusin', { bubbles: true })); d.onclick = () => said('own'); b.click(); d.removeAttribute('onfocusin'); b.dispatchEvent(new Event('focusin', { bubbles: true })); d.firstChild.setAttribute('onclick', 'said(2); return false'); const e = new MouseEvent('click', { bubbles: true, cancelable: true }); b.dispatchEvent(e); out.push(e.defaultPrevented); document.body.setAttribute('onresize', 'said(this === window)'); window.dispatchEvent(new Event('resize')); document.body.dispatchEvent(new Event('resize')); document.body.removeAttribute('onresize'); window.dispatchEvent(new Event('resize')); d.remove(); return out.join('|') })())"#) == "pclick|focusin|pclick|own|2|own|true|true"
+}
+
+test "notifications and the clipboard wait for the user" {
+    let s = Stage.new("<body>")
+    s.p.opening.costume.grants = [("notifications", "prompt"), ("clipboard-read", "prompt")]
+    s.run(r##"
+        Notification.requestPermission(x => console.log('called', x)).then(x => console.log(x, Notification.permission))
+        navigator.clipboard.readText().then(x => console.log(x))
+        navigator.clipboard.readText().then(x => console.log(x))
+        console.log(Notification.permission)
+    "##)
+    s.p.opening.costume.grants = [("notifications", "granted"), ("clipboard-read", "prompt")]
+    allowed(mut s.p, "notifications", "granted", page.Clip { text: "" })
+    allowed(mut s.p, "clipboard-read", "granted", page.Clip { text: "words" })
+    s.run("")
+    assert std.text.join(s.said, "\n") == "(wants notifications)\n(wants clipboard-read)\ndefault\ncalled granted\ngranted granted\nwords\nwords"
+    s.said = []
+    s.run(r##"
+        const a = new Notification('Ann', { body: 'Hi', tag: 't' })
+        for (const type of ['show', 'click', 'close']) a['on' + type] = () => console.log(type)
+        navigator.clipboard.readText().catch(e => console.log(e.name))
+    "##)
+    allowed(mut s.p, "clipboard-read", "denied", page.Clip { text: "" })
+    for what in ["show", "click"] { notified(mut s.p, 1, what) }
+    s.run("a.close()")
+    notified(mut s.p, 1, "close")
+    s.run("")
+    s.run("a.close()")
+    assert std.text.join(s.said, "\n") == "(shows 1 Ann, Hi, t)\n(wants clipboard-read)\n(ends 1)\nNotAllowedError\nshow\nclick\nclose"
+}
+
+test "a page puts pictures on the clipboard, and gets what is there once the user agreed" {
+    let s = Stage.new("<body>")
+    s.p.opening.costume.grants = [("clipboard-read", "prompt")]
+    s.run(r##"
+        const png = 'image/png', c = document.createElement('canvas'), tried = p => p.then(() => console.log('copied'), e => console.log(e.name))
+        c.width = 3
+        c.height = 2
+        tried(navigator.clipboard.write([new ClipboardItem({ [png]: new Promise(f => c.toBlob(f)), 'text/plain': 'three by two' })]))
+    "##)
+    assert std.text.join(s.said, "\n") == "(copies a picture)\ncopied"
+    s.said = []
+    s.run(r##"
+        tried(navigator.clipboard.write([new ClipboardItem({ [png]: 'no picture' })]))
+        tried(navigator.clipboard.write([1, 2].map(x => new ClipboardItem({ 'text/plain': `${x}` }))))
+        tried(navigator.clipboard.write([new ClipboardItem({ 'a/b': 'x' })]))
+        console.log(ClipboardItem.supports(png), ClipboardItem.supports('a/b'))
+        try { new ClipboardItem({ 'no type': '' }) } catch (e) { console.log(e.name) }
+        navigator.clipboard.read().then(async ([x]) => {
+          const { width, height } = await createImageBitmap(await x.getType(png))
+          console.log(x.types, width, height, await (await x.getType('text/html')).text(), await (await x.getType('text/plain')).text())
+        })
+    "##)
+    // Nothing of what comes from another program runs.
+    let clip = page.Clip { html: "<b onclick='x()'>b</b><script>no</script><img src=x.png onerror=1>", ..s.clip.clone() }
+    allowed(mut s.p, "clipboard-read", "granted", clip)
+    s.run("")
+    assert std.text.join(s.said, "\n") == "true false\nTypeError\n(wants clipboard-read)\nNotAllowedError\nNotAllowedError\nDataError\n['text/plain', 'text/html', 'image/png'] 3 2 <b>b</b><img src=\"x.png\"> three by two"
+}
+
+test "what a notification says of itself" {
+    assert says(r##"
+        const data = { a: [1] }, n = new Notification('T', { lang: 'de', dir: 'rtl', icon: 'i.png', badge: 'http://[', silent: false, vibrate: 5, requireInteraction: 1, timestamp: 7.9, data })
+        console.log(n.title, n.lang, n.dir, n.icon, n.badge === '', n.image === '', n.silent, n.vibrate, n.requireInteraction, n.renotify, n.timestamp, n.actions, Object.isFrozen(n.actions))
+        console.log(n.data !== data, n.data === n.data, n.data, new Notification('').data, new Notification('').silent, Notification.maxActions)
+        const fails = f => { try { f(); console.log('fine') } catch (e) { console.log(e.name) } }
+        for (const x of [{ renotify: true }, { silent: true, vibrate: 1 }, { data() {} }, { dir: 'up' }, { actions: [{ action: 'a' }] }, { actions: [{ action: 'a', title: 'A' }] }, 5]) fails(() => new Notification('', x))
+        fails(() => new Notification)
+    "##) == "T de rtl https://a.example/dir/i.png true true false [5] true false 7 [] true\ntrue true {a: [1]} null null 2\nTypeError\nTypeError\nDataCloneError\nTypeError\nTypeError\nTypeError\nTypeError\nTypeError"
+}
+
+test "a paste listener can read what the user just pasted without asking again" {
+    let s = Stage.new("<body>")
+    s.p.opening.costume.grants = [("clipboard-read", "prompt")]
+    s.run(r##"
+        document.addEventListener('paste', e => {
+          e.preventDefault()
+          navigator.clipboard.readText().then(x => console.log(x))
+          navigator.clipboard.read().then(async ([x]) => console.log(x.types.includes('text/html') ? await (await x.getType('text/html')).text() : x.types))
+        })
+    "##)
+    s.hear(.Key(page.KeyPress { down: true, key: "v", code: "KeyV", text: "", mods: page.CONTROL, repeat: false }))
+    s.hear(.Paste(page.Clip { text: "red", html: "<b onclick='x()'>red</b>" }))
+    s.run("")
+    assert std.text.join(s.said, "\n") == "red\n<b>red</b>"
+    s.said = []
+    s.hear(.Key(page.KeyPress { down: true, key: "v", code: "KeyV", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }))
+    s.hear(.Paste(page.Clip { text: "blue", html: "<i>blue</i>", is_plain: true }))
+    s.run("")
+    assert std.text.join(s.said, "\n") == "blue\n['text/plain']"
+    s.said = []
+    s.run("document.dispatchEvent(new ClipboardEvent('paste'))")
+    assert std.text.join(s.said, "\n") == "(wants clipboard-read)"
+}
+
+test "a page gets a picture from the clipboard as a file" {
+    let s = Stage.new("<body>")
+    s.run("document.addEventListener('paste', e => { const [file] = e.clipboardData.files; console.log(...e.clipboardData.types, file.name, file.type, file.size, e.clipboardData.items[0].kind) })")
+    s.hear(.Key(page.KeyPress { down: true, key: "v", code: "KeyV", text: "", mods: page.CONTROL, repeat: false }))
+    s.hear(.Paste(page.Clip { text: "", image: [1, 2, 3] }))
+    assert std.text.join(s.said, "\n") == "Files image.png image/png 3 file"
+    // An editor shows it, unless the page does something else with it.
+    s.run("document.body.innerHTML = '<div id=e contenteditable>ab</div>'; e.focus(); getSelection().collapse(e.firstChild, 1)")
+    s.said = []
+    s.hear(.Key(page.KeyPress { down: true, key: "v", code: "KeyV", text: "", mods: page.CONTROL, repeat: false }))
+    s.hear(.Paste(page.Clip { text: "", image: [1, 2, 3] }))
+    s.run("console.log(e.innerHTML)")
+    assert std.text.join(s.said, "\n") == "Files image.png image/png 3 file\na<img src=\"data:image/png;base64,AQID\" alt=\"\">b"
+}
+
+test "a page gets the files that the user copied in a file manager" {
+    let s = Stage.new("<div id=e contenteditable>ab</div><textarea id=t>")
+    s.run(r##"document.addEventListener('paste', async e => {
+        const d = e.clipboardData, entries = [...d.items].map(x => x.webkitGetAsEntry?.()).filter(x => x).map(x => x.name + (x.isDirectory ? '/' : ''))
+        console.log(d.types.join(), [...d.files].map(f => `${f.name} ${f.type} ${f.size}`).join(), entries.join(), d.getData('text/plain'))
+    })
+    e.focus(); getSelection().selectAllChildren(e)"##)
+    let files: Vec<page.Upload> = [page.Upload { name: "a.txt", media_type: "text/plain", data: [1, 2] }, page.Upload { name: "Photos/", media_type: "", data: [] }, page.Upload { name: "Photos/b.png", media_type: "image/png", data: [1] }]
+    let paste = page.KeyPress { down: true, key: "v", code: "KeyV", text: "", mods: page.CONTROL, repeat: false }
+    s.hear(.Key(paste.clone()))
+    s.hear(.Paste(page.Clip { text: "", files: files.clone() }))
+    // An editor that doesn't take them stays as it is.
+    s.run("console.log(e.innerHTML); t.focus()")
+    // Some file managers give their names as a text, too, and some keys want only that.
+    s.hear(.Key(paste.clone()))
+    s.hear(.Paste(page.Clip { text: "/a.txt", files: files.clone() }))
+    s.hear(.Key(page.KeyPress { mods: page.CONTROL | page.SHIFT, ..paste.clone() }))
+    s.hear(.Paste(page.Clip { text: "/b", is_plain: true, files }))
+    s.run("console.log(t.value)")
+    assert std.text.join(s.said, "\n") == "Files a.txt text/plain 2,Photos  0 a.txt,Photos/ \nab\ntext/plain,Files a.txt text/plain 2,Photos  0 a.txt,Photos/ /a.txt\ntext/plain   /b\n/a.txt/b"
+}
+
+test "a page can read the RTF that Office puts beside its HTML" {
+    let s = Stage.new("<div id=e contenteditable></div>")
+    s.run("document.addEventListener('paste', e => console.log(e.clipboardData.types.join(), e.clipboardData.getData('text/rtf'))); e.focus()")
+    let paste = page.KeyPress { down: true, key: "v", code: "KeyV", text: "", mods: page.CONTROL, repeat: false }
+    for is_plain in [false, true] {
+        s.hear(.Key(paste.clone()))
+        s.hear(.Paste(page.Clip { text: "a", html: "<b>a</b>", rtf: "{\\rtf1 a}", is_plain }))
+    }
+    assert std.text.join(s.said, "\n") == "text/plain,text/html,text/rtf {\\rtf1 a}\ntext/plain "
+}
+
+test "controls that the parser gave to a form elsewhere leave it, unless both move" {
+    assert says_in("<table><form id=f><tr><td><input id=i><img id=g name=pic></table></form>", r##"
+        const look = () => console.log(i.form?.id, f.pic?.id)
+        look()
+        document.body.moveBefore(f.closest('table'), document.body.firstChild)
+        look()
+        document.body.moveBefore(i.parentNode, null)
+        look()
+    "##) == "f g\nf g\nundefined undefined"
+}
+
+test "an Origin says where something comes from" {
+    assert says(r##"
+        const from = x => { try { return Origin.from(x) } catch (e) { return e.name } }, a = document.createElement('a'), here = from(self)
+        a.href = '//b.a.co.uk:8080/x'
+        const all = [from('https://a.co.uk/x'), from(new URL('https://c.co.uk')), from(a), here, from('data:,x')]
+        console.log(all.map(x => all.map(y => x.isSameOrigin(y) ? 'o' : x.isSameSite(y) ? 's' : '-').join('')).join(' '), all.map(x => +x.opaque).join(''))
+        console.log(from('nonsense'), from({}), from(document.createElement('a')), from(location), from(new MessageEvent('message', { origin: 'https://a.example' })), from(here).isSameOrigin(here), from('https://a.example').isSameOrigin(here))
+        try { here.isSameOrigin({}) } catch (e) { console.log(e.name) }
+        console.log(new Origin().isSameOrigin(new Origin()), from('ws://a.example').isSameSite(from('http://a.example')))
+    "##) == "o-s-- -o--- s-o-- ---o- ----o 00001\nTypeError TypeError TypeError TypeError TypeError true true\nTypeError\nfalse false"
+}
+
+test "the attributes of a processing instruction are those of XML" {
+    assert says(r##"
+        const mark = document.createProcessingInstruction('t', 'a=\'1\'   b = "&#x41;"'), tried = []
+        for (const f of [() => mark.setAttribute('$x', 1), () => mark.setAttribute('x', '\0'), () => mark.toggleAttribute('1')]) try { f() } catch (e) { tried.push(e.name) }
+        console.log(mark.getAttribute('b'), mark.data, tried.join())
+        mark.setAttribute('ü', '>')
+        console.log(mark.data)
+    "##) == "A a='1'   b = \"&#x41;\" InvalidCharacterError,InvalidCharacterError,InvalidCharacterError\na=\"1\" b=\"A\" ü=\"&gt;\""
+}
+
+test "a handler of any body is one of the window" {
+    assert says(r##"
+        const b = document.createElement('body')
+        b.setAttribute('onresize', 'return 7')
+        console.log(typeof b.onresize, onresize === b.onresize, typeof b.onclick)
+        console.log(new DeviceOrientationEvent('x', { beta: 2 }).beta, new DeviceOrientationEvent('x').alpha, document.createEvent('devicemotionevent').interval)
+    "##) == "function true object\n2 null 0"
+}
+
+test "observe() again forgets what left through it, but not what left through others" {
+    assert says(r##"
+        const make = (id, up) => { const x = document.createElement('p'); x.id = id; up?.append(x); return x }
+        const a = make('a'), b = make('b', a), c = make('c', b), o = new MutationObserver(() => {}), all = { childList: true, subtree: true }, took = () => o.takeRecords().map(r => r.target.id + (r.addedNodes[0]?.id ?? '')).join()
+        o.observe(a, all)
+        o.observe(b, all)
+        c.remove()
+        o.observe(b, all)
+        make('d', c)
+        console.log(took())
+        o.observe(a, all)
+        make('e', c)
+        console.log(took())
+        console.log(document.querySelector('#\0'), b.closest(':scope > p, #a > :scope')?.id, b.closest('div > :scope'))
+    "##) == "b,cd\n\nnull b null"
+}
+
+test "what left a tree is watched there until the observers are told, for each as it asked" {
+    assert says(r##"
+        const { body } = document, heard = []
+        body.innerHTML = '<div><p><i>x</i></p></div>'
+        const [div, p, i] = ['div', 'p', 'i'].map(x => document.querySelector(x)), tell = name => all => heard.push(name + ':' + all.map(r => r.type[0] + (r.attributeName ?? '')).join())
+        new MutationObserver(tell('all')).observe(body, { subtree: true, childList: true, attributes: true, characterData: true })
+        new MutationObserver(tell('ids')).observe(div, { subtree: true, attributeFilter: ['id'] })
+        new MutationObserver(tell('flat')).observe(body, { childList: true, attributes: true })
+        p.remove(); i.remove(); i.id = 'a'; i.title = 'b'; i.firstChild.data = 'y'
+        new MutationObserver(tell('late')).observe(body, { subtree: true, attributes: true })
+        i.id = 'c'
+        setTimeout(() => { console.log(heard.splice(0).join(' ')); i.id = 'd'; setTimeout(() => { console.log(heard.length); body.append(i); i.id = 'e'; setTimeout(() => console.log(heard.join(' ')), 0) }, 0) }, 0)
+    "##) == "all:c,c,aid,atitle,c,aid ids:aid,aid\n0\nall:c,aid flat:c late:aid"
+}
+
+test "members of our classes are for objects of their class" {
+    assert says(r##"
+        const { get } = Object.getOwnPropertyDescriptor(URL.prototype, 'host'), named = f => { try { return f() } catch (e) { return e.name } }
+        console.log([null, {}, URL.prototype, new Proxy({}, {})].map(x => named(() => get.call(x))).join(), get.call(new URL('https://b.example')), get.call(new class extends URL {}('https://c.example')))
+        console.log(named(() => { const { append } = new Headers; append('a', 'b') }), named(() => performance.now.call(1)), performance.now() >= 0)
+        const p = Request.prototype.text.call({})
+        p.catch(e => console.log(p instanceof Promise, e.name))
+    "##) == "TypeError,TypeError,TypeError,TypeError b.example c.example\nTypeError TypeError true\ntrue TypeError"
+}
+
+test "a fixed buffer of a shared memory keeps its length after the memory grew" {
+    assert says(r##"
+        const m = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true }), first = m.buffer, view = new Uint8Array(first), data = new DataView(first)
+        m.grow(1)
+        const second = m.buffer
+        Object.preventExtensions(view)
+        console.log(first.byteLength, view.length, data.byteLength, new Uint8Array(first).length, new DataView(first).byteLength, second.byteLength, new Uint8Array(second).length, Object.isExtensible(view), new Blob([first]).size, new TextDecoder().decode(first).length)
+        Promise.all([new Response(first).arrayBuffer(), crypto.subtle.digest('SHA-256', first)]).then(([r, d]) => console.log(r.byteLength, new Uint8Array(d).toHex().slice(0, 8)))
+    "##) == "65536 65536 65536 65536 65536 131072 131072 false 65536 65536\n65536 de2f2560"
+}
+
+test "what doesn't fit into a message stays here, and the page goes on" {
+    assert says(r##"
+        const big = new Uint8Array(241 * 2 ** 20), said = f => { try { f(); return 'went' } catch (e) { return `${e.name}: ${e.message}` } }, channel = new BroadcastChannel('a')
+        console.log(said(() => channel.postMessage(1)), said(() => channel.postMessage(big)))
+        fetch('/up', { method: 'POST', body: big }).catch(e => console.log(e.name))
+    "##) == "went DataCloneError: Data cannot be cloned, out of memory.\nA request with more than 240 MB that the page made itself can't go out: https://a.example/up\nTypeError"
+}

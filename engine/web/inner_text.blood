@@ -1,0 +1,426 @@
+/// `innerText`: the text of an element about as the page shows it.
+namespace web
+
+priv struct Flow {
+    out: str
+    /// Line ends that are due before the next text. None come at the start.
+    breaks: u32
+    /// White space that becomes one space if more follows on the line.
+    space: Gap
+    /// Nothing is on the line yet.
+    fresh: bool
+    /// For WebDriver: paragraphs end like other blocks, a space comes between the cells of a table, and what nobody sees
+    /// counts for nothing.
+    plain: bool = false
+    /// For agents: formulas are read out on one line.
+    reads: bool = false
+}
+
+/// `Unseen`: it belongs to something that is no text of the page, but takes in the spaces after it. `Early`: seen before the line ends that are due.
+@derive(Copy, Eq)
+priv enum Gap { None, Seen, Unseen, Early }
+
+pub fn inner_text(mut p: page.Page, n: dom.NodeId) -> str {
+    p.update_styles()
+    if !is_shown(p, n) { return p.dom.text_content(n) }
+    if draws_itself(p, n) || p.dom.is_tag(n, .Br) || is_skipped(p, n) { return "" }
+    // An element in a line has the spaces at its ends if they show, as others go on there.
+    let is_in_line = p.css.style(n).display is .Inline | .Contents
+    let is_inside = is_in_line && shows_blank(mut p, n, false)
+    let f = flow_through(p, n, is_inside)
+    if is_in_line && f.space == .Seen && shows_blank(mut p, n, true) { f.write_space() }
+    f.out
+}
+
+/// Whether the page shows a space where the text in `n` begins, or where it ends.
+priv fn shows_blank(mut p: page.Page, n: dom.NodeId, at_end: bool) -> bool {
+    let texts = [x for x in p.dom.texts_in(dom.Span { from: dom.Point { node: n, at: 0 }, to: dom.Point { node: n, at: p.dom.children(n).len().to_u32() } }) if is_shown(p, p.dom.parent_element(x.0))]
+    if at_end { texts.reverse() }
+    for (node, from, to) in texts {
+        let text = p.dom.text_between(node, from, to)
+        let b: [u8] = text
+        let k = 0u64
+        while k < b.len() && b[if at_end { b.len() - 1 - k } else { k }] is ' ' | '\n' | '\t' | '\r' | 12 { k += 1 }
+        if k == 0 { return false }
+        p.update_layout()
+        let (a, z) = if at_end { (to - k.to_u32(), to) } else { (from, from + k.to_u32()) }
+        if span_rects(mut p, dom.Span { from: dom.Point { node, at: a }, to: dom.Point { node, at: z } }).any({ r => r.w * r.h > 0.0 }) { return true }
+        if k < b.len() { return false }
+    }
+    false
+}
+
+/// The same for agents.
+pub fn text_to_read(mut p: page.Page, n: dom.NodeId) -> str {
+    p.update_styles()
+    if p.dom.nodes[n.i].tag is .Input | .Textarea { return if p.dom.input_type(n) == .Password { "*".repeat(p.dom.value(n).char_count()) } else { p.dom.value(n) } }
+    if !is_shown(p, n) || draws_itself(p, n) || is_skipped(p, n) { return inner_text(mut p, n) }
+    if is_formula(p.dom, n) { return formula_text(p, n) }
+    text_in_view(p, n, false)
+}
+
+/// Whether a formula is all that an element is for. KaTeX and MathJax put another one beside it, made of letters in boxes.
+priv fn says_formula(d: dom.Dom, n: dom.NodeId) -> bool {
+    if n.is_none() || is_formula(d, n) { return n.is_some() }
+    let first = d.first_element(n)
+    first.is_some() && is_formula(d, first)
+}
+
+pub fn is_formula(d: dom.Dom, n: dom.NodeId) -> bool { d.nodes[n.i].space == .Math && d.tag_name(n) == "math" }
+
+/// The text of an element as test suites have it from WebDriver: nothing of what is hidden, no space at the ends, and shadow
+/// trees where they show.
+pub fn seen_text(mut p: page.Page, n: dom.NodeId) -> str {
+    p.update_styles()
+    if !is_shown(p, n) { return "" }
+    let text = text_in_view(p, n, true)
+    std.text.join([x.trim() for x in text.replace("\u{A0}", " ").split("\n")], "\n").trim()
+}
+
+/// Agents and WebDriver read through shadow trees and slots. A script asking for `innerText` stays in its own tree.
+priv fn text_in_view(p: page.Page, n: dom.NodeId, plain: bool) -> str {
+    let f = Flow { out: "", breaks: 0, space: .None, fresh: true, plain, reads: !plain }
+    f.add_made(p, n, .Before)
+    // Nodes to begin and, with `true`, to end.
+    let work = [(c, false) for c in css.flat_children(p.dom, n)]
+    work.reverse()
+    while work.try_pop() is .Some((at, is_over)) {
+        if is_over { leave(p, at, mut f); continue }
+        let into = enter(p, at, mut f)
+        if p.dom.is_element(at) { work.push((at, true)) }
+        if !into { continue }
+        let inside = css.flat_children(p.dom, at)
+        for i in 0..inside.len() { work.push((inside[inside.len() - 1 - i], false)) }
+    }
+    f.add_made(p, n, .After)
+    f.out
+}
+
+/// The text inside `n`. `is_inside`: it begins inside of a line.
+priv fn flow_through(p: page.Page, n: dom.NodeId, is_inside: bool) -> Flow {
+    let f = Flow { out: "", breaks: 0, space: .None, fresh: !is_inside }
+    if p.dom.is_tag(n, .Select) { f.add_options(p.dom, n); return f }
+    f.add_made(p, n, .Before)
+    let at = p.dom.nodes[n.i].first
+    while at.is_some() {
+        if enter(p, at, mut f) && p.dom.nodes[at.i].first.is_some() {
+            at = p.dom.nodes[at.i].first
+            continue
+        }
+        loop {
+            if p.dom.is_element(at) { leave(p, at, mut f) }
+            let next = p.dom.nodes[at.i].next
+            at = if next.is_some() { next } else { p.dom.nodes[at.i].parent }
+            if next.is_some() || at == n { break }
+        }
+        if at == n { break }
+    }
+    f.add_made(p, n, .After)
+    f
+}
+
+/// For `innerText` a select shows one line per option, without its button, even when the picker is closed.
+priv fn Flow.add_options(mut f: Flow, d: dom.Dom, n: dom.NodeId) {
+    for o in d.options(n) {
+        f.end_line(1, false)
+        f.add(d.option_text(o), .Normal, .None, true, .Other)
+        f.end_line(1, false)
+    }
+}
+
+/// Whether no `display: none` hides `n`, and it isn't in front of a shadow tree that has no slot for it. Styles must be up to date.
+priv fn is_shown(p: page.Page, n: dom.NodeId) -> bool {
+    if n.is_none() || !p.dom.is_connected(n) { return false }
+    let at = n
+    loop {
+        if p.css.style(at).display == .None { return false }
+        let up = css.flat_parent(p.dom, at)
+        if up.is_none() { return p.dom.outer_element(at).is_none() }
+        at = up
+    }
+}
+
+/// Whether an element around `n` doesn't show what is in it, or `n` itself. Parts of a drawing can't do that.
+fn is_skipped(p: page.Page, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if p.css.style(at).skips() && !is_drawn(p.dom, at) || is_put_away(p.dom, at) { return true }
+        at = css.flat_parent(p.dom, at)
+    }
+    false
+}
+
+/// Whether what stands in front of a shadow tree shows in it: it has a slot, and nothing around that is closed, such as a menu.
+priv fn shows_in_slot(p: page.Page, n: dom.NodeId) -> bool {
+    let (at, host) = (p.dom.slot_of(n), p.dom.nodes[n.i].parent)
+    let is_there = at.is_some()
+    while at.is_some() && at != host {
+        if p.css.style(at).display == .None || p.css.style(at).skips() || is_put_away(p.dom, at) { return false }
+        at = css.flat_parent(p.dom, at)
+    }
+    is_there
+}
+
+/// Whether `n` is what a closed `<details>` doesn't show.
+priv fn is_put_away(d: dom.Dom, n: dom.NodeId) -> bool {
+    let parent = d.nodes[n.i].parent
+    d.is_tag(parent, .Details) && !d.has_attr(parent, "open") && !is_summary(d, n)
+}
+
+/// How many line ends an element wants around it.
+priv fn Flow.breaks_around(f: Flow, p: page.Page, n: dom.NodeId, s: css.Style) -> u32 {
+    // What is there without being seen keeps nothing apart.
+    if s.visibility != .Visible && !f.plain { return 0 }
+    if p.dom.is_tag(n, .P) && !f.plain { return 2 }
+    match s.display {
+        .Block | .FlowRoot | .ListItem | .Flex | .Grid | .Table | .TableCaption | .BlockRuby | .BlockMath => 1
+        _ => 0
+    }
+}
+
+/// Whether an element stands in its line like a letter, so that the spaces around it stay and those at its ends go.
+priv fn is_box_in_line(p: page.Page, n: dom.NodeId) -> bool {
+    let s: view css.Style = p.css.style(n)
+    s.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Math || s.display == .Inline && (layout.is_replaced(p.dom, n) || layout.instead_of(p.dom, p.css, n, s).is_some())
+}
+
+/// Whether something else shows in the place of what is in `n`.
+priv fn draws_itself(p: page.Page, n: dom.NodeId) -> bool {
+    p.dom.nodes[n.i].tag is .Textarea | .Progress | .Meter | .Video | .Audio | .Canvas | .Iframe | .Frame | .Img || layout.instead_of(p.dom, p.css, n, p.css.style(n)).is_some()
+}
+
+/// Up to which byte the first letter has a case of its own.
+@derive(Copy)
+priv struct FirstCase {
+    to: u64 = 0
+    how: css.TextTransform = .None
+}
+
+priv fn first_case(p: page.Page, up: dom.NodeId, n: dom.NodeId, s: css.Style) -> FirstCase {
+    if p.css.first_case(p.dom, up, n) is .Some(how) && how != s.text_transform && layout.first_letter(p.dom.nodes[n.i].text, s.white_space) is .Some(part) { return FirstCase { to: part.1, how } }
+    FirstCase {}
+}
+
+/// Adds what comes before the children of `n`. Answers whether they count.
+priv fn enter(p: page.Page, n: dom.NodeId, mut f: Flow) -> bool {
+    if is_put_away(p.dom, n) { return false }
+    let parent = p.dom.nodes[n.i].parent
+    if p.dom.nodes[parent.i].shadow.is_some() && !shows_in_slot(p, n) { return false }
+    if p.dom.kind(n) == .Text {
+        let up = if f.reads { css.flat_parent(p.dom, n) } else { parent }
+        let s: view css.Style = p.css.style(up)
+        let is_choice = p.dom.is_tag(parent, .Select) || p.dom.is_tag(parent, .Optgroup) && p.dom.list_around(parent).is_some()
+        // White space between the cells of a table shows nowhere.
+        let is_between = s.display is .Table | .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup && p.dom.nodes[n.i].text.trim() == ""
+        if is_choice || is_between { return false }
+        // The function of Selenium that WebDriver names for it knows no languages: Μάιος is ΜΆΙΟΣ there, and ΜΑΪΟΣ on the page.
+        let first = if f.plain { FirstCase {} } else { first_case(p, up, n, s) }
+        let tongue = if f.plain || s.text_transform == .None && first.to == 0 { layout.Tongue.Other } else { layout.tongue_of(p.dom, n) }
+        f.add(p.dom.nodes[n.i].text, s.white_space, s.text_transform, s.visibility == .Visible, tongue, first)
+        return false
+    }
+    if !p.dom.is_element(n) { return false }
+    let s: view css.Style = p.css.style(n)
+    let tag = p.dom.nodes[n.i].tag
+    if s.display == .None || tag is .Script | .Style | .Template && (f.reads || f.plain) || p.dom.nodes[n.i].space == .Svg && paint.is_unseen(p.dom.tag_name(n)) { return false }
+    // Of a menu only what is chosen shows.
+    if f.reads && tag == .Select && !p.dom.has_attr(n, "multiple") && p.dom.list_size(n) <= 1 {
+        let o = p.dom.selected_option(n)
+        if o.is_some() { f.add(" ${p.dom.option_text(o)} ", .Normal, .None, s.visibility == .Visible, .Other) }
+        return false
+    }
+    if f.reads && p.dom.attr_or_empty(n, "aria-hidden") == "true" && (says_formula(p.dom, p.dom.prev_element(n)) || says_formula(p.dom, p.dom.next_element(n))) { return false }
+    if is_box_in_line(p, n) {
+        f.write_space()
+        // It has lines of its own.
+        f.fresh = true
+    }
+    if draws_itself(p, n) || s.skips() || tag == .Object { return false }
+    if tag == .Select && !f.reads && !f.plain {
+        if s.visibility == .Visible { f.add_options(p.dom, n) }
+        return false
+    }
+    if tag == .Option {
+        f.end_line(1, false)
+        return true
+    }
+    if p.dom.is_tag(n, .Br) {
+        if s.visibility == .Visible || f.plain {
+            f.flush()
+            f.out.push("\n")
+            f.start_line()
+        }
+        return false
+    }
+    f.end_line(f.breaks_around(p, n, s), s.display is .Inline | .Contents)
+    if s.display == .TableCell { f.leave_line(p, n) }
+    if f.reads && is_withheld(p, n) {
+        f.add(page.BY_HAND, .Normal, .None, true, .Other)
+        return false
+    }
+    if f.reads && is_formula(p.dom, n) {
+        f.add(formula_text(p, n), .Normal, .None, true, .Other)
+        return false
+    }
+    f.add_made(p, n, .Before)
+    true
+}
+
+/// Adds what comes after the children of `n`.
+priv fn leave(p: page.Page, n: dom.NodeId, mut f: Flow) {
+    let s: view css.Style = p.css.style(n)
+    let display = s.display
+    if display == .None { return }
+    f.add_made(p, n, .After)
+    if p.dom.is_tag(n, .Option) { f.end_line(1, false) }
+    if is_box_in_line(p, n) {
+        f.space = .None
+        f.fresh = false
+    }
+    f.end_line(f.breaks_around(p, n, s), display is .Inline | .Contents)
+    if display == .TableCell { f.leave_line(p, n) }
+    if !(display is .TableCell | .TableRow) || s.visibility != .Visible && !f.plain || !(if display == .TableCell && !f.plain { goes_on(p, n) } else { comes_again(p, n, display) }) { return }
+    if display == .TableRow && f.plain { return f.end_line(1, false) }
+    // Those between rows and cells are text, and there are as many as there are rows.
+    f.flush()
+    f.out.push(if display == .TableRow { "\n" } else if f.plain { " " } else { "\t" })
+    f.start_line()
+}
+
+/// Whether anything comes in the row of a cell. In a table what stands beside it is in a cell of its own, and elsewhere it ends the row.
+priv fn goes_on(p: page.Page, n: dom.NodeId) -> bool {
+    let in_table = is_in_table(p, n)
+    let at = p.dom.nodes[n.i].next
+    while at.is_some() {
+        if p.dom.is_element(at) {
+            let s: view css.Style = p.css.style(at)
+            match s.display {
+                .TableCell => return true
+                .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableCaption | .TableColumn | .TableColumnGroup => return false
+                .None => {}
+                _ => if !(in_table && is_aside(s)) { return in_table }
+            }
+        } else if p.dom.kind(at) == .Text && p.dom.nodes[at.i].text.trim() != "" { return in_table }
+        at = p.dom.nodes[at.i].next
+    }
+    false
+}
+
+/// Whether an element is right inside of a table or a part of one.
+priv fn is_in_table(p: page.Page, n: dom.NodeId) -> bool {
+    let up = p.dom.parent_element(n)
+    up.is_some() && p.css.style(up).display is .Table | .InlineTable | .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup
+}
+
+/// A cell without a table around it makes one, which has lines of its own unless it stands in one: no space at its sides shows. Agents read it all the same.
+priv fn Flow.leave_line(mut f: Flow, p: page.Page, n: dom.NodeId) {
+    let up = p.dom.parent_element(n)
+    if !f.reads && !f.plain && up.is_some() && !(p.css.style(up).display is .Inline | .Contents) { f.start_line() }
+}
+
+/// Whether another cell comes in the row of this one, or another row in the table.
+priv fn comes_again(p: page.Page, n: dom.NodeId, display: css.Display) -> bool {
+    let at = p.dom.next_element(n)
+    while at.is_some() {
+        if p.css.style(at).display == display { return true }
+        at = p.dom.next_element(at)
+    }
+    let section = p.dom.parent_element(n)
+    if display == .TableCell || section.is_none() || !(p.css.style(section).display is .TableRowGroup | .TableHeaderGroup | .TableFooterGroup) { return false }
+    at = p.dom.next_element(section)
+    while at.is_some() {
+        for row in p.dom.children(at) { if p.dom.is_element(row) && p.css.style(row).display == .TableRow { return true } }
+        at = p.dom.next_element(at)
+    }
+    false
+}
+
+/// What styles put before or after what is in `n`: which style that has, and its text, where a picture is one letter.
+priv fn text_put_there(p: page.Page, n: dom.NodeId, which: css.Pseudo) -> Option<(u32, str)> {
+    let .Some(style) = p.css.pseudo(n, which) else { return .None }
+    let s: view css.Style = p.css.styles[style]
+    if s.display == .None || is_aside(s) { return .None }
+    let out = ""
+    for x in p.css.contents[s.content ?? 0] {
+        match x {
+            .Text(text) => out.push(text)
+            .Attr(name) => out.push(p.dom.quoted_attr(n, name))
+            .Said => break
+            _ => out.push("\u{FFFC}")
+        }
+    }
+    .Some((style, out))
+}
+
+/// Adds that. It is no text of the page, but keeps the spaces around it apart.
+priv fn Flow.add_made(mut f: Flow, p: page.Page, n: dom.NodeId, which: css.Pseudo) {
+    if f.plain { return }
+    let .Some((style, text)) = text_put_there(p, n, which) else { return }
+    let s: view css.Style = p.css.styles[style]
+    if s.display is .Inline | .Contents { return f.add(text, s.white_space, .None, false, .Other) }
+    if s.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable { f.write_space() } else { f.start_line() }
+}
+
+/// Ends the line, if there is one, with this many line ends in all. Around a paragraph that stands in its line scripts get them, too, but the line
+/// `goes_on`, and so do its spaces.
+priv fn Flow.end_line(mut f: Flow, breaks: u32, goes_on: bool) {
+    if breaks == 0 { return }
+    if goes_on && !f.reads {
+        if f.space == .Seen && f.breaks > 0 { f.write_space() }
+        if f.space == .Seen { f.space = .Early }
+    } else {
+        f.start_line()
+    }
+    f.breaks = std.num.max(f.breaks, breaks)
+}
+
+priv fn Flow.start_line(mut f: Flow) {
+    f.space = .None
+    f.fresh = true
+}
+
+/// Writes the space that waits, since something comes after it on the line.
+priv fn Flow.write_space(mut f: Flow) {
+    if f.space == .Early { f.out.push(" ") }
+    if f.space == .Seen {
+        f.flush()
+        f.out.push(" ")
+    }
+    f.space = .None
+    f.fresh = false
+}
+
+/// Writes the line ends that are due.
+priv fn Flow.flush(mut f: Flow) {
+    if !f.out.is_empty() { for _ in 0..f.breaks { f.out.push("\n") } }
+    f.breaks = 0
+}
+
+priv fn Flow.add(mut f: Flow, text: str, white_space: css.WhiteSpace, transform: css.TextTransform, is_seen: bool, tongue: layout.Tongue, first: FirstCase = FirstCase {}) {
+    if f.plain && !is_seen { return }
+    let keeps_spaces = white_space is .Pre | .PreWrap | .BreakSpaces
+    let keeps_lines = keeps_spaces || white_space == .PreLine
+    let (in_word, i) = (false, 0u64)
+    while i < text.len() {
+        let (x, at) = (text.decode_char(i), i)
+        let c = x.c
+        i += x.len
+        let blank = c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12
+        if blank && !(if c == '\n' { keeps_lines } else { keeps_spaces }) {
+            if !f.fresh && f.space == .None { f.space = if is_seen { .Seen } else { .Unseen } }
+            in_word = false
+        } else if c == '\n' {
+            f.start_line()
+            in_word = false
+            if !is_seen { continue }
+            f.flush()
+            f.out.push("\n")
+        } else {
+            f.write_space()
+            if !is_seen { continue }
+            f.flush()
+            i = layout.push_cased(mut f.out, text, at, text.len(), if at < first.to { first.how } else { transform }, in_word, tongue)
+            in_word = layout.stays_in_word(in_word, c)
+        }
+    }
+}

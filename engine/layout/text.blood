@@ -1,0 +1,1524 @@
+/// The inline content of a block, ready to be broken into lines: its text as shown, where lines may
+/// break, and how wide everything is.
+namespace layout
+
+/// The text of one block and what stands in it, in document order. It is shaped once; breaking it
+/// into lines of another width only adds up widths.
+pub struct Passage {
+    priv text: str
+    priv items: Vec<Item>
+    priv words: Vec<Word>
+    /// The style of its lines: the block's, or that of the element around an anonymous block.
+    priv style: u32
+    /// The inline elements that began before it, outermost first, by their latest piece: a block
+    /// inside them came between.
+    priv open: Vec<BoxId>
+    /// How many items there are up to the last one that needs a line.
+    priv solid: u32
+    priv has_floats: bool
+    /// A control with one line, or a bullet: spaces stay and nothing wraps, whatever the style says.
+    priv one_line: bool
+    /// Some of it runs from right to left, so what is on a line has to be put in order.
+    priv mixed: bool
+    /// The level of the paragraph: 1 if it runs from right to left. With `unicode-bidi: plaintext` it goes the way of its first
+    /// letter, and so does each one that ends at a `Break`, which has its level.
+    priv base: u8 = 0
+    priv plain: bool = false
+    /// Room besides the letters: before which byte of the text, and how much.
+    priv gaps: Vec<(u32, f32)>
+    /// The text of `<ruby>` with its readings. See `ruby.blood`.
+    priv rubies: Vec<Ruby> = []
+    /// It is only for the first line, with the styles of `::first-line`.
+    priv leads: bool = false
+    /// It stands beside blocks, in a box that only the layout needed.
+    priv beside: bool = false
+    /// Its glyphs as they were before `text-fit` made some larger or smaller, or nothing.
+    fitted: Vec<font.Glyph> = []
+    /// `Work.text_edges` of its style, once it has lines.
+    edges: (f32, f32) = NO_ENDS
+
+    // While text is added:
+    /// The last character is a space, or the line just began: another space would collapse.
+    priv space: bool
+    /// A line may end after that space.
+    priv space_wraps: bool
+    /// The end of a line of the source was in it, which counts for nothing beside a zero width space.
+    priv space_feeds: bool = false
+    /// The last character was part of a word, for `capitalize`.
+    priv in_word: bool
+    /// The language of text in another case.
+    priv tongue: Tongue = .Other
+}
+
+@derive(Copy, Eq)
+pub enum ItemKind {
+    Text
+    /// One tab. Its width depends on where it stands.
+    Tab
+    /// An inline element begins or ends.
+    Open
+    Close
+    /// A box that sits in the line like a letter: an image, an inline-block, a marker.
+    Atom
+    /// The line ends here: `<br>`, with its box, or a newline that counts.
+    Break
+    /// The line may end here: `<wbr>`, a zero width space.
+    Wrap
+    /// The line may end here, and shows a hyphen then.
+    Hyphen
+    /// Text begins or ends that has a reading. `Item.from` is its place in `Passage.rubies`.
+    Base
+    Reading
+    Float
+    /// Where an absolutely positioned box was found.
+    Absolute
+}
+
+@derive(Copy)
+pub struct Item {
+    priv kind: ItemKind
+    priv box: BoxId
+    /// Text, tabs and marks: the style, the bytes in `Passage.text`, and the bytes of the node they show.
+    /// Those keep in step, unless changing case changed the number of bytes; such a character is an
+    /// item of its own. Absolute boxes: the style around them and what comes before, which says whether lines wrap there. The end of an element: that of
+    /// what is around it.
+    priv style: u32
+    priv from: u32
+    priv to: u32
+    priv node: dom.NodeId
+    priv at: u32
+    priv until: u32
+    /// In `Tree.glyphs`, and in `Passage.words`.
+    priv glyphs: u32
+    priv words: Range
+    /// A line may begin with this atom or tab, or end behind this `<wbr>`. For what has no width: a space right after it vanished.
+    priv before: bool
+    /// But to learn how narrow the text can get, this atom is one with the no-break space before it, as in Chrome.
+    priv joined: bool = false
+    /// As in `font.bidi_levels`, in a mixed passage: odd for what runs from right to left.
+    priv level: u8
+    priv stand: Stand = .Along
+    /// Its reading is wider, and keeps it as it is in a justified line.
+    priv still: bool = false
+    /// The last letter of a line is as wide as if the text ended there although a space follows, as in Chrome where one can see where lines end.
+    priv exact: bool = false
+}
+
+/// Glyphs that stay together, and the spaces after them.
+@derive(Copy)
+pub struct Word {
+    /// The glyphs before these ones, from the end of the last word, are the word; then its spaces.
+    priv space: u32
+    priv end: u32
+    priv width: f32
+    priv gap: f32
+    /// The glyph from which it vanishes at the end of a line, or `NOWHERE`: a space that isn't kept. Others only hang there.
+    priv trim: u32
+    /// How much wider it is at the start of a line, or narrower if that is less than nothing. The same at its end: `let_go`.
+    priv lead: f32 = 0.0
+    priv free: f32 = 0.0
+    /// A line may begin with it.
+    priv before: bool
+    /// The same, but only if the text around it, which has one reading or is one phrase, doesn't fit on a line.
+    priv tied: bool = false
+    /// But to learn how narrow the text can get, it is one with the word before it.
+    priv joined: bool = false
+}
+
+/// Whether the word, which begins at glyph `g`, is only a space that vanishes at the edge of a line.
+fn Word.is_bare(x: Word, g: u32) -> bool { x.space == g && x.trim == g && x.gap > 0.0 }
+
+pub fn Passage.new(style: u32, move open: Vec<BoxId>) -> Passage {
+    Passage {
+        text: "", items: [], words: [], style, open, solid: 0, has_floats: false, one_line: false, mixed: false, gaps: [], space: true,
+        space_wraps: true, in_word: false,
+    }
+}
+
+fn Item.new(kind: ItemKind, box: BoxId) -> Item {
+    Item {
+        kind, box, style: 0, from: 0, to: 0, node: dom.NONE, at: 0, until: 0, glyphs: 0, words: NOTHING, before: false, level: 0,
+    }
+}
+
+/// Adds something that isn't text. `solid` things need a line to stand on.
+pub fn Passage.add(mut p: Passage, kind: ItemKind, box: BoxId, solid: bool) {
+    if kind == .Break { p.drop_space() }
+    p.items.push(Item { before: kind == .Wrap && solid, ..Item.new(kind, box) })
+    if solid { p.solid = p.items.len().to_u32() }
+    if kind == .Break {
+        p.space = true
+        p.space_wraps = true
+        p.in_word = false
+    } else if kind == .Atom {
+        p.space = false
+        p.in_word = false
+    } else if kind == .Float { p.has_floats = true }
+}
+
+/// A `<br>`, or the line feed at byte `at` of a text.
+fn Passage.add_break(mut p: Passage, box: BoxId, node: dom.NodeId, at: u32, style: u32) {
+    p.add(.Break, box, true)
+    let i = p.items.len() - 1
+    p.items[i] = Item { node, at, style, ..p.items[i] }
+}
+
+/// Takes back the last space if it is one that collapses, because the line ends here. Then the edges of
+/// elements after it count like letters.
+pub fn Passage.drop_space(mut p: Passage) {
+    let i = p.items.len()
+    while p.space && i > 0 {
+        i -= 1
+        let item = p.items[i]
+        if item.kind == .Break { return }
+        if item.kind != .Text { continue }
+        p.items[i].to -= 1
+        p.items[i].until -= 1
+        // Nothing is left of it.
+        if item.to == item.from + 1 { p.items[i].kind = .Wrap }
+        return
+    }
+}
+
+/// The same content as it is in the first line of a block whose `::first-line` has this style. `piece` is the box of that line.
+fn Work.lead(w: Work, p: Passage, style: u32, piece: BoxId) -> Passage {
+    let q = Passage { style, leads: true, ..p.clone() }
+    q.open.push(piece)
+    // The styles of the elements around, elsewhere and here.
+    let around: Vec<(u32, u32)> = [(p.style, style)]
+    let text = ""
+    for item in mut q.items {
+        if item.kind == .Open { around.push((w.info[item.box.i].text_style, w.line_style(item.box))) }
+        if item.kind == .Close { around.truncate(around.len() - 1) }
+        let (own, here) = around[around.len() - 1]
+        if !(item.kind is .Text | .Tab) || item.style != own { continue }
+        item.style = here
+        let how = w.c.styles[here].text_transform
+        if item.kind != .Text || how == w.c.styles[own].text_transform { continue }
+        // From the text of the document, since the case may be changed already. Letters that would get longer or shorter stay.
+        let node = item.node
+        let (from, to) = (item.from.to_u64(), item.to.to_u64())
+        let source = if node.is_some() && w.d.kind(node) == .Text && item.until - item.at == item.to - item.from { w.d.nodes[node.i].text[item.at..item.until].clone() } else { p.text[from..to].clone() }
+        text.push(p.text[text.len()..from])
+        let (i, in_word) = (0u64, from > 0 && !is_space(p.text.byte(from - 1)))
+        while i < source.len() {
+            let (c, one, next) = (source.decode_char(i).c, "", i + 1)
+            if is_space(source.byte(i)) { one.push(" ") } else { next = push_cased(mut one, source, i, source.len(), how, in_word, p.tongue) }
+            text.push(if one.len() == next - i { one } else { source[i..next].clone() })
+            in_word = stays_in_word(in_word, c)
+            i = next
+        }
+    }
+    text.push(p.text[text.len()..])
+    q.text = move text
+    q
+}
+
+/// The style of the text in an inline element on such a line.
+fn Work.line_style(w: Work, b: BoxId) -> u32 {
+    let x = w.t.boxes[b.i]
+    let own = w.info[b.i].text_style
+    if x.node.is_none() { return own }
+    match x.pseudo {
+        .None => w.c.pseudo(x.node, .FirstLine) ?? own
+        .Before | .After => w.c.of_pseudo.get_cloned((x.node.i, css.LED + x.pseudo.index().to_u32())) ?? own
+        _ => own
+    }
+}
+
+/// Whether there is nothing but the spaces of a document in it, and what isn't in lines. A `<wbr>` or a space without a width makes a line, as in Chrome.
+fn Passage.is_blank(p: Passage) -> bool {
+    for i in 0..p.text.len() { if !is_space(p.text.byte(i)) { return false } }
+    p.items.all({ i => i.kind is .Text | .Tab | .Float | .Absolute || i.kind == .Break && i.box.is_none() })
+}
+
+/// Takes back the items from number `n` on if they are nothing but spaces, and answers whether they were.
+fn Passage.drop_blank(mut p: Passage, n: u64) -> bool {
+    for i in n..p.items.len() {
+        let x = p.items[i]
+        if !(x.kind is .Text | .Wrap) { return false }
+        for k in x.from..x.to { if !is_space(p.text.byte(k.to_u64())) { return false } }
+    }
+    p.items.truncate(n)
+    p.solid = n.to_u32()
+    p.space = false
+    true
+}
+
+// --- White space and case -----------------------------------------------------------------------
+
+priv fn wraps_lines(x: css.WhiteSpace) -> bool { !(x is .Nowrap | .Pre) }
+
+/// Spaces stay as they are.
+priv fn keeps_spaces(x: css.WhiteSpace) -> bool { x is .Pre | .PreWrap | .BreakSpaces }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Adds the text of a node, or text that a style made up, as `white-space` and `text-transform`
+/// want it shown.
+pub fn Passage.add_text(mut p: Passage, text: str, node: dom.NodeId, s: css.Style, style: u32) { p.add_part(text, 0, text.len(), node, s, style) }
+
+/// The same for the bytes `from` to `n` of the text.
+fn Passage.add_part(mut p: Passage, text: str, from: u64, n: u64, node: dom.NodeId, s: css.Style, style: u32) {
+    // What stands in the place of one letter is a line of its own, which never breaks.
+    let whole = s.combines_upright && s.writing_mode is .VerticalRl | .VerticalLr
+    let how: css.WhiteSpace = if p.one_line { .Pre } else if whole && s.white_space == .PreLine { .Nowrap } else { s.white_space }
+    let keeps = keeps_spaces(how)
+    let wraps = wraps_lines(how) && !whole
+    let (before, first, end) = (p.space, p.text.len(), n)
+    if whole {
+        p.space = true
+        if !keeps { while end > from && is_space(text.byte(end - 1)) { end -= 1 } }
+        // One of its spaces stays if there is nothing else, but not at the start of a block.
+        if end == from && n > from && (!before || p.solid > 0) {
+            p.space = false
+            end = from + 1
+        }
+    }
+    // As in Chrome only a letter makes the next element go on with a word: "3<b>rd</b>" is "3Rd".
+    if from == 0 && p.in_word && s.text_transform == .Capitalize && p.text.len() > 0 { p.in_word = std.text.is_alphabetic(p.text.decode_char(std.text.prev_grapheme(p.text, p.text.len())).c) }
+    let run = p.start(node, style, from)
+    let i = from
+    while i < end {
+        let b = text.byte(i)
+        if b == '\n' && (keeps || how == .PreLine) && !whole {
+            p.finish(run)
+            p.add_break(NO_BOX, node, i.to_u32(), style)
+            i += 1
+            run = p.start(node, style, i)
+        } else if keeps && b == '\t' && !whole {
+            p.finish(run)
+            run = p.start(node, style, i)
+            p.text.push(" ")
+            run.kind = .Tab
+            p.finish(run)
+            p.space = false
+            p.in_word = false
+            i += 1
+            run = p.start(node, style, i)
+        } else if keeps && is_space(b) {
+            run = p.in_step(run, i)
+            p.text.push(" ")
+            p.space = false
+            p.in_word = false
+            i += 1
+        } else if is_space(b) {
+            let (from, feeds) = (i, false)
+            while i < end && is_space(text.byte(i)) && !(text.byte(i) == '\n' && how == .PreLine) {
+                feeds = feeds || text.byte(i) == '\n'
+                i += 1
+            }
+            if p.space {
+                // It vanishes, but the line may still end here.
+                let last = p.items.len()
+                if wraps && p.text.len() == first && last > 0 && p.items[last - 1].kind is .Open | .Close | .Absolute { p.items[last - 1].before = true }
+                if wraps && !p.space_wraps {
+                    p.finish(run)
+                    p.add(.Wrap, NO_BOX, false)
+                    p.space_wraps = true
+                    run = p.start(node, style, i)
+                }
+            } else if !feeds || !(i < end && text.byte(i) == 0xE2 && is_mark(text, i)) && !p.ends_in_wrap(run) {
+                // Beside a zero width space the end of a line is nothing.
+                run = p.in_step(run, from)
+                p.text.push(" ")
+                p.space = true
+                p.space_wraps = wraps
+                p.space_feeds = feeds
+            }
+            p.in_word = false
+        } else {
+            let to = i + 1
+            while to < end && !is_space(text.byte(to)) && !is_mark(text, to) { to += 1 }
+            if is_mark(text, i) {
+                // A soft hyphen has two bytes, a zero width space three.
+                to = i + if b == 0xC2 { 2 } else { 3 }
+                p.finish(run)
+                if !whole {
+                    if b != 0xC2 && p.space && p.space_feeds { p.drop_space() }
+                    // Though nobody sees it, there is a line for it.
+                    p.space = false
+                    if b != 0xC2 || s.hyphens != .None {
+                        p.add(if b == 0xC2 { .Hyphen } else { .Wrap }, NO_BOX, true)
+                        let k = p.items.len() - 1
+                        p.items[k] = Item { style, node, at: i.to_u32(), until: to.to_u32(), ..p.items[k] }
+                    }
+                }
+                run = p.start(node, style, to)
+            } else {
+                run = p.in_step(run, i)
+                if s.text_transform == .None { p.text.push(text[i..to]) } else { run = p.add_cased(run, text, i, to, s.text_transform) }
+                p.space = false
+            }
+            i = to
+        }
+    }
+    if whole { p.space = before && p.text.len() == first }
+    if s.text_transform == .None && p.text.len() > first { p.in_word = ends_in_word(p.text) }
+    p.finish(run)
+}
+
+/// Adds text that nobody may read: `mark` stands for each letter and each space of it.
+fn Passage.add_veiled(mut p: Passage, text: str, node: dom.NodeId, style: u32, mark: str) {
+    let i = 0u64
+    while i < text.len() {
+        let next = std.text.next_grapheme(text, i)
+        let one = Item { until: next.to_u32(), ..p.start(node, style, i) }
+        p.text.push(mark)
+        p.finish(one)
+        i = next
+    }
+    p.space = false
+}
+
+/// Whether what follows this text goes on with its last word.
+priv fn ends_in_word(text: str) -> bool {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        while i > 0 && text.byte(i) & 0xC0 == 0x80 { i -= 1 }
+        let c = text.decode_char(i).c
+        // An apostrophe is part of the word that it follows.
+        if stays_in_word(false, c) || !stays_in_word(true, c) { return stays_in_word(false, c) }
+    }
+    false
+}
+
+/// Whether a zero width space or a `<wbr>` is the last thing before the text that `run` begins.
+priv fn Passage.ends_in_wrap(p: Passage, run: Item) -> bool {
+    let i = if p.text.len() > run.from { 0 } else { p.items.len() }
+    while i > 0 {
+        i -= 1
+        if !(p.items[i].kind is .Open | .Close | .Float | .Absolute) { return p.items[i].kind == .Wrap }
+    }
+    false
+}
+
+/// Whether a soft hyphen or a zero width space is at `i`.
+@inline
+priv fn is_mark(text: str, i: u64) -> bool {
+    let b = text.byte(i)
+    if b < 0xC2 || b > 0xE2 { return false }
+    b == 0xC2 && text.byte(i + 1) == 0xAD || b == 0xE2 && text.byte(i + 1) == 0x80 && text.byte(i + 2) == 0x8B
+}
+
+/// A stretch of text that begins at byte `at` of the node.
+priv fn Passage.start(p: Passage, node: dom.NodeId, style: u32, at: u64) -> Item {
+    let here = p.text.len().to_u32()
+    Item { style, from: here, to: here, node, at: at.to_u32(), until: at.to_u32(), ..Item.new(.Text, NO_BOX) }
+}
+
+/// Ends a stretch of text where the text now ends.
+priv fn Passage.finish(mut p: Passage, run: Item) {
+    let to = p.text.len().to_u32()
+    if to == run.from { return }
+    let until = if run.until > run.at { run.until } else { run.at + (to - run.from) }
+    p.items.push(Item { to, until, ..run })
+    p.solid = p.items.len().to_u32()
+}
+
+/// Goes on with a stretch at byte `at` of the node, or begins another if bytes were left out.
+priv fn Passage.in_step(mut p: Passage, run: Item, at: u64) -> Item {
+    if run.at.to_u64() + p.text.len() == run.from.to_u64() + at { return run }
+    p.finish(run)
+    p.start(run.node, run.style, at)
+}
+
+/// Adds `text[from..to]`, which has no spaces, in another case.
+priv fn Passage.add_cased(mut p: Passage, run: Item, text: str, from: u64, to: u64, how: css.TextTransform) -> Item {
+    let out = run
+    let i = from
+    while i < to {
+        let start = p.text.len()
+        let next = push_cased(mut p.text, text, i, to, how, p.in_word, p.tongue)
+        p.in_word = stays_in_word(p.in_word, text.decode_char(i).c)
+        if p.text.len() - start != next - i {
+            // This one alone is out of step.
+            let odd = Item { from: start.to_u32(), at: i.to_u32(), until: next.to_u32(), ..out }
+            if start.to_u32() > out.from { p.items.push(Item { to: start.to_u32(), until: i.to_u32(), ..out }) }
+            p.finish(odd)
+            out = p.start(run.node, run.style, next)
+        }
+        i = next
+    }
+    out
+}
+
+/// Languages whose capital letters have rules of their own.
+@derive(Copy, Eq)
+pub enum Tongue { Other, Turkish, Greek, Dutch, Lithuanian }
+
+pub fn tongue_of(d: dom.Dom, n: dom.NodeId) -> Tongue {
+    match css.language_of(d, n).split("-")[0] {
+        "tr" | "az" => .Turkish
+        "el" => .Greek
+        "nl" => .Dutch
+        "lt" => .Lithuanian
+        _ => .Other
+    }
+}
+
+/// Greek vowels with an accent, and their capitals without.
+// shortcut: those of ancient Greek keep theirs, until a page shows them in capitals
+priv const ACCENTED: str = "άΑέΕήΗίΙόΟύΥώΩΆΑΈΕΉΗΊΙΌΟΎΥΏΩ"
+
+priv fn plain_capital(text: str, i: u64) -> Option<str> {
+    for k in 0..ACCENTED.len() / 4 { if text.matches_at(i, ACCENTED[4 * k..4 * k + 2]) { return .Some(ACCENTED[4 * k + 2..4 * k + 4].clone()) } }
+    .None
+}
+
+/// Adds the letter at `i` in the case that `text-transform` asks for, and answers where the next one is. The text ends at `to`.
+pub fn push_cased(mut out: str, text: str, i: u64, to: u64, how: css.TextTransform, in_word: bool, tongue: Tongue) -> u64 {
+    let x = text.decode_char(i)
+    let (c, next): (u32, u64) = (text.scalar_at(i), i + x.len)
+    let ahead: u32 = if next < to { text.scalar_at(next) } else { 0 }
+    let goes_on = std.text.is_alphanumeric(std.text.Char(ahead))
+    let starts = how == .Uppercase || how == .Capitalize && !in_word
+    // The dot of a letter is part of it: capitals lose it, and in Lithuanian it stays below accents.
+    if ahead == 0x307 && (tongue == .Lithuanian && starts && c is 'i' | 'j' | 0x12F || tongue == .Turkish && how == .Lowercase && c == 'I') {
+        out.push_scalar(if starts { std.text.upper_char(x.c) } else { std.text.Char('i') })
+        return next + 2
+    }
+    if tongue == .Lithuanian && how == .Lowercase {
+        if c is 0xCC | 0xCD | 0x128 {
+            out.push(if c == 0xCC { "i\u{307}\u{300}" } else if c == 0xCD { "i\u{307}\u{301}" } else { "i\u{307}\u{303}" })
+            return next
+        }
+        if c is 'I' | 'J' | 0x12E && ahead >= 0x300 && ahead <= 0x314 {
+            out.push_scalar(std.text.lower_char(x.c))
+            out.push("\u{307}")
+            return next
+        }
+    }
+    if how == .MathAuto { out.push_scalar(if x.len == text.len() { variable(c) } else { c }) } else if how == .Lowercase {
+        if c == 0x49 && tongue == .Turkish { out.push("ı") }
+        else if c == 0x130 { out.push(if tongue == .Turkish { "i" } else { "i\u{307}" }) }
+        // A sigma at the end of a word.
+        else if c == 0x3A3 && in_word && !goes_on { out.push("ς") }
+        else { out.push_scalar(std.text.lower_char(x.c)) }
+    } else if how == .Uppercase {
+        let greek = tongue == .Greek && c >= 0x386 && c <= 0x3CE
+        if greek && plain_capital(text, i) is .Some(plain) {
+            // Accents go, but not that of the word for "or".
+            out.push(if plain == "Η" && !in_word && !goes_on { "Ή" } else { plain })
+        // Two vowels that don't belong together stay apart: "άι".
+        } else if greek && (c is 0x390 | 0x3B0 || c is 0x3B9 | 0x3C5 && i >= 2 && plain_capital(text, i - 2).is_some()) {
+            out.push(if c is 0x390 | 0x3B9 { "Ϊ" } else { "Ϋ" })
+        } else if c == 0x69 && tongue == .Turkish { out.push("İ") }
+        else if c >= 0xDF && js.special_upper(c) is .Some(all) { out.push(all) }
+        else { out.push_scalar(std.text.upper_char(x.c)) }
+        if tongue == .Greek && c >= 0x370 && c < 0x400 {
+            // Accents of their own go, too, but the two dots stay.
+            while next < to && text.scalar_at(next) is 0x300 | 0x301 | 0x308 | 0x313 | 0x314 | 0x342 {
+                if text.scalar_at(next) == 0x308 { out.push("\u{308}") }
+                next += 2
+            }
+        }
+    } else if how == .Capitalize && !in_word {
+        if c == 0x69 && tongue == .Turkish { out.push("İ") }
+        else if c == 0x69 && ahead == 0x6A && tongue == .Dutch {
+            out.push("IJ")
+            return next + 1
+        // Letters that are two have a form with one capital. Those of Georgian aren't for this.
+        } else if c >= 0x1C4 && c <= 0x1CC { out.push_scalar(0x1C5 + (c - 0x1C4) / 3 * 3) }
+        else if c >= 0x1F1 && c <= 0x1F3 { out.push_scalar(0x1F2) }
+        else if c >= 0x10D0 && c <= 0x10FF { out.push_scalar(c) }
+        else if c >= 0xDF && std.text.upper_char(x.c) == x.c && std.text.lower_char(x.c) == x.c && js.special_upper(c) is .Some(all) {
+            // Only the first of several letters gets large, as in "Fi", and an iota below a Greek one stays there.
+            let (k, done) = (0u64, false)
+            while k < all.len() {
+                let one = all.decode_char(k)
+                let small = if one.c == 0x399 { std.text.Char(0x345) } else { std.text.lower_char(one.c) }
+                out.push_scalar(if done { small } else { one.c })
+                done = done || small != one.c
+                k += one.len
+            }
+        } else { out.push_scalar(std.text.upper_char(x.c)) }
+    } else { out.push_scalar(c) }
+    next
+}
+
+/// Whether what follows `c` goes on with a word, for `text-transform: capitalize`. An apostrophe doesn't end one, nor does the
+/// dot in `cancel·lar`.
+pub fn stays_in_word(in_word: bool, c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' || in_word && (c == 0x27 || c == 0x2018 || c == 0x2019 || c == 0xB7 || c == 0x2027) }
+
+/// A text as `text-transform` shows it. `in_word`: it goes on with a word.
+pub fn cased(text: str, how: css.TextTransform, tongue: Tongue, in_word: bool = false) -> str {
+    let (out, in_word, i) = ("", in_word, 0u64)
+    while i < text.len() {
+        let next = push_cased(mut out, text, i, text.len(), how, in_word, tongue)
+        in_word = stays_in_word(in_word, text.decode_char(i).c)
+        i = next
+    }
+    out
+}
+
+/// So many letters beyond ASCII in each style tell which fonts it needs.
+priv const ENOUGH_LETTERS: u32 = 4000
+
+/// Asks for the fonts that text in the styles from number `from` on needs, before anybody lays it out: those of the page only if the text shows.
+pub fn want_fonts(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, from: u32) {
+    let left = Vec.filled<u32>(c.styles.len(), ENOUGH_LETTERS)
+    let seen: Set<(u32, u32)> = Set.new()
+    // A script that moves one thing after the other and measures in between makes a new style each time, in a page of maybe 40,000 nodes.
+    if from > 0 && c.restyled.len() * 8 < d.nodes.len() {
+        for n in c.restyled {
+            if n.i >= c.of_node.len() || c.of_node[n.i] < from { continue }
+            for x in css.flat_children(d, n) { if d.kind(x) == .Text { want_letters(d, c, mut fonts, n, c.of_node[n.i], d.nodes[x.i].text, mut left, mut seen) } }
+        }
+    } else {
+        for i in 0..d.nodes.len().to_u32() {
+            if d.kind(dom.NodeId { i }) != .Text { continue }
+            let up = css.flat_parent(d, dom.NodeId { i })
+            let style = if up.i < c.of_node.len() { c.of_node[up.i] } else { 0 }
+            if style >= from { want_letters(d, c, mut fonts, up, style, d.nodes[i].text, mut left, mut seen) }
+        }
+    }
+    let (keys, styles) = (c.of_pseudo.keys_view(), c.of_pseudo.values_view())
+    for i in 0..keys.len() {
+        let style = styles[i]
+        if style < from { continue }
+        if c.styles[style].content is .Some(k) { for x in c.contents[k] { if x is .Text(t) { want_letters(d, c, mut fonts, dom.NodeId { i: keys[i].0 }, style, t, mut left, mut seen) } } }
+        else if keys[i].1 == css.Pseudo.index(.Placeholder).to_u32() { want_letters(d, c, mut fonts, dom.NodeId { i: keys[i].0 }, style, d.attr_or_empty(dom.NodeId { i: keys[i].0 }, "placeholder"), mut left, mut seen) }
+    }
+}
+
+/// The same for a drawing that gets a box, maybe long after its styles. Its letters are shaped only once it is painted, but by then those of a large font
+/// have to be here, too. Answers whether it has any text.
+fn want_drawn_fonts(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, drawing: dom.NodeId) -> bool {
+    let (left, seen): (Vec<u32>, Set<(u32, u32)>) = ([], Set.new())
+    let at = d.following(drawing, drawing)
+    while at.is_some() {
+        let up = css.flat_parent(d, at)
+        // Most drawings have no text but spaces and a title that nobody sees.
+        if d.kind(at) == .Text && up.i < c.of_node.len() && c.style(up).display != .None && d.nodes[at.i].text.trim() != "" {
+            if left.is_empty() { left = Vec.filled<u32>(c.styles.len(), ENOUGH_LETTERS) }
+            want_letters(d, c, mut fonts, up, c.of_node[up.i], d.nodes[at.i].text, mut left, mut seen)
+            if fonts.comes_in_parts() {
+                let (s, glyphs): (view css.Style, Vec<font.Glyph>) = (c.style(up), [])
+                for word in cased(d.nodes[at.i].text, s.text_transform, tongue_of(d, at)).split_whitespace() { fonts.shape(s.standing_font(), s.font_size, word, 0, word.len(), false, mut glyphs) }
+            }
+        }
+        at = d.following(at, drawing)
+    }
+    !left.is_empty()
+}
+
+/// The same for one text in the element `n`.
+priv fn want_letters(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, n: dom.NodeId, style: u32, text: str, mut left: Vec<u32>, mut seen: Set<(u32, u32)>) {
+    let s: view css.Style = c.styles[style]
+    if s.display == .None { return }
+    let bytes: [u8] = text
+    let (at, has_ascii) = (0u64, false)
+    while at < bytes.len() && left[style] > 0 {
+        if bytes[at] < 0x80 {
+            // One of these is enough, and most text has nothing else.
+            if !has_ascii && bytes[at] > ' ' {
+                has_ascii = true
+                if seen.insert((style, 0)) && fonts.want_ahead(s.standing_font(), s.font_size, bytes[at].to_u32()) is .Some(id) { ask_if_seen(d, c, mut fonts, n, id) }
+            }
+            at += 1
+            continue
+        }
+        let x = text.decode_char(at)
+        at += x.len
+        left[style] -= 1
+        if seen.insert((style, font.neighbours(x.c))) && fonts.want_ahead(s.standing_font(), s.font_size, x.c) is .Some(id) { ask_if_seen(d, c, mut fonts, n, id) }
+    }
+}
+
+/// Asks for a font of the page unless something around the element `n` hides it.
+priv fn ask_if_seen(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, n: dom.NodeId, id: u32) {
+    if fonts.state(id) != .New { return }
+    let (at, from) = (n, dom.NONE)
+    while at.is_some() {
+        if c.style(at).display == .None || c.style(at).skips() || d.is_tag(at, .Details) && !d.has_attr(at, "open") && !d.is_tag(from, .Summary) { return }
+        from = at
+        at = css.flat_parent(d, at)
+    }
+    fonts.ask(id)
+}
+
+/// Where the first letter of a text begins and ends, with the punctuation around it. Punctuation alone counts, too.
+pub fn first_letter(text: str, space: css.WhiteSpace = .Normal) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    while from < text.len() && is_space(text.byte(from)) { from += 1 }
+    if !(space is .Normal | .Nowrap) && text[..from].contains("\n") { return .None }
+    let (at, to, has_letter) = (from, from, false)
+    while at < text.len() {
+        let c = text.scalar_at(at)
+        let next = std.text.next_grapheme(text, at)
+        // Spaces belong to it where more of it follows, but behind the letter no space that stands between words.
+        if c >= 0x2000 && c <= 0x200A || c is 0x1680 | 0x202F | 0x205F || !has_letter && (c == 0xA0 || is_space(text.byte(at))) {
+            at = next
+            continue
+        }
+        let is_sign = punctuates(c)
+        // Lines break in front of the marks of Spanish and Tibetan as they do in front of brackets, but they open nothing.
+        let opens = ALL_CLASSES[line_bits(c) & 15] == .Open && !(c is 0xA1 | 0xBF | 0x2E18 || c >= 0xF01 && c <= 0xF0A || c >= 0xFD0 && c <= 0xFD3)
+        if has_letter && (!is_sign || is_dash(c) || opens) { break }
+        has_letter = has_letter || !is_sign
+        at = next
+        to = next
+    }
+    if to > from { .Some((from, to)) } else { .None }
+}
+
+/// What Unicode calls opening, closing, quotes and other punctuation, but not dashes.
+fn is_punctuation(c: u32) -> bool { line_bits(c) & PUNCTUATION != 0 }
+
+priv fn is_dash(c: u32) -> bool { c is '-' | 0x58A | 0x5BE | 0x1400 | 0x1806 | 0x301C | 0x3030 | 0x30A0 | 0xFE58 | 0xFE63 | 0xFF0D || c >= 0x2010 && c <= 0x2015 }
+
+/// All that Unicode calls punctuation.
+priv fn punctuates(c: u32) -> bool { is_dash(c) || is_punctuation(c) || c is '_' | 0x203F | 0x2040 | 0x2054 | 0xFF3F }
+
+/// Brackets, quotes and no-break spaces before a word, and what comes behind one, with spaces that take room like letters, aren't part of it.
+fn opens_word(c: u32) -> bool { ALL_CLASSES[line_bits(c) & 15] is .Open | .Glue | .OpenQuote | .CloseQuote }
+fn ends_word(c: u32) -> bool { punctuates(c) || is_spacing(c) || c == 0xA0 }
+
+// --- Where lines may break ----------------------------------------------------------------------
+
+/// How a character behaves at the end of a line: the classes of Unicode's line breaking (UAX #14), as
+/// far as they make a difference. `tools/lines.py` says which is which.
+@derive(Copy, Eq)
+priv enum LineClass {
+    Letter
+    /// Ideographs, kana, Hangul and emoji: a line may break on both sides.
+    Wide
+    /// Small kana, which `line-break: strict` keeps from beginning a line.
+    Small
+    /// Never the last on a line: opening brackets.
+    Open
+    /// No break on either side: straight quotes, no-break spaces.
+    Glue
+    OpenQuote
+    CloseQuote
+    /// Never the first on a line: hyphens, `!`, CJK punctuation.
+    Stop
+    /// Neither, and letters stay with it: `)`, `,`.
+    Comma
+    /// Stay with a number after or before them: `$`, `%`.
+    Prefix
+    Postfix
+    /// The em dash.
+    Dash
+}
+
+priv const ALL_CLASSES: [LineClass; 12] = [.Letter, .Wide, .Small, .Open, .Glue, .OpenQuote, .CloseQuote, .Stop, .Comma, .Prefix, .Postfix, .Dash]
+
+/// As wide as an ideograph, or half of one, in the fonts of East Asia.
+priv const EASTERN: u32 = 0x10
+priv const PUNCTUATION: u32 = 0x20
+
+/// What it says about ideographs, which most of what isn't a letter is: `.Wide`.
+priv const IDEOGRAPH: u32 = EASTERN | 1
+
+/// What `LINE_CLASSES` says about a character.
+priv fn line_bits(c: u32) -> u32 {
+    if c >= 0x4E00 && c < 0xA000 { return IDEOGRAPH }
+    // Latin with accents, Greek and Cyrillic: `.Letter`.
+    if c >= 0xC0 && c < 0x2C8 || c >= 0x388 && c < 0x55A { return 0 }
+    LINE_CLASSES[LINE_CLASSES.partition_point({ x => x >> 8 <= c }) - 1]
+}
+
+fn is_eastern(c: u32) -> bool { line_bits(c) & EASTERN != 0 }
+/// Whether it is `.Wide` or `.Small`.
+priv fn is_wide(c: u32) -> bool { line_bits(c) & 15 is 1 | 2 }
+
+/// Where a style lets its text be broken.
+@derive(Copy)
+priv struct Breaking {
+    priv word: css.WordBreak
+    priv line: css.LineBreak
+    /// The text is Chinese or Japanese. Only `line-break: normal` and `loose` ask.
+    priv east: bool
+    /// Its quotes “ and ” are brackets, as they are in Chinese.
+    priv quotes: bool
+    /// It is Japanese whose phrases stay together as long as they fit.
+    priv phrases: bool = false
+    /// `Gap.apart`
+    priv apart: bool = false
+}
+
+priv fn Work.breaking(w: Work, item: Item) -> Breaking {
+    let s: view css.Style = w.c.styles[item.style]
+    let (chinese, asks) = (font.is_chinese(s.language), s.line_break is .Normal | .Loose)
+    let east = chinese || font.is_japanese(s.language)
+    Breaking { word: s.word_break, line: s.line_break, east, quotes: asks && east || s.line_break == .Auto && chinese, phrases: s.word_break == .AutoPhrase && font.is_japanese(s.language) }
+}
+
+priv fn Breaking.class(how: Breaking, c: u32) -> LineClass {
+    let bits = line_bits(c)
+    let x = ALL_CLASSES[bits & 15]
+    if x == .Small { x = if how.line == .Strict { .Stop } else { .Wide } }
+    if how.word == .BreakAll && x == .Letter { return .Wide }
+    if how.quotes && c is 0x201C | 0x201D { return if c == 0x201C { .Open } else { .Stop } }
+    if !(how.line is .Normal | .Loose) { return x }
+    let (loose, east) = (how.line == .Loose, how.east)
+    let opens = match c {
+        0x2010 | 0x2013 | 0x301C | 0x30A0 => east
+        // Signs that repeat what comes before.
+        0x3005 | 0x303B | 0x309D | 0x309E | 0x30FD | 0x30FE => loose
+        0x203C | 0x2047 | 0x2048 | 0x2049 | 0x30FB | 0xFF01 | 0xFF1A | 0xFF1B | 0xFF1F | 0xFF65 => loose && east
+        // Those with a width that depends on the font.
+        0xA4 | 0xB0 | 0xB1 | 0x2030 | 0x2032 | 0x2033 | 0x20AC | 0x2103 | 0x2109 | 0x2116 => loose && east
+        _ => loose && east && x is .Prefix | .Postfix && bits & EASTERN != 0
+    }
+    if opens { .Wide } else { x }
+}
+
+/// Whether a line may end between `a` and `b`, neither of them a space. `before` comes before `a`, and `after` after `b`.
+priv fn may_break(before: u32, a: u32, b: u32, after: u32, how: Breaking) -> bool {
+    let all = how.word == .BreakAll
+    if a < 128 && b < 128 && !how.apart {
+        let ends = ascii_may_break(before, a, b)
+        if ends || !all { return ends }
+        // Sums stay in one piece.
+        if a is '$' | '\\' { return b == '%' }
+        if b == '%' && a is ')' | '+' | ',' | '.' | '/' | ':' | ';' | ']' | '|' | '}' || b is '$' | '\\' && a is ',' | '-' | '.' | ':' | ';' { return false }
+    }
+    if is_line_end(a) || is_line_end(b) { return !is_line_end(b) }
+    if how.word == .KeepAll && std.text.is_alphanumeric(std.text.Char(a)) && std.text.is_alphanumeric(std.text.Char(b)) { return false }
+    let (x, y) = (how.class(a), how.class(b))
+    // Among ideographs a quote only stays with what it quotes.
+    if y == .OpenQuote { y = if is_eastern(a) && is_eastern(after) { .Open } else { .Glue } }
+    if x == .CloseQuote { x = if is_eastern(before) && is_eastern(b) { .Stop } else { .Glue } }
+    // Before a space or a hyphen that doesn't break one may only end behind a hyphen or a wide space: rule LB12a of Unicode. In Hebrew nothing breaks behind a hyphen.
+    if b is 0xA0 | 0x2007 | 0x2011 | 0x202F && (a is '|' | 0xAD | 0x2027 || a is '-' | 0x58A | 0x5BE | 0x2010 | 0x2012 | 0x2013 && !is_hebrew(before) || is_spacing(a)) { return true }
+    if x is .Open | .Glue | .OpenQuote || y is .Glue | .CloseQuote | .Comma { return false }
+    if y == .Stop {
+        if all && b is '-' | '|' { return a < 128 || !(is_wide(a) || x is .Prefix | .Dash || a is 0x2010 | 0x2013 | 0x2025 | 0x2026 | 0x203C) }
+        // Dots that belong together, and hyphens after an ideograph.
+        return how.line == .Loose && (b is 0x2025 | 0x2026 && a is 0x2025 | 0x2026 || b is 0x2010 | 0x2013 && x == .Wide)
+    }
+    // A hyphen in front of a word is part of it, though not behind a wide space. In Hebrew "and/or" stays in one piece, and so does a word with a hyphen and something in another script.
+    if line_bits(b) & 15 == 0 && a is '-' | 0x5BE | 0x2010 | 0x2012 | 0x2013 && before is 0 | ' ' | 0xA0 | 0x2007 | 0x200B | 0x2011 | 0x202F | BOX && !is_digit(b) { return false }
+    if a == '-' && b > 127 && is_digit(b) { return false }
+    if !all && if is_hebrew(b) { a == '/' } else { a is '-' | 0x5BE | 0x2010 | 0x2012 | 0x2013 && is_hebrew(before) } { return false }
+    // Dates in the digits of Arabia stay in one piece, like others.
+    if !all && a == '/' && is_digit(before) && is_digit(b) { return false }
+    // A number goes on after its signs with that of a currency.
+    if !all && y is .Prefix | .Postfix && a is '/' | '.' | ',' | ':' | ';' | ')' | ']' | '}' && is_digit(before) { return false }
+    // One in brackets stays with its sign, but for those of Latin-1 in Chrome.
+    if x is .Prefix | .Postfix && y == .Open && is_digit(after) && !(a >= 0x80 && a < 0x100) { return false }
+    match x {
+        .Letter => y is .Wide | .Dash || y == .Open && is_eastern(b)
+        .Wide => y != .Postfix
+        .Prefix => !(y is .Letter | .Wide) || all && a == '+' && !is_wide(b)
+        .Postfix | .Comma => y != .Letter
+        .Dash => y != .Dash
+        _ => true
+    }
+}
+
+/// Whether the rest of a word is a hyphen that belongs to what comes after it, if nothing is before it.
+fn Work.begins_with_sign(w: Work, p: Passage, at: Spot) -> bool {
+    let item = p.items[at.item]
+    if item.kind != .Text || at.word + 1 >= item.words.len { return false }
+    let word = p.words[item.words.from + at.word]
+    let (sign, to) = (w.byte_at(p, at), w.byte_at(p, Spot { word: at.word + 1, glyph: 0, ..at }))
+    let c = p.text.scalar_at(sign.to_u64())
+    word.gap == 0.0 && word.space == p.glyph_at(at) + 1 && to < item.to && !is_spacing(c) && !may_break(0, c, p.text.scalar_at(to.to_u64()), 0, w.breaking(item))
+}
+
+/// Unicode's own ends of a line. Here they only say where one may end: behind them, and never in front.
+priv fn is_line_end(c: u32) -> bool { c is 0x85 | 0x2028 | 0x2029 }
+
+priv fn is_hebrew(c: u32) -> bool { c >= 0x5D0 && c <= 0x5F2 || c >= 0xFB1D && c <= 0xFB4F }
+
+/// One of Europe, Arabia, Persia or India.
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' || c >= 0x660 && c <= 0x669 || c >= 0x6F0 && c <= 0x6F9 || c >= 0x966 && c <= 0x96F }
+
+/// Whether a phrase of Japanese begins at `at`, where a line may end: a word with all that hangs on it.
+// shortcut: goes by the kinds of letters alone, since words mostly begin with others than what hangs on them; ask a list of words once
+// pages show ends of lines that nobody would write
+fn starts_phrase(text: str, at: u64) -> bool {
+    let from = std.text.prev_grapheme(text, at)
+    let (a, b, next) = (text.scalar_at(from), text.scalar_at(at), scalar_after(text, at))
+    // お and ご come before a word and belong to it.
+    if b is 'お' | 'ご' && is_kanji(next) { return true }
+    if is_hiragana(b) { return !std.text.is_alphanumeric(std.text.Char(a)) && !(a is '」' | '』' | '）' | '】' | '〉' | '》' | '”' | '’' | ')' | ']') }
+    // Words of other scripts end as they always do.
+    if !is_hiragana(a) { return !(is_eastern(a) || is_eastern(b)) || !std.text.is_alphanumeric(std.text.Char(a)) || !std.text.is_alphanumeric(std.text.Char(b)) }
+    if !is_kanji(b) { return true }
+    // The end of a verb between two characters makes one word of all, as in 食べ物.
+    let is_inside = from > 0 && is_kanji(text.scalar_at(std.text.prev_grapheme(text, from)))
+        && ("きぎしじちぢびみりえけげせぜねべめれ".contains(text[from..at]) || a == 'い' && b is '物' | '方' | '出' | '込' | '合' | '切' | '付' | '過' | '始' | '直')
+    !(a is 'お' | 'ご') && !is_inside
+}
+
+priv fn is_hiragana(c: u32) -> bool { c >= 0x3041 && c <= 0x309E }
+priv fn is_kanji(c: u32) -> bool { c >= 0x3400 && c <= 0x9FFF || c >= 0xF900 && c <= 0xFAFF || c >= 0x20000 && c <= 0x3FFFF || c is '々' | '〇' }
+
+/// Whether a syllable starts with `c` at `at`, in a script that has no spaces between its words, or a word in Thai.
+// shortcut: in Lao, Khmer and Burmese lines end between any two syllables that can be told apart, not only between words, until there is a dictionary.
+priv fn starts_syllable(text: str, at: u64, c: u32, thai: Vec<u32>) -> bool {
+    if c < 0xE00 || c >= 0x1800 || at < 3 { return false }
+    if c < 0xE80 { return (try thai.binary_search(at.to_u32())).is_ok() }
+    let from = at - 1
+    while from > 0 && text.byte(from) & 0xC0 == 0x80 { from -= 1 }
+    let a = text.scalar_at(from)
+    // Characters of these scripts have three bytes.
+    let b = if at + 3 < text.len() { text.scalar_at(at + 3) } else { 0 }
+    if c < 0xF00 { return starts_lao(text, at, c & 0x7F, if b >= 0xE80 && b < 0xF00 { b & 0x7F } else { 0 }) }
+    if c < 0x1000 { return a == 0xF0B && c >= 0xF40 }
+    if c < 0x10A0 {
+        // Burmese: a consonant without the sign that takes its vowel off.
+        let is_last = b == 0x1039 || b == 0x103A || b == 0x1037 && at + 6 < text.len() && text.scalar_at(at + 6) == 0x103A
+        return a >= 0x1000 && a < 0x10A0 && a != 0x1039 && (c <= 0x102A || c == 0x103F || c >= 0x104C && c <= 0x104F) && !is_last
+    }
+    // Khmer: a consonant with a vowel or with another consonant below it, and vowels of their own.
+    c >= 0x1780 && c <= 0x17B3 && a >= 0x1780 && a != 0x17D2 && (c >= 0x17A3 || a >= 0x17D4 || b >= 0x17B6 && b <= 0x17CA || b == 0x17D0 || b == 0x17D2)
+}
+
+/// The same for Lao: the places of `c`, and of `next` after it, in its block.
+priv fn starts_lao(text: str, at: u64, c: u32, next: u32) -> bool {
+    let (x, y, z, u) = (lao_before(text, at, 1), lao_before(text, at, 2), lao_before(text, at, 3), lao_before(text, at, 4))
+    if x == 0 { return false }
+    // Vowels on the left begin a syllable, and nothing else but a consonant that is spoken does.
+    if c >= 0x40 && c <= 0x44 { return !(x >= 0x40 && x <= 0x44) }
+    if c > 0x2E || next == 0x4C { return false }
+    if x >= 0x48 && x <= 0x4B {
+        // After a tone mark: after ai and long vowels, which nothing closes.
+        return z is 0x43 | 0x44 || u is 0x43 | 0x44 || y == 0x39 || y == 0x35 && c != 0x22
+    }
+    if x <= 0x2E {
+        // After the consonant that closes a short vowel. An r alone may belong to it.
+        let vowel = if y >= 0x48 && y <= 0x4B { z } else { y }
+        return x == 0x19 && y == 0x43 || vowel is 0x31 | 0x47 && (c != 0x23 || next >= 0x30 && next < 0x40 || next >= 0x47)
+    }
+    // After what is only at the end.
+    x is 0x2F | 0x30 | 0x33 | 0x46 | 0x4C
+}
+
+/// The place in its block of the character that is `back` characters before `at`, or 0 if it isn't Lao.
+priv fn lao_before(text: str, at: u64, back: u64) -> u32 {
+    if at < 3 * back || text.byte(at - 3 * back) != 0xE0 { return 0 }
+    let c = text.scalar_at(at - 3 * back)
+    if c >= 0xE80 && c < 0xF00 { c & 0x7F } else { 0 }
+}
+
+/// Between ASCII characters browsers agree on something simpler than Unicode's rules, so that
+/// addresses, dates and code stay together.
+priv fn ascii_may_break(before: u32, a: u32, b: u32) -> bool {
+    if is_plain(a) { return false }
+    match a {
+        // A minus sign stays with its number.
+        '-' => if b >= '0' && b <= '9' { is_plain(before) } else {
+            !(b is '!' | '$' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}')
+        }
+        '?' => !(b is '!' | '"' | '\'' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}')
+        '$' | '\'' | '(' | '/' | '<' | '@' | '[' | '^' | '_' | '`' | '{' => false
+        _ => b is '(' | '<' | '[' | '{'
+    }
+}
+
+/// An ASCII letter or digit.
+@inline
+priv fn is_plain(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// How many bytes the letter or digit at `at` takes, or 0 if there is something else or if it isn't one of those between which no line ends and which take no accents
+/// from what comes behind: ASCII, Latin with accents, Greek and Cyrillic.
+@inline
+priv fn plain_size(text: str, at: u64, to: u64) -> u64 {
+    if at >= to { return 0 }
+    let b = text.byte(at)
+    if is_plain(b.to_u32()) { 1 } else if b >= 0xC3 && b <= 0xCA || b >= 0xCE && b <= 0xD1 { 2 } else { 0 }
+}
+
+// --- Shaping ------------------------------------------------------------------------------------
+
+/// What stands before the place where a line might end.
+@derive(Copy)
+priv struct Gap {
+    /// The last two characters: 0 where a line begins, `BOX` after a box.
+    priv before: u32
+    priv last: u32
+    /// The style of the innermost element around both sides, which decides whether lines wrap here.
+    priv style: u32
+    /// The style of the text before, or of what the box before stands in.
+    priv text: u32 = 0
+    /// A line may end here whatever stands on both sides, or as behind a hyphen, if it is a soft one that says so.
+    priv free: bool
+    priv shy: bool = false
+    /// An element begins or ends here that has a direction of its own. Unicode has signs for that, so its rules count for ASCII, too.
+    priv apart: bool = false
+    /// Two elements ended here one right after the other.
+    priv ended: bool = false
+    /// But only if the word doesn't fit on a line, which shows a hyphen then.
+    priv soft: bool = false
+    /// The first glyph after it.
+    priv glyph: u32
+    /// `side_of` the last character, the level of its item, and where the text begins that runs this way.
+    priv side: u8 = 0
+    priv level: u8 = 0
+    priv turn: u32 = 0
+    /// Before it is a picture that keeps to what comes next.
+    priv holds: bool = false
+}
+
+const BOX: u32 = 0xFFFC
+
+/// The size of a font, within what fonts can draw.
+pub fn Work.font_size(w: Work, style: u32) -> f32 { bounded(w.c.styles[style].font_size).max(0.0).min(MOST_SIZE) * w.fit }
+
+pub fn Work.white_space(w: Work, p: Passage, style: u32) -> css.WhiteSpace {
+    if p.one_line { .Pre } else { w.c.styles[style].white_space }
+}
+
+
+/// Turns the text into glyphs and finds the words in it. `holds`: these are the lines of a cell whose pictures keep to what is beside
+/// them when it comes to how narrow it can get, https://quirks.spec.whatwg.org/#the-table-cell-width-calculation-quirk.
+pub fn Work.shape(mut w: Work, mut p: Passage, holds: bool = false) {
+    if w.turns && w.c.styles[p.style].writing_mode is .VerticalRl | .VerticalLr { w.put_stands(mut p) }
+    if w.runs_back(p) { w.put_levels(mut p) }
+    // The styles of the elements around.
+    let around: Vec<u32> = [p.style]
+    for b in p.open { around.push(w.info[b.i].text_style) }
+    let gap = Gap { before: 0, last: 0, style: around[around.len() - 1], free: false, glyph: 0 }
+    let thai = font.thai_words(p.text)
+    // Up to here items have glyphs.
+    let shaped: u64 = 0
+    // Where the text ends so far, and where that begins which no box and no line break parts from it.
+    let (end, begin) = (0u32, 0u32)
+    for i in 0..p.items.len() {
+        let item = p.items[i]
+        if w.parts_text(item, gap.last) { begin = end }
+        match item.kind {
+            .Text | .Tab => {
+                if i >= shaped {
+                    // A letter that became one glyph with that of another element stays with it, as in Chrome.
+                    shaped = w.alike(p, i, !(item.stand is .Together(_)))
+                    gap.glyph = w.t.glyphs.len().to_u32()
+                    let stand = w.shape_run(p.text, item.style, item.from, p.items[shaped - 1].to, item.level & 1 == 1, item.stand, begin, w.joins_up_to(p, shaped))
+                    for k in i..shaped { p.items[k].stand = stand }
+                    if item.kind == .Text && item.level & 1 == 0 && stand == .Along && w.divides(item.style) { w.part_letters(p.text, item.style, gap.glyph, p.items[shaped - 1].to) }
+                    if !p.gaps.is_empty() { w.open_gaps(p.gaps, gap.glyph) }
+                    if !w.d.widths.is_empty() { w.fit_words(item, gap.glyph.to_u64()) }
+                }
+                gap = w.find_words(mut p, i, gap, thai)
+                end = item.to
+            }
+            .Open => {
+                around.push(w.info[item.box.i].text_style)
+                gap.apart = gap.apart || w.c.styles[around[around.len() - 1]].unicode_bidi != .Normal
+            }
+            .Close => {
+                gap.apart = gap.apart || w.c.styles[around[around.len() - 1]].unicode_bidi != .Normal
+                gap.ended = gap.ended || i > 0 && p.items[i - 1].kind == .Close
+                around.truncate(around.len() - 1)
+                gap.style = around[around.len() - 1]
+            }
+            .Atom => {
+                p.items[i].style = around[around.len() - 1]
+                // A no-break space where nothing wraps keeps the box behind it, as in Chrome, and one behind such a box stays with that.
+                p.items[i].before = gap.free || !(gap.last == 0 || gap.last == ' ') && wraps_lines(w.white_space(p, gap.style)) && (gap.last != 0xA0 || wraps_lines(w.white_space(p, gap.text)))
+                // As in Chrome, but for one behind a box that is no picture.
+                let is_held = holds && w.d.is_tag(w.t.boxes[item.box.i].node, .Img)
+                p.items[i].joined = (opens_word(gap.last) || gap.holds || is_held && gap.last != BOX) && !gap.free
+                gap = Gap { last: BOX, side: 0, style: around[around.len() - 1], text: around[around.len() - 1], free: false, ended: false, holds: is_held, ..gap }
+            }
+            .Break => {
+                gap.last = 0
+                gap.side = 0
+                gap.free = false
+            }
+            .Wrap | .Hyphen => {
+                let wraps = wraps_lines(w.white_space(p, item.style))
+                if item.kind == .Hyphen { p.items[i].before = gap.last == ' ' && wraps } else if !wraps {
+                    // Unlike `<wbr>`, a zero width space is part of text, and that says that it doesn't wrap.
+                    p.items[i].before = false
+                    continue
+                }
+                gap.free = if item.kind == .Wrap { item.before || gap.last != 0 } else { gap.last != 0 && wraps }
+                gap.shy = item.kind == .Hyphen
+                gap.soft = gap.shy && w.c.styles[gap.style].word_break == .AutoPhrase
+            }
+            .Absolute => { p.items[i].style = gap.style }
+            .Float | .Base | .Reading => {}
+        }
+    }
+    if !p.rubies.is_empty() { p.tie_words() }
+}
+
+/// Where the text ends whose letters may join those before item `i`, and whose signs close up with them.
+priv fn Work.joins_up_to(w: Work, p: Passage, i: u64) -> u32 {
+    let to = p.items[i - 1].to
+    let last = if to > 0 { p.text.scalar_at(std.text.prev_grapheme(p.text, to.to_u64())) } else { 0 }
+    for k in i..p.items.len() {
+        if p.items[k].kind is .Text | .Tab { break }
+        if w.parts_text(p.items[k], last) { return to }
+    }
+    p.text.len().to_u32()
+}
+
+/// Whether text on one side of an item knows nothing of what is on the other: letters join across a place where a line may end, but signs don't close up there.
+/// `last`: the character before it.
+priv fn Work.parts_text(w: Work, x: Item, last: u32) -> bool {
+    match x.kind {
+        .Atom | .Break | .Base | .Reading => true
+        .Open | .Close => {
+            let (apart, forced) = w.turns(x.box)
+            apart != 0 || forced != 0 && !font.is_cursive(last)
+        }
+        .Wrap | .Hyphen => !font.is_cursive(last)
+        _ => false
+    }
+}
+
+/// Finds out which letters stand upright in lines that run down, and cuts text where that changes.
+priv fn Work.put_stands(w: Work, mut p: Passage) {
+    let items = std.mem.take(mut p.items)
+    let solid = p.solid.to_u64()
+    for i in 0..items.len() {
+        if i == solid { p.solid = p.items.len().to_u32() }
+        let item = items[i]
+        if item.kind is .Text | .Tab {
+            let s: view css.Style = w.c.styles[item.style]
+            if s.combines_upright && item.kind == .Text { item.stand = .Together(1.0) } else if s.text_orientation == .Upright { item.stand = .Down } else if s.text_orientation == .Mixed && item.kind == .Text {
+                let at = item.from.to_u64()
+                while at < item.to {
+                    let stand: Stand = if font.stands(p.text.scalar_at(at)) { .Down } else { .Along }
+                    if stand != item.stand {
+                        let until = item.at + (at.to_u32() - item.from)
+                        if at > item.from { p.items.push(Item { to: at.to_u32(), until, ..item }) }
+                        item = Item { from: at.to_u32(), at: until, stand, ..item }
+                    }
+                    at = std.text.next_grapheme(p.text, at)
+                }
+            }
+        }
+        p.items.push(item)
+    }
+    if solid == items.len() { p.solid = p.items.len().to_u32() }
+}
+
+/// The end of the items from `i` on whose text is shaped at once, so that pairs of letters move together. `far`: across the
+/// edges of elements too, as long as nothing but the font matters there. A tab is always alone: it has one glyph, whatever accents
+/// follow, and those of a font that minds spaces would join it.
+priv fn Work.alike(w: Work, p: Passage, i: u64, far: bool) -> u64 {
+    let s: view css.Style = w.c.styles[p.items[i].style]
+    let last = i
+    for k in i + 1..p.items.len() {
+        let x = p.items[k]
+        let own: view css.Style = w.c.styles[if x.kind is .Open | .Close { w.info[x.box.i].text_style } else { x.style }]
+        if x.kind is .Open | .Close {
+            if !far || own.vertical_align != .Baseline || own.unicode_bidi != .Normal || w.takes_room(x.box, x.kind == .Open) || w.speaks_another(x.box) { break }
+            continue
+        }
+        let same = x.style == p.items[i].style || far && own.font() == s.font() && own.font_size == s.font_size && own.letter_spacing == s.letter_spacing && own.word_spacing == s.word_spacing
+        if x.kind != .Text || p.items[i].kind == .Tab || x.from != p.items[last].to || x.level != p.items[i].level || x.stand != p.items[i].stand || !same { break }
+        last = k
+    }
+    last + 1
+}
+
+/// Whether an element says that it is in another language than what is around it.
+priv fn Work.speaks_another(w: Work, b: BoxId) -> bool {
+    let n = w.t.boxes[b.i].node
+    n.is_some() && css.said_language(w.d, n).is_some() && css.language_of(w.d, n) != css.language_of(w.d, w.d.nodes[n.i].parent)
+}
+
+/// How much wider a glyph is at the end of a line. Elsewhere the letter after it may have come closer. `first`: at the beginning, where
+/// it goes by the letter before it.
+fn Work.let_go(w: Work, p: Passage, item: Item, g: u32, first: bool = false) -> f32 {
+    let x = w.t.glyphs[g]
+    if !w.doubles.is_empty() {
+        if !first && w.double_at(g + 1) is .Some(both) { return both.one.advance - x.advance }
+        if w.double_at(g).is_some() { return 0.0 }
+    }
+    let c = p.text.scalar_at(x.at.to_u64())
+    // Spaces may be wider for `word-spacing`, signs over a letter have no width of their own, and from here on letters keep away from each other or
+    // have their own rules.
+    if c <= ' ' || c == 0xA0 || c >= 0x2018 || font.is_cursive(c) || item.stand != .Along || g > item.glyphs && w.t.glyphs[g - 1].at == x.at { return 0.0 }
+    // What brings a letter closer to the one on its left moves it, too.
+    let more = -x.x
+    if (item.level & 1 == 0) != first { more = w.fonts.lone_glyph(x.face, x.id, w.font_size(item.style), 0).advance + space_px(w.c.styles[item.style].letter_spacing) + x.x - x.advance }
+    if more.abs() < 0.001 { 0.0 } else { more }
+}
+
+/// Makes a glyph that wide.
+fn Work.free_glyph(mut w: Work, p: Passage, item: Item, g: u32, first: bool) {
+    let more = w.let_go(p, item, g, first)
+    w.t.glyphs[g].advance += more
+    if (item.level & 1 == 0) == first { w.t.glyphs[g].x += more }
+}
+
+/// A distance between letters in whole 65536ths of a pixel, as in Chrome: many of them add up to something.
+fn space_px(x: f32) -> f32 { (bounded(x) * 65536.0).trunc() / 65536.0 }
+
+/// Appends the glyphs for `text[from..to]`, letter and word spacing included. `back`: it runs from right to left. Letters at its ends
+/// join others in `text[lo..hi]`. Answers how they stand, now that it is known how wide they are.
+priv fn Work.shape_run(mut w: Work, text: str, style: u32, from: u32, to: u32, back: bool, stand: Stand, lo: u32, hi: u32) -> Stand {
+    if stand is .Together(_) { return w.shape_together(text, style, from, to, back) }
+    let glyphs = std.mem.take(mut w.t.glyphs)
+    let first = glyphs.len()
+    let size = w.font_size(style)
+    let (letters, spaces) = (space_px(w.c.styles[style].letter_spacing), space_px(w.c.styles[style].word_spacing))
+    w.fonts.shape(font.Query { down: stand == .Down, ..w.c.styles[style].font() }, size, text[lo.to_u64()..hi.to_u64()], (from - lo).to_u64(), (to - lo).to_u64(), back, mut glyphs)
+    if lo > 0 { for i in first..glyphs.len() { glyphs[i].at += lo } }
+    if letters != 0.0 || spaces != 0.0 { for (i, more) in room_between(glyphs.view_of()[first..], text, letters, spaces, back) { glyphs[first + i].advance += more } }
+    w.t.glyphs = move glyphs
+    stand
+}
+
+/// What `letter-spacing` and `word-spacing` put between these glyphs: which ones get wider, and by how much. `back`: they run from right to left.
+fn room_between(glyphs: [font.Glyph], text: str, letters: f32, spaces: f32, back: bool) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let (i, joined) = (0u64, Option<bool>.None)
+    while i < glyphs.len {
+        // Ligatures and marks are one letter.
+        let end = i + 1
+        while end < glyphs.len && glyphs[end].at == glyphs[i].at { end += 1 }
+        let at = glyphs[i].at.to_u64()
+        let more = letters
+        if separates_words(text, at) { more += spaces } else if letters != 0.0 {
+            // Joined letters would come apart, so nothing goes between them, nor between the signs that stand with them.
+            if script_at(text, at) is .Some(x) { joined = .Some(x) } else if joined is .None { joined = .Some(joins_near(text, at)) }
+            if joined == .Some(true) { more = 0.0 }
+        }
+        // It is on the right of the letter, whichever way the text runs.
+        out.push((if back { i } else { end - 1 }, more))
+        i = end
+    }
+    out
+}
+
+/// Whether the letter at `at` belongs to a script whose letters are joined. `None` for signs and digits, which all scripts have.
+priv fn script_at(text: str, at: u64) -> Option<bool> {
+    let c = text.scalar_at(at)
+    // Only Latin and Mongolian have the narrow no-break space. In numbers alone, such as French prices, Chrome takes it for the latter.
+    if font.is_cursive(c) || c == 0x202F && !is_beside_latin(text, at) { .Some(true) } else if std.text.is_alphabetic(text.decode_char(at).c) { .Some(false) } else { .None }
+}
+
+/// Whether the nearest letter before a sign or behind it is Latin.
+@cold
+priv fn is_beside_latin(text: str, at: u64) -> bool {
+    for back in [true, false] {
+        let i = at
+        for _ in 0..50 {
+            if back && i == 0 { break }
+            i = if back { std.text.prev_grapheme(text, i) } else { std.text.next_grapheme(text, i) }
+            if i >= text.len() { break }
+            if font.is_latin(text.scalar_at(i)) { return true }
+            if std.text.is_alphabetic(text.decode_char(i).c) { break }
+        }
+    }
+    false
+}
+
+/// The same for a sign: it goes with the letters before it, or else with those after it.
+priv fn joins_near(text: str, at: u64) -> bool {
+    let i = at
+    // Nobody writes more signs than this without a letter.
+    for _ in 0..50 {
+        if i == 0 { break }
+        i = std.text.prev_grapheme(text, i)
+        if script_at(text, i) is .Some(x) { return x }
+    }
+    i = at
+    for _ in 0..50 {
+        if i >= text.len() { break }
+        if script_at(text, i) is .Some(x) { return x }
+        i = std.text.next_grapheme(text, i)
+    }
+    false
+}
+
+/// How much wider than one letter a text can be that stands in the place of one. A wider one is made narrower.
+const TOGETHER: f32 = 1.1
+
+/// The same for a text that stands upright in the place of one letter.
+priv fn Work.shape_together(mut w: Work, text: str, style: u32, from: u32, to: u32, back: bool) -> Stand {
+    let s = w.strut(style)
+    let q = w.c.styles[style].font()
+    let rtl = w.c.styles[style].direction == .Rtl
+    let glyphs: Vec<font.Glyph> = []
+    w.fonts.shape_line(q, s.size, text[from..to], rtl, mut glyphs)
+    let width = glyphs.fold(0.0f32, { sum, g => sum + g.advance })
+    // Fonts can have letters that take a half, a third or a quarter of that place.
+    let form = match std.text.grapheme_count(text[from..to]) { 2 => "hwid", 3 => "twid", 4 => "qwid", _ => "" }
+    if width > s.size * TOGETHER && !form.is_empty() {
+        q.features = w.fonts.settings_plus(q.features, form)
+        let narrow: Vec<font.Glyph> = []
+        w.fonts.shape_line(q, s.size, text[from..to], rtl, mut narrow)
+        let less = narrow.fold(0.0f32, { sum, g => sum + g.advance })
+        if less <= s.size * TOGETHER {
+            glyphs = move narrow
+            width = less
+        }
+    }
+    let share = (s.size * TOGETHER / width).min(1.0)
+    // Its letters reach as far above that place as below it, and as far to the left of the middle of the line as to the right.
+    let base = s.ascent + half_leading(s.size - s.ascent - s.descent, s.grid)
+    let middle = below_middle(s.ascent, s.descent, s.grid)
+    let pen = -width / 2.0
+    for i in 0..glyphs.len() {
+        let g = glyphs[i]
+        // The pen goes on with the first one, which comes last where text runs back. All of them are for all of the text, which can't be
+        // cut then, and whose letters aren't in the order of reading if it runs both ways.
+        let gone = if i > 0 && !back { s.size } else { 0.0 }
+        w.t.glyphs.push(font.Glyph { at: from, advance: if i == 0 { s.size } else { 0.0 }, x: base + g.y - gone, y: -middle - (pen + g.x) * share, ..g })
+        pen += g.advance
+    }
+    .Together(share)
+}
+
+/// Adds room between the glyphs from `first` on: before which byte of the text, and how much.
+priv fn Work.open_gaps(mut w: Work, gaps: Vec<(u32, f32)>, first: u32) {
+    for (at, room) in gaps {
+        let g = first.to_u64()
+        if at == 0 { w.t.glyphs[g].x += room }
+        while g + 1 < w.t.glyphs.len() && w.t.glyphs[g + 1].at < at { g += 1 }
+        w.t.glyphs[g].advance += room
+    }
+}
+
+/// Makes words as wide as `Dom.widths` says. The glyphs from `first` on are those of `item`.
+@cold
+priv fn Work.fit_words(mut w: Work, item: Item, first: u64) {
+    let words = w.d.widths.get_cloned(item.node.i) ?? return
+    let (size, natural) = (w.font_size(item.style), Vec<f32>.filled(words.len(), 0.0f32))
+    let k: u64 = 0
+    // How wide they are by themselves comes first.
+    for measures in [true, false] {
+        for g in first..w.t.glyphs.len() {
+            let (at, own) = (w.t.glyphs[g].at - item.from + item.at, w.t.glyphs[g].advance)
+            while k + 1 < words.len() && words[k + 1].0 <= at { k += 1 }
+            while k > 0 && words[k].0 > at { k -= 1 }
+            if measures { natural[k] += own } else if natural[k] > 0.0 { w.t.glyphs[g].advance = own * words[k].1 * size / natural[k] }
+        }
+    }
+}
+
+/// Whether a space is at `at`, no-break ones included.
+@inline
+priv fn separates_words(text: str, at: u64) -> bool {
+    let b = text.byte(at)
+    b == ' ' || b == 0xC2 && text.byte(at + 1) == 0xA0
+}
+
+/// Spaces after which a line may end: all that Unicode has, but for those that don't break.
+fn is_spacing(c: u32) -> bool { c == ' ' || c >= 0x1680 && (c is 0x1680 | 0x205F | 0x3000 || c >= 0x2000 && c <= 0x200A && c != 0x2007) }
+
+/// Those that hang there. As in Chrome the others take room like letters.
+@inline
+fn hangs_at_end(c: u32) -> bool { c is ' ' | 0x3000 }
+
+/// The character after the one at `at`, or 0 at the end. Only quotes and brackets ask for it.
+priv fn scalar_after(text: str, at: u64) -> u32 {
+    let next = if text.byte(at) < 0x80 { at + 1 } else { std.text.next_grapheme(text, at) }
+    if next < text.len() { char_at(text, next) } else { 0 }
+}
+
+/// Signs of East Asia at the ends of a word, which is glyphs `from` up to `to`: what is empty behind the last one hangs if it has
+/// to. At the start of a line the first one gets back what it lost to its neighbour, or loses it if the style says so. `begins`: this
+/// is the start of a line in any case.
+priv fn Work.fit_signs(w: Work, item: Item, first: u32, last: u32, mut word: Word, from: u64, to: u64, begins: bool) {
+    if from == to { return }
+    let s: view css.Style = w.c.styles[item.style]
+    let q = font.Query { down: item.stand == .Down, ..s.font() }
+    let (size, letters, trim) = (w.font_size(item.style), space_px(s.letter_spacing), s.text_spacing.trim)
+    let (a, b) = (w.t.glyphs[from], w.t.glyphs[to - 1])
+    let (room, is_there) = w.fonts.empty_half(q, size, first, font.Glyph { advance: a.advance - letters, ..a }, true)
+    let trims = trim == .TrimStart || trim == .SpaceFirst && !begins
+    if trims == is_there { word.lead = if trims { -room } else { room } }
+    let (empty, is_left) = w.fonts.empty_half(q, size, last, font.Glyph { advance: b.advance - letters, ..b }, false)
+    if empty <= 0.0 || !is_left { return }
+    word.width -= empty
+    word.gap = empty
+    word.trim = LOOSE
+}
+
+/// For `text-autospace`, which puts room where the two sides of 3 meet: 1 for ideographs, 2 for letters and digits of other
+/// scripts, unless they stand upright between ideographs. In `chinese` some signs go with those.
+priv fn side_of(c: u32, stand: Stand, chinese: bool) -> u8 {
+    if stand is .Together(_) { return 0 }
+    let side: u8 = if is_plain(c) { 2 } else if c is '!' | '#' | '%' | '&' | ',' | '.' | ':' | ';' | '?' | '@' | '\\' | 0xA1 | 0xA7 | 0xB6 | 0xBF | 0x2022 | 0x2032 | 0x2033 | 0x203B { if chinese { 2 } else { 0 } }
+        // The others of ASCII, numbers in circles, `Ⅳ`, and forms that are as wide as others.
+        else if c < 128 || c >= 0x2150 && c < 0x2C00 || c >= 0xFF00 && c < 0xFFF0 { 0 }
+        else {
+            let letter = std.text.is_alphabetic(std.text.Char(c))
+            if is_eastern(c) { if letter || c is 0x309B | 0x309C { 1 } else { 0 } }
+                // Of numbers only digits: not `²` and `½`.
+                else if letter || c > 0xBE && !(c >= 0x2070 && c < 0x20A0) && std.text.is_alphanumeric(std.text.Char(c)) { 2 } else { 0 }
+        }
+    if side == 2 && stand == .Down { 0 } else { side }
+}
+
+/// Puts room before glyph `g`, with which item `k` goes on after another script, and answers whether it is that glyph which has it.
+/// Beside text that runs the other way than the paragraph it goes to the letter before it, or else it would be at the far end.
+priv fn Work.part(mut w: Work, mut p: Passage, k: u64, before: Gap, g: u64, room: f32) -> bool {
+    let (own, last) = (p.items[k].level & 1, before.level & 1)
+    let here = own == last || own == p.level_at(Spot { item: k.to_u32(), ..START }) & 1
+    let i = if here { g } else { g.saturating_sub(1) }
+    if i >= w.t.glyphs.len() { return false }
+    // The pen goes from left to right.
+    if (if here { own == 0 } else { last == 1 }) { w.t.glyphs[i].x += room }
+    w.t.glyphs[i].advance += room
+    if !here && !p.words.is_empty() { p.words[p.words.len() - 1].width += room }
+    here
+}
+
+/// The character at `at`. Nearly all are ASCII.
+@inline
+priv fn char_at(text: str, at: u64) -> u32 {
+    let b = text.byte(at)
+    if b < 0x80 { b.to_u32() } else { text.scalar_at(at) }
+}
+
+/// Whether the text of a node has lines under, over or through it.
+priv fn Work.is_lined(w: Work, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if w.d.is_element(at) {
+            let s: view css.Style = w.c.style(at)
+            if s.text_decoration != 0 && s.display != .Contents { return true }
+            if s.float != .None || s.position is .Absolute | .Fixed || s.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable { return false }
+        }
+        at = css.flat_parent(w.d, at)
+    }
+    false
+}
+
+/// Splits text item `k` into words. `thai`: where words of Thai begin.
+priv fn Work.find_words(mut w: Work, mut p: Passage, k: u64, before: Gap, thai: Vec<u32>) -> Gap {
+    let gap = before
+    let item = p.items[k]
+    let space = w.white_space(p, item.style)
+    let how = w.breaking(item)
+    let whole = item.stand is .Together(_)
+    item.exact = w.ends_exactly(p.style) || is_framed(w.c, w.c.styles[item.style]) || w.is_lined(item.node)
+    p.items[k].exact = item.exact
+    let wraps = wraps_lines(space) && !whole
+    let anywhere = how.line == .Anywhere && wraps
+    // Where spaces take room like letters they are part of words.
+    let hangs = !(space is .Pre | .BreakSpaces) && !whole
+    let parts = w.c.styles[item.style].text_spacing.auto == .Normal
+    let chinese = parts && item.node.is_some() && css.language_of(w.d, item.node).split("-")[0] is "zh" | "yue"
+    let g = gap.glyph.to_u64()
+    let first = p.words.len().to_u32()
+    p.items[k].glyphs = gap.glyph
+    item.glyphs = gap.glyph
+    let to = item.to.to_u64()
+    let at = item.from.to_u64()
+    if item.kind == .Tab {
+        p.items[k].before = gap.free
+        return Gap { before: gap.last, last: ' ', side: 0, style: item.style, free: wraps, glyph: gap.glyph + 1, ..gap }
+    }
+    while at < to {
+        let c = char_at(p.text, at)
+        // Between two elements the text before the edge says whether a line may end there, as in Chrome.
+        // Text that doesn't wrap leaves that to the element around both.
+        let is_edge = at == item.from.to_u64() && (gap.text != item.style || gap.style != item.style) && !(gap.last is 0 | BOX)
+        let side = if is_edge && wraps_lines(w.white_space(p, gap.text)) { gap.text } else { gap.style }
+        let edge = if is_edge { w.breaking(Item { style: side, ..item }) } else { how }
+        // As in Chrome, a line may end before a space where nothing wraps, if that comes behind a box or behind two elements that ended.
+        let steps_down = c == ' ' && !wraps && at == item.from.to_u64() && (gap.last == BOX || gap.ended && !(gap.last is 0 | ' ')) && wraps_lines(w.white_space(p, gap.style))
+        // Wide spaces after an ordinary one may begin a line, as in Chrome.
+        let begins = if steps_down { true } else if gap.last == 0 && !gap.free || hangs && hangs_at_end(c) { gap.last == ' ' && c != ' ' && wraps }
+            else if c == ' ' { (gap.last == ' ' || anywhere || gap.last == BOX && space == .BreakSpaces) && wraps || gap.free && !hangs }
+            else if gap.free && !gap.shy { !is_line_end(c) }
+            else if gap.free { edge.line == .Anywhere || may_break(0, 0xAD, c, scalar_after(p.text, at), edge) }
+            else if gap.last == ' ' || !wraps_lines(w.white_space(p, side)) { false }
+            else if gap.last == BOX { c != 0xA0 || wraps_lines(w.white_space(p, gap.text)) }
+            else { edge.line == .Anywhere && !whole || may_break(gap.before, gap.last, c, scalar_after(p.text, at), Breaking { apart: gap.apart, ..edge }) || starts_syllable(p.text, at, c, thai) }
+        let (is_first, room) = (gap.last == 0, 0.0f32)
+        if gap.side != 0 && !gap.free && w.c.styles[gap.style].text_spacing.auto == .Normal && gap.side + side_of(c, item.stand, chinese) == 3 { room = w.font_size(gap.style) / 8.0 }
+        let goes_on = begins && (if gap.free { gap.soft } else { how.phrases && gap.last != BOX && !starts_phrase(p.text, at) })
+        // As in Chrome, text that runs the other way begins anew where it is about the narrowest width.
+        let joined = begins && gap.holds && !gap.free || begins && gap.before != 0 && !anywhere && at <= gap.turn.to_u64() + 4 && std.text.prev_grapheme(p.text, at) == gap.turn.to_u64()
+            && may_break(gap.before, gap.last, c, 0, how) && !may_break(0, gap.last, c, 0, how)
+        let stood = gap
+        gap.holds = false
+        if gap.level != item.level { gap.turn = at.to_u32() }
+        gap.style = item.style
+        gap.text = item.style
+        gap.free = false
+        gap.shy = false
+        gap.apart = false
+        gap.ended = false
+        // Letters after letters, which is what most text is, take no thought.
+        if how.word != .BreakAll && !anywhere {
+            // The two before that, and how large this one is.
+            let (one, two, size) = (at, at, plain_size(p.text, at, to))
+            while size > 0 {
+                let next = plain_size(p.text, at + size, to)
+                if next == 0 { break }
+                two = one
+                one = at
+                at += size
+                size = next
+            }
+            if at > one {
+                gap.before = if one > two { char_at(p.text, two) } else { gap.last }
+                gap.last = char_at(p.text, one)
+            }
+        }
+        // The word goes on until a space, or until the line may end.
+        while at < to {
+            let d = char_at(p.text, at)
+            if hangs && hangs_at_end(d) { break }
+            at = if d < 128 && (at + 1 == to || p.text.byte(at + 1) < 128) { at + 1 } else { std.num.min(std.text.next_grapheme(p.text, at), to) }
+            gap.before = gap.last
+            gap.last = d
+            if at == to { continue }
+            let e = char_at(p.text, at)
+            if parts && side_of(d, item.stand, chinese) + side_of(e, item.stand, chinese) == 3 { break }
+            if !wraps { continue }
+            // A joiner at the end keeps what comes next.
+            if d >= 128 && at >= 3 && p.text.matches_at(at - 3, "\u{200D}") && !anywhere { continue }
+            if d == ' ' || anywhere || space == .BreakSpaces && hangs_at_end(d) { break }
+            if e != ' ' && (may_break(gap.before, d, e, scalar_after(p.text, at), how) || starts_syllable(p.text, at, e, thai)) { break }
+        }
+        let word = Word { space: 0, end: 0, width: 0.0, gap: 0.0, trim: NOWHERE, before: begins && !goes_on, tied: goes_on, joined }
+        let begin = g
+        let parted = room > 0.0 && w.part(mut p, k, stood, g, room)
+        let wide = 0.0f64
+        while g < w.t.glyphs.len() && w.t.glyphs[g].at < at {
+            wide += w.t.glyphs[g].advance.to_f64()
+            g += 1
+        }
+        word.width = wide.to_f32()
+        // A letter that has no glyph of its own, such as the second one of a ligature, begins no word.
+        let next = if g < w.t.glyphs.len() { std.num.min(w.t.glyphs[g].at.to_u64(), to) } else { to }
+        while at < next && !(hangs && hangs_at_end(char_at(p.text, at))) {
+            gap.before = gap.last
+            gap.last = char_at(p.text, at)
+            at = std.num.min(std.text.next_grapheme(p.text, at), next)
+        }
+        word.space = g.to_u32()
+        // Before a space a bracket stays as it is.
+        if font.is_half(gap.last) || font.is_half(c) { w.fit_signs(item, c, if at < to && hangs_at_end(char_at(p.text, at)) { 0 } else { gap.last }, mut word, begin, g, is_first) }
+        if parted { word.lead = -room }
+        if wraps && at < to && g > begin && (item.exact || !hangs_at_end(char_at(p.text, at))) { word.free = w.let_go(p, item, (g - 1).to_u32()) }
+        if hangs && at < to && hangs_at_end(char_at(p.text, at)) {
+            let (is_wide, last) = (false, 0u32)
+            while at < to && hangs_at_end(char_at(p.text, at)) {
+                last = char_at(p.text, at)
+                let is_plain = last == ' '
+                at = if is_plain { at + 1 } else { std.text.next_grapheme(p.text, at) }
+                if is_plain && at < to && p.text.byte(at) >= 0x80 && !is_wide { break }
+                is_wide = is_wide || !is_plain
+            }
+            while g < w.t.glyphs.len() && w.t.glyphs[g].at < at {
+                word.gap += w.t.glyphs[g].advance
+                // As in Chrome nothing vanishes behind a wide one.
+                word.trim = if space == .PreWrap { NOWHERE } else if word.trim == HANGING || p.text.byte(w.t.glyphs[g].at.to_u64()) != ' ' { HANGING } else { std.num.min(word.trim, g.to_u32()) }
+                g += 1
+            }
+            // Behind a wide one a line may end as behind a hyphen, and not before a quote or `!`.
+            if last != ' ' { gap.before = gap.last }
+            gap.last = last
+        }
+        // Behind a `<wbr>` and a space a line may end even where text doesn't wrap.
+        if gap.last == ' ' || space == .BreakSpaces && hangs_at_end(gap.last) { gap.free = wraps || hangs && stood.free && word.space == begin }
+        word.end = g.to_u32()
+        p.words.push(word)
+        gap.side = side_of(gap.last, item.stand, chinese)
+        gap.level = item.level
+    }
+    p.items[k].words = Range { from: first, len: p.words.len().to_u32() - first }
+    gap.glyph = g.to_u32()
+    gap
+}

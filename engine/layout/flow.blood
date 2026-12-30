@@ -1,0 +1,1224 @@
+/// Normal flow: blocks below each other, with margins that collapse, floats, and boxes that make a
+/// formatting context of their own beside them.
+namespace layout
+
+/// A block formatting context while it is laid out. Places in it count from the content box of the box
+/// that makes it; `relate` turns them into places in the box around when all are known.
+pub struct Flow {
+    pub floats: Floats
+    /// Where the next thing goes, but for the margins in `above`: what comes may still add to them.
+    pub y: f32
+    priv above: Margins
+    /// The next thing is the first in a box that drops soft margins there: `Work.drops_margins`.
+    priv drops: bool
+    /// Boxes whose top edge is where those margins end.
+    priv open: Vec<BoxId>
+    /// Floats in such boxes.
+    priv waiting: Vec<Waiting>
+    /// A box that had to move below floats is exactly there, whatever the margins at its top are.
+    priv floor: Option<f32>
+    /// Those margins belong to an empty box that moved below floats. They stay in the box around it.
+    priv cleared: bool
+    /// Where the floats end that the boxes around it had to go below.
+    priv hold: f32 = AT_TOP
+    /// `line-clamp`: how many lines may come yet, 0 without a limit; then the last of them, where it ends or the outermost block with
+    /// it that did, and whether anything followed.
+    priv lines_left: u32
+    priv last_line: Option<u32>
+    priv end: f32
+    priv cut: bool = false
+    /// `text-box-trim` cuts below that line.
+    priv trims: bool = false
+    /// How far down letters, borders and boxes have come. The readings of a line may stand between them and the line.
+    priv low: f32
+    /// Margins count for nothing until something solid comes, because of `margin-trim`.
+    priv trimmed: bool = false
+    /// The outermost list item around the next thing whose first line hasn't come yet. Its marker will stand beside that.
+    beside: BoxId = NO_BOX
+    /// That was the block that ended last, and no line came.
+    priv bare: bool = false
+    /// What happened since the innermost block around the next thing began.
+    priv since: Since
+    /// How wide what goes across all columns is, in one that is about to be cut into some.
+    across: Option<f32> = .None
+}
+
+/// What the content of a block does to the flow it is in.
+@derive(Copy, Eq)
+priv struct Since {
+    /// The margins that came before anything solid.
+    priv top: Margins
+    /// Something solid came, first at `y`.
+    priv solid: bool
+    priv y: f32
+    /// The highest place that floats mattered at, or could have.
+    priv peak: f32
+    /// Something asked for a place below floats, something floats itself, and something went below floats that a box around it had to clear.
+    priv clears: bool
+    priv floats: bool
+    priv held: bool
+    /// The same as `Flow.low` for what is in here. The least of that which a line went by, and how far down things outside had come where
+    /// a line went by those.
+    priv low: f32
+    priv under: f32
+    priv leans: Option<f32>
+}
+
+/// The same for a block, so that it can be done again: in `room`, something solid as high as `height`, and then the margins `bottom`. `peak` counts from the
+/// first solid thing, and so do the floats in it, `puts`, and those from outside that it `saw`. Both are in `Work.puts`.
+@derive(Copy)
+priv struct Flowed {
+    priv room: Inner
+    priv top: Margins
+    priv solid: bool
+    priv height: f32
+    priv bottom: Margins
+    priv peak: f32
+    priv clears: bool
+    /// How much was free above it, if that made a difference, how far down letters from outside may come before they do, and how much
+    /// is below its last letters.
+    priv leans: Option<f32>
+    priv under: f32
+    priv low: Option<f32>
+    priv puts: Range = NOTHING
+    priv saw: Range = NOTHING
+}
+
+/// Margins that touch: the largest and the most negative one count.
+@derive(Copy, Eq)
+priv struct Margins {
+    priv most: f32
+    priv least: f32
+    /// The largest of those that only the browser's own style asks for, in quirks mode.
+    priv soft: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Waiting {
+    priv box: BoxId
+    priv left: f32
+    priv right: f32
+    /// Not a float, but this line of the block `box`, in which nothing is.
+    priv line: Option<u32> = .None
+}
+
+const NO_MARGINS: Margins = Margins { most: 0.0, least: 0.0 }
+/// In place of a height that isn't known yet: at the top of the box around.
+const AT_TOP: f32 = -FAR_AWAY
+
+priv fn margins_of(x: f32) -> Margins { Margins { most: x.max(0.0), least: x.min(0.0) } }
+
+priv fn Margins.join(a: Margins, b: Margins) -> Margins { Margins { most: a.most.max(b.most), least: a.least.min(b.least), soft: a.soft.max(b.soft) } }
+
+priv fn Margins.sum(m: Margins) -> f32 { m.most.max(m.soft) + m.least }
+
+priv fn Margins.hard(m: Margins) -> Margins { Margins { soft: 0.0, ..m } }
+
+pub fn Flow.new() -> Flow {
+    Flow {
+        floats: Floats.new(), y: 0.0, above: NO_MARGINS, drops: false, open: [], waiting: [], floor: .None, cleared: false, lines_left: 0,
+        last_line: .None, end: 0.0, low: 0.0, since: NOTHING_YET,
+    }
+}
+
+const NOTHING_YET: Since = Since { top: NO_MARGINS, solid: false, y: 0.0, peak: FAR_AWAY, clears: false, floats: false, held: false, low: -FAR_AWAY, under: FAR_AWAY, leans: .None }
+
+/// Everything that happened, when `b` came after `a`.
+priv fn Since.and(a: Since, b: Since) -> Since {
+    Since {
+        top: if a.solid { a.top } else { a.top.join(b.top) }, solid: a.solid || b.solid, y: if a.solid { a.y } else { b.y }, peak: a.peak.min(b.peak),
+        clears: a.clears || b.clears, floats: a.floats || b.floats, held: a.held || b.held, low: a.low.max(b.low),
+        under: a.under.min(b.under).min(if b.leans is .Some(low) && low <= a.low { low } else { FAR_AWAY }),
+        leans: if a.leans.is_none() && b.leans is .Some(low) && low > a.low { b.leans } else { a.leans },
+    }
+}
+
+/// Letters, a border or a box reach down to `y`.
+fn Flow.touch(mut f: Flow, y: f32) {
+    f.low = f.low.max(y)
+    f.since.low = f.since.low.max(y)
+}
+
+/// A line asks how much is free above it.
+fn Flow.lean(mut f: Flow) {
+    if f.since.low >= f.low { f.since.under = f.since.under.min(f.low) } else if f.since.leans.is_none() { f.since.leans = .Some(f.low) }
+}
+
+/// The height at which something solid would stand now.
+fn Flow.here(f: Flow) -> f32 { f.floor ?? f.y + f.above.sum() }
+
+/// The margins above the next thing, along with these.
+priv fn Flow.with(f: Flow, m: Margins) -> Margins { f.above.join(if f.drops { m.hard() } else { m }) }
+
+/// More margins come.
+priv fn Flow.add(mut f: Flow, m: Margins) {
+    if f.trimmed { return }
+    f.above = f.with(m)
+    if !f.since.solid { f.since.top = f.since.top.join(m) }
+}
+
+/// No float below this height can matter to what is here.
+priv fn Flow.highest(f: Flow) -> f32 { f.floor ?? f.y + f.above.least }
+
+/// What comes now goes by where floats end.
+fn Flow.ask_floats(mut f: Flow) {
+    f.since.clears = true
+    f.since.peak = f.since.peak.min(f.highest())
+}
+
+/// Where a line would be if one came now. It isn't at `f.y` before the margins and floats above it are taken care of.
+fn Flow.line_top(f: Flow) -> f32 { f.floor ?? f.y + f.above.sum() }
+
+/// Lays out the content of `b` in a formatting context of its own, and answers its height.
+pub fn Work.place_flow(mut w: Work, b: BoxId, inner: Inner) -> f32 {
+    let s = w.block_style(b)
+    if has_columns(s) { return w.place_columns(b, s, inner) }
+    let f = Flow.new()
+    f.floats.near = w.near()
+    f.lines_left = w.c.styles[w.t.boxes[b.i].style].clamp()
+    f.trims = w.trims(b) & 2 != 0
+    f.low = -w.t.boxes[b.i].padding.top
+    f.drops = w.drops_margins(b)
+    w.flow_content(b, mut f, 0.0, inner)
+    // The page keeps those at its end.
+    if w.drops_margins(b) && !w.d.is_tag(w.t.boxes[b.i].node, .Body) { f.above = f.above.hard() }
+    let (x, y) = w.corner(b)
+    w.relate(b, -x, -y)
+    if f.cut { return f.end }
+    let height = f.here().max(f.floats.end(.Both)).max(0.0)
+    if height == 0.0 || f.bare { height.max(w.marker_height(b)) } else { height }
+}
+
+fn Work.flow_content(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: Inner) { w.flow_children(b, mut f, left, inner, NO_BOX, NO_BOX) }
+
+/// The same for the children of `b` after one of them and up to another, neither of them included. `NO_BOX` stands for no such
+/// limit.
+fn Work.flow_children(mut w: Work, b: BoxId, mut f: Flow, left: f32, inner: Inner, after: BoxId, until: BoxId) {
+    let trims = w.trims(b)
+    if after.is_none() { w.info[b.i].pushed_in = -FAR_AWAY }
+    // shortcut: not where lines follow each other to the right, until a list there has markers larger than its text
+    if after.is_none() && f.beside.is_none() && w.info[b.i].mode != .VerticalLr && w.marker_reach(b).is_some() { f.beside = b }
+    if after.is_none() && f.beside == b && w.marks_alone(b) {
+        w.settle_below(mut f)
+        w.info[b.i].pushed_in = f.y
+        f.y += w.marker_height(b)
+        f.touch(f.y)
+        f.beside = NO_BOX
+    }
+    // The box ends with the last line of `line-clamp`, if that is in here and something follows it, or with the block that has it.
+    let is_over = f.last_line.is_some()
+    let last: Option<(f32, Margins)> = .None
+    if w.info[b.i].passage.is_some() {
+        w.break_lines(b, mut f, left, inner, trims)
+        if !is_over && f.cut { f.y = f.end }
+        w.end_item(b, mut f, after.is_none())
+        return
+    }
+    // The margins that reach the edges of the box from inside.
+    let (trim, outside, was) = (w.block_style(b).margin_trim, f.above, f.trimmed)
+    if trim & 1 != 0 && after.is_none() { f.trimmed = true }
+    w.pass_trims(b, trims)
+    let noted = w.info[b.i].found
+    while noted.is_some() && noted.i < after.i { noted = w.info[noted.i].after }
+    let c = w.next_child(b, after)
+    while c != until {
+        noted = w.note_absolute(b, f, left, inner.width, noted, c.i)
+        if w.is_in_flow(c, b) {
+            if w.style_float(c) != .None { w.float(c, mut f, left, inner) } else {
+                w.cut_after_last(mut f)
+                if w.is_apart(c) { w.flow_apart(c, b, mut f, left, inner) } else { w.flow_block(c, b, mut f, left, inner) }
+                if !is_over && last.is_none() && f.last_line.is_some() { last = .Some((f.y, f.above)) }
+            }
+        }
+        c = w.t.boxes[c.i].next
+    }
+    if trim & 2 != 0 && until.is_none() { f.above = if f.since.solid { NO_MARGINS } else { outside } }
+    f.trimmed = f.trimmed && was
+    if f.cut && last is .Some((y, above)) {
+        f.y = y
+        f.above = above
+        f.end = y
+    }
+    w.end_item(b, mut f, after.is_none())
+    let _ = w.note_absolute(b, f, left, inner.width, noted, if until.is_some() { until.i } else { NOWHERE })
+}
+
+/// `begun`: the first line in `b` was among what was laid out now.
+priv fn Work.end_item(mut w: Work, b: BoxId, mut f: Flow, begun: bool) {
+    f.bare = f.beside == b
+    if f.bare { f.beside = NO_BOX }
+    if !begun { return }
+    let line = w.info[b.i].pushed_in
+    if line > -FAR_AWAY { w.push_marker(b, f, line) } else { w.info[b.i].pushed_in = 0.0 }
+}
+
+/// The child of `b` after another one, or the first after `NO_BOX`.
+@inline
+fn Work.next_child(w: Work, b: BoxId, after: BoxId) -> BoxId { if after.is_none() { w.t.boxes[b.i].first } else { w.t.boxes[after.i].next } }
+
+/// `text-box-trim`: 1 for the first line and 2 for the last.
+fn trim_bits(s: css.Style) -> u8 { match s.text_box_trim { .None => 0, .TrimStart => 1, .TrimEnd => 2, .TrimBoth => 3 } }
+
+/// `text-box-trim` of `b`, and what boxes around it want of it, as in `Info.trims`. An edge of its own keeps those out.
+fn Work.trims(w: Work, b: BoxId) -> u8 {
+    if w.info[b.i].role == .RubyText { return 3 }
+    let own = trim_bits(w.block_style(b))
+    if w.info[b.i].trims == 0 { return own }
+    let (_, to_y) = w.corner(b)
+    let (_, down) = w.around(b)
+    own | w.info[b.i].trims & ((if to_y == 0.0 { 1 } else { 0 }) | (if down == to_y { 2 } else { 0 }))
+}
+
+/// Tells the first and the last child in the flow of `b` about them.
+priv fn Work.pass_trims(mut w: Work, b: BoxId, trims: u8) {
+    let first = true
+    let last = NO_BOX
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if w.is_in_flow(c, b) && w.style_float(c) == .None {
+            w.trim(c, if first { trims & 1 } else { 0 })
+            first = false
+            last = c
+        }
+        c = w.t.boxes[c.i].next
+    }
+    if trims & 2 != 0 && last.is_some() { w.trim(last, w.info[last.i].trims | 2) }
+}
+
+priv fn Work.trim(mut w: Work, b: BoxId, trims: u8) {
+    if w.info[b.i].trims == trims { return }
+    w.info[b.i].trims = trims
+    // Its height isn't what it was.
+    w.info[b.i].last = .None
+    w.info[b.i].known = 0
+}
+
+/// Notes where the absolutely positioned boxes that come before box number `until` would be if they were
+/// here: as blocks, or in a line. `from` is the first that isn't done, and so is the answer.
+priv fn Work.note_absolute(mut w: Work, b: BoxId, f: Flow, left: f32, width: f32, from: BoxId, until: u32) -> BoxId {
+    let a = from
+    while a.is_some() && a.i < until {
+        let y = if f.open.is_empty() { f.here() } else { AT_TOP }
+        if w.c.styles[w.t.boxes[a.i].style].was_inline {
+            let ((l, r), rtl) = (f.floats.room(y, 0.0, left, left + width), w.is_rtl(b))
+            // Where lines begin isn't up to an inline element around them.
+            let block = b
+            while w.t.boxes[block.i].kind == .Inline { block = w.t.boxes[block.i].parent }
+            let style = w.info[block.i].text_style
+            let indent = w.indents(block, style, width).first
+            w.stand_alone(a, rtl, w.aligned(style, rtl, l, r, 0.0, 0.0, true) + if rtl { -indent } else { indent }, y)
+        } else { w.stand_in(a, b, left, width, y, 0.0, w.is_rtl(b)) }
+        a = w.info[a.i].after
+    }
+    a
+}
+
+/// Whether flow says where `c` goes in `b`. Bullets and legends have places of their own.
+fn Work.is_in_flow(w: Work, c: BoxId, b: BoxId) -> bool { w.t.boxes[c.i].kind != .Marker && !w.is_out(c) && c != w.info[b.i].legend }
+
+/// Absolutely positioned boxes are out of the flow.
+pub fn Work.is_out(w: Work, b: BoxId) -> bool { w.c.styles[w.t.boxes[b.i].style].position is .Absolute | .Fixed }
+
+/// Which side a box floats to: nothing does in a formula. The sign for a picture that is missing does so without a style.
+pub fn Work.style_float(w: Work, b: BoxId) -> css.Float {
+    let x: view Box = w.t.boxes[b.i]
+    if x.style == 0 && x.pseudo == .Before { return .Left }
+    let side = w.c.styles[x.style].float
+    if side != .None && x.parent.is_some() && w.info[x.parent.i].role.is_math() { return .None }
+    // Lines of the block around it say where they begin.
+    match side {
+        .InlineStart => if w.is_rtl(w.info[b.i].within) { .Right } else { .Left }
+        .InlineEnd => if w.is_rtl(w.info[b.i].within) { .Left } else { .Right }
+        side => side
+    }
+}
+
+/// Past the floats on which side it goes down.
+fn Work.style_clear(w: Work, b: BoxId) -> css.Clear { w.clear_of(b, w.block_style(b).clear) }
+
+/// The same for this `clear`, which a `<br>` has though it is no block.
+fn Work.clear_of(w: Work, b: BoxId, clear: css.Clear) -> css.Clear {
+    match clear {
+        .InlineStart => if w.is_rtl(w.info[b.i].within) { .Right } else { .Left }
+        .InlineEnd => if w.is_rtl(w.info[b.i].within) { .Left } else { .Right }
+        side => side
+    }
+}
+
+pub fn Work.is_rtl(w: Work, b: BoxId) -> bool {
+    // The page and its root go the way of `<body>`.
+    let n = if b == PAGE || w.t.boxes[b.i].parent == PAGE && w.t.boxes[b.i].node == w.d.html() { page_leader(w.d, w.c) } else { dom.NONE }
+    (if n.is_some() { w.c.style(n).direction } else { w.c.styles[w.info[b.i].text_style].direction }) == .Rtl
+}
+
+/// Whether a box in the flow makes a formatting context of its own.
+pub fn Work.is_apart(w: Work, b: BoxId) -> bool {
+    if w.t.boxes[b.i].kind == .Replaced { return true }
+    if w.is_plain(b) { return w.info[b.i].role is .Table | .FlowRoot || w.info[b.i].role.is_math() }
+    if w.turns && w.info[b.i].mode != w.info[b.i].outer { return true }
+    if !(w.info[b.i].role is .Block | .ListItem | .Inline) || w.d.is_tag(w.t.boxes[b.i].node, .Fieldset) { return true }
+    let s: view css.Style = w.c.styles[w.t.boxes[b.i].style]
+    let (across, down) = w.scrolls(b)
+    // `clip` alone keeps nothing in.
+    across && s.overflow_x != .Clip || down && s.overflow_y != .Clip || s.align_content != .Normal || w.is_button(b) || !(s.container is .Normal | .ScrollState)
+        || kept_in(s) & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0 || has_columns(s)
+        || s.column_span && w.columned > 0
+}
+
+// --- Margins ------------------------------------------------------------------------------------
+
+/// Whether the margins that the browser gives to headings, lists and the like count for nothing at the top of `b`: in the
+/// page and in cells, in quirks mode.
+priv fn Work.drops_margins(w: Work, b: BoxId) -> bool {
+    let x: view Box = w.t.boxes[b.i]
+    w.d.quirks && (x.node.is_some() && w.d.is_tag(x.node, .Body) || w.info[b.i].role == .TableCell)
+}
+
+/// The margin above or below a box. As in Chrome, the one below an `empty` box is soft where the one above it is.
+priv fn Work.margin_at(w: Work, b: BoxId, below: bool, empty: bool = false) -> Margins {
+    let x: view Box = w.t.boxes[b.i]
+    let out = margins_of(if below { x.margin.bottom } else { x.margin.top })
+    if empty && w.d.quirks && x.node.is_some() && w.c.styles[x.style].own_margins & 1 == 0 && (w.d.is_tag(x.node, .Form) || has_soft_top(w.d.tag_name(x.node))) { return Margins { most: 0.0, soft: out.most, ..out } }
+    if !w.d.quirks || out.most == 0.0 || x.node.is_none() || w.c.styles[x.style].own_margins & (if below { 2 } else { 1 }) != 0 { return out }
+    let is_soft = if below { w.d.tag_name(x.node) is "p" | "pre" | "listing" | "xmp" } else { has_soft_top(w.d.tag_name(x.node)) }
+    if is_soft { Margins { most: 0.0, least: 0.0, soft: out.most } } else { out }
+}
+
+priv fn has_soft_top(tag: str) -> bool { tag is "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "dir" | "menu" | "pre" | "listing" | "xmp" | "plaintext" | "blockquote" }
+
+/// Something solid comes: the margins above are what they are now.
+pub fn Work.settle(mut w: Work, mut f: Flow) {
+    f.y = f.here()
+    f.above = NO_MARGINS
+    f.drops = false
+    f.floor = .None
+    f.cleared = false
+    f.trimmed = false
+    if !f.since.solid {
+        f.since.solid = true
+        f.since.y = f.y
+    }
+    f.since.peak = f.since.peak.min(f.y)
+    w.place_open(mut f, f.y)
+}
+
+/// The same for blocks and lines: as in Chrome, their margins don't bring them above the floats that a box around them had to go below.
+pub fn Work.settle_below(mut w: Work, mut f: Flow) {
+    if f.here() < f.hold {
+        f.floor = .Some(f.hold)
+        f.since.held = true
+    }
+    w.settle(mut f)
+}
+
+/// The boxes whose top wasn't known are at `y`, and so are the floats in them.
+priv fn Work.place_open(mut w: Work, mut f: Flow, y: f32) {
+    for b in f.open { w.t.boxes[b.i].y = y }
+    f.open.clear()
+    let waiting = std.mem.take(mut f.waiting)
+    for x in waiting { if x.line is .Some(i) { w.stand_beside(x.box, i, f, y, x.left, x.right) } else { w.put_float(x.box, mut f, x.left, x.right, y) } }
+}
+
+/// The margins that meet at the top edge of `b`: its own, and those of the blocks that what is in it begins with.
+// shortcut: an empty block is the last of them, until a page has one with a larger margin after it
+priv fn Work.leading(mut w: Work, b: BoxId, width: f32) -> Margins {
+    let (out, at) = (w.margin_at(b, false), b)
+    loop {
+        if w.is_apart(at) || w.corner(at).1 > 0.0 || w.info[at.i].passage.is_some() { return out }
+        if w.info[at.i].was.is_some() && w.info[at.i].flowed is .Some(x) { return out.join(x.top) }
+        let space = w.info[at.i].last
+        w.open_up(at)
+        w.info[at.i].last = space
+        let c = w.next_child(at, NO_BOX)
+        while c.is_some() && (!w.is_in_flow(c, at) || w.style_float(c) != .None) { c = w.t.boxes[c.i].next }
+        if c.is_none() { return out }
+        if !w.is_plain(c) { w.frame(c, w.style(c), width) }
+        out = out.join(w.margin_at(c, false))
+        at = c
+    }
+}
+
+/// Moves a box below the floats that `clear` names, if its top edge would be higher with the margins `all` at it. Answers whether
+/// it did. If not, its own margin joins the others.
+priv fn Work.clear_floats(mut w: Work, mut f: Flow, clear: css.Clear, own: Margins, all: Margins) -> bool {
+    let (above, top) = (f.above, f.since.top)
+    f.add(own)
+    if clear == .None { return false }
+    f.ask_floats()
+    let waits = false
+    for x in f.waiting {
+        if x.line.is_some() { continue }
+        let side = w.style_float(x.box)
+        waits = waits || clear == .Both || side == .Left && clear == .Left || side == .Right && clear == .Right
+    }
+    if !waits && f.floats.end(clear) < (f.floor ?? f.y + f.with(all).sum()) { return false }
+    // Its margin doesn't touch those above any more.
+    f.above = above
+    f.since.top = top
+    w.settle(mut f)
+    f.add(own)
+    f.floor = .Some(f.floats.end(clear))
+    true
+}
+
+// --- Blocks -------------------------------------------------------------------------------------
+
+/// Lays out `c`, a block in the flow of `b`.
+priv fn Work.flow_block(mut w: Work, c: BoxId, b: BoxId, mut f: Flow, left: f32, inner: Inner) {
+    let same = w.keeps_room(c, b, inner)
+    let height = w.fit_block(c, b, left, inner)
+    let x = w.t.boxes[c.i].x
+    let clear = w.style_clear(c)
+    let margin = w.margin_at(c, false)
+    let cleared = w.clear_floats(mut f, clear, margin, if f.floats.end(clear) > -FAR_AWAY { w.leading(c, inner.width) } else { margin })
+    // Floats that reach further down in the box around than the margins do hold an empty box, even one that is below them.
+    // The standard doesn't have that, but Chrome does, and there is such a box at the end of many old pages' columns.
+    let is_held = !cleared && clear != .None && f.since.solid && f.floats.end(clear) - f.since.y >= f.above.sum()
+    let hold = f.hold
+    if clear != .None { f.hold = hold.max(f.floats.end(clear)) }
+    let depth = f.open.len()
+    f.open.push(c)
+    let (across, down) = w.around(c)
+    let (to_x, to_y) = w.corner(c)
+    if to_y > 0.0 {
+        w.settle_below(mut f)
+        f.y += to_y
+        if w.t.boxes[c.i].border.top > 0.0 { f.touch(f.y - w.t.boxes[c.i].padding.top) }
+    }
+    // Percentages of a height that nobody set: they see through boxes that only the layout needed, and quirks mode looks
+    // further out.
+    let room = Inner { width: (w.t.boxes[c.i].width - across).max(0.0), height: .None }
+    room.height = if height is .Some(h) { .Some(h - down) } else if w.is_plain(c) { inner.height } else { ratio_inside(w, c, w.block_style(c), Inner { around: inner.height, ..room }) }
+    if room.height is .None && w.d.quirks && w.info[b.i].role != .TableCell { room.height = w.quirk_height(c, inner.height) }
+    if !same || w.columned > 0 || !w.flow_again(c, mut f, x + to_x, room) {
+        let (space, was) = (w.info[c.i].last, w.info[c.i].was)
+        let is_wider = w.info[c.i].flowed is .Some(x) && x.room.width != room.width
+        w.open_up(c, is_wider)
+        w.info[c.i].last = space
+        if w.shallow && was.is_some() {
+            w.flow_past(c, was, mut f, x + to_x)
+            f.hold = hold
+            return w.end_block(c, mut f, depth, height, inner.height, cleared, .None)
+        }
+        let (before, first, waits, letter) = (f.since, f.floats.all.len(), !f.waiting.is_empty(), f.floats.letter)
+        f.since = NOTHING_YET
+        if w.drops_margins(c) { f.drops = true }
+        // Nothing goes across all columns from inside of what keeps fixed boxes to itself.
+        let across = f.across
+        if across.is_some() && !w.is_plain(c) && holds_placed(w.c.styles[w.t.boxes[c.i].style], false, false, true) { f.across = .None }
+        w.flow_content(c, mut f, x + to_x, room)
+        f.across = across
+        // They are gone for good.
+        if w.drops_margins(c) { f.since.top = f.since.top.hard() }
+        w.info[c.i].flowed = if f.bare { .None } else { f.done_since(room) }
+        if w.info[c.i].flowed is .Some(x) { w.info[c.i].flowed = w.note_floats(x, f, first, waits, letter, w.t.boxes[c.i].x + to_x) }
+        w.info[c.i].baselines = NOT_ASKED
+        f.since = before.and(f.since)
+    }
+    f.hold = hold
+    let own = w.margin_at(c, false).join(if w.info[c.i].flowed is .Some(x) { x.top } else { NO_MARGINS })
+    w.end_block(c, mut f, depth, height, inner.height, cleared, if is_held { .Some(own) } else { .None })
+}
+
+/// What the block that ends did to the flow, if it would do the same anywhere else with the same floats.
+priv fn Flow.done_since(f: Flow, room: Inner) -> Option<Flowed> {
+    let x = f.since
+    // A list item in it without a line of its own is as high as its marker only where no other one waits for a line as well.
+    if x.held || f.cleared || !f.waiting.is_empty() || f.lines_left > 0 || f.last_line.is_some() || f.beside.is_some() { return .None }
+    .Some(if x.solid {
+        let leans: Option<f32> = if x.leans is .Some(low) { .Some(x.y - low) } else { .None }
+        let low: Option<f32> = if x.low > -FAR_AWAY { .Some(f.y - x.low) } else { .None }
+        // Nowhere stays nowhere, wherever this block is.
+        let under = if x.under == FAR_AWAY { FAR_AWAY } else { x.under - x.y }
+        Flowed { room, top: x.top, solid: true, height: f.y - x.y, bottom: f.above, peak: x.peak - x.y, clears: x.clears, leans, under, low }
+    } else { Flowed { room, top: x.top, solid: false, height: 0.0, bottom: NO_MARGINS, peak: 0.0, clears: x.clears, leans: .None, under: FAR_AWAY, low: .None } })
+}
+
+/// `x` with the floats from before that block which mattered to it, and with its own. There were `first`, and the last `letter`. `None` if it can't be done
+/// again: it saw a shape or a first letter, or has one itself, or something of a box around `waits` for a place.
+priv fn Work.note_floats(mut w: Work, x: Flowed, f: Flow, first: u64, waits: bool, letter: (css.Float, f32), left: f32) -> Option<Flowed> {
+    let (since, x) = (f.since, x)
+    if !is_above(letter.1, since.peak, since.clears) { return .None }
+    let to = if since.clears || since.floats || !x.solid { FAR_AWAY } else { f.y }
+    let saw = f.floats.in_sight(first, Sight { left, top: since.y, from: since.peak, to, touches: since.clears })?
+    if !x.solid && !saw.is_empty() { return .None }
+    let puts: Vec<(bool, Area)> = if !since.floats { [] } else if x.solid && !waits && f.floats.letter == letter { f.floats.since(first, left, since.y)? } else { return .None }
+    x.saw = Range { from: w.puts.len().to_u32(), len: saw.len().to_u32() }
+    w.puts.append_move(saw)
+    x.puts = Range { from: w.puts.len().to_u32(), len: puts.len().to_u32() }
+    w.puts.append_move(puts)
+    .Some(x)
+}
+
+/// Puts the floats that a block saw when it did `x` into `f`, which begins with its content.
+fn Work.show_floats(w: Work, x: Flowed, mut f: Flow) {
+    let y = f.floor ?? x.top.sum()
+    for k in x.saw.from..x.saw.from + x.saw.len { f.floats.hold(w.puts[k].0, w.puts[k].1.moved(0.0, y)) }
+}
+
+/// Whether a block sees the same floats as when it did `x`, now that its first solid thing would stand at `y`, and they matter to it from height `from` on.
+priv fn Work.sees_same(w: Work, x: Flowed, f: Flow, left: f32, y: f32, from: f32) -> bool {
+    if !is_above(f.floats.letter.1, from, x.clears) { return false }
+    let to = if x.clears || x.puts.len > 0 { FAR_AWAY } else { y + x.height }
+    let now = f.floats.in_sight(f.floats.all.len(), Sight { left, top: y, from, to, touches: x.clears }) ?? return false
+    if now.len() != x.saw.len.to_u64() { return false }
+    for i in 0..now.len() {
+        let ((right, a), (was_right, b)) = (now[i], w.puts[x.saw.from.to_u64() + i])
+        if right != was_right || [a.left - b.left, a.top - b.top, a.right - b.right, a.bottom - b.bottom].any({ d => d.abs() > SLACK }) { return false }
+    }
+    true
+}
+
+/// Does to the flow what a block that keeps its inside did before, if that comes to the same here.
+/// `left`: where the content of `c` begins.
+priv fn Work.flow_again(mut w: Work, c: BoxId, mut f: Flow, left: f32, room: Inner) -> bool {
+    if w.info[c.i].was.is_none() || f.beside.is_some() { return false }
+    let .Some(x) = w.info[c.i].flowed else { return false }
+    // An empty list item is as high as its bullet, which only shows from inside.
+    if x.room != room || f.lines_left > 0 || f.last_line.is_some() || !f.waiting.is_empty() || !x.solid && w.info[c.i].role == .ListItem { return false }
+    let y = f.floor ?? f.y + f.with(x.top).sum()
+    // What is cleared before anything solid came depends on how far the margins had come by then.
+    let from = if x.clears { (y + x.peak).min(f.floor ?? f.highest() + x.top.least) } else { y + x.peak }
+    if x.solid && y < f.hold || (x.solid || x.clears) && !w.sees_same(x, f, left, y, from) { return false }
+    if x.leans is .Some(free) && (y - f.low - free).abs() > SLACK || x.solid && f.low > y + x.under + SLACK { return false }
+    if x.leans.is_some() { f.lean() }
+    f.add(x.top)
+    if x.clears {
+        f.since.clears = true
+        f.since.peak = f.since.peak.min(from)
+    }
+    if x.solid {
+        w.settle(mut f)
+        f.since.peak = f.since.peak.min(f.y + x.peak)
+        f.since.under = f.since.under.min(f.y + x.under)
+        if x.puts.len > 0 { f.since.floats = true }
+        for k in x.puts.from..x.puts.from + x.puts.len { f.floats.hold(w.puts[k].0, w.puts[k].1.moved(left, f.y)) }
+        f.y += x.height
+        f.above = x.bottom
+        if x.low is .Some(below) { f.touch(f.y - below) }
+    }
+    f.bare = false
+    true
+}
+
+/// Goes on behind block `c`, which has to be made in the next round, as if it came out as the last time: or all that follows would stand elsewhere until then,
+/// and beside other floats. `was`: its box in the last layout.
+priv fn Work.flow_past(mut w: Work, c: BoxId, was: BoxId, mut f: Flow, left: f32) {
+    let .Some(x) = w.info[c.i].flowed else {
+        w.settle(mut f)
+        f.y += (w.old.boxes[was.i].height - w.around(c).1).max(0.0)
+        return
+    }
+    f.add(x.top)
+    if !x.solid { return }
+    w.settle(mut f)
+    for k in x.puts.from..x.puts.from + x.puts.len { f.floats.hold(w.puts[k].0, w.puts[k].1.moved(left, f.y)) }
+    f.y += x.height
+    f.above = x.bottom
+}
+
+/// Settles the height of a block after its content, and what its margins do. `held`: its own margins, if floats hold it when
+/// it is empty.
+priv fn Work.end_block(mut w: Work, c: BoxId, mut f: Flow, depth: u64, set: Option<f32>, basis: Option<f32>, cleared: bool, held: Option<Margins>) {
+    let (_, down) = w.around(c)
+    let (_, to_y) = w.corner(c)
+    let margin = w.margin_at(c, true)
+    let empty = f.open.len() > depth
+    let end = down - to_y
+    // Without an edge below, the margins at the end go on below the box.
+    let keeps = end > 0.0 || f.cleared
+    let inside = if empty { 0.0 } else { (if keeps { f.here() } else { f.y }) - w.t.boxes[c.i].y - to_y }
+    if empty || f.bare { inside = inside.max(w.marker_height(c)) }
+    let natural = inside.max(0.0) + down
+    let height = if set is .Some(h) { w.bound_by(c, h, natural, basis) } else {
+        // `<body>` fills what its margins leave, with those that went through its edges.
+        let taken: Option<f32> = if w.d.quirks && !empty { .Some(w.t.boxes[c.i].y + (if keeps { margin } else { f.above.join(margin) }).sum()) } else { .None }
+        w.auto_height(c, natural, basis, down, taken)
+    }
+    w.t.boxes[c.i].height = height
+    if empty && height <= 0.0 {
+        // Its margins touch each other and what is around.
+        if depth == 0 { w.place_open(mut f, f.here()) }
+        if cleared || held.is_some() {
+            let here = f.here()
+            f.above = held ?? f.above
+            f.y = here - f.above.sum()
+            f.floor = .None
+            f.cleared = true
+        }
+        f.add(w.margin_at(c, true, true))
+        return
+    }
+    if empty { w.settle_below(mut f) }
+    // One without any line has its marker where that would begin.
+    if empty || f.bare { w.push_marker(c, f, w.t.boxes[c.i].y + to_y) }
+    f.y = w.t.boxes[c.i].y + height
+    if w.t.boxes[c.i].border.bottom > 0.0 { f.touch(f.y) }
+    if empty || keeps || set.is_some() || (height - natural).abs() > SLACK || w.block_style(c).aspect_ratio.is_some() {
+        f.above = NO_MARGINS
+        f.cleared = false
+    }
+    f.add(margin)
+}
+
+/// The height of a border box that no style sets, given that of what is in it.
+/// `taken`: how much of the room in the box around its margins take, once these have collapsed.
+pub fn Work.auto_height(w: Work, b: BoxId, natural: f32, basis: Option<f32>, around: f32, taken: Option<f32> = .None) -> f32 {
+    let s = w.block_style(b)
+    w.stretch_heights(b, mut s, basis)
+    let around = around - w.legend_room(b)
+    // A grid without anything in it has its rows, and got these as its height already.
+    // Only a layout with what nobody sees has something in the box behind a summary while that is closed.
+    let shut = w.opens && w.info[b.i].role == .FlowRoot && w.t.boxes[b.i].node.is_none() && w.d.is_tag(w.t.boxes[w.t.boxes[b.i].parent.i].node, .Details)
+    let content = if shut || hides_height(s) && !(w.info[b.i].role is .Grid | .InlineGrid) { around + (w.own_size(b, s).1 ?? 0.0) } else { natural }
+    let height = content
+    let (cell, table) = (w.info[b.i].role == .TableCell, is_table(w.info[b.i].role))
+    let least = 0.0f32
+    if s.aspect_ratio is .Some(ratio) && ratio > 0.0 && !cell {
+        let (across, down) = w.beside_ratio(b, s)
+        least = by_ratio((w.t.boxes[b.i].width - across) / ratio) + down
+        height = if table { height } else if w.outgrows_ratio(b, s) { w.calced(b, .MinHeight, height, basis, around).max(least) } else { least }
+        // For `min-content` and its kin that is what the content asks for.
+        content = least
+    }
+    // In quirks mode the page fills the window, unless it says how high it is, stands in a line, or isn't in the flow.
+    if w.d.quirks && basis is .Some(room) && w.fills_page(b) && s.height is .Auto && !s.calculated && !(s.position is .Absolute | .Fixed) && s.float == .None && w.info[b.i].role != .InlineBlock
+        && !table && !hides_height(s) && (s.aspect_ratio.is_none() || s.min_height is .Auto) {
+        height = height.max(room - (taken ?? w.t.boxes[b.i].margin.top + w.t.boxes[b.i].margin.bottom))
+    }
+    if s.calculated && !cell { height = w.bound_by(b, w.calced(b, .Height, height, basis, around), natural, basis) }
+    if !cell && !table {
+        let high = w.limit_height(s, height, basis, around)
+        // The content as a bound says more than `max-height`.
+        return if is_by_content(w.heights_set(b).2) { w.bound_by(b, high, content, basis) } else { high.max(w.least_height(b)) }
+    }
+    // https://quirks.spec.whatwg.org/#the-collapsing-table-quirk
+    if table && w.d.quirks && w.info[b.i].table is .Some(n) && w.tables[n].groups.is_empty() { return natural }
+    // Tables and cells are at least as high as their style says. In quirks mode it says so for all of the cell.
+    // `min-height` means nothing in a table, as in other browsers.
+    let edges = if w.d.quirks && cell { 0.0 } else { around }
+    if cell { return height.max(w.sized(s, s.height, basis, edges) ?? 0.0) }
+    height.max(w.limit_height(s, w.sized(s, s.height, basis, edges) ?? least, basis, 0.0))
+}
+
+/// Whether a box with a ratio grows with its content, since nothing else says how small it may get.
+fn Work.outgrows_ratio(w: Work, b: BoxId, s: css.Style) -> bool { s.min_height is .Auto && !clips_down(s) && !(w.heights_set(b).0 is .Length(_) | .Stretch) }
+
+pub fn Work.fills_page(w: Work, b: BoxId) -> bool {
+    let n = w.t.boxes[b.i].node
+    n.is_some() && (w.d.is_tag(n, .Html) || w.d.is_tag(n, .Body)) && w.t.boxes[b.i].pseudo == .None
+}
+
+/// What percentages in a box of automatic height count from in quirks mode.
+pub fn Work.quirk_height(w: Work, b: BoxId, basis: Option<f32>) -> Option<f32> {
+    let .Some(height) = basis else { return .None }
+    if !w.fills_page(b) { return basis }
+    let (_, down) = w.around(b)
+    .Some((height - down - w.t.boxes[b.i].margin.top - w.t.boxes[b.i].margin.bottom).max(0.0))
+}
+
+/// Works out the width of a block in the flow of `b` and its place from side to side, and its height if
+/// the style sets one.
+priv fn Work.fit_block(mut w: Work, c: BoxId, b: BoxId, left: f32, inner: Inner) -> Option<f32> {
+    let inner = if w.view.print { Inner { width: (inner.width + w.wider_sheet(c)).max(0.0), ..inner } } else { inner }
+    if w.is_plain(c) {
+        w.t.boxes[c.i].x = left
+        w.t.boxes[c.i].width = inner.width
+        return .None
+    }
+    let s = w.style(c)
+    let space = w.room_in(c, b, inner)
+    w.frame(c, s, inner.width)
+    let (across, down) = w.around(c)
+    w.stretch_heights(c, mut s, inner.height)
+    let height = w.set_height(s, space, down)
+    w.t.boxes[c.i].width = w.used_width(c, s, space, height, across)
+    w.info[c.i].last = .Some(space)
+    w.t.boxes[c.i].x = w.align_block(c, b, left, left + inner.width)
+    height
+}
+
+/// Boxes that only hold others: those around lines, and the pieces of inline elements around blocks.
+fn Work.is_plain(w: Work, b: BoxId) -> bool { w.t.boxes[b.i].style == 0 || w.t.boxes[b.i].kind == .Inline }
+
+/// The style of a block as far as its size and its place go: nothing for pieces of inline elements.
+fn Work.block_style(w: Work, b: BoxId) -> css.Style { if w.is_plain(b) { w.c.styles[0] } else { w.style(b) } }
+
+/// How `justify-self` of a block in the flow of `b` aligns it, or `justify-items` of that. Unless this is `.Normal` or
+/// `.Stretch`, the block is only as wide as its content.
+fn Work.side_of(w: Work, c: BoxId, b: BoxId) -> css.Align {
+    if w.is_plain(c) || b == PAGE { return .Normal }
+    let own = w.c.styles[w.t.boxes[c.i].style].justify_self
+    let up: view css.Style = w.c.styles[w.info[b.i].text_style]
+    // An inline element around a block has no say.
+    let side: css.Align = if own != .Auto { own } else if up.display == .Inline { css.Align.Normal } else { up.justify_items }
+    if side == .Auto { .Normal } else { side }
+}
+
+/// Whether what is in `c`, a block in the flow of `b`, has the same room as the last time.
+@inline(never)
+priv fn Work.keeps_room(mut w: Work, c: BoxId, b: BoxId, inner: Inner) -> bool {
+    let room = w.room_in(c, b, inner)
+    w.is_known_room(c, room) || w.only_moves(c, room)
+}
+
+/// The room for a block in the flow of `b`.
+fn Work.room_in(w: Work, c: BoxId, b: BoxId, inner: Inner) -> Space {
+    Space { width: inner.width, height: inner.height, shrink: !(w.side_of(c, b) is .Normal | .Stretch), later: inner.later }
+}
+
+/// The left edge of `c` between two edges in `b`: automatic margins take the room that is left.
+pub fn Work.align_block(w: Work, c: BoxId, b: BoxId, left: f32, right: f32) -> f32 {
+    let x = w.t.boxes[c.i]
+    let free = right - left - x.margin.left - x.width - x.margin.right
+    let autos = w.autos(c)
+    let (before, after) = (autos.left, autos.right)
+    let side = w.side_of(c, b)
+    if free > 0.0 {
+        if before && after { return left + x.margin.left + in_64ths(free / 2.0) }
+        // What the attribute `align` of a `<div>` or a cell asks for.
+        if !before && !after && side == .Normal {
+            match w.c.styles[w.info[b.i].text_style].text_align {
+                .WebkitLeft => return left + x.margin.left
+                .WebkitCenter => return left + x.margin.left + in_64ths(free / 2.0)
+                .WebkitRight => return left + x.margin.left + free
+                _ => {}
+            }
+        }
+        if before { return left + free }
+        if after { return left + x.margin.left }
+    }
+    let back = w.is_rtl(w.block_from(b))
+    if !before && !after && to_of(side.with(free), back, w.starts_back(c, w.info[c.i].now).0).share() is .Some(share) { return left + x.margin.left + free * share }
+    if back { right - x.margin.right - x.width } else { left + x.margin.left }
+}
+
+/// `b`, or the block around it if it is a piece of an inline element.
+fn Work.block_from(w: Work, b: BoxId) -> BoxId {
+    let up = b
+    while w.t.boxes[up.i].kind == .Inline && w.t.boxes[up.i].parent.is_some() { up = w.t.boxes[up.i].parent }
+    up
+}
+
+/// Lays out `c` in the flow of `b` as if nothing else were in there. `apart`: what is in it has a flow of its own.
+fn Work.flow_alone(mut w: Work, c: BoxId, b: BoxId, inner: Inner, apart: bool) -> Flow {
+    let f = Flow.new()
+    f.floats.near = w.near()
+    if apart { w.flow_apart(c, b, mut f, 0.0, inner) } else { w.flow_block(c, b, mut f, 0.0, inner) }
+    f
+}
+
+/// Whether two flows without floats are the same to whatever comes next.
+fn Flow.is_like(a: Flow, b: Flow) -> bool {
+    a.y == b.y && a.above == b.above && a.floor == b.floor && a.cleared == b.cleared && a.low == b.low && a.bare == b.bare && a.since == b.since && a.open.len() == b.open.len()
+        && !a.since.floats && !a.since.held && a.waiting.is_empty() && b.waiting.is_empty()
+}
+
+// --- Boxes with a context of their own ----------------------------------------------------------
+
+/// Lays out `c`, a block in the flow of `b` that no float reaches into: it goes beside or below them.
+priv fn Work.flow_apart(mut w: Work, c: BoxId, b: BoxId, mut f: Flow, left: f32, inner: Inner) {
+    let inner = if w.view.print { Inner { width: (inner.width + w.wider_sheet(c)).max(0.0), ..inner } } else { inner }
+    let s = w.style(c)
+    w.info[c.i].across = s.column_span && f.across.is_some()
+    if w.info[c.i].across { return w.flow_across(c, b, mut f, Inner { width: f.across ?? inner.width, ..inner }) }
+    w.frame(c, s, inner.width)
+    let margin = w.t.boxes[c.i].margin
+    // Its margin may go through the boxes around it, and floats in there move along, unless it has to go below them then.
+    let was: Option<Flow> = if f.open.is_empty() || f.waiting.is_empty() && f.floats.end(.Both) <= f.highest() { .None } else { .Some(f.clone()) }
+    let _ = w.clear_floats(mut f, w.style_clear(c), w.margin_at(c, false), w.margin_at(c, false))
+    // For itself it may get above those, but not with a block around it whose top is where its own is.
+    if f.open.is_empty() { w.settle(mut f) } else { w.settle_below(mut f) }
+    f.y = f.y.max(f.floats.letter.1)
+    let right = left + inner.width
+    let space = w.room_in(c, b, inner)
+    // Fields and pictures only fill their line when somebody says so.
+    if s.width is .Auto && (w.t.boxes[c.i].kind == .Replaced || w.is_button(c)) && w.side_of(c, b) == .Stretch { space.fixed_width = .Some((inner.width - margin.left - margin.right).max(0.0)) }
+    // How far its margins keep it from the edges. One that can't be kept anyway doesn't push it below a float.
+    let (near, far) = (margin.left, margin.right)
+    let back = w.is_rtl(w.block_from(b))
+    if !(s.width is .Auto | .Stretch | .FitContent) { if back { near = near.min(0.0) } else { far = far.min(0.0) } }
+    let (l, r) = (left, right)
+    w.info[c.i].free = f.y >= f.floats.end(.Both)
+    if w.info[c.i].free { w.place(c, space) } else {
+        let height = 0.0f32
+        loop {
+            // Its margins may lie below floats, but not its border box.
+            let (free_l, free_r) = f.floats.room(f.y, height, left + near, right - far)
+            let (at_left, at_right) = (free_l > left + near, free_r < right - far)
+            let beside = at_left || at_right
+            // Beside a float it gets no wider by margins below nothing, but no narrower than they make it, and stays between the edges.
+            let least = 0.0f32
+            if beside {
+                free_l = free_l.max(left)
+                free_r = free_r.min(right)
+                if s.width is .Auto { least = -margin.left - margin.right }
+            }
+            l = free_l - margin.left
+            r = free_r + margin.right
+            let room = (free_r - free_l).max(0.0)
+            // As in Chrome, it stays without any width beside a float that is wider than all the room there was, unless a margin of its own where
+            // lines begin parts them. Otherwise there may be more room below something.
+            let is_over = free_r < free_l && at_left != at_right
+            let parts = is_over && (if at_left { back && far > 0.0 } else { !back && near > 0.0 })
+            if (parts || height > 0.0 && free_r <= free_l && !is_over) && f.floats.next(f.y) is .Some(next) {
+                f.y = next
+                height = 0.0
+                continue
+            }
+            if (s.width is .Stretch || s.width is .Auto && w.t.boxes[c.i].kind != .Replaced) && !w.is_crossed(c) { space.fixed_width = .Some(w.width_in(c, s, room.max(least), inner.width, space.shrink || w.is_button(c))) }
+            else if !(s.width is .Auto) && (s.width is .FitContent || s.min_width is .Stretch || s.max_width is .Stretch) { space.fixed_width = .Some(w.width_held(c, room, inner.width)) }
+            w.place(c, space)
+            let size = w.outer_height(c)
+            if beside && w.t.boxes[c.i].width > room + SLACK {
+                let .Some(next) = f.floats.next(f.y) else { break }
+                if was is .Some(before) {
+                    // The float it goes below parts its margin from those of the boxes around, and nothing is left of it.
+                    f = before.clone()
+                    was = .None
+                    w.settle_below(mut f)
+                    height = 0.0
+                    continue
+                }
+                f.y = next
+                height = 0.0
+            } else if size > height && (free_r < free_l || f.floats.room(f.y, size, left + near, right - far) != (free_l, free_r)) { height = size }
+            else { break }
+        }
+    }
+    w.t.boxes[c.i].x = w.align_block(c, b, l, r)
+    if f.beside.is_some() && w.baseline(c, false) is .Some(y) { let _ = w.meet_markers(b, mut f, w.captions(c).0 + y) }
+    w.t.boxes[c.i].y = f.y + w.captions(c).0
+    f.y += w.outer_height(c)
+    f.touch(f.y)
+    f.add(w.margin_at(c, true))
+}
+
+/// Lays out what goes across all columns. Its margins stay apart from those of what is in the columns, and no float reaches there.
+priv fn Work.flow_across(mut w: Work, c: BoxId, b: BoxId, mut f: Flow, inner: Inner) {
+    w.settle(mut f)
+    f.y = f.y.max(f.floats.end(.Both))
+    w.place(c, w.room_in(c, b, inner))
+    let margin = w.t.boxes[c.i].margin
+    w.t.boxes[c.i].x = w.align_block(c, b, 0.0, inner.width)
+    w.t.boxes[c.i].y = f.y + margin.top + w.captions(c).0
+    f.y += margin.top + w.outer_height(c)
+    f.touch(f.y)
+    f.y += margin.bottom
+}
+
+/// How wide a box with `width: auto` gets with this much room beside floats, of which it may only take what it needs.
+priv fn Work.width_in(mut w: Work, c: BoxId, s: css.Style, room: f32, basis: f32, shrink: bool) -> f32 {
+    let (across, _) = w.around(c)
+    let margin = w.t.boxes[c.i].margin
+    let width = if is_table(w.info[c.i].role) { w.fit_table(c, room) }
+        else if shrink { w.width_from(c, s, .FitContent, room + margin.left + margin.right, across) ?? room } else { room }
+    w.limit_width(c, s, w.calced(c, .Width, width.max(across), .Some(basis), across), basis, across)
+}
+
+/// The same for a box with a width of its own that such room limits.
+@inline(never)
+priv fn Work.width_held(mut w: Work, c: BoxId, room: f32, basis: f32) -> f32 {
+    let (s, across) = (w.style(c), w.around(c).0)
+    let all: css.Size = .Length(css.px((room - if s.box_sizing == .Border { 0.0 } else { across }).max(0.0)))
+    if s.min_width is .Stretch { s.min_width = all }
+    if s.max_width is .Stretch { s.max_width = all }
+    let margin = w.t.boxes[c.i].margin
+    let of = if s.width is .FitContent { room + margin.left + margin.right } else { basis }
+    w.limit_width(c, s, w.width_from(c, s, s.width, of, across) ?? room, basis, across)
+}
+
+// --- Floats -------------------------------------------------------------------------------------
+
+/// Lays out a float found in the flow between blocks or in a line, and gives it its place.
+pub fn Work.float(mut w: Work, c: BoxId, mut f: Flow, left: f32, inner: Inner) {
+    w.place(c, Space { width: inner.width, height: inner.height, shrink: true })
+    f.since.floats = true
+    let right = left + inner.width
+    if f.open.is_empty() { w.put_float(c, mut f, left, right, f.here()) } else { f.waiting.push(Waiting { box: c, left, right }) }
+}
+
+/// Finds the place for a float that is laid out, at `y` or below.
+pub fn Work.put_float(mut w: Work, c: BoxId, mut f: Flow, left: f32, right: f32, y: f32) {
+    f.since.floats = true
+    let margin = w.t.boxes[c.i].margin
+    let (side, clear, shaped) = (w.style_float(c), w.style_clear(c), w.c.styles[w.t.boxes[c.i].style].shape != 0)
+    // On paper it may have to begin on the next sheet, or goes on there early, and lines go around it there.
+    let push = w.push_of(c)
+    let height = margin.top + w.outer_height(c) + margin.bottom + push.more
+    let at = f.floats.put(side, clear, w.outer_width(c), height, left, right, y + push.by)
+    w.t.boxes[c.i].x = at.0 + margin.left
+    w.t.boxes[c.i].y = at.1 + margin.top + w.captions(c).0
+    if shaped && w.outline_of(c, right - left) is .Some(shape) { f.floats.shape_last(move shape) }
+}
+
+/// The shape that `shape-outside` gives a float that has its place. `room` is the width of the block around.
+priv fn Work.outline_of(w: Work, b: BoxId, room: f32) -> Option<Outline> {
+    // The page has a shape the right way up, and lines may run down there.
+    let (s, x) = (w.c.styles[w.t.boxes[b.i].style], w.t.boxes[b.i])
+    let own = w.c.shapes[s.shape]
+    let axes = axes_of(w.info[b.i].now)
+    let (width, height) = if axes.swap { (x.height, x.width) } else { (x.width, x.height) }
+    let (o, i, j) = (from_page(POINT, axes, width, height), from_page(paint.Rect { x: 1.0, ..POINT }, axes, width, height), from_page(paint.Rect { y: 1.0, ..POINT }, axes, width, height))
+    let turn = paint.Matrix { a: i.x - o.x, b: i.y - o.y, c: j.x - o.x, d: j.y - o.y, e: x.x + o.x, f: x.y + o.y }
+    let (m, line, pad) = (turn_edges(x.margin, axes, UPRIGHT), turn_edges(x.border, axes, UPRIGHT), turn_edges(x.padding, axes, UPRIGHT))
+    let margin = w.px(own.outside_margin, room).max(0.0)
+    let inner = css.Edges { top: -line.top - pad.top, right: -line.right - pad.right, bottom: -line.bottom - pad.bottom, left: -line.left - pad.left }
+    if !(own.outside_image is .None) { return w.pictured(own, s.zoom, paint.Rect { x: -inner.left, y: -inner.top, w: width + inner.left + inner.right, h: height + inner.top + inner.bottom }, turn, margin) }
+    let clip = w.c.clips[own.outside?].clone()
+    // From the border box to the one that it goes by.
+    let by: css.Edges<f32> = match clip.area {
+        .MarginBox => m
+        .PaddingBox => css.Edges { top: -line.top, right: -line.right, bottom: -line.bottom, left: -line.left }
+        .ContentBox => inner
+        _ => css.all_edges(0.0)
+    }
+    let r = paint.Rect { x: -by.left, y: -by.top, w: width + by.left + by.right, h: height + by.top + by.bottom }
+    let corners = radii_of(w.c, s, x, width, height)
+    let radii = paint.SQUARE
+    for i in 0..4u32 {
+        radii.x[i] = corner_beside(corners.x[i], if i == 0 || i == 3 { by.left } else { by.right })
+        radii.y[i] = corner_beside(corners.y[i], if i < 2 { by.top } else { by.bottom })
+    }
+    let path = paint.Path.new()
+    if paint.box_clip(w.c, clip, r, radii) is .Some((round, q)) {
+        if !axes.swap { return .Some(Outline { round: .Some((paint.Rect { x: round.x + turn.e, y: round.y + turn.f, ..round }, q)), path, margin }) }
+        let box = paint.Path.new()
+        box.add_rounded(round, q)
+        path.add_path(box, turn)
+    } else { path.add_path(paint.outline_clip(w.c, clip, r)?.0, turn) }
+    .Some(Outline { round: .None, path, margin })
+}
+
+priv const POINT: paint.Rect = paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+/// The shape of what there is to see of a picture in `r`, which `turn` leads from to the lines. One that scripts may not read has none.
+priv fn Work.pictured(w: Work, s: css.Shape, zoom: f32, r: paint.Rect, turn: paint.Matrix, margin: f32) -> Option<Outline> {
+    let at = turn.bounds(r)
+    let (across, down) = (at.w.ceil().clamp(0.0, 4096.0), at.h.ceil().clamp(0.0, 4096.0))
+    if across < 1.0 || down < 1.0 { return .None }
+    let c = paint.Canvas.new(across.to_u32(), down.to_u32())
+    c.transform(paint.Matrix { e: -at.x, f: -at.y, ..paint.IDENTITY }.after(turn))
+    match s.outside_image {
+        .None | .Fade { .. } => return .None
+        .Gradient(k) => c.fill_rect(r, gradient_brush(w.c, w.c.gradients[k], area_of(r)))
+        .Url(k) => {
+            let (url, picture) = (w.c.strings[k].clone(), w.images.at(w.c.strings[k]))
+            if picture.is_missing() || w.images.is_secret(url) || w.images.coming.contains(url) { return .None }
+            // It has its own size, and that of the box only where it has none.
+            let (wide, high) = shown_size(w.c, picture.size().times(zoom), .Auto, r.w, r.h)
+            let to = paint.Rect { w: wide, h: high, ..r }
+            // Of one that moves, only the first counts.
+            let first = if w.images.books.contains(url) && w.images.files.get_view(url) is .Some(f) { paint.Flipbook.open(f.view_of()) } else { Option<(paint.Flipbook, paint.Bitmap)>.None }
+            if first is .Some((_, b)) { c.draw_bitmap(b, b.area().rect(), to, 1.0, false) }
+            else if picture.pixels is .Some(b) { if b.pixels.is_empty() { return .None } else { c.draw_bitmap(b, b.area().rect(), to, 1.0, false) } }
+            if picture.drawing is .Some(d) {
+                // shortcut: text in it leaves no shape, bring the fonts along once a page goes around letters
+                let drawn = d.filling(mut font.Fonts.new(), wide, high)
+                c.draw_bitmap(drawn, drawn.area().rect(), to, 1.0, false)
+            }
+        }
+    }
+    let rows: Vec<(f32, f32)> = []
+    let wide = c.bitmap.width.to_u64()
+    for y in 0..c.bitmap.height.to_u64() {
+        let (left, right) = (wide, 0u64)
+        for i in 0..wide {
+            if (c.bitmap.pixels[y * wide + i] >> 24).to_f32() > s.outside_least * 255.0 {
+                left = std.num.min(left, i)
+                right = i + 1
+            }
+        }
+        rows.push(if left < right { (at.x + left.to_f32(), at.x + right.to_f32()) } else { (std.f32.INFINITY, std.f32.NEG_INFINITY) })
+    }
+    .Some(Outline { round: .None, path: paint.Path.new(), margin, top: at.y, rows: move rows })
+}
+
+/// The radius of a corner that is that much further out, or in. Sharp corners stay sharp.
+priv fn corner_beside(radius: f32, by: f32) -> f32 {
+    if by <= 0.0 { return (radius + by).max(0.0) }
+    let part = (radius / by).min(1.0) - 1.0
+    radius + by * (1.0 + part * part * part)
+}
+
+/// The height with captions, but without margins.
+pub fn Work.outer_height(w: Work, b: BoxId) -> f32 {
+    let (above, below) = w.captions(b)
+    above + w.t.boxes[b.i].height + below
+}
+
+/// The width of the margin box.
+pub fn Work.outer_width(w: Work, b: BoxId) -> f32 {
+    let x = w.t.boxes[b.i]
+    x.margin.left + x.width + x.margin.right
+}
+
+// --- Finishing touches --------------------------------------------------------------------------
+
+/// Something in the flow comes. After the last line of `line-clamp` that one ends with dots.
+priv fn Work.cut_after_last(mut w: Work, mut f: Flow) {
+    if f.last_line is .Some(line) {
+        w.broken[line].clamped = true
+        f.cut = true
+    }
+}
+
+/// Notes that a line has come, for `line-clamp`. `gap` is what `text-box-trim` takes away below it, if it is the last to show.
+pub fn Work.count_line(mut w: Work, mut f: Flow, gap: f32) {
+    w.cut_after_last(mut f)
+    if f.lines_left == 0 { return }
+    f.lines_left -= 1
+    if f.lines_left == 0 {
+        f.last_line = .Some((w.broken.len() - 1).to_u32())
+        if f.trims { f.y -= gap }
+        f.end = f.y
+    }
+}
+
+/// Turns places in a formatting context into places in the box around, whose corner is at `(x, y)`.
+pub fn Work.relate(mut w: Work, b: BoxId, x: f32, y: f32) {
+    let a = w.info[b.i].found
+    while a.is_some() {
+        w.info[a.i].static_x -= x
+        w.info[a.i].static_y = if w.info[a.i].static_y == AT_TOP { 0.0 } else { w.info[a.i].static_y - y }
+        a = w.info[a.i].after
+    }
+    if w.info[b.i].passage is .Some(p) {
+        let lines = w.info[b.i].lines
+        for i in lines.from..lines.from + lines.len {
+            w.t.lines[i].x -= x
+            // A line for nothing but empty boxes is at the top, wherever that came to be.
+            w.t.lines[i].y = if w.broken[i].ghost && w.broken[lines.from].ghost { w.corner(b).1 } else { w.t.lines[i].y - y }
+        }
+        if w.passages[p].has_floats {
+            for i in 0..w.passages[p].items.len() {
+                let item = w.passages[p].items[i]
+                if item.kind != .Float { continue }
+                w.t.boxes[item.box.i].x -= x
+                w.t.boxes[item.box.i].y -= y
+            }
+        }
+        return
+    }
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if w.is_in_flow(c, b) {
+            let (at_x, at_y) = (w.t.boxes[c.i].x, w.t.boxes[c.i].y)
+            w.t.boxes[c.i].x = at_x - x
+            w.t.boxes[c.i].y = at_y - y
+            // What a box kept has its place in there already.
+            if w.style_float(c) == .None && !w.is_apart(c) && w.info[c.i].was.is_none() { w.relate(c, at_x, at_y) }
+        }
+        c = w.t.boxes[c.i].next
+    }
+}
+
+/// The min-content and max-content widths of the inside of a box in normal flow.
+pub fn Work.flow_widths(mut w: Work, b: BoxId) -> Widths { w.flow_widths_at(b, w.own_height(b)) }
+
+/// The same when its height is settled.
+fn Work.flow_widths_at(mut w: Work, b: BoxId, high: Option<f32>) -> Widths {
+    if w.info[b.i].passage is .Some(p) {
+        for i in 0..w.passages[p].items.len() { if w.passages[p].items[i].kind is .Atom | .Float { w.hold_height(w.passages[p].items[i].box, high) } }
+        return w.passage_widths(b, p)
+    }
+    let out = Widths { min: 0.0, max: 0.0 }
+    let floats = FloatWidths { left: 0.0, right: 0.0 }
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if w.is_in_flow(c, b) && !w.info[c.i].across {
+            w.hold_height(c, high)
+            let x = w.outer_widths(c)
+            out.min = out.min.max(x.min)
+            w.join_floats(mut floats, c, x.max)
+            if w.style_float(c) != .None { x.max = floats.left + floats.right } else if w.is_apart(c) {
+                let margin = w.t.boxes[c.i].margin
+                x.max += (floats.left - margin.left.max(0.0)).max(0.0) + (floats.right - margin.right.max(0.0)).max(0.0)
+            }
+            out.max = out.max.max(x.max)
+            // As in Chrome, floats before a block are not beside what comes after it, even if there is nothing in that.
+            if w.style_float(c) == .None { floats = FloatWidths { left: 0.0, right: 0.0 } }
+        }
+        c = w.t.boxes[c.i].next
+    }
+    out
+}
+
+/// The height of the content box of `b`, as far as its style says it.
+fn Work.own_height(w: Work, b: BoxId) -> Option<f32> {
+    let held = w.info[b.i].held
+    if w.is_plain(b) { return held }
+    // Where lines cross those around the box, that is a part of the width there.
+    if w.is_inside_crossed(b) { held = if w.info[b.i].basis > 0.0 { .Some(w.info[b.i].basis) } else { .None } }
+    let s = w.style(b)
+    w.stretch_heights(b, mut s, held)
+    let (_, down) = w.around(b)
+    if w.set_height(s, Space { width: 0.0, height: held }, down) is .Some(h) { return .Some((h - down).max(0.0)) }
+    if w.d.quirks && s.height is .Auto && w.info[b.i].role is .Block | .InlineBlock | .FlowRoot | .ListItem && !w.is_out(b) { w.quirk_height(b, held) } else { .None }
+}
+
+/// Says what percentages in the height of `c` are of while its widths are asked for.
+fn Work.hold_height(mut w: Work, c: BoxId, high: Option<f32>) { if w.info[c.i].held != high && w.minds_height(c) { w.info[c.i].held = high } }
+
+/// Forgets the widths of `b` that were for another height.
+@inline
+fn Work.check_held(mut w: Work, b: BoxId) {
+    if w.info[b.i].held_for == w.info[b.i].held { return }
+    w.info[b.i].held_for = w.info[b.i].held
+    w.info[b.i].widths = .None
+    w.info[b.i].thick = .None
+    w.info[b.i].inside = .None
+}
+
+/// Whether the widths of `c` depend on the height of the box around it.
+priv fn Work.minds_height(w: Work, c: BoxId) -> bool {
+    if w.is_plain(c) { return w.holds_filler(c) }
+    if w.is_crossed(c) { return true }
+    let s: view css.Style = w.c.styles[w.t.boxes[c.i].style]
+    let (height, most, least) = w.heights_set(c)
+    let relative = has_percent(height) || height is .Stretch || s.calculated
+    let limited = relative || has_percent(most) || has_percent(least) || most is .Stretch || least is .Stretch
+    if w.t.boxes[c.i].kind == .Replaced { return limited }
+    let width = if w.turns && w.info[c.i].now.is_vertical() { s.height } else { s.width }
+    // Quirks mode looks through boxes of automatic height.
+    (relative || w.d.quirks && height is .Auto) && w.info[c.i].fills || s.aspect_ratio is .Some(_) && limited && !is_fixed(width) || limited && wraps_down(s)
+}
+
+/// Whether that is so for something right in `b`. Items of flex boxes and grids that have a ratio go by the height that they get.
+fn Work.holds_filler(w: Work, b: BoxId) -> bool {
+    if w.info[b.i].passage is .Some(p) { return w.passages[p].items.any({ i => i.kind is .Atom | .Float && w.minds_height(i.box) }) }
+    let items = w.info[b.i].role is .Flex | .InlineFlex | .Grid | .InlineGrid
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if !w.is_out(c) && (w.minds_height(c) || items && (w.t.boxes[c.i].kind == .Replaced || w.info[c.i].fills || w.c.styles[w.t.boxes[c.i].style].aspect_ratio is .Some(_))) { return true }
+        c = w.t.boxes[c.i].next
+    }
+    false
+}
+
+/// How wide the floats are that can stand beside each other.
+@derive(Copy)
+pub struct FloatWidths {
+    pub left: f32
+    pub right: f32
+}
+
+/// Adds a box to them if it is a float, after its `clear` took others out of the way.
+pub fn Work.join_floats(w: Work, mut f: FloatWidths, b: BoxId, width: f32) {
+    let clear = w.style_clear(b)
+    if clear is .Left | .Both { f.left = 0.0 }
+    if clear is .Right | .Both { f.right = 0.0 }
+    match w.style_float(b) {
+        .Left => { f.left += width }
+        .Right => { f.right += width }
+        _ => {}
+    }
+}
+
+/// `widths` of the margin box.
+pub fn Work.outer_widths(mut w: Work, b: BoxId) -> Widths {
+    let x = w.widths(b)
+    let margin = w.t.boxes[b.i].margin
+    let around = margin.left + margin.right
+    Widths { min: (x.min + around).max(0.0), max: (x.max + around).max(0.0) }
+}

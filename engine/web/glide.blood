@@ -1,0 +1,736 @@
+/// Scrolling that takes a moment: after a turn of the wheel or a key, and where a page wants it to be smooth.
+namespace web
+
+/// How something gets to where it is scrolled to.
+@derive(Copy, Eq)
+pub enum Pace {
+    Now
+    /// As the `scroll-behavior` of what scrolls says.
+    Styled
+    Smooth
+}
+
+/// What the user scrolls with. Things go along with fingers on a touchpad, and `Page` is a key that leads as far as one. `Throw`: a finger on the screen let go while it
+/// scrolled. `Pull`: the mouse holds something beyond an edge, and moves what is there by itself with each frame.
+@derive(Copy, Eq)
+priv enum Turner { Fingers, Wheel, Key, Page, Throw, Pull }
+
+/// Something on its way to where it was scrolled to.
+@derive(Copy)
+pub struct Glide {
+    /// The element whose control has the position.
+    pub node: dom.NodeId
+    x: Way
+    y: Way
+    /// In so many milliseconds it gets a quarter of its way, or if a finger threw it all of the rest. The wheel goes by the two rolls instead.
+    pace: f32
+    roll_x: Roll = Roll {}
+    roll_y: Roll = Roll {}
+    /// Where it was put the last time, and when.
+    put: (f32, f32)
+    since: f64
+    /// Only what a script began ends when a script scrolls. What the user turned moves along with that.
+    turn: Option<Turn>
+    /// `Glides.call` when it began.
+    call: u32
+    /// A script that names a place gets there, whatever comes in above meanwhile. One that names an element gets to that.
+    is_to_element: bool = false
+}
+
+/// All of them, and the scripts that wait until what they scrolled is there.
+pub struct Glides {
+    pub all: Vec<Glide>
+    /// How many calls of scripts scrolled something, and the number of the one that does right now, or 0.
+    calls: u32
+    call: u32
+    awaited: Vec<Awaited>
+    /// What the wheel turned last, and how: a slow one goes on in its rhythm, though all of its way was gone before the next turn.
+    rolled: (dom.NodeId, Roll)
+    hand: Fingers
+    pan: Option<Pan>
+}
+
+/// What fingers on a touchpad moved last, and when the page heard of that. Their moves come when they come, more often than the screen has another picture or less, and
+/// who shows with each picture what came until then goes twice as far with one as with the next. So each move counts for the time since the one before it, evenly, and
+/// the picture shows where they were a moment ago.
+priv struct Fingers {
+    node: dom.NodeId
+    heard: f64 = 0.0
+    /// Where it goes, before that is rounded, and where it was put the last time.
+    to: (f32, f32)
+    put: (f32, f32)
+    /// Those that aren't all there yet.
+    moves: Vec<Move> = []
+    trail: Trail = Trail {}
+}
+
+priv fn no_fingers() -> Fingers { Fingers { node: dom.NONE, to: (0.0, 0.0), put: (0.0, 0.0) } }
+
+/// A part of the way, and when it is gone.
+@derive(Copy, Eq, bind.Pack)
+pub struct Move {
+    pub x: f32
+    pub y: f32
+    pub from: f64
+    pub ms: f32
+}
+
+/// Which share of it is still to come at `t`.
+pub fn Move.left(m: Move, t: f64) -> f32 { (1.0 - ((t - m.from) / m.ms.to_f64()).to_f32()).max(0.0).min(1.0) }
+
+/// When the last move came, and how far the picture is behind the fingers, in milliseconds: as long as it usually takes from one of them to the next, or less would
+/// have come than the picture needs.
+@derive(Copy, Eq, bind.Pack)
+pub struct Trail {
+    pub last: f64 = -1.0e18
+    pub lag: f32 = 0.0
+}
+
+/// The next one came at `t`.
+pub fn Trail.next(mut l: Trail, t: f64, x: f32, y: f32) -> Move {
+    let gap = (t - l.last).max(1.0).min(1.0e6).to_f32()
+    let is_first = gap > PAUSE
+    if is_first { gap = USUAL }
+    gap = gap.min(SPARSE)
+    let lag = gap.max(LEAST_LAG)
+    l.lag = if is_first || l.lag == 0.0 { lag } else { l.lag + (lag - l.lag) / 5.0 }
+    l.last = t
+    Move { x, y, from: t + (l.lag - gap).to_f64(), ms: gap }
+}
+
+/// What scrolls since the wheel was pressed on Windows, the faster the further the mouse is from there: which box and which ways, where that is before it is
+/// rounded and as it was put, how fast it goes, in pixels for each millisecond, and since when.
+@derive(Copy)
+priv struct Pan { node: dom.NodeId, across: bool, down: bool, at: (f32, f32), put: (f32, f32), speed: (f32, f32), since: f64 }
+
+@derive(Copy)
+priv struct Awaited {
+    call: u32
+    promise: js.Object
+    interrupted: bool
+}
+
+pub fn Glides.new() -> Glides { Glides { all: [], calls: 0, call: 0, awaited: [], rolled: (dom.NONE, Roll {}), hand: no_fingers(), pan: .None } }
+
+pub fn Glides.trace(g: Glides, mut m: js.Marker) { for x in g.awaited { m.object(x.promise) } }
+
+/// Whether anything is still on its way.
+pub fn Glides.move_on(g: Glides) -> bool { !g.all.is_empty() || !g.awaited.is_empty() || !g.hand.moves.is_empty() || g.pan is .Some(x) && x.speed != (0.0, 0.0) }
+
+/// Whether nothing moves what `node` scrolls any more: it is where it was to go, and no finger is on it.
+pub fn rests(p: page.Page, node: dom.NodeId) -> bool {
+    let (moved, at) = (p.web.glides.hand.node, p.web.glides.hand.heard)
+    node.is_some() && !p.scrolled.contains(node) && !p.web.glides.all.any({ g => g.node == node }) && !(p.web.glides.pan is .Some(x) && scroller(p.dom, x.node) == node) && !(moved == node && p.vm.now < at + TURNING) && !(p.web.input.dragged.is_some() && scroller(p.dom, p.web.input.dragged) == node)
+}
+
+/// One axis: where it is before that is rounded, how fast it goes, in pixels for each millisecond, and where to.
+@derive(Copy)
+pub struct Way {
+    pub at: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub to: f32 = 0.0
+}
+
+/// How something goes where the wheel leads. With each turn it takes on the speed at which it would be there soon after the next one is due, and brakes only from then on.
+/// So turns that follow each other make one even way, also those of a hand, that never come quite in time, and after the last one it stands within a moment. It goes by
+/// nothing but when they came and how far they led: whoever knows that comes to the same place, as the browser does (`Coasting`).
+@derive(Copy, Eq, bind.Pack)
+pub struct Roll {
+    /// Where it was with the last turn, how fast it went then, in pixels for each millisecond, and where to.
+    pub at: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub to: f32 = 0.0
+    /// When that was, and how long it takes from one turn to the next, or 0 as long as there was one.
+    pub since: f64 = -1.0e18
+    pub gap: f32 = 0.0
+    /// The speed that it takes on, for how long it keeps that, and how long it takes from there until it stands.
+    pub pace: f32 = 0.0
+    pub keeps: f32 = 0.0
+    pub brakes: f32 = BRAKES
+}
+
+/// So many milliseconds it takes until it has its speed, and until it stands. A first turn counts on another one after `EXPECTED`, and comes to rest `SOFTLY`, or it would
+/// stand still before that one if somebody turns slowly. None counts on one that comes later than `AWAITED`. After `RHYTHM` one has nothing to do with those before.
+const RISES: f32 = 30.0
+const BRAKES: f32 = 60.0
+const SOFTLY: f32 = 140.0
+const EXPECTED: f32 = 70.0
+const AWAITED: f32 = 180.0
+const RHYTHM: f32 = 250.0
+/// By so many milliseconds more than one picture it is ahead of the wheel. Until then it has moved by less than a pixel, and on a fast screen the first pictures would show nothing of it.
+pub const AHEAD: f64 = 8.0
+
+/// Where it is at `t`, and how fast it goes.
+pub fn Roll.place(r: Roll, t: f64) -> (f32, f32) {
+    let ms = (t - r.since).max(0.0).min(1.0e6).to_f32()
+    if r.stands(t) { return (r.to, 0.0) }
+    let (up, on, down) = (ms.min(RISES), (ms - RISES).max(0.0).min(r.keeps), (ms - RISES - r.keeps).max(0.0))
+    let speed = r.speed + (r.pace - r.speed) * up / RISES
+    (r.at + (r.speed + speed) / 2.0 * up + r.pace * (on + down - down * down / (2.0 * r.brakes)), speed * (1.0 - down / r.brakes))
+}
+
+priv fn Roll.stands(r: Roll, t: f64) -> bool { t - r.since >= (RISES + r.keeps + r.brakes).to_f64() }
+
+/// The wheel turned at `t`, and leads to there now.
+pub fn Roll.turned(r: Roll, t: f64, to: f32) -> Roll {
+    let (at, speed) = r.place(t)
+    begin_roll(at, speed, t, to, r.gap_at(t), r.off_at(t))
+}
+
+/// How long it takes from one turn to the next, now that there is one at `t`.
+priv fn Roll.gap_at(r: Roll, t: f64) -> f32 {
+    let ms = (t - r.since).max(1.0).min(1.0e6).to_f32()
+    if ms > RHYTHM { 0.0 } else if r.gap == 0.0 { ms } else { (r.gap + ms) / 2.0 }
+}
+
+/// How many milliseconds that turn is off the beat of those before it. Who turns unevenly will do so with the next one, too: it brakes for so much longer, or it would stand still
+/// now and then before that comes.
+priv fn Roll.off_at(r: Roll, t: f64) -> f32 {
+    let ms = (t - r.since).max(1.0).min(1.0e6).to_f32()
+    if ms > RHYTHM || r.gap == 0.0 { 0.0 } else { (ms - r.gap).abs() }
+}
+
+priv fn begin_roll(at: f32, speed: f32, t: f64, to: f32, gap: f32, off: f32) -> Roll {
+    // The next turn is known `AHEAD` later than the time from which it counts, and until then it must not brake.
+    let (keeps, brakes) = (((if gap == 0.0 { EXPECTED } else { gap.min(AWAITED) + AHEAD.to_f32() }) * 1.1 - RISES).max(0.0), if gap == 0.0 { SOFTLY } else { BRAKES + off })
+    let far = to - at
+    let pace = (far - speed * RISES / 2.0) / (RISES / 2.0 + keeps + brakes / 2.0)
+    // It is so near that it has to stop, and goes no further.
+    if pace * far <= 0.0 { return Roll { at, speed: 2.0 * far / RISES, to, since: t, gap } }
+    Roll { at, speed, to, since: t, gap, pace, keeps, brakes }
+}
+
+test "turns of a wheel make one even way, also slow ones, and after a pause each goes for itself" {
+    for (gap, share) in [(60.0f64, 0.9f32), (100.0, 0.9), (150.0, 0.9), (200.0, 0.9), (400.0, 0.0)] {
+        let (r, slowest, fastest) = (Roll {}, 1.0e9f32, 0.0f32)
+        for i in 0..1200u32 {
+            let t = 1000.0 + i.to_f64() * 2.0
+            if i.to_f64() * 2.0 % gap == 0.0 { r = r.turned(t, r.to + 120.0) }
+            // From the third turn on it knows how they come.
+            if t >= 1000.0 + 3.0 * gap {
+                slowest = slowest.min(r.place(t).1)
+                fastest = fastest.max(r.place(t).1)
+            }
+        }
+        assert if share == 0.0 { slowest == 0.0 && r.gap == 0.0 } else { slowest > fastest * share && (fastest * gap.to_f32() - 120.0).abs() < 15.0 }
+    }
+    // One turn alone is there in less than a quarter of a second, half of it much sooner, and still moves when the next one comes after 180 ms.
+    let one = Roll {}.turned(0.0, 120.0)
+    assert one.place(85.0).0 > 60.0 && one.place(180.0).0 < 119.0 && one.place(180.0).0 > 115.0 && one.place(220.0) == (120.0, 0.0)
+}
+
+test "a hand that turns unevenly makes the page stand still in hardly any picture" {
+    for gap in [60.0f64, 100.0] {
+        let (r, t, next, seed, still, all) = (Roll {}, 1000.0f64, 1000.0f64, 1u64, 0u32, 0u32)
+        for _ in 0..6000u32 {
+            // From a third of that to nearly twice as long until the next one.
+            while next <= t {
+                r = r.turned(next - 16.0 - AHEAD, r.to + 120.0)
+                seed = (seed * 75 + 74) % 65537
+                next += gap * (0.3 + 1.4 * seed.to_f64() / 65537.0)
+            }
+            let was = r.place(t).0.round()
+            t += 16.7
+            if next > t {
+                all += 1
+                if r.place(t).0.round() == was { still += 1 }
+            }
+        }
+        assert still * 100 < all
+    }
+}
+
+test "each picture of an even way is as far from the last one, although a turn is known only once it came" {
+    let (r, next, was, every) = (Roll {}, 1000.0f64, 0.0f32, 1000.0f64 / 60.0)
+    for k in 0..200u32 {
+        let now = 1000.0 + k.to_f64() * every
+        while next <= now {
+            r = r.turned(next - every - AHEAD, r.to + 120.0)
+            next += 47.0
+        }
+        let (at, step) = (r.place(now).0, 120.0 * every.to_f32() / 47.0)
+        assert k < 20 || (at - was - step).abs() < step * 0.1
+        was = at
+    }
+}
+
+/// In other pixels.
+pub fn Roll.times(r: Roll, k: f32) -> Roll { Roll { at: r.at * k, speed: r.speed * k, to: r.to * k, pace: r.pace * k, ..r } }
+
+/// Something else moved it.
+pub fn Roll.moved(r: Roll, by: f32) -> Roll { Roll { at: r.at + by, to: r.to + by, ..r } }
+
+/// How far the user turned since they began, wherever it snaps, and when they did that last.
+@derive(Copy)
+priv struct Turn {
+    from: (f32, f32)
+    to: (f32, f32)
+    last: f64
+    hand: Turner
+}
+
+/// `Glide.pace` for the user, and the most for scripts.
+pub const QUICK: f32 = 30.0
+const SLOWEST: f32 = 120.0
+/// Turns that follow each other this fast are one, and after so long without any the fingers are gone.
+const TURNING: f64 = 200.0
+/// So long the wheel stays with the box that it began in.
+pub const ROLLING: f64 = 500.0
+/// A turn of the wheel that a page hears of after so long had to wait for something.
+const WAITED: f64 = 50.0
+/// Moves of the fingers that are further apart than `PAUSE` have nothing to do with each other. A first one counts for `USUAL` milliseconds, and none for more than `SPARSE`.
+const PAUSE: f32 = 120.0
+const USUAL: f32 = 8.0
+const SPARSE: f32 = 40.0
+const LEAST_LAG: f32 = 4.0
+
+/// What a finger threw gets slower by so much in each millisecond, in pixels for each of them, and it never begins faster than that: as in
+/// Chrome. To where it likes to stop it takes so many milliseconds at the most.
+const BRAKE: f32 = 0.0026
+const FASTEST: f32 = 4.0
+const SETTLING: f32 = 400.0
+
+/// Whether what the user scrolls takes a moment. Agents want to see where it ends.
+priv fn can_glide(p: page.Page) -> bool { !p.css.still && !p.agent.busy }
+
+/// Whether it is there with the next frame, as somebody wants less motion, or nobody sees it.
+pub fn goes_at_once(p: page.Page) -> bool { p.view.reduced_motion || p.css.still || p.agent.busy }
+
+/// Sends what `node` scrolls on its way, from however it moves now.
+priv fn send(mut p: page.Page, node: dom.NodeId, to: (f32, f32), turn: Option<Turn>) {
+    let now = if turn.is_some() { place_there(p, node) } else { scroll_of(p.dom, node) }
+    // Over a page that is larger than the glass a script and the user count from different places.
+    let known = p.web.glides.all.find_index({ x => x.node == node && (x.turn.is_some() == turn.is_some() || p.phone.at == (0.0, 0.0)) })
+    // The first picture shows that it moves already.
+    let g = if known is .Some(i) { p.web.glides.all[i] } else { Glide { node, x: resting(now.0), y: resting(now.1), pace: 0.0, put: now, since: p.vm.now - p.frame_time(), turn, call: 0 } }
+    p.web.glides.interrupt(g.call)
+    if turn is .Some(t) && t.hand == .Wheel {
+        let at = t.last - p.frame_time() - AHEAD
+        let (gap, off) = if p.web.glides.rolled.0 == node { (p.web.glides.rolled.1.gap_at(at), p.web.glides.rolled.1.off_at(at)) } else { (0.0f32, 0.0f32) }
+        let (roll_x, roll_y) = if goes_at_once(p) { (Roll { at: to.0, to: to.0, ..Roll {} }, Roll { at: to.1, to: to.1, ..Roll {} }) } else if g.turn is .Some(old) && old.hand == .Wheel && known.is_some() { (g.roll_x.turned(at, to.0), g.roll_y.turned(at, to.1)) } else { (begin_roll(g.x.at, g.x.speed, at, to.0, gap, off), begin_roll(g.y.at, g.y.speed, at, to.1, gap, off)) }
+        p.web.glides.rolled = (node, roll_y)
+        g = Glide { roll_x, roll_y, x: Way { to: to.0, ..g.x }, y: Way { to: to.1, ..g.y }, turn, call: 0, ..g }
+        if known is .Some(i) { p.web.glides.all[i] = g } else {
+            p.web.glides.all.retain({ x => x.node != node })
+            p.web.glides.all.push(g)
+        }
+        return
+    }
+    let far = (to.0 - g.x.at).abs().max((to.1 - g.y.at).abs())
+    // Where nobody sees it, or an agent waits for something, it is there with the next frame, and not before: scripts notice the difference.
+    let pace = if goes_at_once(p) { 1.0 } else if turn.is_some() { QUICK } else { (40.0 + far / 100.0).min(SLOWEST) }
+    g = Glide { x: g.x.toward(to.0, pace), y: g.y.toward(to.1, pace), pace, turn, call: if turn.is_some() { 0 } else { p.web.glides.call }, is_to_element: false, ..g }
+    if known is .Some(i) { p.web.glides.all[i] = g } else {
+        p.web.glides.all.retain({ x => x.node != node })
+        p.web.glides.all.push(g)
+    }
+}
+
+/// `user_place` for what scrolls with the position of `node`.
+priv fn place_there(p: page.Page, node: dom.NodeId) -> (f32, f32) { user_place(p, if node == p.dom.html() { page_scroller(p.dom) } else { node }) }
+
+/// `user_place` once what `n` scrolls is where it goes.
+pub fn goes_to(p: page.Page, n: dom.NodeId) -> (f32, f32) {
+    let node = scroller(p.dom, n)
+    if p.web.glides.all.find({ g => g.node == node }) is .Some(g) { (g.x.to, g.y.to) } else { user_place(p, n) }
+}
+
+/// What was just sent on its way in `node` leads to an element.
+fn Glides.lead_to_element(mut g: Glides, node: dom.NodeId) { for x in mut g.all { if x.node == node && x.turn.is_none() { x.is_to_element = true } } }
+
+/// Ends what a script has on its way in `node`.
+priv fn stop(mut p: page.Page, node: dom.NodeId) {
+    let g = p.web.glides.all.find({ g => g.node == node && g.turn.is_none() }) ?? return
+    p.web.glides.interrupt(g.call)
+    p.web.glides.all.retain({ g => g.node != node })
+}
+
+/// What this call scrolled goes elsewhere now.
+priv fn Glides.interrupt(mut g: Glides, call: u32) { for x in mut g.awaited { if x.call == call { x.interrupted = true } } }
+
+/// Does what a method for scrolling does, and gives the promise that ends when all of it is there.
+priv fn promised(mut p: page.Page, x: BoxDo, n: dom.NodeId, a: js.Args) -> js.Value {
+    p.web.glides.calls += 1
+    let call = p.web.glides.calls
+    let outer = std.mem.replace(mut p.web.glides.call, call)
+    let done = try scroll_do(mut p, x, n, a)
+    p.web.glides.call = outer
+    let promise = js.new_promise(mut p.vm)
+    if done is .Err(e) { js.reject_promise(mut p, promise, e.value) } else {
+        p.web.glides.awaited.push(Awaited { call, promise, interrupted: false })
+        keep_promises(mut p)
+    }
+    promise.value()
+}
+
+/// Tells the scripts whose scrolling is over.
+priv fn keep_promises(mut p: page.Page) {
+    for x in std.mem.take(mut p.web.glides.awaited) {
+        if p.web.glides.all.any({ g => g.call == x.call }) {
+            p.web.glides.awaited.push(x)
+            continue
+        }
+        let answer = make_record(mut p, [("interrupted", js.Value.bool(x.interrupted))])
+        js.resolve_promise(mut p, x.promise, answer)
+    }
+}
+
+/// Scrolls `n` by so much for the user. Answers whether it can go that way.
+priv fn turn(mut p: page.Page, n: dom.NodeId, by: (f32, f32), hand: Turner) -> bool {
+    let node = scroller(p.dom, n)
+    let (now, is_direct) = (user_place(p, n), hand is .Fingers | .Pull)
+    let snaps = p.css.scrollings[p.css.style(node).scrolling].snaps != .None && !is_enlarged(p, n)
+    // It may have waited for a script since then.
+    let turned = if p.web.input.wheeled > 0.0 { p.web.input.wheeled.min(p.vm.now) } else { p.vm.now }
+    let at = if hand == .Wheel { turned } else { p.vm.now }
+    if is_direct && !follow_hand(mut p, n, node, if hand == .Pull { std.f64.NEG_INFINITY } else { turned }, by) { return false }
+    let t = Turn { from: now, to: now, last: at, hand }
+    if p.web.glides.all.find({ g => g.node == node }) is .Some(g) && g.turn is .Some(old) && old.hand == hand {
+        if at < old.last + TURNING { t = Turn { from: old.from, to: if is_direct { now } else { old.to }, ..t } } else if !is_direct {
+            // The last one is over, but this one begins where that ends.
+            t = Turn { from: (g.x.to, g.y.to), to: (g.x.to, g.y.to), ..t }
+        }
+    }
+    let to = if is_direct { p.web.glides.hand.to } else { (held_place(p, n, t.to.0 + by.0, true), held_place(p, n, t.to.1 + by.1, false)) }
+    if !is_direct { to.1 = as_far(p, n, at, t.to.1, to.1) }
+    if to == t.to && !is_direct { return false }
+    forget_aim(mut p, node)
+    t.to = to
+    if is_direct {
+        if !snaps { return true }
+        p.web.glides.all.retain({ g => g.node != node })
+    } else if snaps { to = snapped(mut p, n, t.from, to, match hand { .Wheel => .Past, .Page => .Page, _ => .Onward }) }
+    send(mut p, node, to, .Some(t))
+    true
+}
+
+/// What came to the end of the page since the wheel turned is for the next turn: at that time it went no further.
+priv fn as_far(p: page.Page, n: dom.NodeId, turned: f64, from: f32, to: f32) -> f32 {
+    if is_page_scroller(p.dom, n) && turned > 0.0 && turned < p.vm.now - WAITED { to.min(p.shown_end(turned).max(from)) } else { to }
+}
+
+/// The fingers moved `n` by so much at `t`, or what is there now has to be all of it. Answers whether it can go that way.
+priv fn follow_hand(mut p: page.Page, n: dom.NodeId, node: dom.NodeId, t: f64, by: (f32, f32)) -> bool {
+    let now = user_place(p, n)
+    let h = std.mem.replace(mut p.web.glides.hand, no_fingers())
+    if h.node != node { h = Fingers { node, to: now, put: now } }
+    let was = h.moved(now)
+    h.to = (within_ends(p, n, was.0 + by.0, true), as_far(p, n, t, was.1, within_ends(p, n, was.1 + by.1, false)))
+    let goes = h.to != was
+    if goes {
+        h.heard = p.vm.now
+        if t.is_finite() {
+            let m = h.trail.next(t, h.to.0 - was.0, h.to.1 - was.1)
+            h.moves.push(m)
+        } else {
+            h.moves.clear()
+            take_user(mut p, n, h.to.0, h.to.1)
+            now = user_place(p, n)
+        }
+    }
+    h.put = now
+    p.web.glides.hand = move h
+    goes
+}
+
+/// Where it goes to if something else moved it since it was put there.
+priv fn Fingers.moved(h: Fingers, now: (f32, f32)) -> (f32, f32) { (h.to.0 + now.0 - h.put.0, h.to.1 + now.1 - h.put.1) }
+
+/// Where it is at `t`, before that is rounded.
+priv fn Fingers.place(h: Fingers, t: f64) -> (f32, f32) {
+    let (x, y) = h.to
+    for m in h.moves {
+        x -= m.x * m.left(t)
+        y -= m.y * m.left(t)
+    }
+    (x, y)
+}
+
+/// Takes what the fingers move a frame further.
+priv fn follow_on(mut p: page.Page) {
+    if p.web.glides.hand.moves.is_empty() { return }
+    let (h, t) = (std.mem.replace(mut p.web.glides.hand, no_fingers()), p.screen.time)
+    let n = if h.node == p.dom.html() { page_scroller(p.dom) } else { h.node }
+    if n.is_none() || h.node != p.dom.html() && box_of(p, n).is_none() { return }
+    h.to = h.moved(user_place(p, n))
+    let (x, y) = h.place(t)
+    take_user(mut p, n, x, y)
+    h.put = user_place(p, n)
+    h.moves.retain({ m => m.left(t) > 0.0 })
+    p.web.glides.hand = move h
+}
+
+/// Whether the wheel turned in the last milliseconds, and the page went along.
+pub fn rolls_page(p: page.Page, ms: f64) -> bool { rolls(p, page_scroller(p.dom), ms) }
+
+/// Or what scrolls in this element.
+pub fn rolls(p: page.Page, n: dom.NodeId, ms: f64) -> bool {
+    let (node, until) = p.web.input.rolling
+    node.is_some() && node == n && p.vm.now < until - ROLLING + ms
+}
+
+/// The box that the wheel scrolled last, or would scroll where the mouse came to rest since then, and when that was. `NONE`: that is the page, or nothing. A turn that
+/// scrolled nothing, as at the end of the box, doesn't count.
+pub fn box_under(p: page.Page) -> (dom.NodeId, f64) {
+    let ((node, until), page) = (p.web.input.rolling, page_scroller(p.dom))
+    if node.is_none() || until - ROLLING <= p.web.input.box.1 { return p.web.input.box }
+    (if node == page { dom.NONE } else { node }, until - ROLLING)
+}
+
+/// So long the mouse rests until the page counts on a turn of the wheel there.
+const RESTS: f64 = 100.0
+
+/// When the page has to look what the wheel would do where the mouse came to rest, or never. While it scrolls, others go by below that.
+pub fn rest_due(p: page.Page) -> f64 {
+    let i: view Input = p.web.input
+    if !i.inside || i.rested == (i.x, i.y, p.dom.hover) { std.f64.INFINITY } else { (i.moved + RESTS).max(last_roll(p) + TURNING) }
+}
+
+/// The page shows again, and the mouse may be over it all the time.
+pub fn rests_anew(mut p: page.Page) {
+    p.web.input.rested = (-1.0, -1.0, dom.NONE)
+    p.web.input.moved = p.vm.now
+}
+
+/// Looks for that. Answers whether it is news.
+pub fn look_at_rest(mut p: page.Page) -> bool {
+    let known = rests_there(p)
+    p.web.input.rested = (p.web.input.x, p.web.input.y, p.dom.hover)
+    let n = would_roll(p)
+    p.web.input.leads = n.is_some() && n == page_scroller(p.dom)
+    if p.web.input.leads { p.web.input.awaits = p.vm.now }
+    p.web.input.box = (if p.web.input.leads { dom.NONE } else { n }, p.vm.now)
+    rests_there(p) != known
+}
+
+/// What the wheel would scroll where the mouse is, the page or a box in it. `NONE` also where a script may keep the wheel for itself.
+priv fn would_roll(p: page.Page) -> dom.NodeId {
+    let (n, page, (up, down)) = (p.dom.hover, page_scroller(p.dom), page_ends(p))
+    if n.is_some() && p.dom.is_frame(n) || holds_wheel(p, n) { return dom.NONE }
+    if carriers(p, n).find({ x => x != page && user_scrolls(p, x, false) }) is .Some(x) { return x }
+    if up + down > 0.0 && user_scrolls(p, page, false) { page } else { dom.NONE }
+}
+
+/// Whether the last look was about where the mouse is, and it would then.
+priv fn rests_there(p: page.Page) -> bool {
+    let i: view Input = p.web.input
+    (i.leads || i.box.0.is_some()) && i.inside && (i.rested.0, i.rested.1) == (i.x, i.y)
+}
+
+/// Whether the mouse came to rest where the wheel would scroll the page, in the last milliseconds: somebody may turn it next.
+pub fn may_roll(p: page.Page, ms: f64) -> bool { p.vm.now < p.web.input.awaits + ms }
+
+/// When that was.
+pub fn last_rest(p: page.Page) -> f64 { p.web.input.awaits }
+
+/// And where that is, as long as it stays there and the page is as it was. Or the same for a box that it would scroll.
+pub fn wheel_spot(p: page.Page, n: dom.NodeId = dom.NONE) -> Option<(f32, f32)> { if rests_there(p) && would_roll(p) == (if n.is_some() { n } else { page_scroller(p.dom) }) { .Some((p.web.input.x, p.web.input.y)) } else { .None } }
+
+/// What doesn't always go along with the page, where the view would have it so much further down.
+pub fn loose_from(mut p: page.Page, down: f32) -> Vec<layout.Loose> {
+    let c = p.dom.control(p.dom.html())
+    let was = p.dom.controls[c].scroll_y
+    p.dom.controls[c].scroll_y = was + down
+    let (all, _, _) = p.tree.loose_parts(p.dom, p.css)
+    p.dom.controls[c].scroll_y = was
+    all
+}
+
+/// Whether those are fingers on a touchpad.
+pub fn scrolls_by_hand(p: page.Page) -> bool { p.vm.now < p.web.glides.hand.heard + TURNING }
+
+/// When it did that last.
+pub fn last_roll(p: page.Page) -> f64 { p.web.input.rolling.1 - ROLLING }
+
+/// `In.Wheel.at` of the last turn that the page heard of.
+pub fn last_turn(p: page.Page) -> f64 { p.web.input.wheeled }
+
+/// How the page still goes up or down because somebody turned the wheel or moved two fingers, counted from where the last picture has it, as long as they are with it, or
+/// would be with the first turn. Not where it snaps to something, or is larger than the glass over it: only the page knows where that ends. Or how what scrolls in element `n`
+/// does. `at`: how far that is scrolled in the picture.
+pub fn page_goes(p: page.Page, n: dom.NodeId, at: f32) -> Option<(Roll, Vec<Move>, Trail)> {
+    // The next turns may have come long ago, and wait for a script.
+    if !rolls(p, n, if p.has_turns() { std.f64.INFINITY } else { ROLLING }) && wheel_spot(p, n).is_none() || !can_glide(p) || is_enlarged(p, n) || p.css.scrollings[p.css.style(n).scrolling].snaps != .None { return .None }
+    let (h, node): (view Fingers, dom.NodeId) = (p.web.glides.hand, scroller(p.dom, n))
+    let last = if p.web.glides.rolled.0 == node { p.web.glides.rolled.1 } else { Roll {} }
+    let (is_hand, moves, rest) = (h.node == node, Vec<Move>.new(), 0.0f32)
+    if is_hand {
+        moves = h.moves.clone()
+        // Part of a pixel. Or what the fingers did while a script took all the time: that is over, and no picture shows it yet.
+        rest = h.place(p.screen.time).1 - h.put.1
+        if moves.is_empty() && rest.abs() >= 1.0 { rest = 0.0 }
+    }
+    let roll = Roll { at: rest, to: rest, since: last.since, gap: last.gap, ..Roll {} }
+    if p.web.glides.all.find({ g => g.node == node }) is .Some(g) {
+        if !(g.turn is .Some(t) && t.hand == .Wheel) { return .None }
+        roll = g.roll_y.moved(rest - at)
+    }
+    .Some((roll, move moves, if is_hand { h.trail } else { Trail {} }))
+}
+
+/// How far the page still goes by itself, to the right and down.
+pub fn page_way(p: page.Page) -> (f32, f32) {
+    let (g, at) = (p.web.glides.all.find({ g => g.node == p.dom.html() }) ?? return (0.0, 0.0), user_place(p, page_scroller(p.dom)))
+    (g.x.to - at.0, g.y.to - at.1)
+}
+
+/// How far up and down the user could scroll the page from where it is.
+pub fn page_ends(p: page.Page) -> (f32, f32) { ends_of(p, page_scroller(p.dom)) }
+
+/// The same for what scrolls in any element.
+pub fn ends_of(p: page.Page, n: dom.NodeId) -> (f32, f32) {
+    let at = user_place(p, n).1
+    (at - held_place(p, n, std.f32.NEG_INFINITY, false), held_place(p, n, std.f32.INFINITY, false) - at)
+}
+
+/// Whether `n` scrolls the page, and that is larger than the glass over it. Then nothing snaps there.
+priv fn is_enlarged(p: page.Page, n: dom.NodeId) -> bool { is_page_scroller(p.dom, n) && p.glass_room() != (0.0, 0.0) }
+
+/// A finger that scrolled `n` from there let go of it at this speed, in pixels for each millisecond.
+priv fn throw(mut p: page.Page, n: dom.NodeId, from: (f32, f32), speed: (f32, f32), onward: bool) {
+    let node = scroller(p.dom, n)
+    let (now, x, y) = (user_place(p, n), if is_enlarged(p, n) || user_scrolls(p, n, true) { speed.0 } else { 0.0f32 }, if is_enlarged(p, n) || user_scrolls(p, n, false) { speed.1 } else { 0.0f32 })
+    let fast = x.hypot(y)
+    // It goes as far below the finger however near the page is.
+    let (brake, fastest) = (BRAKE / p.view.zoomed, FASTEST / p.view.zoomed)
+    let k = if fast > fastest { fastest / fast } else { 1.0f32 }
+    let ms = fast * k / brake
+    let free = (now.0 + x * k * ms / 2.0, now.1 + y * k * ms / 2.0)
+    let to = if is_enlarged(p, n) { (held_place(p, n, free.0, true), held_place(p, n, free.1, false)) } else { snapped(mut p, n, from, free, if onward { .Onward } else { .To }) }
+    let far = (to.0 - now.0, to.1 - now.1)
+    if far == (0.0, 0.0) { return }
+    if to != free { ms = (2.0 * far.0.hypot(far.1) / (fast * k)).min(SETTLING) }
+    p.web.glides.all.retain({ g => g.node != node })
+    p.web.glides.all.push(Glide {
+        node, x: Way { at: now.0, speed: 2.0 * far.0 / ms, to: to.0 }, y: Way { at: now.1, speed: 2.0 * far.1 / ms, to: to.1 }, pace: ms, put: now, since: p.vm.now,
+        turn: .Some(Turn { from, to, last: p.vm.now, hand: .Throw }), call: 0,
+    })
+}
+
+/// Stops what fingers threw. Answers what that was, and from where they had scrolled it.
+priv fn catch_thrown(mut p: page.Page) -> Option<(dom.NodeId, (f32, f32))> {
+    let g = p.web.glides.all.find({ g => g.is_thrown() })?
+    p.web.glides.all.retain({ g => !g.is_thrown() })
+    .Some((g.node, if g.turn is .Some(t) { t.from } else { (0.0, 0.0) }))
+}
+
+priv fn Glide.is_thrown(g: Glide) -> bool { g.turn is .Some(t) && t.hand == .Throw }
+
+/// The wheel was pressed over `n`. Answers whether something around it scrolls from now on, as `pan_to` says.
+priv fn start_pan(mut p: page.Page, n: dom.NodeId) -> bool {
+    if !p.view.windows { return false }
+    p.update_layout()
+    let (page, around) = (page_scroller(p.dom), carriers(p, n))
+    if !around.contains(page) { around.push(page) }
+    for x in around {
+        let (across, down) = (can_scroll(p, x, true), can_scroll(p, x, false))
+        if !across && !down { continue }
+        let at = user_place(p, x)
+        p.web.glides.pan = .Some(Pan { node: x, across, down, at, put: at, speed: (0.0, 0.0), since: p.vm.now })
+        pan_to(mut p, 0.0, 0.0)
+        return true
+    }
+    false
+}
+
+priv fn can_scroll(p: page.Page, n: dom.NodeId, across: bool) -> bool { (n == page_scroller(p.dom) || box_of(p, n).is_some()) && user_scrolls(p, n, across) && held_place(p, n, std.f32.INFINITY, across) > held_place(p, n, std.f32.NEG_INFINITY, across) }
+
+priv fn within_ends(p: page.Page, n: dom.NodeId, x: f32, across: bool) -> f32 { x.min(held_place(p, n, std.f32.INFINITY, across)).max(held_place(p, n, std.f32.NEG_INFINITY, across)) }
+
+/// The mouse is so far from where the wheel was pressed. The pointer says which way it goes.
+// shortcut: Windows has pointers of its own for each way, 32655 and up, take them once people miss those of other browsers
+priv fn pan_to(mut p: page.Page, dx: f32, dy: f32) {
+    let .Some(x) = p.web.glides.pan else { return }
+    let speed = (if x.across { pan_speed(dx) } else { 0.0f32 }, if x.down { pan_speed(dy) } else { 0.0f32 })
+    p.web.glides.pan = .Some(Pan { speed, since: if x.speed == (0.0, 0.0) { p.vm.now } else { x.since }, ..x })
+    let (left, right, up, down) = (speed.0 < 0.0, speed.0 > 0.0, speed.1 < 0.0, speed.1 > 0.0)
+    show_cursor(mut p, if left && up { .NwResize } else if right && up { .NeResize } else if left && down { .SwResize } else if right && down { .SeResize } else if left { .WResize } else if right { .EResize } else if up { .NResize } else if down { .SResize } else { .AllScroll })
+}
+
+/// As fast as in Chrome on Windows: 30 pixels a second at 20 from there, 610 at 80, and 2800 at 160.
+priv fn pan_speed(far: f32) -> f32 {
+    let speed = if far.abs() < 15.0 { 0.0f32 } else { 0.00004 * far.abs().pow(2.2) }
+    if far < 0.0 { -speed } else { speed }
+}
+
+priv fn pan_on(mut p: page.Page) {
+    let .Some(x) = p.web.glides.pan else { return }
+    if !can_scroll(p, x.node, true) && !can_scroll(p, x.node, false) {
+        p.web.glides.pan = .None
+        return
+    }
+    let (now, ms) = (user_place(p, x.node), (p.screen.time - x.since).max(0.0).to_f32())
+    // Something else may have moved it, too.
+    let at = if now == x.put { x.at } else { now }
+    // Not on whole pixels yet, or a slow one would never leave the first.
+    let to = (within_ends(p, x.node, at.0 + x.speed.0 * ms, true), within_ends(p, x.node, at.1 + x.speed.1 * ms, false))
+    take_user(mut p, x.node, to.0, to.1)
+    p.web.glides.pan = .Some(Pan { at: to, put: user_place(p, x.node), since: p.screen.time.max(x.since), ..x })
+}
+
+/// Takes all that is on its way a frame further.
+pub fn glide(mut p: page.Page) {
+    p.web.snaps_seen = 0
+    // A tab that nobody saw for a while has no boxes before the layout of this frame, and would seem to end where it begins.
+    if p.tree.boxes.is_empty() { return }
+    pan_on(mut p)
+    follow_on(mut p)
+    for g in std.mem.take(mut p.web.glides.all) {
+        let is_page = g.node == p.dom.html()
+        let n = if is_page { page_scroller(p.dom) } else { g.node }
+        if n.is_none() || !is_page && box_of(p, n).is_none() { continue }
+        let now = if g.turn.is_some() { user_place(p, n) } else { scroll_of(p.dom, g.node) }
+        if g.turn is .Some(t) && t.hand == .Fingers {
+            if p.vm.now < t.last + TURNING { p.web.glides.all.push(g) } else {
+                p.update_layout()
+                let to = snapped(mut p, n, t.from, now, .To)
+                send(mut p, g.node, to, .Some(Turn { to, hand: .Wheel, last: p.vm.now, ..t }))
+            }
+            continue
+        }
+        // It has been there for a frame, so that a script that began this could listen for the end.
+        if now == g.put && (g.x.at, g.y.at) == (g.x.to, g.y.to) { continue }
+        // What else moved it moved all of its way.
+        let ms = (p.screen.time - g.since).max(0.0).to_f32()
+        let (by_x, by_y, left) = (now.0 - g.put.0, now.1 - g.put.1, (1.0 - ms / g.pace).max(0.0))
+        if g.turn is .Some(t) && t.hand == .Wheel {
+            let (roll_x, roll_y) = (g.roll_x.moved(by_x), g.roll_y.moved(by_y))
+            let ((left, fast_x), (top, fast_y)) = (roll_x.place(p.screen.time), roll_y.place(p.screen.time))
+            let (x, y) = (Way { at: left, speed: fast_x, to: roll_x.to }, Way { at: top, speed: fast_y, to: roll_y.to })
+            let (x, y) = if is_at_end(p, n, x, true) && is_at_end(p, n, y, false) { (resting(x.to), resting(y.to)) } else { (x, y) }
+            take_user(mut p, n, x.at, y.at)
+            p.web.glides.all.push(Glide { roll_x, roll_y, x, y, put: user_place(p, n), since: p.screen.time, turn: .Some(Turn { to: (t.to.0 + by_x, t.to.1 + by_y), ..t }), ..g })
+            continue
+        }
+        let (x, y) = if g.is_thrown() { (g.x.slower(by_x, left), g.y.slower(by_y, left)) } else if g.turn.is_some() || g.is_to_element { (g.x.after(by_x, ms, g.pace), g.y.after(by_y, ms, g.pace)) } else {
+            (Way { at: g.x.at + by_x, ..g.x }.after(0.0, ms, g.pace), Way { at: g.y.at + by_y, ..g.y }.after(0.0, ms, g.pace))
+        }
+        // What a finger threw runs into the end of the box, and stops there.
+        let is_there = is_at_end(p, n, x, true) && is_at_end(p, n, y, false)
+        let (x, y) = if is_there { (resting(x.to), resting(y.to)) } else { (x, y) }
+        if g.turn.is_some() { take_user(mut p, n, x.at, y.at) } else { put_scroll(mut p, n, x.at, y.at) }
+        p.web.glides.all.push(Glide { x, y, pace: if g.is_thrown() { g.pace - ms } else { g.pace }, put: if g.turn.is_some() { user_place(p, n) } else { scroll_of(p.dom, g.node) }, since: p.screen.time, ..g })
+    }
+    keep_promises(mut p)
+}
+
+priv fn is_at_end(p: page.Page, n: dom.NodeId, w: Way, across: bool) -> bool { (w.at - w.to).abs() < 1.0 || (held_place(p, n, w.at, across) - w.at).abs() >= 1.0 }
+
+priv fn resting(at: f32) -> Way { Way { at, speed: 0.0, to: at } }
+
+/// Goes on to another place, no faster than it can stop there.
+pub fn Way.toward(w: Way, to: f32, pace: f32) -> Way {
+    let most = (to - w.at) / pace
+    Way { speed: if w.speed * most > 0.0 && w.speed.abs() > most.abs() { most } else { w.speed }, to, ..w }
+}
+
+/// When this share of its time is left, after something else moved it `by` so much: it loses its speed evenly.
+priv fn Way.slower(w: Way, by: f32, left: f32) -> Way { Way { at: w.to + by - (w.to - w.at) * left * left, speed: w.speed * left, to: w.to + by } }
+
+/// So many milliseconds later, after something else moved it `by` so much: like on a spring that comes to rest without swinging back.
+pub fn Way.after(w: Way, by: f32, ms: f32, pace: f32) -> Way {
+    let (far, to) = (w.at - w.to, w.to + by)
+    let k = w.speed + far / pace
+    let left = (-ms / pace).exp()
+    Way { at: to + (far + k * ms) * left, speed: (w.speed - k * ms / pace) * left, to }
+}

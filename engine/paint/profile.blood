@@ -1,0 +1,148 @@
+/// Colour profiles (ICC): what the numbers in a photo mean. Cameras, printers and new screens have other reds and greens than sRGB,
+/// which is what everything else on a page is in. Those that say it with three colours and their curves are understood, not those
+/// with large tables, which nearly only printers have.
+namespace paint
+
+/// From the colours that profiles speak of (XYZ under a light of D50) to the red, green and blue of sRGB, before its curve.
+const TO_SRGB: [f32; 9] = [3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.033454, 0.0719453, -0.2289914, 1.4052427]
+/// How finely the way back to numbers is worked out.
+const STEPS: u32 = 16384
+
+/// The colours of a picture with this profile as sRGB has them.
+priv fn recolour(mut x: image.Image, profile: [u8]) {
+    let (curves, m) = read_profile(profile) ?? return
+    recolour_with(mut x, curves, m)
+}
+
+/// The same for a picture that says it with numbers of ITU-T H.273, as video does.
+priv fn recolour_by(mut x: image.Image, primaries: u8, transfer: u8) {
+    let m: [f32; 9] = match primaries {
+        5 => [1.0440432, -0.0440432, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0117934, 0.9882066]
+        6 | 7 => [0.9395421, 0.0501814, 0.0102766, 0.0177722, 0.9657929, 0.0164349, -0.0016216, -0.0043697, 1.0059913]
+        // Those of BT.2020, and of Display P3.
+        9 => [1.660491, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297]
+        11 | 12 => [1.2249402, -0.2249402, 0.0, -0.042057, 1.042057, 0.0, -0.0196376, -0.078636, 1.0982736]
+        _ => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    }
+    let curve = [light_of(transfer, i.to_f32() / 255.0) for i in 0..256u32]
+    recolour_with(mut x, [curve[(i % 256).to_u64()] for i in 0..768u32], m)
+}
+
+/// How much light a number stands for. Other browsers take all that are close to sRGB for the same.
+priv fn light_of(transfer: u8, x: f32) -> f32 {
+    match transfer {
+        4 => x.pow(2.2)
+        5 => x.pow(2.8)
+        8 => x
+        // PQ and HLG say how bright it is in the end, in candelas per square metre.
+        16 => {
+            let p = x.pow(1.0 / 78.84375)
+            toned(10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).pow(1.0 / 0.1593017578125))
+        }
+        18 => toned(1000.0 * (if x <= 0.5 { x * x / 3.0 } else { (((x - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0 }).pow(1.2))
+        _ => if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+    }
+}
+
+/// Makes room for what is brighter than white, which is 203 candelas: that becomes half as bright, and what is up to 1000 fits in above it.
+// shortcut: red, green and blue bend on their own, so that strong colours fade, take the brightest of them for all once such photos matter
+priv fn toned(candelas: f32) -> f32 {
+    let x = candelas / 203.0
+    if x <= 1.0 { return x / 2.0 }
+    // A curve of the second degree from there to the end, which starts as steep as the line.
+    let (a, b, c) = (1.0f32, 1.65f32, 1000.0f32 / 203.0)
+    let t = (((b - a) * (b - a) + (a - 2.0 * b + c) * (x.min(c) - a)).sqrt() - (b - a)) / (a - 2.0 * b + c)
+    (1.0 - t) * (1.0 - t) * 0.5 + 2.0 * t * (1.0 - t) * 0.825 + t * t
+}
+
+/// The same with what each number means, 256 for each of the three colours, and how much of every colour of sRGB that is.
+priv fn recolour_with(mut x: image.Image, curves: Vec<f32>, m: [f32; 9]) {
+    let back = [to_srgb(i.to_f32() / STEPS.to_f32()) for i in 0..STEPS + 1]
+    // Most profiles are sRGB itself.
+    let is_same = true
+    for i in 0..125u64 {
+        let c = [i % 5 * 63, i / 5 % 5 * 63, i / 25 * 63]
+        let out = by_profile(curves, m, back, c)
+        for k in 0..3u64 { is_same = is_same && out[k].to_i64() - c[k].to_i64() is -1 | 0 | 1 }
+    }
+    if is_same { return }
+    let i: u64 = 0
+    while i + 4 <= x.pixels.len() {
+        let out = by_profile(curves, m, back, [x.pixels[i].to_u64(), x.pixels[i + 1].to_u64(), x.pixels[i + 2].to_u64()])
+        for k in 0..3u64 { x.pixels[i + k] = out[k] }
+        i += 4
+    }
+}
+
+@inline
+priv fn by_profile(curves: Vec<f32>, m: [f32; 9], back: Vec<u8>, c: [u64; 3]) -> [u8; 3] {
+    let (r, g, b) = (curves[c[0]], curves[256 + c[1]], curves[512 + c[2]])
+    let out = [0u8; 3]
+    for k in 0..3u64 { out[k] = back[((m[k * 3] * r + m[k * 3 + 1] * g + m[k * 3 + 2] * b).max(0.0).min(1.0) * STEPS.to_f32() + 0.5).to_u64()] }
+    out
+}
+
+priv fn to_srgb(x: f32) -> u8 { ((if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8() }
+
+priv fn read_profile(p: [u8]) -> Option<(Vec<f32>, [f32; 9])> {
+    if p.len < 132 || p[20..24] != b"XYZ " { return .None }
+    let curves: Vec<f32> = []
+    if p[16..20] == b"GRAY" {
+        let one = read_curve(profile_part(p, b"kTRC")?)?
+        for _ in 0..3 { curves.append_copy(one) }
+        return .Some((curves, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))
+    }
+    if p[16..20] != b"RGB " { return .None }
+    let m = [0.0f32; 9]
+    for (i, colour, curve) in [(0u64, b"rXYZ", b"rTRC"), (1, b"gXYZ", b"gTRC"), (2, b"bXYZ", b"bTRC")] {
+        let at = profile_part(p, colour)?
+        if at.len < 20 { return .None }
+        for k in 0..3u64 { for j in 0..3u64 { m[k * 3 + i] += TO_SRGB[k * 3 + j] * fixed(at, 8 + j * 4) } }
+        curves.append_move(read_curve(profile_part(p, curve)?)?)
+    }
+    .Some((curves, m))
+}
+
+priv fn profile_part(p: [u8], name: [u8]) -> Option<[u8]> from { p } {
+    for i in 0..std.bytes.load_u32_be(p, 128).to_u64() {
+        let at = 132 + i * 12
+        if at + 12 > p.len { break }
+        if p[at..at + 4] != name { continue }
+        let (from, n) = (std.bytes.load_u32_be(p, at + 4).to_u64(), std.bytes.load_u32_be(p, at + 8).to_u64())
+        return if from + n <= p.len && n >= 12 { .Some(p[from..from + n]) } else { .None }
+    }
+    .None
+}
+
+/// How bright each of 256 numbers is.
+priv fn read_curve(b: [u8]) -> Option<Vec<f32>> {
+    let n = std.bytes.load_u32_be(b, 8).to_u64()
+    if b[..4] == b"curv" {
+        if b.len < 12 + n * 2 || n > 65536 { return .None }
+        if n == 0 { return .Some([i.to_f32() / 255.0 for i in 0..256u32]) }
+        if n == 1 { return .Some([(i.to_f32() / 255.0).pow(std.bytes.load_u16_be(b, 12).to_f32() / 256.0) for i in 0..256u32]) }
+        let out: Vec<f32> = []
+        for i in 0..256u32 {
+            // Between two of its places.
+            let at = i.to_f32() / 255.0 * (n - 1).to_f32()
+            let k = std.num.min(at.to_u64(), n - 2)
+            let (low, high) = (std.bytes.load_u16_be(b, 12 + k * 2).to_f32(), std.bytes.load_u16_be(b, 14 + k * 2).to_f32())
+            out.push((low + (high - low) * (at - k.to_f32())) / 65535.0)
+        }
+        return .Some(out)
+    }
+    if b[..4] != b"para" { return .None }
+    // `(a x + b) ^ g + e` from `d` on, and `c x + f` below. The first kinds leave some of them out.
+    let kind = std.bytes.load_u16_be(b, 8).to_u64()
+    if kind > 4 || b.len < 12 + [1u64, 3, 4, 5, 7][kind] * 4 { return .None }
+    let g = fixed(b, 12)
+    let (a, add) = if kind > 0 { (fixed(b, 16), fixed(b, 20)) } else { (1.0f32, 0.0f32) }
+    let (c, d) = if kind > 2 { (fixed(b, 24), fixed(b, 28)) } else { (0.0f32, if a != 0.0 { -add / a } else { 0.0 }) }
+    let (e, f) = if kind == 4 { (fixed(b, 32), fixed(b, 36)) } else if kind == 2 { (fixed(b, 24), fixed(b, 24)) } else { (0.0f32, 0.0f32) }
+    .Some([if x >= d { (a * x + add).max(0.0).pow(g) + e } else { c * x + f } for x in [i.to_f32() / 255.0 for i in 0..256u32]])
+}
+
+priv fn fixed(b: [u8], at: u64) -> f32 {
+    let n = std.bytes.load_u32_be(b, at)
+    (if n >> 31 == 1 { n.to_f64() - 4294967296.0 } else { n.to_f64() }).to_f32() / 65536.0
+}

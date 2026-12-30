@@ -1,0 +1,324 @@
+/// Pages that are left. First their scripts may object (`beforeunload`), and then the user has to agree. When the next
+/// document is there, they have a moment for what they want to keep (`pagehide`) before it comes in. Pages that don't care,
+/// `Out.Minds`, hold up nobody but a document of their own origin that they led to: that waits until their script is done.
+namespace hemo
+
+/// What takes a page away.
+enum Errand {
+    Load { from: Option<u32>, n: page.Navigation, how: Arrival, reload_all: bool, kept: Option<net.Initiator> = .None }
+    /// A frame goes elsewhere because page `by` wants it. `kept`: its initiator, kept when the page is gone.
+    Move { number: u32, by: u32, n: page.Navigation, kept: Option<net.Initiator> = .None }
+    /// To the page that sleeps for this entry of the history.
+    Return(u64)
+    /// To an entry of the history where a frame shows another document.
+    Step(u64)
+    /// Page `number` puts another page into a frame.
+    Put { number: u32, c: page.Child }
+    Close
+    /// A script closes the tab.
+    Shut
+    /// The window closes, with all tabs.
+    End
+}
+
+struct Trip {
+    tab: u32
+    /// The page that would go.
+    number: u32
+    errand: Errand
+    /// Who was asked and hasn't answered yet, and when that doesn't count any more.
+    asked: Vec<u32>
+    until: u64
+    /// A script objects.
+    objects: bool
+    /// What suites call it, if they heard of it already: `Page.way`.
+    way: u32
+}
+
+/// Where an errand leads.
+priv fn Errand.address(e: Errand) -> Option<str> { match e { .Load { n, .. } => .Some(n.url.clone()), .Move { n, .. } => .Some(n.url.clone()), _ => .None } }
+
+/// How long a script may think about whether it objects, and how long about its last words.
+const ASKING_TIME: u64 = SECOND
+const LEAVING_TIME: u64 = 300_000_000
+/// How long a page may still work on what the next one of its origin begins with, such as who signed in.
+const KEEPING_TIME: u64 = 3 * SECOND
+
+/// The pages in the place of page `number` that want to hear when it is left, or before that.
+fn Browser.minding(b: Browser, number: u32, before: bool) -> Vec<u32> {
+    b.all_in(number).filter { n => b.page(n) is .Some(i) && b.pages[i].is_open && (if before { b.pages[i].minds_before } else { b.pages[i].minds_end }) }
+}
+
+// --- Before -------------------------------------------------------------------------------------
+
+/// Does something that takes page `number` away, once nobody objects. `by` was asked already, and may object.
+fn Browser.set_out(mut b: Browser, id: u32, number: u32, by: u32, objects: bool, move errand: Errand) needs { Machine } {
+    for (way, url) in [(x.way, x.errand.address() ?? "") for x in b.trips if x.number == number && x.way != 0] { driver.note_way(mut b, number, way, url, .Aborts) }
+    b.trips.retain { x => x.number != number }
+    let asked = b.minding(number, true).filter { n => n != by }
+    if asked.is_empty() && !objects { return b.carry_out(id, move errand, 0) }
+    let way: u32 = 0
+    if b.is_watched && errand.address() is .Some(url) {
+        way = b.take_number()
+        driver.note_way(mut b, number, way, url, .Starts)
+    }
+    for n in asked { if b.page(n) is .Some(i) { b.pages[i].send(.Leave(.Ask)) } }
+    let is_over = asked.is_empty()
+    b.trips.push(Trip { tab: id, number, errand: move errand, asked: move asked, until: std.sys.Clock.now() + ASKING_TIME, objects, way })
+    if is_over { b.decide(b.trips.len() - 1) }
+}
+
+/// A script closes a tab. Its page is asked once, also if it closes itself in `beforeunload`.
+fn Browser.shut(mut b: Browser, id: u32) needs { Machine } {
+    let t = b.tab(id) ?? return
+    let number = b.tabs[t].live
+    if !b.trips.any({ x => x.number == number && x.errand is .Shut }) { b.set_out(id, number, 0, false, .Shut) }
+}
+
+/// The first of these frames that goes elsewhere with an entry of the history, and has scripts that may object.
+// shortcut: nobody asks the others, do that once a website has several of them side by side
+fn Browser.first_to_ask(b: Browser, t: u64, to: u64, frames: [(u32, u32)]) -> Option<u32> {
+    for (parent, child) in frames {
+        let i = b.child(parent, child) ?? continue
+        let number = b.pages[i].number
+        if b.tabs[t].frame_at(parent, child, to) is .Some(x) && x.document != number && !b.minding(number, true).is_empty() { return .Some(number) }
+    }
+    .None
+}
+
+priv fn Browser.carry_out(mut b: Browser, id: u32, move errand: Errand, way: u32) needs { Machine } {
+    match move errand {
+        .Load { from, n, how, reload_all, kept } => b.load_now(id, from, move n, how, way, reload_all, kept)
+        .Move { number, by, n, kept } => b.move_frame(id, number, by, move n, .None, way, kept)
+        .Return(at) => b.bring_back(id, at)
+        .Step(to) => b.go_to(id, to, true)
+        .Put { number, c } => b.put_child(number, move c)
+        .Close => b.close_or_rest(id)
+        .Shut => b.close_tab(id)
+        .End => {
+            let windows = [w for (x, w) in b.ending if x == id]
+            b.ending.retain { x => x.0 != id }
+            for w in windows {
+                if !b.ending.any({ x => x.1 == w }) { b.news.push(if w == 0 { .Quit } else { .Ends(w) }) } else if b.tabs.find_index({ t => t.dialog is .Some(d) && d.kind == .Leave && (w == 0 || t.window == w) }) is .Some(t) { b.select(b.tabs[t].id) }
+            }
+        }
+    }
+}
+
+/// Ends the browser with `News.Quit`, or one window with `News.Ends`, once no page objects or the user agrees to leave those that do.
+pub fn Browser.ask_to_end(mut b: Browser, window: u32 = 0) needs { Machine } {
+    b.newer.again = false
+    let all = [t.id for t in b.tabs if (if window == 0 { !b.is_behind(t.window) } else { t.window == window }) && !b.minding(t.live, true).is_empty()]
+    if all.is_empty() { return b.news.push(if window == 0 { .Quit } else { .Ends(window) }) }
+    b.ending.retain { x => x.1 != window }
+    for id in all { b.ending.push((id, window)) }
+    for id in all { if b.tab(id) is .Some(t) { b.set_out(id, b.tabs[t].live, 0, false, .End) } }
+}
+
+/// Ends it whatever they think.
+pub fn Browser.end_now(mut b: Browser) {
+    b.newer.again = false
+    b.news.push(.Quit)
+}
+
+/// Whether pages still think about that. A dialog that waits for the user doesn't count.
+pub fn Browser.is_ending(b: Browser) -> bool { b.trips.any({ x => x.errand is .End && x.until != std.u64.MAX }) }
+
+/// Whether the page of a tab may be about to go.
+fn Browser.is_setting_out(b: Browser, t: u64) -> bool { b.trips.any({ x => x.number == b.tabs[t].live }) || b.pages.any({ p => p.role == .Resting(b.tabs[t].id) && p.waits_until != 0 }) }
+
+/// All were asked. Without a window nobody could answer, so a page can only be kept with `dialog dismiss` before. Test suites
+/// decide themselves if they hear of it.
+priv fn Browser.decide(mut b: Browser, k: u64) needs { Machine } {
+    let trip = b.trips.try_remove(k) ?? return
+    let id = trip.tab
+    let t = b.tab(id) ?? return
+    if !trip.objects { return b.carry_out(id, move trip.errand, trip.way) }
+    if b.is_watched || b.has_window(t) && !b.is_driven {
+        let d = Dialog { kind: .Leave, message: "Changes you made may not be saved.", initial: "" }
+        driver.note(mut b, trip.number, "", .Asks(Dialog { message: d.message.clone(), initial: "", ..d }))
+        b.trips.push(Trip { asked: [], until: std.u64.MAX, ..trip })
+        b.tabs[t].dialog = .Some(d)
+        // Somebody may have closed it from the strip. An agent takes nobody away from what they look at.
+        if b.has_window(t) && !b.agents.any({ a => a.run != 0 && a.tab == id }) { b.select(id) }
+        return b.news.push(.Tabs)
+    }
+    let k = b.agent_at(t)
+    let leaves = b.agents[k].answers.is_empty() || !(b.agents[k].answers.try_remove(0) is .Some(.No))
+    b.tabs[t].note("The page asked whether it should be left, as changes may not be saved: it was ${if leaves { "left" } else { "not left" }}")
+    if leaves { return b.carry_out(id, move trip.errand, trip.way) }
+    if b.page(trip.number) is .Some(i) { b.pages[i].send(.Stay) }
+    b.stay(id, "The page was not left", false)
+}
+
+/// The user's answer to that.
+fn Browser.answer_leave(mut b: Browser, id: u32, leaves: bool) needs { Machine } {
+    while b.trips.find_index({ x => x.tab == id && x.until == std.u64.MAX }) is .Some(k) {
+        let trip = b.trips.try_remove(k) ?? return
+        driver.note(mut b, trip.number, "", .Answers { kind: .Leave, text: if leaves { .Some("") } else { .None } })
+        if leaves {
+            b.carry_out(id, move trip.errand, trip.way)
+            continue
+        }
+        // One page that stays keeps the window.
+        if trip.errand is .End {
+            b.newer.again = false
+            let windows = [w for (x, w) in b.ending if x == id]
+            let asked = [x for (x, w) in b.ending if windows.contains(w)]
+            b.ending.retain { x => !windows.contains(x.1) }
+            b.trips.retain { x => !(x.errand is .End && asked.contains(x.tab)) }
+            for t in 0..b.tabs.len() {
+                let is_asked = asked.contains(b.tabs[t].id) && b.tabs[t].dialog is .Some(d) && d.kind == .Leave
+                if is_asked { b.tabs[t].dialog = .None }
+            }
+        }
+        if trip.way != 0 { driver.note_way(mut b, trip.number, trip.way, trip.errand.address() ?? "", .Fails("The page was not left")) }
+        if b.page(trip.number) is .Some(i) { b.pages[i].send(.Stay) }
+        b.stay(id, "", false)
+    }
+}
+
+/// `Out.Left`
+fn Browser.hear_left(mut b: Browser, number: u32, may: bool) needs { Machine } {
+    let k = b.trips.find_index({ x => x.asked.contains(number) }) ?? return b.leaves_nobody(number)
+    b.trips[k].asked.retain { n => n != number }
+    b.trips[k].objects = b.trips[k].objects || !may
+    if b.trips[k].asked.is_empty() { b.decide(k) }
+}
+
+/// Nobody waits for page `number` any more.
+fn Browser.leaves_nobody(mut b: Browser, number: u32) {
+    b.trips.retain { x => x.number != number }
+    for p in mut b.pages { p.leavers.retain { n => n != number } }
+}
+
+// --- And after ----------------------------------------------------------------------------------
+
+/// Tells the pages in the place of page `number` that they go, and whether somebody may come back to them. Answers whether
+/// page `next` has to wait for that, with what it heard so far. `led`: a page wants that, and not the user.
+fn Browser.holds_back(mut b: Browser, next: u32, number: u32, heard: page.In, rests: bool = false, led: bool = false) -> bool needs { std.sys.Clock } {
+    let i = b.page(next) ?? return false
+    if b.pages[i].was_let_in { return false }
+    if b.page(number) is .Some(k) { b.pages[k].may_rest = rests }
+    b.pages[i].leavers = b.minding(number, false)
+    for n in b.pages[i].leavers.clone() { if b.page(n) is .Some(k) { b.pages[k].send(.Leave(if rests { .Rest } else { .Go })) } }
+    let now = std.sys.Clock.now()
+    b.pages[i].keeper = 0
+    // A script that waits for an answer of the user isn't done for long.
+    if led && heard is .Head(h) && b.page(number) is .Some(k) && b.pages[k].is_open && b.pages[k].origin != "null" && b.pages[k].origin == origin_of(h.url) && !b.has_dialog(number) {
+        b.pages[i].keeper = number
+        b.pages[i].keeps_until = now + KEEPING_TIME
+        if !b.pages[i].leavers.contains(number) {
+            b.pages[i].leavers.push(number)
+            b.pages[k].send(.Leave(.Done))
+        }
+    }
+    if b.pages[i].leavers.is_empty() { return false }
+    b.pages[i].heard = [heard.clone()]
+    b.pages[i].waits_until = now + LEAVING_TIME
+    true
+}
+
+/// Whether the tab of a page asks the user something.
+priv fn Browser.has_dialog(b: Browser, number: u32) -> bool { b.top_of(number) is .Some((_, id)) && b.tab(id) is .Some(t) && b.tabs[t].dialog.is_some() }
+
+/// A second request may come to nothing. Whoever heard pagehide must see the page again, unless the tab closed.
+fn Browser.call_back(mut b: Browser, number: u32) {
+    if b.top_of(number).is_none() { return }
+    for n in b.minding(number, false) { if b.page(n) is .Some(i) { b.pages[i].send(.Leave(.Back)) } }
+}
+
+/// Tells the page of a tab that a document of its origin comes next, as `next`, before it hears that it goes. `may_turn`: a view transition
+/// may lead there even if nobody goes back or forward.
+// shortcut: frames hear nothing of this, tell those too once a website has such transitions in one
+fn Browser.foretell(mut b: Browser, t: u64, next: u32, how: Arrival, mark: Mark, address: str, may_turn: bool) {
+    let live = b.tabs[t].live
+    let (i, k) = (b.page(live) ?? return, b.page(next) ?? return)
+    if !b.pages[i].minds_end || b.pages[k].was_let_in || b.is_opaque(next) || origin_of(address) == "null" || b.pages[i].origin != origin_of(address) { return }
+    let (came, entry): (page.Came, Mark) = match how {
+        .To(at) if at < b.tabs[t].visits.len() => (if at == b.tabs[t].at { .Again } else { .Back }, b.tabs[t].visits[at].mark.clone())
+        _ => (.Anew, mark.clone())
+    }
+    let turns = b.is_shown(b.tabs[t].id) && (came == .Back || came == .Anew && may_turn)
+    if turns { b.pages[k].turns_from = live }
+    b.pages[i].send(.Follows { entry: entry.entry(address), came, replaces: how is .Replace, turns })
+}
+
+/// `Out.Cast`: only a page that is about to go can say this, once, and only what fits counts.
+fn Browser.hear_cast(mut b: Browser, number: u32, width: f32, height: f32, move parts: Vec<page.CastPart>) {
+    let k = b.pages.find_index({ p => p.turns_from == number && p.leavers.contains(number) }) ?? return
+    if b.pages[k].cast.is_none() && page.cast_fits(parts) { b.pages[k].cast = .Some(.Cast { width, height, parts: move parts }) }
+}
+
+/// Gives that to the page that took the place of `old`, if it is still of the same origin.
+fn Browser.pass_cast(mut b: Browser, number: u32, old: u32) {
+    let i = b.page(number) ?? return
+    let from = std.mem.replace(mut b.pages[i].turns_from, 0)
+    let .Some(m) = std.mem.replace(mut b.pages[i].cast, .None) else { return }
+    if from == old && b.page(old) is .Some(o) && b.pages[o].origin == b.pages[i].origin && b.pages[i].origin != "null" { b.pages[i].send(m) }
+}
+
+/// Drops the page of a tab, after its last words.
+fn Browser.let_leave(mut b: Browser, number: u32) needs { Machine } {
+    if b.page(number) is .None { return }
+    if !b.holds_back(number, number, .Stay) { return b.drop_page(number) }
+    if b.page(number) is .Some(i) { b.pages[i].role = .Leaving }
+    b.speaker.hush(number, .None)
+}
+
+/// Goes on with whatever waited for a page long enough.
+fn Browser.wait_no_more(mut b: Browser, now: u64) needs { Machine } {
+    while b.trips.find_index({ x => x.until <= now }) is .Some(k) { b.decide(k) }
+    for number in [p.number for p in b.pages if p.waits_until != 0 && (p.leavers.is_empty() || p.waits_until <= now)] {
+        let i = b.page(number) ?? continue
+        let keeper = b.pages[i].keeper
+        if b.pages[i].leavers.contains(keeper) {
+            if b.pages[i].waits_until < b.pages[i].keeps_until {
+                b.pages[i].leavers = [keeper]
+                b.pages[i].waits_until = b.pages[i].keeps_until
+                continue
+            }
+            // Its script never ends. It is over with it then, or it would still keep something once the next page has begun.
+            if b.page(keeper) is .Some(k) { b.pages[k].may_rest = false }
+        }
+        b.pages[i].waits_until = 0
+        if b.pages[i].role is .Leaving {
+            b.drop_page(number)
+            continue
+        }
+        b.pages[i].was_let_in = true
+        for m in move std.mem.take(mut b.pages[i].heard) { b.hear_for(number, move m) }
+        if b.page(number) is .Some(i) { b.pages[i].was_let_in = false }
+    }
+}
+
+/// When the first of them waited long enough.
+fn Browser.next_leave(b: Browser) -> u64 {
+    let due = std.u64.MAX
+    for x in b.trips { due = std.num.min(due, x.until) }
+    for p in b.pages { if p.waits_until != 0 { due = std.num.min(due, p.waits_until) } }
+    due
+}
+
+/// What a page of a closed tab may still do: keep things, and tell something to its server or to the page that opened it.
+fn Browser.obey_leaving(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
+    let top = number
+    while b.page(top) is .Some(i) && b.pages[i].role is .Child(around) { top = around }
+    if !(b.page(top) is .Some(i) && b.pages[i].role is .Leaving) { return }
+    match move x.message {
+        .Left { may } => b.hear_left(number, may)
+        .Fetch(r) => if r.keepalive && !b.leaves_out(number, r.url, r.method, r.purpose) && b.ask_plugins(number, move r) is .Some(r) { b.net.fetch(number, move r) }
+        .Post { to: page.OPENER, data, target, ports } => b.pass_post(number, page.OPENER, move data, target, ports)
+        .SetCookie(line) => b.net.set_page_cookie(number, line)
+        .Store { session: false, key, value } => b.store(0, number, false, key, value)
+        .DbChange { name, version, schema, dropped, records } => b.change_database(number, name, Change { version, schema, dropped, records })
+        _ => {}
+    }
+}
+
+/// The browser ends, and its pages have a moment, too.
+fn Browser.say_goodbye(mut b: Browser) needs { Machine } {
+    let until = std.sys.Clock.now() + LEAVING_TIME
+    for number in [p.number for p in b.pages if p.role is .Tab(_) && p.is_open] { b.let_leave(number) }
+    while b.pages.any({ p => p.role is .Leaving }) && std.sys.Clock.now() < until { let _ = b.wait([], .Some(until)) }
+}

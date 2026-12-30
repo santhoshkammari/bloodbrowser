@@ -1,0 +1,398 @@
+/// From source text to functions: scripts, `eval`, `new Function`, and the engine's own scripts.
+namespace js
+
+/// Something to compile.
+priv struct Unit {
+    top: TopKind
+    url: str = ""
+    /// Where `import()` starts to look, and the module it is, or `NOWHERE`.
+    base: str = ""
+    module: u32 = NOWHERE
+    line: u32 = 1
+    /// The innermost scope an `eval(...)` sees.
+    around: Object = NO_OBJECT
+    /// `EVAL_*`
+    flags: u64 = 0
+    /// It is text that a script made.
+    evaluated: bool = false
+    /// Its only function is `new Function(...)`, whose name isn't a variable inside it.
+    dynamic: bool = false
+    /// It is one async function, which gives the value of its last statement.
+    awaiting: bool = false
+    terms: u32 = 0
+    helpers: Map<u32, u32> = Map.new()
+}
+
+/// Parses and compiles a source, or takes over what another thread has made of it. Answers the number of its first `Code`.
+priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move made: Option<std.Box<Vm>> = .None) -> u32 fails { Throw } {
+    let terms = if unit.evaluated && p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].terms } else { unit.terms }
+    // A direct eval and the console compile against the particular scope around them.
+    let again: Repeatable = match unit.top {
+        .Script if !unit.around.is_some() && !unit.awaiting => .Script(source.len())
+        .Indirect => if unit.dynamic { .Dynamic(source.len()) } else { .Indirect(source.len()) }
+        _ => .Never
+    }
+    // The same text of another realm, or with tagged templates: each place in the source with one of those has an array of its own.
+    let twin: Option<u64> = .None
+    let (hash, like) = (0u64, 0u32)
+    if again != .Never {
+        let text: [u8] = source
+        // 0 means none.
+        hash = std.hash.wyhash(text, 0) | 1
+        like = p.vm.exec.texts.get_cloned(hash) ?? 0
+        let next = like
+        while next > 0 {
+            let i = next.to_u64() - 1
+            let (s, (from, to)): (view Source, (Extent, Extent)) = (p.vm.exec.sources[i], p.vm.exec.part(i))
+            next = s.like
+            let is_here = s.realm == p.vm.realm && s.terms == terms && from.templates == to.templates
+            if s.again != again || s.line != unit.line || s.url != unit.url || s.base != unit.base || !is_here && twin.is_some() || !s.says(source) { continue }
+            if is_here { return from.codes.to_u32() }
+            twin = .Some(i)
+        }
+    }
+    let before = p.vm.exec.extent()
+    let size = p.vm.exec.code_size()
+    let packed: Vec<u8> = []
+    if twin is .Some(i) {
+        p.vm.copy_script(i)
+        // One text for all, and once is enough to pack it.
+        p.vm.exec.pack_text(i)
+        packed = p.vm.exec.sources[i].packed.clone()
+    } else if move made is .Some(from) {
+        let whole = from.take()
+        p.vm.take_over(mut whole, false)
+    } else if p.vm.take_known(source, unit) is .Some(text) {
+        packed = text.clone()
+    } else if (try translate(mut p.vm, source, mut unit)) is .Err(e) {
+        fail syntax_error_at(mut p, e, source, unit)
+    }
+    if hash != 0 { p.vm.exec.texts.insert(hash, p.vm.exec.sources.len().to_u32() + 1) }
+    p.vm.debt += source.len() + p.vm.exec.code_size() - size
+    let url = if twin.is_some() { unit.url.clone() } else { source_url(source, p.vm.exec.unit.source_url) ?? unit.url.clone() }
+    p.vm.exec.sources.push(Source {
+        text: if packed.is_empty() { source } else { "" }, was_packed: !packed.is_empty(), packed: move packed, url: move url, line: unit.line, base: unit.base.clone(), terms, module: unit.module
+        evaluated: unit.evaluated, before, builtin: unit.top == .Builtin, again, hash, like, realm: p.vm.realm, lines: [],
+    })
+    before.codes.to_u32()
+}
+
+/// Whether this is its text, packed or not.
+priv fn Source.says(s: Source, text: str) -> bool {
+    if !s.was_packed { return s.text == text }
+    let bytes: Vec<u8> = std.compress.zstd.decompress(s.packed, text.len()) ?? []
+    let whole: [u8] = text
+    bytes.view_of() == whole
+}
+
+/// All of that which needs no page: from the text to instructions, behind those that are there.
+priv fn translate(mut vm: Vm, source: str, mut unit: Unit) fails { SyntaxProblem } {
+    let options = ParseOptions { module: unit.top == .Module, strict: unit.top == .Builtin || unit.flags & EVAL_STRICT != 0 }
+    let cells = scopes_around(vm, unit.around)
+    if unit.top == .Direct { allow_context(vm, unit, cells, mut options) }
+    let a = parse_with(mut vm, source, options)?
+    if unit.dynamic {
+        let i = a.funcs.find_index({ f => f.start == 1 && f.end.to_u64() == source.len() - 1 }) ?? fail SyntaxProblem { message: "Unexpected token '}'", at: 0 }
+        a.funcs[i].name = NO_KEY
+    }
+    if unit.awaiting { return_last(mut a) }
+    let before = vm.exec.extent()
+    let c = Compiler.new(unit.top, a.nodes.len(), a.funcs.len(), a.classes.len(), vm.atoms.len())
+    c.strict = c.strict || unit.flags & EVAL_STRICT != 0
+    c.in_fields = unit.flags & EVAL_IN_FIELD != 0
+    c.in_parameters = unit.flags & EVAL_IN_PARAMETER != 0
+    c.dollar = vm.key("$")
+    c.helpers = std.mem.take(mut unit.helpers)
+    if unit.top == .Builtin { c.script = unit.url.clone() }
+    c.first_import = vm.exec.imports.len().to_u32()
+    c.first_code = vm.exec.codes.len().to_u32()
+    for i in 0..cells.len() { c.open_outer(vm, cells[cells.len() - 1 - i]) }
+    resolve_top(mut c, a)
+    c.unwrap_all(mut a)
+    if unit.top == .Builtin {
+        for k in a.classes {
+            for m in k.members {
+                let .Function(f) = a.node(m.value) else { continue }
+                let text: view str = source[a.funcs[f].start.to_u64()..a.funcs[f].end.to_u64()]
+                c.tasks[c.numbers[f]].promises = text.contains("promised(") || text.contains("rejected(") || text.contains("resolved(") || text.contains(r"$.promise(")
+            }
+        }
+    }
+    c.code = std.mem.take(mut vm.exec.code)
+    if c.code.len() < vm.exec.code_len { c.code.append_move(Vec.filled(vm.exec.code_len - c.code.len(), Word.of(0))) }
+    c.positions = std.mem.take(mut vm.exec.positions)
+    c.handlers = std.mem.take(mut vm.exec.handlers)
+    compile_tasks(mut vm, mut c, a, vm.exec.sources.len().to_u32())
+    vm.exec.code = std.mem.take(mut c.code)
+    vm.exec.code_len = vm.exec.code.len()
+    vm.exec.positions = std.mem.take(mut c.positions)
+    vm.exec.handlers = std.mem.take(mut c.handlers)
+    if c.problem != "" {
+        vm.exec.cut(before)
+        fail SyntaxProblem { message: c.problem, at: 0, source_url: a.source_url }
+    }
+    for k in c.keys { vm.atoms[k.bits].in_code = true }
+    vm.exec.keys.append_copy(c.keys)
+    for _ in 0..c.imported { vm.exec.imports.push((NO_OBJECT, 0)) }
+    vm.exec.unit = CompiledUnit { slots: c.slots, unset: c.unset, names: c.names, setup: c.first_code + c.setup, first_import: c.first_import, source_url: a.source_url }
+    vm.exec.module_info = std.mem.take(mut a.module)
+}
+
+/// The address that `import()` in new text starts from: that of the script which made it.
+priv fn base_url(vm: Vm) -> str { if vm.exec.running_source() is .Some(s) { vm.exec.sources[s].base.clone() } else { "" } }
+
+/// Only the lexer knows whether `//# sourceURL=` is a comment or part of a string.
+priv fn source_url(source: str, span: Option<(u32, u32)>) -> Option<str> {
+    let .Some((from, end)) = span else { return .None }
+    if end <= from || end - from > 2000 || end.to_u64() > source.len() { return .None }
+    let name = source[from..end].trim()
+    if name == "" || name.contains(" ") || name.contains("\t") { .None } else { .Some(name) }
+}
+
+/// A SyntaxError whose stack starts where the source is wrong.
+priv fn syntax_error_at(mut p: page.Page, problem: SyntaxProblem, source: str, unit: Unit) -> Throw {
+    let e = syntax_error(mut p, problem.message)
+    let (line, column) = line_column(source, problem.at)
+    let frames = p.vm.text(p.vm.element(e.value.as_obj(), 0).as_str())
+    let url = source_url(source, problem.source_url) ?? unit.url.clone()
+    let place = p.vm.new_str("\n    at $url:${unit.line + line - 1}:$column$frames")
+    p.vm.objs[e.value.index()].items = [place.value()]
+    p.vm.note_change(e.value.as_obj())
+    e
+}
+
+/// A function that runs `source` as a classic script and returns the value of its last statement.
+/// `line` is where it starts in the document at `url`.
+pub fn compile_script(mut p: page.Page, source: str, url: str, line: u32, terms: u32 = 0) -> Value fails { Throw } {
+    take_script(mut p, Script { text: source.clone() }, url, line, terms)?
+}
+
+/// The same for one that another thread may have read already.
+pub fn take_script(mut p: page.Page, move script: Script, url: str, line: u32, terms: u32) -> Value fails { Throw } {
+    let Script { text, made, is_module } = move script
+    let code = compile_unit(mut p, move text, Unit { top: .Script, url: url.clone(), base: url.clone(), line, terms }, if is_module { .None } else { move made })?
+    p.vm.new_function(code, NO_OBJECT, NO_OBJECT).value()
+}
+
+/// `compile_script` for text that somebody types, as the console of other browsers takes it. `awaits`: it may have `await` and `return` in it, and the
+/// function gives a promise. `around`: what it can use besides, and the page can't: `scope_of`.
+pub fn compile_typed(mut p: page.Page, source: str, awaits: bool, around: Object) -> Value fails { Throw } {
+    let unit = Unit {
+        top: .Script, url: "eval", base: "eval", module: NOWHERE, line: if awaits { 0 } else { 1 }, around, flags: 0, evaluated: false, dynamic: false, awaiting: awaits,
+        helpers: Map.new(),
+    }
+    let code = compile_unit(mut p, if awaits { "(async () => {\n$source\n})()" } else { source.clone() }, move unit)?
+    p.vm.new_function(code, around, NO_OBJECT).value()
+}
+
+/// A scope with constants of these names.
+pub fn scope_of(mut p: page.Page, names: Vec<(str, Value)>) -> Object {
+    let all: Vec<ScopeName> = []
+    for i in 0..names.len() { all.push(ScopeName { name: p.vm.key(names[i].0), kind: .Const, slot: i.to_u32() }) }
+    // The helpers come before the script, so dropping the script alone leaves their names behind.
+    let at = p.vm.exec.names.len()
+    while at > 0 && p.vm.exec.names[at - 1].names != all { at -= 1 }
+    if at == 0 {
+        p.vm.exec.names.push(ScopeNames { names: move all })
+        at = p.vm.exec.names.len()
+    }
+    let cell = p.vm.new_scope(NO_OBJECT, names.len().to_u32(), 0, (at - 1).to_u32())
+    for i in 0..names.len() { p.vm.slots[p.vm.objs[cell.id].base + i.to_u32()] = names[i].1 }
+    cell
+}
+
+/// Whether a script uses something called `await`: that is how `await (x)` and `await [x]` read where it is no operator.
+pub fn names_await(mut p: page.Page, source: str) -> bool {
+    let word = p.vm.key("await")
+    let read = try parse(mut p.vm, source, false, false)
+    read is .Ok(a) && a.nodes.any({ n => n is .Ident(k) && k == word })
+}
+
+/// Makes the async function around a script return its last statement, if that is an expression.
+priv fn return_last(mut a: Ast) {
+    for f in a.funcs {
+        if f.start != 1 || f.body.len == 0 { continue }
+        let last = a.lists[f.body.from.to_u64() + f.body.len.to_u64() - 1]
+        if a.nodes[last.i] is .Expression(value) { a.nodes[last.i] = .Return(value) }
+        return
+    }
+}
+
+/// What one realm has compiled is good for all, even if its text was packed in the meantime.
+priv fn Exec.builtin_code(x: Exec, url: str, source: str) -> Option<u32> {
+    for i in 0..x.sources.len() {
+        if x.sources[i].builtin && x.sources[i].url == url && x.sources[i].says(source) { return .Some(x.sources[i].before.codes.to_u32()) }
+    }
+    .None
+}
+
+/// Runs a script that is part of the engine. In it, `$.name(...)` calls the builtin that `helpers`
+/// or `core_helpers` has under that name, directly and out of reach for pages; `$.call(f, this,
+/// ...args)` calls any function. Its functions look like native code to pages.
+pub fn run_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Native)]) {
+    // A mistake in the engine, not in a page.
+    assert try_builtin(mut p, name, source, helpers) == ""
+}
+
+/// The same, but it answers what went wrong.
+pub fn try_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Native)]) -> str {
+    let url = "builtin:$name"
+    // Most are loaded when a page first asks for what is in them, and that can be at the end of a recursion.
+    let extra = std.mem.replace(mut p.vm.exec.extra, EXTRA)
+    let r = try {
+        let code = if p.vm.exec.builtin_code(url, source) is .Some(old) { old } else {
+            let found: Map<u32, u32> = Map.new()
+            for (word, f) in core_helpers() { p.vm.add_helper(mut found, word, f) }
+            for (word, f) in helpers { p.vm.add_helper(mut found, word, f) }
+            compile_unit(mut p, source.clone(), Unit {
+                top: .Builtin, url: move url, base: "", module: NOWHERE, line: 1, around: NO_OBJECT, flags: EVAL_STRICT, evaluated: false,
+                dynamic: false, helpers: move found,
+            })?
+        }
+        let f = p.vm.new_function(code, NO_OBJECT, NO_OBJECT)
+        let _ = call(mut p, f.value(), UNDEFINED, [])?
+    }
+    p.vm.exec.extra = extra
+    if r is .Err(e) { "$name: ${value_text(mut p, e.value)}" } else { "" }
+}
+
+priv fn Vm.add_helper(mut vm: Vm, mut found: Map<u32, u32>, word: str, f: Native) {
+    vm.exec.builtins.push((f, [0, 0, 0]))
+    found.insert(vm.key(word).bits, (vm.exec.builtins.len() - 1).to_u32())
+}
+
+/// Fails if `source` is no script.
+priv fn check_source(mut p: page.Page, source: str) fails { Throw } {
+    let r = try parse(mut p.vm, source, false, false)
+    if r is .Err(e) { fail syntax_error(mut p, e.message) }
+}
+
+/// The script that gives the function `new Function(...)` makes.
+priv fn compile_dynamic(mut p: page.Page, move source: str) -> Value fails { Throw } {
+    let unit = Unit {
+        top: .Indirect, url: "<anonymous>", base: base_url(p.vm), module: NOWHERE, line: 1, around: NO_OBJECT, flags: 0, evaluated: true, dynamic: true, helpers: Map.new(),
+    }
+    let code = compile_unit(mut p, move source, move unit)?
+    p.vm.new_function(code, NO_OBJECT, NO_OBJECT).value()
+}
+
+/// A function with this body, for whoever runs scripts in the page from outside. One that uses `await` is async.
+pub fn compile_body(mut p: page.Page, body: str) -> Value fails { Throw } {
+    let made = try compile_dynamic(mut p, "(function anonymous() {\n$body\n})")
+    if made is .Err(_) && (try compile_dynamic(mut p, "(async function anonymous() {\n$body\n})")) is .Ok(f) { made = .Ok(f) }
+    call(mut p, made?, UNDEFINED, [])?
+}
+
+// --- `eval` -------------------------------------------------------------------------------------
+
+/// Policies of the page may not let its scripts make code out of text. `sink` is empty when somebody vouched for it.
+priv fn check_eval(mut p: page.Page, code: str, sink: str) fails { Throw } {
+    let _ = stay(mut p)
+    if p.web.api.is_driven || p.web.api.boxes.contains(p.vm.realm) { return }
+    if sink != "" && web.refuses_code(mut p, code, sink) is .Some(why) { fail new_error(mut p, .EvalError, why) }
+    if p.refuses_eval(code) is .Some(why) { fail new_error(mut p, .EvalError, why) }
+}
+
+/// Scripts that came and went may have left a lot of code, which can go only as long as nothing newer is in use: when the next text
+/// is about to be compiled, or nothing runs.
+pub fn make_code_room(mut p: page.Page) { if p.vm.exec.code_size() > 2 * p.vm.exec.code_kept + FIRST_LIMIT { collect(mut p) } }
+
+/// `eval` called by another name, or by the engine: the code sees only global variables. It goes on with the call, so that it can pause.
+priv fn eval_outside(mut p: page.Page, source: Value) -> Value fails { Throw } {
+    make_code_room(mut p)
+    let is_trusted = web.is_trusted(p, source, .Script)
+    let text = if is_trusted { web.trust_in(mut p, source) } else { p.vm.text(source.as_str()) }
+    check_eval(mut p, text, if is_trusted { "" } else { "eval" })?
+    let unit = Unit {
+        top: .Indirect, url: "<anonymous>", base: base_url(p.vm), module: NOWHERE, line: 1, around: NO_OBJECT, flags: 0, evaluated: true, dynamic: false, helpers: Map.new(),
+    }
+    let code = compile_unit(mut p, move text, move unit)?
+    let f = p.vm.new_function(code, NO_OBJECT, NO_OBJECT)
+    p.vm.exec.heir = p.vm.add_obj(p.vm.proto(.Function), .Bound { target: f, this: p.vm.global.value() }, EXTENSIBLE).value()
+    EMPTY
+}
+
+/// `eval(...)` in a script: `stack[at]` is what the name `eval` gave, and the arguments follow. If
+/// that is the real one, the code runs in the scopes around the call.
+priv fn call_eval(mut p: page.Page, at: u32, n: u32, to: u32, more: u64) fails { Throw } {
+    make_code_room(mut p)
+    let count = if n == 0xFFFF { spread_arguments(mut p, at, p.vm.exec.stack[at + 2])? } else { n }
+    let f = p.vm.exec.stack[at]
+    let real = f.is_obj() && p.vm.objs[f.index()].kind is .Native(g) && g.call is .Run(.Eval) && p.vm.objs[f.index()].realm == p.vm.realm
+    if !real {
+        begin_call(mut p, at, count, to, .Plain)?
+        return
+    }
+    let x = if count > 0 { p.vm.exec.stack[at + 2] } else { UNDEFINED }
+    let is_trusted = web.is_trusted(p, x, .Script)
+    if !x.is_str() && !is_trusted {
+        p.vm.exec.stack[p.vm.exec.base + to] = x
+        return
+    }
+    let text = if is_trusted { web.trust_in(mut p, x) } else { p.vm.text(x.as_str()) }
+    check_eval(mut p, text, if is_trusted { "" } else { "eval" })?
+    let around = p.vm.exec.stack[p.vm.exec.base + more.to_u32()].as_obj()
+    let unit = Unit {
+        top: .Direct, url: "<anonymous>", base: base_url(p.vm), module: NOWHERE, line: 1, around, flags: more >> 32, evaluated: true, dynamic: false, helpers: Map.new(),
+    }
+    let code = compile_unit(mut p, move text, move unit)?
+    p.vm.exec.stack[at] = p.vm.new_function(code, around, NO_OBJECT).value()
+    p.vm.exec.stack[at + 1] = UNDEFINED
+    begin_call(mut p, at, 0, to, .Plain)?
+}
+
+/// The scope cells around an `eval`, from the inside out.
+priv fn scopes_around(vm: Vm, around: Object) -> Vec<Object> {
+    let cells: Vec<Object> = []
+    let at = around
+    while at.is_some() && vm.objs[at.id].kind is .Scope { parent, .. } {
+        cells.push(at)
+        at = parent
+    }
+    cells
+}
+
+/// Lets the parser know what the function around an `eval` can use.
+priv fn allow_context(vm: Vm, unit: Unit, cells: [Object], mut options: ParseOptions) {
+    options.no_arguments = unit.flags & EVAL_IN_FIELD != 0
+    let seen_super = false
+    let seen_function = false
+    for cell in cells {
+        let .Scope { names, .. } = vm.objs[cell.id].kind else { continue }
+        for n in vm.exec.names[names].names {
+            if n.kind == .Import { continue }
+            let v = vm.slots[vm.objs[cell.id].base + n.slot]
+            if n.name == Name.NewTarget.key() { options.new_target = true }
+            // The innermost function decides, and `undefined` means it has none.
+            if n.name == Name.Super.key() && !seen_super {
+                seen_super = true
+                options.super_member = v.is_obj()
+            }
+            if n.name == Name.Function.key() && !seen_function {
+                seen_function = true
+                options.super_call = v.is_obj() && vm.is_derived(v)
+            }
+            if n.kind == .Hidden && v.is_symbol() && vm.is_private_key(v.as_key()) { options.private_names.push(n.name) }
+        }
+    }
+}
+
+priv fn Vm.is_derived(vm: Vm, f: Value) -> bool {
+    vm.objs[f.index()].kind is .Function(g) && vm.exec.codes[g.code].flags & CODE_DERIVED != 0
+}
+
+/// Opens the scope that a cell around an `eval` stands for.
+priv fn Compiler.open_outer(mut c: Compiler, vm: Vm, cell: Object) {
+    let .Scope { names, .. } = vm.objs[cell.id].kind else { return }
+    let parent = c.scope
+    let s = c.open(.Outer)
+    c.scopes[s].slots = 1
+    c.scopes[s].cells = c.scopes[parent].cells + 1
+    for n in vm.exec.names[names].names {
+        let v = c.declare(n.name, n.kind)
+        c.variables[v].captured = true
+        c.variables[v].ready = true
+        c.variables[v].place = n.slot
+        if n.name == Name.With.key() || n.name == Name.Var.key() { c.hide_behind(v) }
+    }
+}

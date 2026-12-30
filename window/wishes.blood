@@ -1,0 +1,283 @@
+/// How the user wants programs to look, as the desktop tells through its portal, and tells again as soon as that changes:
+/// https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html
+namespace hemo.window
+
+pub struct Wishes {
+    priv bus: Bus
+    /// The number of the call for the first of `WISHES`, once they were asked for. The others follow.
+    priv asked: u32 = 0
+    /// What it answered to each, or has told since, and how many of them it answered or refused to.
+    priv told: [Option<u32>; 14] = [.None; 14]
+    /// Two of them are texts: the font of the desktop, as GNOME and as KDE say it.
+    priv fonts: [str; 2] = ["", ""]
+    /// The kinds of screens and windows that programs may show, as bits.
+    priv screens: u32 = 0
+    priv answered: u64 = 0
+    /// Elsewhere what is about GTK says nothing about the desktop.
+    priv is_gnome: bool = false
+    /// What Fontconfig says, for desktops that don't tell.
+    priv stripes: paint.Stripes = .None
+    /// The screen shall stay on. The call that asked for it, until the answer comes: a number by which we can take it back.
+    priv is_awake: bool = false
+    priv awake_by: u32 = 0
+    priv awake: u32 = 0
+    /// The computer, not the screen, stays awake. The portal gives a path to take that back.
+    priv is_downloading: bool = false
+    priv download_by: u32 = 0
+    priv download: str = ""
+    /// When it is time for `settle`.
+    pub settles_at: u64 = std.u64.MAX
+}
+
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const SETTINGS: str = "org.freedesktop.portal.Settings"
+
+/// What we ask for: its namespace and its name.
+const WISHES: [(str, str); 14] = [
+    ("org.freedesktop.appearance", "color-scheme"),
+    ("org.freedesktop.appearance", "reduced-motion"),
+    // For desktops that don't know the one before yet.
+    ("org.gnome.desktop.interface", "enable-animations"),
+    ("org.gnome.desktop.interface", "gtk-enable-primary-paste"),
+    ("org.gnome.desktop.interface", "text-scaling-factor"),
+    ("org.gnome.desktop.interface", "font-hinting"),
+    ("org.gnome.desktop.interface", "font-antialiasing"),
+    ("org.gnome.desktop.interface", "font-rgba-order"),
+    ("org.freedesktop.appearance", "contrast"),
+    ("org.gnome.desktop.interface", "font-name"),
+    ("org.kde.kdeglobals.General", "font"),
+    ("org.gnome.desktop.wm.preferences", "action-double-click-titlebar"),
+    ("org.gnome.desktop.wm.preferences", "action-middle-click-titlebar"),
+    ("org.freedesktop.appearance", "accent-color"),
+]
+
+/// So many nanoseconds the desktop has to answer at the start.
+priv const FOR_ANSWERS: u64 = 100_000_000
+
+/// Connects to the desktop, if that has a bus, and hears the answers, so that the first picture is as the user wants it. That comes before
+/// `leave_no_dump`: the portal looks at the process that asks, and later may no longer, so that has to wait as long as this `waits`. What changes afterwards
+/// it tells all the same.
+pub fn Wishes.open() -> Wishes needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus"
+    let w = Wishes { bus: Bus.open(address), is_gnome: (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("GNOME"), stripes: fontconfig_stripes() }
+    if w.bus.fd < 0 { return w }
+    w.settles_at = std.sys.Clock.now() + SETTLES_AFTER
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return w }
+    std.sys.Poll.register(mut poll, w.bus.fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return w }
+    let (events, until): (Vec<std.sys.PollEvent>, u64) = ([], std.sys.Clock.now() + FOR_ANSWERS)
+    while w.answered < WISHES.len() + 1 {
+        let _ = w.flush()
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) ?? 0
+        if !w.read() {
+            w.close()
+            break
+        }
+    }
+    w
+}
+
+/// GNOME puts a program into its unit once that runs already.
+priv const SETTLES_AFTER: u64 = 3_000_000_000
+
+/// Goes from the unit of systemd that the desktop has for us into one that goes on without a page that the kernel ends when memory runs short. In the
+/// other one systemd ends all the rest then, too: https://systemd.io/DESKTOP_ENVIRONMENTS/.
+pub fn Wishes.settle(mut w: Wishes) needs { std.sys.Fs } {
+    w.settles_at = std.u64.MAX
+    let us = std.sys.Fs.read_link("/proc/self") ?? return
+    w.bus.move_out(std.sys.Fs.read_text("/proc/self/cgroup") ?? "", us, std.sys.Fs.read_text("/proc/self/task/$us/children") ?? "")
+}
+
+/// `within`: /proc/self/cgroup. Where somebody else put us, perhaps with a limit, we stay. `us`: the number of our process. `children`: those that we started.
+fn Bus.move_out(mut b: Bus, within: str, us: str, children: str) {
+    if !within.contains("/app-") { return }
+    let v = Values.new()
+    for x in ["app-hemoglobin-$us.scope", "fail"] { v.text(x) }
+    let all = v.begin(8)
+    v.group()
+    v.text("OOMPolicy")
+    v.of("s")
+    v.text("continue")
+    v.group()
+    v.text("PIDs")
+    v.of("au")
+    let list = v.begin(4)
+    for x in "$us $children".split(" ") { v.word(std.num.parse_u32(x.trim()) ?? continue) }
+    v.end(list, 4)
+    v.end(all, 8)
+    let nothing = v.begin(8)
+    v.end(nothing, 8)
+    let _ = b.call("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", v.bytes, false)
+}
+
+pub fn Wishes.none() -> Wishes { Wishes { bus: Bus.new(-1) } }
+
+/// Whether the portal still has to answer: right after somebody signs in it only starts now. If it never does, the bus says so.
+pub fn Wishes.waits(w: Wishes) -> bool { w.bus.fd >= 0 && w.answered <= WISHES.len() }
+
+/// Whether programs shall be dark, if the user has a wish and the desktop tells it.
+pub fn Wishes.dark(w: Wishes) -> Option<bool> { match w.told[0] ?? 0 { 1 => .Some(true), 2 => .Some(false), _ => .None } }
+
+/// Whether the user can show pages a screen or a window: `share_alone`.
+pub fn Wishes.shows_screens(w: Wishes) -> bool { w.screens & 3 != 0 }
+
+/// Whether nothing shall move.
+pub fn Wishes.still(w: Wishes) -> bool { w.told[1] == .Some(1) || w.told[2] == .Some(0) }
+
+/// Whether everything should stand out more against its background.
+pub fn Wishes.contrast(w: Wishes) -> bool { w.told[8] == .Some(1) }
+
+/// What lies behind selected text, if the desktop has a colour for that: as in its own programs three tenths of it on light pages, and more on dark ones. In a
+/// window without the keyboard it is grey.
+pub fn Wishes.picked(w: Wishes) -> Option<page.Picked> {
+    let (accent, light) = (w.told[13]?, 0u32)
+    for i in [2u32, 1, 0] { light = light << 8 | (255 * 7 + (accent >> 8 * i & 255) * 3 + 5) / 10 }
+    .Some(page.Picked { light: half_of(light, 255), dark: accent << 8 | 0x80, idle_light: half_of(0xC1_C1C1, 255), idle_dark: 0xFFFF_FF40 })
+}
+
+/// Whether the middle button pastes what is selected. GNOME turned that off for everybody with version 51.
+pub fn Wishes.pastes_selected(w: Wishes) -> bool { !w.is_gnome || w.told[3] != .Some(0) }
+
+/// How much larger everything shall be, for whoever finds text too small: "Large Text" in the settings of GNOME.
+pub fn Wishes.larger(w: Wishes) -> f32 { if w.is_gnome { ((w.told[4] ?? 1000).to_f32() / 1000.0).max(0.5).min(3.0) } else { 1.0 } }
+
+/// What becomes of a window when somebody clicks on its bar twice, or with the middle button: a word of `ui.frame`, or "" for nothing that we can do. Desktops
+/// that aren't GNOME mostly do the same.
+pub fn Wishes.on_bar(w: Wishes, is_twice: bool) -> str {
+    let usual = if is_twice { MAXIMIZE } else if w.is_gnome { NO_WORD } else { LOWER }
+    match if w.is_gnome { w.told[if is_twice { 11u64 } else { 12 }] ?? usual } else { usual } { MAXIMIZE => "maximize", MINIMIZE => "minimize", LOWER => "lower", MENU => "menu", _ => "" }
+}
+
+/// The font of the desktop, with whatever stands behind its name: `Ubuntu Sans Medium 11`, `Noto Sans,10,-1,5,400,0`. "" if nobody says that.
+pub fn Wishes.font(w: Wishes) -> str { if w.fonts[1] != "" { w.fonts[1].clone() } else { w.fonts[0].clone() } }
+
+/// Whether letters may go to whole rows of pixels.
+pub fn Wishes.is_sharp(w: Wishes) -> bool { !w.is_gnome || w.told[5] != .Some(NO_WORD) }
+
+/// Whether letters may use the colours of a pixel one by one, and the order of these: "Subpixel" in GNOME's Tweaks. Ubuntu has it on.
+pub fn Wishes.stripes(w: Wishes) -> paint.Stripes {
+    if !w.is_gnome || w.told[6].is_none() { return w.stripes }
+    if w.told[6] != .Some(RGBA) { return .None }
+    match w.told[7] { .Some(BGR) => .Bgr, .Some(UPRIGHT) => .None, _ => .Rgb }
+}
+
+/// Fontconfig's word for that: in the file of the user, where KDE writes it, in that of the computer, or as one of its own files that the system
+/// has switched on.
+priv fn fontconfig_stripes() -> paint.Stripes needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.config"
+    for path in ["$home/fontconfig/fonts.conf", "/etc/fonts/local.conf"] {
+        if stripes_in(std.sys.Fs.read_text(path) ?? "") is .Some(s) { return s }
+    }
+    for (name, s) in [("rgb", paint.Stripes.Rgb), ("bgr", .Bgr)] { if std.sys.Fs.exists("/etc/fonts/conf.d/10-sub-pixel-$name.conf") ?? false { return s } }
+    .None
+}
+
+/// `<edit name="rgba" mode="assign"><const>rgb</const></edit>`
+priv fn stripes_in(file: str) -> Option<paint.Stripes> {
+    let at = file.find("name=\"rgba\"") ?? return .None
+    let from = at + (file[at..].find("<const>") ?? return .None) + 7
+    let to = from + (file[from..].find("<") ?? return .None)
+    match file[from..to].trim() { "rgb" => .Some(.Rgb), "bgr" => .Some(.Bgr), _ => .Some(.None) }
+}
+
+/// Watch it for reading, and for writing as long as `flush` answers true. -1: there is nothing to watch.
+pub fn Wishes.fd(w: Wishes) -> i32 { w.bus.fd }
+
+pub fn Wishes.flush(mut w: Wishes) -> bool needs { std.os.Libc } { w.bus.flush() }
+
+/// Hears what the desktop says. Answers whether the connection is still there.
+pub fn Wishes.read(mut w: Wishes) -> bool needs { std.os.Libc } {
+    let letters = w.bus.read()
+    if letters is .Some(all) { w.hear(all) }
+    letters.is_some()
+}
+
+priv const SAVER: str = "org.freedesktop.ScreenSaver"
+
+/// Keeps the screen on, or lets it go off again: https://people.freedesktop.org/~hadess/idle-inhibition-spec/
+pub fn Wishes.stay_awake(mut w: Wishes, on: bool) { if std.mem.replace(mut w.is_awake, on) != on { w.see_to_screen() } }
+
+priv fn Wishes.see_to_screen(mut w: Wishes) {
+    let v = Values.new()
+    if w.awake_by != 0 || w.is_awake == (w.awake != 0) { return }
+    if w.is_awake {
+        v.text("Hemoglobin")
+        v.text("A page plays a film")
+        w.awake_by = w.bus.call(SAVER, "/org/freedesktop/ScreenSaver", SAVER, "Inhibit", "ss", v.bytes, false)
+    } else {
+        v.word(std.mem.take(mut w.awake))
+        let _ = w.bus.call(SAVER, "/org/freedesktop/ScreenSaver", SAVER, "UnInhibit", "u", v.bytes, false)
+    }
+}
+
+/// https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html
+pub fn Wishes.downloading(mut w: Wishes, on: bool) {
+    if std.mem.replace(mut w.is_downloading, on) == on || w.bus.fd < 0 || w.download_by != 0 { return }
+    if !on { return w.allow_sleep() }
+    let v = Values.new()
+    v.text("")
+    v.word(4) // Suspend, not idle.
+    put_options(mut v, "download${w.bus.serial}", [("reason", "A file is downloading")], [])
+    w.download_by = w.bus.call(PORTAL, PORTAL_PATH, "org.freedesktop.portal.Inhibit", "Inhibit", "sua{sv}", v.bytes, false)
+}
+
+priv fn Wishes.allow_sleep(mut w: Wishes) {
+    if w.download != "" { let _ = w.bus.call(PORTAL, std.mem.take(mut w.download), REQUEST, "Close", "", [], false) }
+}
+
+/// What it said last still counts.
+pub fn Wishes.close(mut w: Wishes) needs { std.os.Libc } {
+    std.sys.close_raw(w.bus.fd)
+    w.bus = Bus.new(-1)
+}
+
+fn Wishes.hear(mut w: Wishes, letters: [Letter]) {
+    if w.bus.is_open && w.asked == 0 {
+        // GNOME ignores a request to stay awake from a program without a name.
+        w.bus.introduce()
+        let rule = std.bytes.Bytes.new()
+        put_text(mut rule, "type='signal',sender='$PORTAL',interface='$SETTINGS',member='SettingChanged'")
+        w.asked = w.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", rule) + 1
+        for (group, name) in WISHES {
+            let body = std.bytes.Bytes.new()
+            put_text(mut body, group)
+            put_text(mut body, name)
+            let _ = w.bus.call(PORTAL, "/org/freedesktop/portal/desktop", SETTINGS, "Read", "ss", body)
+        }
+        // This one is right behind them.
+        let body = std.bytes.Bytes.new()
+        for x in ["org.freedesktop.portal.ScreenCast", "AvailableSourceTypes"] { put_text(mut body, x) }
+        let _ = w.bus.call(PORTAL, "/org/freedesktop/portal/desktop", "org.freedesktop.DBus.Properties", "Get", "ss", body)
+    }
+    for x in letters {
+        if w.awake_by != 0 && x.answers == w.awake_by {
+            w.awake_by = 0
+            if x.kind == ANSWERED { w.awake = word_at(x.body, 0); w.see_to_screen() }
+        }
+        if w.download_by != 0 && x.answers == w.download_by {
+            w.download_by = 0
+            if x.kind == ANSWERED {
+                let path = text_at(x.body, 0)
+                if path.starts_with("$PORTAL_PATH/request/") { w.download = path }
+                if !w.is_downloading { w.allow_sleep() }
+            }
+        }
+        if (x.kind == ANSWERED || x.kind == FAILED) && x.answers >= w.asked && x.answers - w.asked <= WISHES.len().to_u32() {
+            w.answered += 1
+            let k = x.answers - w.asked
+            let said: Option<u32> = if x.kind == ANSWERED { number_in(x.body, 0) } else { .None }
+            if k == WISHES.len().to_u32() { w.screens = said ?? 0 } else if said.is_some() { w.told[k] = said }
+            if x.kind == ANSWERED && k >= 9 && k < 11 { w.fonts[k - 9] = words_in(x.body, 0) }
+        }
+        if x.kind != SIGNAL || x.name != "SettingChanged" { continue }
+        // The namespace, the name, and the value.
+        let second = aligned(word_at(x.body, 0).to_u64() + 5, 4)
+        let (group, name) = (text_at(x.body, 0), text_at(x.body, second))
+        let i = WISHES[..].find_index({ s => s.0 == group && s.1 == name }) ?? continue
+        let value = second + word_at(x.body, second).to_u64() + 5
+        w.told[i] = number_in(x.body, value)
+        if i >= 9 && i < 11 { w.fonts[i - 9] = words_in(x.body, value) }
+    }
+}

@@ -1,0 +1,738 @@
+namespace css
+
+/// Styles that attributes of HTML and SVG elements ask for: `<td width=50 bgcolor=red>`,
+/// `<rect fill=blue>`. They come after the browser's own stylesheet and before the page's, in each
+/// phase of `Prop.phase` anew: a call sets the properties of that phase only.
+pub fn hints(mut c: Css, mut k: Cascade, d: dom.Dom, n: dom.NodeId, mut x: Cx, phase: u8) {
+    if !may_have_hints(d, n) { return }
+    if phase == 0 {
+        // What a document says itself is around its root.
+        let at = if said_language(d, n).is_none() && d.nodes[n.i].parent == dom.DOCUMENT { dom.DOCUMENT } else { n }
+        if said_language(d, at) is .Some(i) { x.s.language = font.language(d.nodes[at.i].attrs[i].value) }
+    }
+    if d.nodes[n.i].space == .Svg { return svg_hints(mut c, mut k, d, n, mut x, phase) }
+    if d.nodes[n.i].space == .Math { return math_hints(mut c, d, n, mut x, phase) }
+    let tag = d.nodes[n.i].tag
+    match phase {
+        0 => {
+            if tag != .Font { return }
+            if d.attr(n, "face") is .Some(face) { apply_text(mut c, mut x, .FontFamily, face) }
+            if font_size(d.attr_or_empty(n, "size")) is .Some(size) { apply_text(mut c, mut x, .FontSize, size) }
+        }
+        1 => {
+            if tag == .Table && d.quirks {
+                // shortcut: a script that changes the colour of <body> alone doesn't change these, until an old page does that
+                if d.body().is_some() { x.s.color = c.style(d.body()).color } else { apply_text(mut c, mut x, .Color, "canvastext") }
+            }
+            let name = if tag == .Font { "color" } else if tag == .Body { "text" } else { return }
+            if color_hint(d, n, name) is .Some(color) { x.s.color = color }
+        }
+        _ => match tag {
+            .Table => {
+                // Text in a table doesn't follow a <center> around it, though it does follow `text-align: center`.
+                if x.parent.text_align is .WebkitLeft | .WebkitCenter | .WebkitRight { x.s.text_align = .Start }
+                background_hints(mut c, d, n, mut x)
+                table_hints(d, n, mut x.s)
+                valign_hint(d, n, mut x.s)
+            }
+            .Td | .Th | .Tr | .Tbody | .Thead | .Tfoot | .Col | .Colgroup => {
+                background_hints(mut c, d, n, mut x)
+                part_hints(d, n, mut x)
+            }
+            .Img | .Input | .Embed | .Object | .Iframe | .Video | .Canvas => embedded_hints(d, n, mut x.s)
+            .Div | .P => align_hint(d, n, true, mut x.s)
+            .Marquee => {
+                background_hints(mut c, d, n, mut x)
+                size_hint(d, n, "width", true, mut x.s.width)
+                size_hint(d, n, "height", true, mut x.s.height)
+                margin_hints(d, n, mut x.s)
+                if attr_word(d, n, "direction") is "up" | "down" { x.s.white_space = .Normal }
+            }
+            .Body => {
+                background_hints(mut c, d, n, mut x)
+                if body_margin(d, n, "marginheight", "topmargin", x.view.margin_y) is .Some(m) {
+                    x.s.margin.top = m
+                    x.s.margin.bottom = m
+                }
+                if body_margin(d, n, "marginwidth", "leftmargin", x.view.margin_x) is .Some(m) {
+                    x.s.margin.left = m
+                    x.s.margin.right = m
+                }
+            }
+            .Hr => rule_hints(d, n, mut x.s)
+            .Ol | .Ul | .Li => {
+                list_hints(d, n, mut x.s)
+                align_hint(d, n, false, mut x.s)
+            }
+            .Br => match attr_word(d, n, "clear") {
+                "left" => x.s.clear = .Left
+                "right" => x.s.clear = .Right
+                "all" | "both" => x.s.clear = .Both
+                _ => {}
+            }
+            .Caption => if attr_word(d, n, "align") == "bottom" { x.s.caption_bottom = true }
+            .Select => {
+                // A list that the page styles has room for as many rows as it shows.
+                x.measures = true
+                let high = d.list_size(n).to_f32().min(1000.0) * line_px(x.s.line_height, x.s.font_size, x.metrics).max(24.0)
+                if x.s.writing_mode.is_vertical() { x.s.width = .Length(px(high)) } else { x.s.height = .Length(px(high)) }
+            }
+            .Legend => {
+                align_hint(d, n, false, mut x.s)
+                match attr_word(d, n, "align") {
+                    "left" => x.s.justify_self = .Left
+                    "right" => x.s.justify_self = .Right
+                    "center" => x.s.justify_self = .Center
+                    _ => {}
+                }
+            }
+            .Textarea => if attr_word(d, n, "wrap") == "off" {
+                x.s.white_space = .Pre
+                x.s.overflow_wrap = .Normal
+            }
+            _ => align_hint(d, n, false, mut x.s)
+        }
+    }
+    // As wide as those that a style says.
+    for i in 0..4u64 { x.s.border.put(i, snap(x.s.border.at(i), x.view.steps())) }
+}
+
+/// Whether `hints` could do anything for `n`. Then others with the same rules and the same parent may
+/// look different.
+pub fn may_have_hints(d: dom.Dom, n: dom.NodeId) -> bool {
+    let e: view dom.Node = d.nodes[n.i]
+    if e.attrs.any({ a => a.name is "lang" | "xml:lang" }) || e.parent == dom.DOCUMENT && !d.nodes[dom.DOCUMENT.i].attrs.is_empty() { return true }
+    if e.space == .Svg { return e.attrs.any({ a => hints_in_drawing(a) }) }
+    if e.space == .Math { return e.attrs.any({ a => !(a.name is "class" | "id" | "style" | "xmlns" | "display" | "alttext") }) }
+    match e.tag {
+        // Some depend on what is around them.
+        .Table | .Th | .Body => return true
+        .Td | .Tr | .Tbody | .Thead | .Tfoot | .Colgroup => if speaks_for_cells(d, table_of(d, n)) { return true }
+        .Input => return attr_word(d, n, "type") == "image"
+        .Select => return d.is_base(n) && d.is_list(n)
+        .Img if d.size_source(n) != n => return true
+        .Col | .Img | .Embed | .Object | .Iframe | .Video | .Canvas
+            | .Font | .Hr | .Ol | .Ul | .Li | .Br | .Caption | .Legend | .Textarea | .Marquee => {}
+        _ => return e.attrs.any({ a => a.name == "align" })
+    }
+    e.attrs.any({ a => a.name is "align" | "background" | "bgcolor" | "border" | "clear" | "color" | "cols" | "direction" | "face"
+        | "frameborder" | "height" | "hspace" | "leftmargin" | "marginheight" | "marginwidth" | "noshade" | "nowrap"
+        | "rows" | "size" | "text" | "topmargin" | "type" | "valign" | "vspace" | "width"
+        | "wrap" })
+}
+
+/// Whether an attribute of an element in a drawing could do anything.
+priv fn hints_in_drawing(a: dom.Attr) -> bool {
+    match a.name {
+        "class" | "id" | "style" | "viewBox" | "xmlns" | "d" | "points" | "x1" | "y1" | "x2" | "y2" => false
+        _ => true
+    }
+}
+
+/// Whether a length in a drawing is up to styles. Drawing reads common ones itself, but knows no `calc()` and no `var()`. If a stylesheet moves shapes, all
+/// are: see `Css.shapes_move`.
+priv fn needs_style(value: str) -> bool { value.contains("(") || paint.is_strange_length(value) }
+
+/// `key` with what the attributes of an element in a drawing say to `hints`. Which of them count depends on its name, and what
+/// `transform_name` knows is no property.
+fn hints_key(c: Css, d: dom.Dom, n: dom.NodeId, key: u64) -> u64 {
+    let out = std.hash.wyhash(d.tag_name(n), key)
+    for a in d.nodes[n.i].attrs {
+        if a.name is "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" && !c.shapes_move && !needs_style(a.value) { continue }
+        if hints_in_drawing(a) && (c.props.contains_str(a.name) || a.name is "lang" | "xml:lang" | "xml:space" | "patternTransform" | "gradientTransform") { out = std.hash.wyhash(a.value, std.hash.wyhash(a.name, out)) }
+    }
+    out
+}
+
+// --- Tables -------------------------------------------------------------------------------------
+
+/// Sides of a box, as bits.
+priv const TOP: u8 = 1
+priv const RIGHT: u8 = 2
+priv const BOTTOM: u8 = 4
+priv const LEFT: u8 = 8
+priv const ALL_SIDES: u8 = 15
+
+/// Gives some sides a border, and the others the style `rest`, which draws nothing.
+priv fn draw_sides(mut s: Style, sides: u8, width: f32, style: BorderStyle, rest: BorderStyle) {
+    s.border = all_edges(width)
+    s.border_style = Edges {
+        top: if sides & TOP != 0 { style } else { rest }, right: if sides & RIGHT != 0 { style } else { rest },
+        bottom: if sides & BOTTOM != 0 { style } else { rest }, left: if sides & LEFT != 0 { style } else { rest },
+    }
+}
+
+/// The width of a table's border, which is 1 when `border` doesn't say.
+priv fn table_border(d: dom.Dom, table: dom.NodeId) -> f32 {
+    if d.has_attr(table, "border") { pixels(d, table, "border") ?? 1.0 } else { 0.0 }
+}
+
+priv fn table_hints(d: dom.Dom, n: dom.NodeId, mut s: Style) {
+    size_hint(d, n, "width", false, mut s.width)
+    size_hint(d, n, "height", true, mut s.height)
+    // The grids of some programs say `0.25px`, which counts in Chrome.
+    if d.attr(n, "cellspacing") is .Some(text) && dimension(text) is .Some(gap) && gap.percent == 0.0 {
+        s.border_spacing_x = gap.px
+        s.border_spacing_y = gap.px
+    }
+    match attr_word(d, n, "align") {
+        "left" => s.float = .Left
+        "right" => s.float = .Right
+        "center" => {
+            s.margin.left = .Auto
+            s.margin.right = .Auto
+        }
+        _ => {}
+    }
+    // A colour makes it one flat line, as in other browsers.
+    let line: BorderStyle = .Outset
+    if color_hint(d, n, "bordercolor") is .Some(color) {
+        s.border_color = all_edges(color)
+        s.own_edges |= ALL_SIDES
+        line = .Solid
+    }
+    if attr_word(d, n, "rules") is "none" | "groups" | "rows" | "cols" | "all" {
+        draw_sides(mut s, 0, 0.0, .None, .Hidden)
+        s.border_collapse = true
+    }
+    let width = table_border(d, n)
+    if width > 0.0 { draw_sides(mut s, ALL_SIDES, width, line, line) }
+    let sides: u8 = match attr_word(d, n, "frame") {
+        "void" => 0
+        "above" => TOP
+        "below" => BOTTOM
+        "hsides" => TOP | BOTTOM
+        "lhs" => LEFT
+        "rhs" => RIGHT
+        "vsides" => LEFT | RIGHT
+        "box" | "border" => ALL_SIDES
+        _ => return
+    }
+    draw_sides(mut s, sides, if width > 0.0 { width } else { 1.0 }, line, .Hidden)
+}
+
+/// Cells, rows, groups of rows, and columns: what they say themselves, and what their table says for them.
+priv fn part_hints(d: dom.Dom, n: dom.NodeId, mut x: Cx) {
+    let tag = d.nodes[n.i].tag
+    let is_cell = tag is .Td | .Th
+    if tag == .Th && x.parent.text_align == .Start { x.s.text_align = .Center }
+    let table = table_of(d, n)
+    if speaks_for_cells(d, table) {
+        if is_cell {
+            if pixels(d, table, "cellpadding") is .Some(p) { x.s.padding = all_edges(px(p)) }
+            // Their colours come from the table by way of the row, as the sheet says.
+            let line: BorderStyle = if color_hint(d, table, "bordercolor").is_some() { .Solid } else { .Inset }
+            if table_border(d, table) > 0.0 { draw_sides(mut x.s, ALL_SIDES, 1.0, line, line) }
+        }
+        let sides: Option<u8> = match attr_word(d, table, "rules") {
+            "none" if is_cell => .Some(0)
+            "rows" if is_cell => .Some(TOP | BOTTOM)
+            "cols" if is_cell => .Some(LEFT | RIGHT)
+            "all" if is_cell => .Some(ALL_SIDES)
+            "groups" => match tag {
+                .Td | .Th => .Some(0)
+                .Tbody | .Thead | .Tfoot => .Some(TOP | BOTTOM)
+                .Colgroup => .Some(LEFT | RIGHT)
+                _ => .None
+            }
+            _ => .None
+        }
+        if sides is .Some(sides) { draw_sides(mut x.s, sides, 1.0, .Solid, .None) }
+    }
+    if is_cell || tag is .Col | .Colgroup { size_hint(d, n, "width", !is_cell, mut x.s.width) }
+    size_hint(d, n, "height", !is_cell, mut x.s.height)
+    align_hint(d, n, true, mut x.s)
+    if attr_word(d, n, "align") == "absmiddle" { x.s.text_align = .Center }
+    valign_hint(d, n, mut x.s)
+    // The HTML standard lets lines break in old pages where the cell has a width, too. Chrome doesn't, and that is where people look at them.
+    if is_cell && d.has_attr(n, "nowrap") { x.s.white_space = .Nowrap }
+}
+
+/// Whether a table has attributes that concern its parts.
+priv fn speaks_for_cells(d: dom.Dom, table: dom.NodeId) -> bool {
+    d.nodes[table.i].attrs.any({ a => a.name is "border" | "cellpadding" | "rules" })
+}
+
+/// The table around a part of it, or `NONE`.
+priv fn table_of(d: dom.Dom, n: dom.NodeId) -> dom.NodeId {
+    let at = n
+    for _ in 0..3 {
+        at = d.nodes[at.i].parent
+        if d.nodes[at.i].tag == .Table { return at }
+    }
+    dom.NONE
+}
+
+// --- Images and rules ---------------------------------------------------------------------------
+
+/// Images, frames, videos and plugins.
+priv fn embedded_hints(d: dom.Dom, n: dom.NodeId, mut s: Style) {
+    let tag = d.nodes[n.i].tag
+    // On a canvas they are how many pixels it has.
+    let width: Size = .Auto
+    let height: Size = .Auto
+    let from = d.size_source(n)
+    size_hint(d, from, "width", true, mut width)
+    size_hint(d, from, "height", true, mut height)
+    if tag != .Canvas {
+        if !(width is .Auto) { s.width = width }
+        if !(height is .Auto) { s.height = height }
+    }
+    let sides: Option<(f32, f32)> = .None
+    if tag == .Canvas {
+        if pixels(d, n, "width") is .Some(w) && pixels(d, n, "height") is .Some(h) { sides = .Some((w, h)) }
+    } else if tag is .Img | .Input | .Video && width is .Length(w) && height is .Length(h) && !w.is_share() && !h.is_share() {
+        sides = .Some((w.px, h.px))
+    }
+    if sides is .Some((w, h)) {
+        // A loaded image with other proportions keeps them.
+        s.soft_ratio = true
+        s.said_ratio = sides
+        s.aspect_ratio = if w > 0.0 && h > 0.0 { .Some(w / h) } else { .None }
+    }
+    if tag is .Video | .Canvas { return align_hint(d, n, false, mut s) }
+    if tag == .Iframe {
+        if d.attr(n, "frameborder") is .Some(v) && (integer(v) ?? 0) == 0 { s.border = all_edges(0.0) }
+    } else {
+        margin_hints(d, n, mut s)
+        let border = pixels(d, n, "border") ?? 0.0
+        if border > 0.0 && tag != .Embed { draw_sides(mut s, ALL_SIDES, border, .Solid, .None) }
+    }
+    match attr_word(d, n, "align") {
+        "left" => {
+            s.float = .Left
+            s.vertical_align = .Top
+        }
+        "right" => {
+            s.float = .Right
+            s.vertical_align = .Top
+        }
+        "top" => s.vertical_align = .Top
+        "texttop" => s.vertical_align = .TextTop
+        "center" | "middle" => s.vertical_align = .WebkitBaselineMiddle
+        "absmiddle" | "abscenter" => s.vertical_align = .Middle
+        "absbottom" => s.vertical_align = .Bottom
+        _ => {}
+    }
+    if tag == .Img { valign_hint(d, n, mut s) }
+}
+
+/// `<hr>`
+priv fn rule_hints(d: dom.Dom, n: dom.NodeId, mut s: Style) {
+    size_hint(d, n, "width", true, mut s.width)
+    let flat = color_hint(d, n, "color")
+    if d.has_attr(n, "color") { s.border_style = all_edges(.Solid) } else if d.has_attr(n, "noshade") { flat = .Some(s.color) }
+    if flat is .Some(color) {
+        s.border_style = all_edges(.Solid)
+        s.border_color = all_edges(color)
+        s.own_edges |= ALL_SIDES
+        s.background_color = color
+    }
+    if pixels(d, n, "size") is .Some(size) { if size > 1.0 { s.height = .Length(px(size - 2.0)) } else { s.border.bottom = 0.0 } }
+    match attr_word(d, n, "align") {
+        "left" => s.margin.left = .Length(px(0.0))
+        "right" => s.margin.right = .Length(px(0.0))
+        _ => {}
+    }
+}
+
+// --- Lists --------------------------------------------------------------------------------------
+
+/// `start`, `reversed` and `value` are up to layout.
+priv fn list_hints(d: dom.Dom, n: dom.NodeId, mut s: Style) {
+    if d.attr(n, "type") is .Some(type) && list_type(type, d.nodes[n.i].tag) is .Some(style) { s.list_style = style }
+}
+
+priv fn list_type(text: str, tag: dom.Tag) -> Option<ListStyle> {
+    if tag != .Ul {
+        match text {
+            "1" => return .Some(.Decimal)
+            "a" => return .Some(.LowerAlpha)
+            "A" => return .Some(.UpperAlpha)
+            "i" => return .Some(.LowerRoman)
+            "I" => return .Some(.UpperRoman)
+            _ => {}
+        }
+    }
+    if tag != .Ol && keyword<ListStyle>(text) is .Some(style) && style is .None | .Disc | .Circle | .Square {
+        return .Some(style)
+    }
+    .None
+}
+
+// --- SVG ----------------------------------------------------------------------------------------
+
+/// The attribute that is `transform` for an element.
+priv fn transform_name(tag: str) -> str { match tag { "pattern" => "patternTransform", "linearGradient" | "radialGradient" => "gradientTransform", _ => "transform" } }
+
+priv fn svg_hints(mut c: Css, mut k: Cascade, d: dom.Dom, n: dom.NodeId, mut x: Cx, phase: u8) {
+    for i in 0..d.nodes[n.i].attrs.len() {
+        let name = d.nodes[n.i].attrs[i].name.clone()
+        // What said so before there was a property.
+        if name == "xml:space" && d.nodes[n.i].attrs[i].value == "preserve" && Prop.WhiteSpace.phase() == phase && d.tag_name(n) is "text" | "tspan" | "textPath" { apply_text(mut c, mut x, .WhiteSpace, "pre") }
+        // Patterns and gradients have another name for it.
+        let p = if name.ends_with("Transform") && name == transform_name(d.tag_name(n)) { Prop.Transform } else if name == "font-variant" { Prop.FontVariantCaps } else { c.props.get_cloned_str(name) ?? continue }
+        if p.phase() != phase { continue }
+        match p {
+            .Transform if name != transform_name(d.tag_name(n)) => continue
+            .Fill if d.tag_name(n) is "animate" | "animateMotion" | "animateTransform" | "set" => continue
+            .Transform => {
+                if svg_transform(mut c.words, d.nodes[n.i].attrs[i].value) is .Some(list) {
+                    x.s.transform = intern(mut c.transforms, mut c.known, 6, move list)
+                }
+                continue
+            }
+            .Color | .Cursor | .Direction | .WritingMode | .TextOrientation | .Display | .Fill | .FillOpacity | .FillRule | .Filter | .FontFamily
+                | .FontSize | .FontStyle | .FontVariantCaps | .FontWeight | .LetterSpacing | .Opacity | .Overflow
+                | .PointerEvents | .Stroke | .StrokeOpacity | .StrokeWidth | .TextDecoration | .TextOverflow
+                | .TransformOrigin | .Visibility | .WhiteSpace | .WordSpacing | .StrokeDasharray | .StrokeDashoffset | .StrokeLinecap
+                | .StrokeLinejoin | .StrokeMiterlimit | .ClipRule | .TextAnchor | .DominantBaseline | .MarkerStart | .MarkerMid | .MarkerEnd
+                | .AlignmentBaseline | .BaselineShift | .ColorInterpolation | .ColorInterpolationFilters | .ColorRendering | .ShapeRendering | .TextRendering | .MaskType
+                | .FontSizeAdjust | .FontStretch | .ImageRendering | .UnicodeBidi | .PaintOrder | .StopColor | .StopOpacity | .FloodColor | .FloodOpacity | .LightingColor | .VectorEffect | .ClipPath | .Mask => {}
+            .Width | .Height if d.nodes[n.i].tag == .Svg => if x.view.fills && d.nodes[n.i].parent == dom.DOCUMENT { continue }
+            .X | .Y | .Cx | .Cy | .R | .Rx | .Ry | .Width | .Height if (c.shapes_move || needs_style(d.nodes[n.i].attrs[i].value)) && d.tag_name(n) is "rect" | "circle" | "ellipse" | "image" | "foreignObject" => {}
+            // Attributes that only share the name of a property, such as `rotate` on text.
+            _ => continue
+        }
+        let text = d.nodes[n.i].attrs[i].value.clone()
+        let v = tokenize(mut c.words, text)
+        if !is_waiting(c, v) {
+            apply_text(mut c, mut x, p, text)
+            continue
+        }
+        if k.fill_text(mut c, x, text, v) is .Some(all) {
+            attribute_addresses(mut c, mut all)
+            let (a, b) = trim(all, 0, all.len())
+            // These are read as in a stylesheet, where lengths have units.
+            if p is .Width | .Height { let _ = apply(mut c, mut x, p, all.view_of()[a..b]) } else { apply_tokens(mut c, mut x, p, all.view_of()[a..b]) }
+        }
+        if p is .Fill | .Stroke { x.s.keep_paint(mut c, p, move text) }
+    }
+}
+
+/// The lengths that elements of MathML say in attributes and that only their layout knows what to do with.
+@derive(Copy, Eq, js.Builtins)
+pub enum MathLength { Height, Depth, Lspace, Rspace, Voffset, Linethickness, Minsize, Maxsize }
+
+/// What `Css.known` calls `Css.math_lengths`. See `intern`.
+const MATH_LENGTHS: u8 = 40
+
+/// What an attribute of MathML says about a length, unless that isn't one.
+pub fn Css.math_length(c: Css, s: Style, which: MathLength) -> Option<Length> { c.math_lengths[s.math_lengths].get_cloned(MathLength.index(which)) ?? .None }
+
+priv fn math_hints(mut c: Css, d: dom.Dom, n: dom.NodeId, mut x: Cx, phase: u8) {
+    let name = d.tag_name(n)
+    let lengths = Vec.filled<Option<Length>>(MathLength.count(), .None)
+    let known = false
+    for i in 0..d.nodes[n.i].attrs.len() {
+        let a: view dom.Attr = d.nodes[n.i].attrs[i]
+        if a.space != dom.NO_WORD { continue }
+        let (word, key): (str, view str) = (a.value.ascii_lower_str(), a.name)
+        match (phase, key) {
+            (0, "dir") => if word is "ltr" | "rtl" { x.s.direction = if word == "rtl" { .Rtl } else { .Ltr } }
+            (0, "displaystyle") => if word is "true" | "false" { x.s.math_compact = word == "false" }
+            (0, "scriptlevel") => if script_level(a.value) is .Some((level, more)) {
+                x.s.math_depth = if more { x.parent.math_depth.saturating_add(level) } else { level }
+            }
+            // Names of sizes don't count.
+            (0, "mathsize") => if attr_length(mut c, mut x, .FontSize, a.value) is .Some(l) && l.px >= 0.0 && l.percent >= 0.0 {
+                x.by_depth = false
+                x.by_word = false
+                x.s.size_word = 0
+                x.s.font_size = c.px(l, x.parent.font_size).clamp(0.0, MAX_FONT_SIZE)
+            }
+            (1, "mathcolor") => apply_text(mut c, mut x, .Color, a.value)
+            (2, "mathbackground") => apply_text(mut c, mut x, .BackgroundColor, a.value)
+            (2, "mathvariant") => if name == "mi" && word == "normal" { x.s.text_transform = .None }
+            (2, "width") => if name is "mspace" | "mpadded" && attr_length(mut c, mut x, .Width, a.value) is .Some(l) && l.percent == 0.0 { x.s.width = .Length(l) }
+            (2, "height" | "depth" | "lspace" | "rspace" | "voffset" | "linethickness" | "minsize" | "maxsize") => {
+                let which = keyword<MathLength>(a.name) ?? continue
+                lengths[MathLength.index(which)] = attr_length(mut c, mut x, .Width, a.value)
+                known = known || lengths[MathLength.index(which)].is_some()
+            }
+            _ => {}
+        }
+    }
+    if !known { return }
+    x.s.math_lengths = intern(mut c.math_lengths, mut c.known, MATH_LENGTHS, lengths.clone())
+    if name != "mspace" { return }
+    // It is as high as both together.
+    let (up, down) = (lengths[MathLength.index(.Height)], lengths[MathLength.index(.Depth)])
+    if up is .Some(l) && l.percent != 0.0 { up = .None }
+    if down is .Some(l) && l.percent != 0.0 { down = .None }
+    if up is .None { up = down } else if up is .Some(a) && down is .Some(b) {
+        up = .Some(if a.expr == 0 && b.expr == 0 { Length { px: a.px + b.px, percent: 0.0 } } else { px(c.px(a, 0.0) + c.px(b, 0.0)) })
+    }
+    if up is .Some(l) { x.s.height = .Length(l) }
+}
+
+/// A length or a percentage in an attribute, by the grammar of CSS. `p` is what it is for.
+priv fn attr_length(mut c: Css, mut x: Cx, p: Prop, text: str) -> Option<Length> {
+    let v = tokenize(mut c.words, text.trim())
+    // Nothing is calculated there.
+    if v.len() != 1 || !(v[0].kind is .Number | .Percent | .Dimension) { return .None }
+    x.note(c, v[0])
+    let r = Reader.new(x, p, v)
+    // An attribute isn't in quirks mode.
+    r.quirk = false
+    let out = r.length(mut c, ANY) catch { Bad => return .None }
+    if r.done() { .Some(out) } else { .None }
+}
+
+/// `scriptlevel`: how deep, and whether that is only the step from the parent.
+priv fn script_level(text: str) -> Option<(i32, bool)> {
+    let t = text.trim()
+    let more = t.starts_with("+") || t.starts_with("-")
+    let digits = if more { t[1..].clone() } else { t }
+    if digits.is_empty() { return .None }
+    for c in digits.chars() { if c < '0' || c > '9' { return .None } }
+    let level = std.num.min(integer(digits) ?? return .None, MAX_NUMBER).to_i32()
+    .Some((if t.starts_with("-") { -level } else { level }, more))
+}
+
+/// The attribute `transform`, whose grammar is older than that of the property: there are no units, commas
+/// may be missing, and `rotate` can have a centre.
+priv fn svg_transform(mut words: dom.Words, text: str) -> Option<Vec<Transform>> {
+    let v = tokenize(mut words, text)
+    let out: Vec<Transform> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i].kind == .Function {
+            let end = i + v[i].n.to_u64()
+            if end >= v.len() { return .None }
+            let a: Vec<f32> = []
+            let comma = false
+            for t in v[i + 1..end] {
+                match t.kind {
+                    .Number => {
+                        a.push(t.num.to_f32())
+                        comma = false
+                    }
+                    .Space => {}
+                    // One of them may stand between two numbers.
+                    .Comma if !a.is_empty() && !comma => { comma = true }
+                    _ => return .None
+                }
+            }
+            if comma { return .None }
+            let degree = std.f32.PI / 180.0
+            match (words.text(v[i].word), a.len()) {
+                ("translate", 1) => out.push(.Translate { x: px(a[0]), y: px(0.0), z: 0.0 })
+                ("translate", 2) => out.push(.Translate { x: px(a[0]), y: px(a[1]), z: 0.0 })
+                ("scale", 1) => out.push(.Scale { x: a[0], y: a[0], z: 1.0 })
+                ("scale", 2) => out.push(.Scale { x: a[0], y: a[1], z: 1.0 })
+                ("rotate", 1) => out.push(.Rotate(a[0] * degree))
+                ("rotate", 3) => {
+                    out.push(.Translate { x: px(a[1]), y: px(a[2]), z: 0.0 })
+                    out.push(.Rotate(a[0] * degree))
+                    out.push(.Translate { x: px(-a[1]), y: px(-a[2]), z: 0.0 })
+                }
+                ("skewX", 1) => out.push(.Skew { x: a[0] * degree, y: 0.0, said: .X })
+                ("skewY", 1) => out.push(.Skew { x: 0.0, y: a[0] * degree, said: .Y })
+                ("matrix", 6) => out.push(.Matrix { a: a[0], b: a[1], c: a[2], d: a[3], e: a[4], f: a[5] })
+                _ => return .None
+            }
+            i = end
+        } else if !(v[i].kind is .Space | .Comma) {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Applies the text of an attribute as a value of `p`, if it is one.
+priv fn apply_text(mut c: Css, mut x: Cx, p: Prop, text: str) {
+    let v = tokenize(mut c.words, text.trim())
+    attribute_addresses(mut c, mut v)
+    if v.len() == 1 && c.words.text(v[0].word).eq_ignore_ascii_case("inherit") {
+        copy_prop(p, x.parent, mut x.s)
+        return
+    }
+    apply_tokens(mut c, mut x, p, v)
+}
+
+priv fn attribute_addresses(mut c: Css, mut v: Vec<Token>) {
+    if v.any({ t => t.kind == .Url }) {
+        let base = (try url.parse(c.base, .None)).ok()
+        for t in mut v { if t.kind == .Url { t.word = c.absolute(t.word, base) } }
+    }
+}
+
+/// Applies a value whose lengths need no unit.
+priv fn apply_tokens(mut c: Css, mut x: Cx, p: Prop, v: [Token]) {
+    for t in v { x.note(c, t) }
+    x.bare = true
+    let _ = apply(mut c, mut x, p, v)
+    x.bare = false
+}
+
+// --- Attributes that several elements have ------------------------------------------------------
+
+/// `moves` where blocks inside go along with the text.
+priv fn align_hint(d: dom.Dom, n: dom.NodeId, moves: bool, mut s: Style) {
+    match attr_word(d, n, "align") {
+        "left" => s.text_align = if moves { .WebkitLeft } else { .Left }
+        "right" => s.text_align = if moves { .WebkitRight } else { .Right }
+        "center" | "middle" => s.text_align = if moves { .WebkitCenter } else { .Center }
+        "justify" => s.text_align = .Justify
+        _ => {}
+    }
+}
+
+priv fn valign_hint(d: dom.Dom, n: dom.NodeId, mut s: Style) {
+    match attr_word(d, n, "valign") {
+        "top" => s.vertical_align = .Top
+        "middle" | "center" => s.vertical_align = .Middle
+        "bottom" => s.vertical_align = .Bottom
+        "baseline" => s.vertical_align = .Baseline
+        _ => {}
+    }
+}
+
+/// `hspace` and `vspace`
+priv fn margin_hints(d: dom.Dom, n: dom.NodeId, mut s: Style) {
+    size_hint(d, n, "hspace", true, mut s.margin.left)
+    size_hint(d, n, "hspace", true, mut s.margin.right)
+    size_hint(d, n, "vspace", true, mut s.margin.top)
+    size_hint(d, n, "vspace", true, mut s.margin.bottom)
+}
+
+priv fn background_hints(mut c: Css, d: dom.Dom, n: dom.NodeId, mut x: Cx) {
+    if color_hint(d, n, "bgcolor") is .Some(color) { x.s.background_color = color }
+    let address = d.attr_or_empty(n, "background")
+    if address.is_empty() { return }
+    let found = if (try url.parse(c.base, .None)).ok() is .Some(base) {
+        (try url.parse(address, .Some(base))).ok()
+    } else {
+        (try url.parse(address, .None)).ok()
+    }
+    if found is .Some(u) { apply_text(mut c, mut x, .BackgroundImage, "url(${quoted(u.text())})") }
+}
+
+/// Takes the size that an attribute gives. `zero`: 0 counts too.
+priv fn size_hint(d: dom.Dom, n: dom.NodeId, name: str, zero: bool, mut out: Size) {
+    if d.attr(n, name) is .Some(text) && dimension(text) is .Some(l) && (zero || l.px + l.percent > 0.0) {
+        out = .Length(l)
+    }
+}
+
+/// The margin that `a` asks for, or `b` when there is no `a`.
+/// `around`: what the frame around the page says.
+priv fn body_margin(d: dom.Dom, n: dom.NodeId, a: str, b: str, around: Option<f32>) -> Option<Size> {
+    let m = if d.has_attr(n, a) { pixels(d, n, a) } else if d.has_attr(n, b) { pixels(d, n, b) } else { around }
+    .Some(.Length(px(m?)))
+}
+
+priv fn color_hint(d: dom.Dom, n: dom.NodeId, name: str) -> Option<Color> {
+    if d.attr(n, name) is .Some(text) { legacy_color(text) } else { .None }
+}
+
+/// The colours that `<body>` gives to links: to new ones, to those that the user followed, and to the one that is pressed.
+fn link_hints(d: dom.Dom) -> [Option<Color>; 3] {
+    let n = d.body()
+    if n.is_none() || d.nodes[n.i].attrs.is_empty() { return [.None; 3] }
+    [color_hint(d, n, "link"), color_hint(d, n, "vlink"), color_hint(d, n, "alink")]
+}
+
+/// The value of an attribute in lower case, or empty text.
+priv fn attr_word(d: dom.Dom, n: dom.NodeId, name: str) -> str { d.attr_or_empty(n, name).ascii_lower_str() }
+
+// --- Values, by the rules of the HTML standard --------------------------------------------------
+
+/// A whole number that isn't negative, in pixels.
+pub fn pixels(d: dom.Dom, n: dom.NodeId, name: str) -> Option<f32> {
+    if d.attr(n, name) is .Some(text) && integer(text) is .Some(x) && x >= 0 { .Some(x.to_f32()) } else { .None }
+}
+
+/// What a longer number becomes, so that adding to it stays harmless.
+priv const MAX_NUMBER: i64 = 0x7FFF_FFFF
+
+/// Text behind the number doesn't matter.
+priv fn integer(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let i: u64 = 0
+    while is_space(peek(b, i)) { i += 1 }
+    let negative = peek(b, i) == '-'
+    if negative || peek(b, i) == '+' { i += 1 }
+    if !std.text.is_ascii_digit(peek(b, i)) { return .None }
+    let x: i64 = 0
+    while std.text.is_ascii_digit(peek(b, i)) {
+        x = std.num.min(x * 10 + (b[i] - '0').to_i64(), MAX_NUMBER)
+        i += 1
+    }
+    .Some(if negative { -x } else { x })
+}
+
+/// `50`, `33.3%`, but also `50px` and `50 %`, which are 50 pixels.
+priv fn dimension(text: str) -> Option<Length> {
+    let b: [u8] = text
+    let i: u64 = 0
+    while is_space(peek(b, i)) { i += 1 }
+    if !std.text.is_ascii_digit(peek(b, i)) { return .None }
+    let x: f64 = 0.0
+    while std.text.is_ascii_digit(peek(b, i)) {
+        x = x * 10.0 + (b[i] - '0').to_f64()
+        i += 1
+    }
+    if peek(b, i) == '.' {
+        i += 1
+        let divisor: f64 = 10.0
+        while std.text.is_ascii_digit(peek(b, i)) {
+            x += (b[i] - '0').to_f64() / divisor
+            divisor *= 10.0
+            i += 1
+        }
+    }
+    // `2*`, a share as HTML 4 had it, counts for nothing in Chrome.
+    if peek(b, i) == '*' { return .None }
+    let size = x.min(MAX_NUMBER.to_f64()).to_f32()
+    .Some(if peek(b, i) == '%' { percent(size) } else { px(size) })
+}
+
+/// `size` of `<font>`: 1 to 7, or steps from 3.
+priv fn font_size(text: str) -> Option<str> {
+    let .Some(x) = integer(text) else { return .None }
+    let signed = text.trim().starts_with("+") || text.trim().starts_with("-")
+    .Some(match if signed { x + 3 } else { x } {
+        2 => "small"
+        3 => "medium"
+        4 => "large"
+        5 => "x-large"
+        6 => "xx-large"
+        size => if size < 2 { "x-small" } else { "xxx-large" }
+    })
+}
+
+/// A colour in old attributes: any text gives one, `chucknorris` included.
+priv fn legacy_color(text: str) -> Option<Color> {
+    let s = text.trim()
+    if text.is_empty() || s.eq_ignore_ascii_case("transparent") { return .None }
+    for name in NAMED { if s.eq_ignore_ascii_case(name.0) { return .Some(Color { rgba: name.1 << 8 | 255 }) } }
+    // Whatever isn't a hexadecimal digit counts as 0. Characters past the first 65536 count twice.
+    let digits: Vec<u8> = []
+    let hex: u64 = 0
+    for ch in s.chars() {
+        let is_hex = ch < 128 && std.text.is_ascii_hexdigit(ch.to_u8())
+        if is_hex { hex += 1 }
+        digits.push(if is_hex { std.num.digit_value(ch.to_u8()) } else { 0 })
+        if ch > 0xFFFF { digits.push(0) }
+    }
+    let hash = s.starts_with("#")
+    digits.truncate(128)
+    if hash { let _ = digits.try_remove(0) }
+    // `#f00` is like in CSS; `f00` isn't.
+    if hash && digits.len() == 3 && hex == 3 { return .Some(rgb(digits[0] * 17, digits[1] * 17, digits[2] * 17)) }
+    while digits.is_empty() || digits.len() % 3 != 0 { digits.push(0) }
+    // Three parts of `n` digits. Two digits of each count: those behind the zeros that all begin with, and
+    // no more than eight from the end.
+    let n = digits.len() / 3
+    let from = if n > 8 { n - 8 } else { 0 }
+    while n - from > 2 && digits[from] == 0 && digits[n + from] == 0 && digits[2 * n + from] == 0 { from += 1 }
+    let v = [if n == 1 { digits[i] } else { digits[i * n + from] * 16 + digits[i * n + from + 1] } for i in 0..3]
+    .Some(rgb(v[0], v[1], v[2]))
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { rgba: r.to_u32() << 24 | g.to_u32() << 16 | b.to_u32() << 8 | 255 }
+}

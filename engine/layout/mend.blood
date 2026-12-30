@@ -1,0 +1,923 @@
+/// Small changes in their place. A clock, a bar that grows, the next word in a chat: most changes stay inside of one box. `mend`
+/// lays out just that box, beside the last layout and with what `keep.blood` keeps of it. If it looks from outside as it did, what
+/// came out takes the place of what was there, and nothing around it moves. If not, the box around it has its turn.
+///
+/// What comes out is what `layout` makes from scratch, but for rounding.
+namespace layout
+
+/// More changes than this at a time are one of the element around all of them. A box with more than a third of all boxes in it is for a whole
+/// layout, unless these are few.
+const MOST_CHANGES: u64 = 24
+const FEW_BOXES: u32 = 200
+/// How many boxes around a change are tried.
+const MOST_TRIES: u32 = 8
+/// From so many new elements on, or 40 letters in them for each, a box isn't tried that grows with what is in it.
+const MUCH: u64 = 40
+
+/// Who gave a box its place, so that it can be laid out again without that.
+@derive(Copy, Eq)
+priv enum Placer {
+    /// The flow it is a part of, or stands in with a flow of its own.
+    Flow
+    Apart
+    /// A flex box, a grid, a line, or whoever placed a float.
+    Item
+    Cell
+    /// It is absolutely positioned.
+    Out
+}
+
+/// Lays out only what the nodes `changed` are about: `stale` marks them and all around them. Answers whether that is enough. If not, what has been
+/// done until then is right, and what looks different by that is in `news`, but not all.
+fn Tree.mend(
+    mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, view: css.Viewport, stale: Vec<bool>, changed: Vec<dom.NodeId>,
+    sees: bool, mut news: Changes,
+) -> bool {
+    if changed.contains(dom.NONE) || view.print || t.sheets > 0 || !t.anchored.is_empty() || !t.groups.is_empty() || !m.took.is_empty() || d.curtain_shows || has_turns(c) { return false }
+    // Now and then it is time to tidy up, and a whole layout does that.
+    if t.glyphs.len() > m.glyphs * 2 + 10_000 || m.sizes.len() > m.info.len() * 8 + 10_000 || m.effects.len() + m.puts.len() > m.info.len() / 4 + 10_000 || t.cuts.len() > t.boxes.len() + 1000 || t.rules.len() > t.boxes.len() + 1000 { return false }
+    // What is on top shows only if all that is around it in the document does, though its box is elsewhere.
+    for x in d.top {
+        let at = flat_up(d, x.node)
+        while at.is_some() {
+            let (old, new) = (m.of_node.get_cloned(at.i.to_u64()) ?? 0, c.of_node.get_cloned(at.i.to_u64()) ?? 0)
+            if c.styles[old].display != c.styles[new].display || c.styles[old].skips() != c.styles[new].skips() { return false }
+            at = flat_up(d, at)
+        }
+    }
+    while t.of_node.len() < d.nodes.len() { t.of_node.push(NO_BOX) }
+    let done: Vec<dom.NodeId> = []
+    let most = std.num.max(t.boxes.len().to_u32() / 3, FEW_BOXES)
+    let all: Vec<dom.NodeId> = if changed.len() > MOST_CHANGES { [around_all(d, changed)] } else { changed.clone() }
+    let is_much = t.is_much(d, c, changed)
+    for n in all {
+        let (at, tries, is_done) = (n, 0u32, false)
+        let start = n
+        while at.is_some() && !is_done {
+            is_done = done.contains(at)
+            // A menu shows the label even of a hidden option, and uses it for the width.
+            if d.is_tag(at, .Select) && !d.is_base(at) { start = at }
+            at = box_up(d, at)
+        }
+        if is_done { continue }
+        at = start
+        loop {
+            // Nothing of it is on the page.
+            if at.is_none() { break }
+            if at == d.html() { return false }
+            let up = box_up(d, at)
+            if d.kind(at) != .Element || at.i >= c.of_node.len() {
+                at = up
+                continue
+            }
+            let b = t.of_node[at.i]
+            if b.is_none() {
+                // Nor was it.
+                let old = m.of_node.get_cloned(at.i.to_u64()) ?? 0
+                if c.styles[c.of_node[at.i]].display == .None && (old == 0 || c.styles[old].display == .None) { break }
+                at = up
+                continue
+            }
+            // It has no box any more, and only what is around it can leave that out.
+            if images.left_out.contains(at.i) {
+                at = up
+                continue
+            }
+            if t.way_to(m, d, c, at, at == n) is .Some(way) {
+                if m.info[b.i].size > most || tries == MOST_TRIES { return false }
+                if is_much && way != .Out && c.style(at).overflow_y == .Visible {
+                    at = up
+                    continue
+                }
+                tries += 1
+                if t.mend_box(mut m, d, c, mut fonts, images, view, stale, b, way, mut news, sees) {
+                    done.push(at)
+                    break
+                }
+            }
+            at = up
+        }
+    }
+    true
+}
+
+/// Whether much of what changed is new and shows.
+fn Tree.is_much(t: Tree, d: dom.Dom, c: css.Css, changed: Vec<dom.NodeId>) -> bool {
+    let much: u64 = 0
+    for n in changed {
+        if t.of_node[n.i].is_some() { continue }
+        let at = n
+        while at.is_some() && t.of_node[at.i].is_none() && c.style(at).display != .None { at = flat_up(d, at) }
+        if at.is_none() || c.style(at).display == .None { continue }
+        much += 1
+        for x in d.children(n) { if d.kind(x) == .Text { much += d.nodes[x.i].text.len() / 40 } }
+        if much >= MUCH { return true }
+    }
+    false
+}
+
+/// The innermost element around all of these, as far as they are on the page.
+priv fn around_all(d: dom.Dom, all: Vec<dom.NodeId>) -> dom.NodeId {
+    // The way up from the first one, and how far up the others meet it.
+    let (way, places, top): (Vec<dom.NodeId>, Map<u32, u64>, u64) = ([], Map.new(), 0)
+    for n in all {
+        let at = n
+        if way.is_empty() {
+            while at.is_some() {
+                way.push(at)
+                at = box_up(d, at)
+            }
+            if !way.contains(d.html()) { way.clear() }
+            for i in 0..way.len() { places.insert(way[i].i, i) }
+        } else {
+            while at.is_some() && !places.contains(at.i) { at = box_up(d, at) }
+            top = std.num.max(top, places.get_cloned(at.i) ?? 0)
+        }
+    }
+    if way.is_empty() { dom.NONE } else { way[top] }
+}
+
+/// The element around a node on the page.
+priv fn flat_up(d: dom.Dom, n: dom.NodeId) -> dom.NodeId { if d.nodes[n.i].parent.is_none() { d.nodes[n.i].host } else { css.flat_parent(d, n) } }
+
+/// The one whose box has that of `n` in it. What is on top of everything has its own at the end of the page.
+priv fn box_up(d: dom.Dom, n: dom.NodeId) -> dom.NodeId { if d.is_on_top(n) { d.html() } else { flat_up(d, n) } }
+
+/// Who placed the box of `n`, if it can be laid out alone. `touched`: it isn't only about something in there.
+priv fn Tree.way_to(t: Tree, m: Memory, d: dom.Dom, c: css.Css, n: dom.NodeId, touched: bool) -> Option<Placer> {
+    let b = t.of_node[n.i]
+    let (x, i): (view Box, view Info) = (t.boxes[b.i], m.info[b.i])
+    let (old, new) = (x.style, c.of_node[n.i])
+    if x.kind == .Inline || x.pseudo != .None || old == 0 || new == 0 || i.size == 0 || d.nodes[n.i].tag is .Html | .Body { return .None }
+    if i.cut || i.lettered || i.across || i.again || i.set || i.trims != 0 || i.counted != .No || i.beyond.is_some() || i.thick.is_some() || i.asked != .No { return .None }
+    if i.role == .RubyText || i.role.is_math() || is_part_of_table(i.role) && i.role != .TableCell { return .None }
+    let own = old != new
+    if c.resized.contains(new) || own && (c.rewritten.contains(old) || c.rewritten.contains(new)) { return .None }
+    if own && !stays_there(c.styles[old], c.styles[new]) { return .None }
+    // Whatever is placed in it has to have its containing block in there, also with a new style of this box.
+    let k = first_of(m.out, b.i + 1)
+    while k < m.out.len() && m.out[k].i < b.i + i.size {
+        let placed: view Box = t.boxes[m.out[k].i]
+        if placed.parent.i < b.i || placed.parent.i >= b.i + i.size || own && placed.parent == b && !holds_placed(c.styles[new], false, false, c.styles[placed.style].position == .Fixed) { return .None }
+        k += 1
+    }
+    let up = x.parent
+    if up.is_none() || t.boxes[up.i].kind == .Replaced || legend_in(t, d, c, t.boxes[up.i]) == .Some(b) || m.info[up.i].role.is_math() { return .None }
+    let at = up
+    while at.is_some() {
+        if m.info[at.i].cut || has_columns(c.styles[t.boxes[at.i].style]) { return .None }
+        at = t.boxes[at.i].parent
+    }
+    let s: view css.Style = c.styles[new]
+    // What is in a subgrid asks the grid around it for room.
+    if i.role is .Grid | .InlineGrid && (c.tracks[s.grid_rows].subgrid || c.tracks[s.grid_columns].subgrid) { return .None }
+    let boxed = m.info[up.i].role is .Flex | .InlineFlex | .Grid | .InlineGrid
+    if s.position is .Absolute | .Fixed { return if s.anchoring != 0 || t.boxes[up.i].kind == .Inline || boxed && m.info[up.i].role is .Grid | .InlineGrid { .None } else { .Some(.Out) } }
+    if i.last.is_none() { return .None }
+    if i.role == .TableCell { return if own || touched { .None } else { .Some(.Cell) } }
+    // Lines go around the shape of a float, which can be another one now, and a flex box or a grid asks a picture for its own size.
+    if boxed || s.float != .None || m.info[up.i].passage.is_some() { return if own && !takes_same_room(c.styles[old], s) || s.float != .None && s.shape != 0 || boxed && x.kind == .Replaced { .None } else { .Some(.Item) } }
+    if i.flowed is .Some(x) { if x.puts.len + x.saw.len == 0 { .Some(.Flow) } else { .None } } else if i.free { .Some(.Apart) } else { .None }
+}
+
+/// Whether a box with style `b` instead of `a` still is the same kind of box, and in the same place among the others.
+priv fn stays_there(a: css.Style, b: css.Style) -> bool {
+    a.display == b.display && a.position == b.position && a.float == b.float && a.clear == b.clear && a.was_inline == b.was_inline && (a.appearance == .None) == (b.appearance == .None) && a.dressed == b.dressed
+        && a.content == b.content && a.counters == b.counters && a.justify_self == b.justify_self && a.align_self == b.align_self && a.order == b.order
+        && a.direction == b.direction && a.column_span == b.column_span && has_columns(a) == has_columns(b) && (a.visibility == .Collapse) == (b.visibility == .Collapse)
+        && a.anchoring == b.anchoring && a.anchor_name == b.anchor_name && a.anchor_scope == b.anchor_scope
+}
+
+/// Whether it only looks different, or begins to turn or stops, as cards do under the mouse.
+priv fn takes_same_room(a: css.Style, b: css.Style) -> bool { css.looks_only(css.Style { transform: b.transform, filter: b.filter, backdrop_filter: b.backdrop_filter, will: b.will, ..a }, b) }
+
+/// The place in a list of boxes, in order, of the first that isn't before number `n`.
+fn first_of(all: Vec<BoxId>, n: u32) -> u64 {
+    let (lo, hi) = (0u64, all.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if all[middle].i < n { lo = middle + 1 } else { hi = middle }
+    }
+    lo
+}
+
+/// Lays out box `b` alone and puts that in its place, if it is the same from outside.
+priv fn Tree.mend_box(
+    mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, view: css.Viewport, stale: Vec<bool>, b: BoxId, way: Placer,
+    mut news: Changes, sees: bool,
+) -> bool {
+    let w = Work.new(d, c, images, std.mem.replace(mut fonts, font.Fonts.nothing()), view)
+    w.stale = stale.clone()
+    w.old = std.mem.replace(mut t, Tree.new())
+    w.old_info = std.mem.take(mut m.info)
+    w.old_out = std.mem.take(mut m.out)
+    w.sizes = std.mem.take(mut m.sizes)
+    w.old_sizes = w.sizes.len().to_u32()
+    w.effects = std.mem.take(mut m.effects)
+    w.puts = std.mem.take(mut m.puts)
+    w.round = m.round
+    w.gaps = m.gaps
+    w.t.glyphs = std.mem.take(mut w.old.glyphs)
+    w.t.grids = std.mem.take(mut w.old.grids)
+    w.t.areas = std.mem.take(mut w.old.areas)
+    w.t.gaps = std.mem.take(mut w.old.gaps)
+    let (glyphs, effects, puts) = (w.t.glyphs.len(), w.effects.len(), w.puts.len())
+    let (reached, done): (bool, Option<Graft>) = (false, .None)
+    let found = w.mend(b, way)
+    if found is .Some(n) {
+        reached = !w.reaches_as_far(n, b)
+        done = .Some(w.graft(n, b, mut news, sees, reached))
+        // An element that another box got a moment ago is newer than `stale`.
+        for x in m.missing { if !((stale.get_cloned(x.0.i.to_u64()) ?? true) && is_within(d, x.0, w.old.boxes[b.i].node)) { w.missing.push(x) } }
+        m.missing = std.mem.take(mut w.missing)
+    } else {
+        w.t.glyphs.truncate(glyphs)
+        w.sizes.truncate(w.old_sizes.to_u64())
+        w.effects.truncate(effects)
+        w.puts.truncate(puts)
+    }
+    let _ = std.mem.replace(mut fonts, std.mem.replace(mut w.fonts, font.Fonts.nothing()))
+    t = std.mem.replace(mut w.old, Tree.new())
+    t.glyphs = std.mem.take(mut w.t.glyphs)
+    t.grids = std.mem.take(mut w.t.grids)
+    t.areas = std.mem.take(mut w.t.areas)
+    t.gaps = std.mem.take(mut w.t.gaps)
+    m.info = std.mem.take(mut w.old_info)
+    m.out = std.mem.take(mut w.old_out)
+    m.gaps = w.gaps
+    m.sizes = std.mem.take(mut w.sizes)
+    m.effects = std.mem.take(mut w.effects)
+    m.puts = std.mem.take(mut w.puts)
+    let g = done ?? return false
+    let stage = std.mem.replace(mut t.stage, .None)
+    if move stage is .Some(x) {
+        let now = g.renewed(mut t, d, c, move x)
+        t.stage = move now
+    }
+    if t.stage.is_none() { t.drawn = .None }
+    // Whatever has more or less in it than before may be scrolled elsewhere, or not at all any more.
+    if reached && !t.reach_again(mut m, d, c, [b]).0 { t.stage = .None } else if reached && move std.mem.replace(mut t.stage, .None) is .Some(x) {
+        x.turn()
+        t.stage = .Some(move x)
+    }
+    true
+}
+
+/// Box `b`, which doesn't show what is in it, or a closed `<details>`, with all of that, and the boxes around it with nothing else in them: for whoever asks where something in
+/// there is. `None` if only a layout of the whole page can tell.
+pub fn Tree.opened(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, view: css.Viewport, b: BoxId) -> Option<Tree> {
+    if b.is_none() || b.i >= m.info.len() { return .None }
+    // Of a `<details>` that hides nothing by itself only the box behind its summary is shut, which has its place and its width.
+    let n = if t.skips(c, b) { dom.NONE } else { t.boxes[b.i].node }
+    let b = if n.is_none() { b } else { t.behind_summary(m, b) }
+    if b.is_none() || m.info[b.i].last.is_none() || !m.info[b.i].is_upright() || t.boxes[b.i].node == d.html() || view.print { return .None }
+    let w = Work.new(d, c, images, std.mem.replace(mut fonts, font.Fonts.nothing()), view)
+    w.opens = true
+    w.old = std.mem.replace(mut t, Tree.new())
+    w.old_info = std.mem.take(mut m.info)
+    let found = if n.is_none() { w.mend(b, .Item) } else { w.open_shut(b, n) }
+    let _ = std.mem.replace(mut fonts, std.mem.replace(mut w.fonts, font.Fonts.nothing()))
+    t = std.mem.replace(mut w.old, Tree.new())
+    m.info = std.mem.take(mut w.old_info)
+    let _ = found ?? return .None
+    let out = std.mem.replace(mut w.t, Tree.new())
+    out.width = t.width
+    out.height = t.height
+    out.own = t.own
+    .Some(move out)
+}
+
+/// The box behind the summary of a `<details>`, of which `b` is the first piece, if nothing but the layout made it.
+priv fn Tree.behind_summary(t: Tree, m: Memory, b: BoxId) -> BoxId {
+    let at = b
+    while at.is_some() {
+        let x = t.boxes[at.i].last
+        if x.is_some() && t.boxes[x.i].node.is_none() && m.info[x.i].role == .FlowRoot { return x }
+        at = t.boxes[at.i].more
+    }
+    NO_BOX
+}
+
+priv fn is_within(d: dom.Dom, n: dom.NodeId, up: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() && at != up { at = box_up(d, at) }
+    at.is_some()
+}
+
+// --- Beside the last layout ---------------------------------------------------------------------
+
+/// The number that a box around has here, where these are the first ones.
+priv fn here(chain: Vec<BoxId>, o: BoxId) -> BoxId { if chain.find_index({ x => x == o }) is .Some(i) { BoxId { i: i.to_u32() + 1 } } else { NO_BOX } }
+
+/// Has the boxes around `b` of the last layout stand here as they were, without what else is in them, and answers which those are.
+priv fn Work.stand_around(mut w: Work, b: BoxId) -> Option<Vec<BoxId>> {
+    let chain: Vec<BoxId> = []
+    let at = w.old.boxes[b.i].parent
+    while at.is_some() {
+        if if w.opens { !w.is_plain_around(at) } else { !w.fits_rooms(at) } { return .None }
+        chain.push(at)
+        at = w.old.boxes[at.i].parent
+    }
+    chain.reverse()
+    w.t.of_node = Vec.filled<BoxId>(w.d.nodes.len(), NO_BOX)
+    w.t.boxes.push(Box.blank())
+    w.info.push(Info.blank())
+    for o in chain {
+        let (x, i) = (w.old.boxes[o.i], w.old_info[o.i])
+        let parent = BoxId { i: w.t.boxes.len().to_u32() - 1 }
+        if x.node.is_some() && x.pseudo == .None && w.old.of_node[x.node.i] == o { w.t.of_node[x.node.i] = BoxId { i: parent.i + 1 } }
+        w.t.boxes.push(Box { parent, first: NO_BOX, last: NO_BOX, next: NO_BOX, more: NO_BOX, lines: NOTHING, runs: NOTHING, cuts: NOTHING, rules: .None, ..x })
+        w.info.push(Info {
+            was: NO_BOX, found: NO_BOX, found_last: NO_BOX, after: NO_BOX, origin: NO_BOX, legend: NO_BOX, passage: .None, lead: .None, table: .None,
+            within: here(chain, i.within), absolute_in: here(chain, i.absolute_in), fixed_in: here(chain, i.fixed_in), ..i
+        })
+    }
+    .Some(move chain)
+}
+
+/// Lays out what is behind the summary of `<details>`, `n`, in its box `b` of the last layout.
+priv fn Work.open_shut(mut w: Work, b: BoxId, n: dom.NodeId) -> Option<BoxId> {
+    let chain = w.stand_around(b)?
+    let (x, i, up) = (w.old.boxes[b.i], w.old_info[b.i], BoxId { i: chain.len().to_u32() })
+    let is_inline = w.t.boxes[up.i].kind == .Inline
+    let absolute = if holds_placed(w.c.style(n), false, is_inline, false) { up } else { here(chain, w.holder_around(n, false)) }
+    let fixed = if holds_placed(w.c.style(n), false, is_inline, true) { up } else { here(chain, w.holder_around(n, true)) }
+    let a = Around { style: w.c.of_node[n.i], absolute, fixed, depth: w.old_info[x.parent.i].depth }
+    let own = w.add_box(up, x.kind, dom.NONE, .None, x.style)
+    w.info[own.i].role = i.role
+    w.info[own.i].text_style = i.text_style
+    w.fill_rest(own, n, a)
+    if w.out.any({ o => w.t.boxes[o.i].parent.i < own.i || w.c.styles[w.t.boxes[o.i].style].anchoring != 0 }) { return .None }
+    w.place(own, i.last ?? return .None)
+    if w.t.boxes[own.i].width != x.width || w.t.boxes[own.i].height != x.height { return .None }
+    w.t.boxes[own.i].x = x.x
+    w.t.boxes[own.i].y = x.y
+    w.info[own.i].moved = i.moved
+    w.end_mend(own)
+    .Some(own)
+}
+
+/// Ends the layout of a box beside the last one.
+priv fn Work.end_mend(mut w: Work, n: BoxId) {
+    w.finish(n)
+    for i in 0..w.out.len() {
+        // Columns gave those in them their place.
+        if !w.info[w.out[i].i].set { w.place_absolute(w.out[i]) }
+        if w.info[w.out[i].i].was.is_none() { w.stir(w.out[i]) }
+        w.finish(w.out[i])
+        w.face(w.out[i], .HorizontalTb)
+    }
+    w.t.lines = std.mem.take(mut w.finished)
+    w.reach(n)
+}
+
+/// Lays out box `b` of the last layout alone, and answers its number here if it is the same from outside. A box that `opens` always is, as nobody around
+/// asks what is in it.
+priv fn Work.mend(mut w: Work, b: BoxId, way: Placer) -> Option<BoxId> {
+    // What a flex box or a grid asked its items is known.
+    if (way is .Flow | .Apart || way == .Item && !(w.old_info[w.old.boxes[b.i].parent.i].role is .Flex | .InlineFlex | .Grid | .InlineGrid)) && w.had_two_heights(b) { return .None }
+    let chain = w.stand_around(b)?
+    let up = BoxId { i: chain.len().to_u32() }
+    let (x, i) = (w.old.boxes[b.i], w.old_info[b.i])
+    let space = i.last ?? Space { width: 0.0 }
+    let inner = Inner { width: space.width, height: space.height, later: space.later }
+    let (absolute, fixed) = (here(chain, i.absolute_in), here(chain, i.fixed_in))
+    w.filling = here(chain, i.within)
+
+    // What it did to the flow, as it was.
+    let was: Option<(Flow, f32)> = .None
+    if way is .Flow | .Apart {
+        let k = w.add_box(up, x.kind, x.node, .None, x.style)
+        w.info[k.i].role = i.role
+        w.info[k.i].text_style = i.text_style
+        w.adopt_box(k, b, absolute, fixed)
+        let f = w.flow_alone(k, up, inner, way == .Apart)
+        if w.info[k.i].was.is_none() { return .None }
+        was = .Some((move f, w.t.boxes[k.i].y))
+        w.t.boxes[up.i].first = NO_BOX
+        w.t.boxes[up.i].last = NO_BOX
+    }
+
+    // As it is now.
+    let style = w.c.of_node[x.node.i]
+    if (x.kind == .Replaced) != (draws_as(w.d, x.node, w.c.styles[style].appearance == .None) && w.missed_text(x.node, style) == "") || instead_of(w.d, w.c, x.node, w.c.styles[style]).is_some() { return .None }
+    let origin = NO_BOX
+    if way == .Out && i.origin.is_some() {
+        let (left, top) = place_in(w.old, i.origin)
+        origin = w.add_box(NO_BOX, .Block, dom.NONE, .None, 0)
+        w.t.boxes[origin.i].x = left
+        w.t.boxes[origin.i].y = top
+    }
+    let n = w.add_box(up, x.kind, x.node, .None, style)
+    w.info[n.i] = Info { role: i.role, origin, static_x: i.static_x, static_y: i.static_y, pull: i.pull, borders: i.borders, ..w.info[n.i] }
+    w.t.of_node[x.node.i] = n
+    let a = Around { style, absolute, fixed, depth: i.depth }
+    // It may have been the one that holds what is placed in it, or be that only now.
+    if holds_placed(w.c.styles[style], false, false, false) { a.absolute = n } else if i.absolute_in == b { a.absolute = here(chain, w.holder_around(x.node, false)) }
+    if holds_placed(w.c.styles[style], false, false, true) { a.fixed = n } else if i.fixed_in == b { a.fixed = here(chain, w.holder_around(x.node, true)) }
+    let (watch, leads) = (w.counts.watch(), w.leads)
+    if x.kind == .Replaced { w.fill_replaced(n, x.node, a) } else { w.fill(n, x.node, .None, i.role, a) }
+    w.note_size(n, a, watch, w.crossings)
+    if !w.opens && (w.info[n.i].counted != .No || w.info[n.i].asked != .No || w.leads != leads || w.info[n.i].fills != i.fills) { return .None }
+    // Nor may somebody around be the one that something in it is placed in, and what goes by an anchor has to see all of the page.
+    if w.out.any({ o => w.t.boxes[o.i].parent.i < n.i || w.c.styles[w.t.boxes[o.i].style].anchoring != 0 }) { return .None }
+
+    if way != .Out && !w.opens {
+        // Whatever somebody around asked about it has to have the same answer.
+        w.info[n.i].held = i.held_for
+        if !w.is_as_wide(n, i.widths, i.inside) { return .None }
+        // Its margins count for how wide those around are by their content.
+        let (old, new) = (w.c.styles[x.style].margin, w.c.styles[style].margin)
+        if i.widths.is_some() && (old.left != new.left || old.right != new.right) { return .None }
+        let k = i.known
+        while k != 0 {
+            let known = w.sizes[k - 1]
+            k = known.before
+            if known.round >= i.round && !w.still_has(n, known) { return .None }
+        }
+    }
+    match way {
+        .Flow | .Apart => {
+            if w.is_apart(n) != (way == .Apart) { return .None }
+            let f = w.flow_alone(n, up, inner, way == .Apart)
+            if !(was is .Some((before, y)) && f.is_like(before) && w.t.boxes[n.i].y == y) { return .None }
+            if way == .Flow { w.relate(n, w.t.boxes[n.i].x, w.t.boxes[n.i].y) }
+        }
+        .Out => w.place_absolute(n)
+        .Item | .Cell => {
+            w.place(n, space)
+            if way == .Cell {
+                if w.info[n.i].content != i.content { return .None }
+                // The table made it as high as its row, and moved what is in it.
+                w.t.boxes[n.i].height = x.height
+                w.shift(n, i.shifted)
+                w.info[n.i].shifted = i.shifted
+                w.t.boxes[n.i].rules = x.rules
+                if x.rules is .Some(k) && k > 0 {
+                    w.t.boxes[n.i].rules = .Some(w.t.rules.len().to_u32())
+                    w.t.rules.push(w.old.rules[k])
+                }
+            }
+            let now = w.t.boxes[n.i]
+            if now.width != x.width || now.height != x.height || now.margin != x.margin { return .None }
+        }
+    }
+    if way != .Out && !w.opens {
+        for k in 0..2u32 { if i.baselines[k] is .Some(old) && w.baseline(n, k == 1) != old { return .None } }
+        // Whoever stands on the last line around it stands on the lower edge of what scrolls.
+        if clips(w.c.styles[x.style]) != clips(w.c.styles[style]) && x.parent.is_some() && w.old_info[x.parent.i].baselines[1].is_some() { return .None }
+    }
+
+    // What is as wide as its letters may stand elsewhere now.
+    if way is .Flow | .Apart && (x.style != style || w.t.boxes[n.i].width != x.width) {
+        let (dx, dy) = w.relative_offset(n)
+        w.t.boxes[n.i].x += w.corner(up).0 + dx
+        w.t.boxes[n.i].y = x.y - i.moved.1 + dy
+        w.info[n.i].moved = (dx, dy)
+    } else if way != .Out {
+        w.t.boxes[n.i].x = x.x
+        w.t.boxes[n.i].y = x.y
+        w.info[n.i].moved = i.moved
+    }
+
+    w.end_mend(n)
+    .Some(n)
+}
+
+/// The box of the last layout that holds what is absolutely positioned or `fixed` in the element around `n`. Boxes that only the layout made don't know,
+/// nor do pieces in lines.
+priv fn Work.holder_around(w: Work, n: dom.NodeId, fixed: bool) -> BoxId {
+    let at = box_up(w.d, n)
+    while at.is_some() {
+        let b = if at.i < w.old.of_node.len() { w.old.of_node[at.i] } else { NO_BOX }
+        if b.is_some() && w.old.boxes[b.i].kind != .Inline { return if fixed { w.old_info[b.i].fixed_in } else { w.old_info[b.i].absolute_in } }
+        if b.is_some() && holds_placed(w.c.style(at), false, true, fixed) { return b }
+        at = box_up(w.d, at)
+    }
+    PAGE
+}
+
+/// Whether the height of a box is a share of one that somebody around only got once its content had said how high it is alone, as with a card in
+/// a column that is as high as those beside it. How high this one was at that time nobody noted.
+priv fn Work.had_two_heights(w: Work, b: BoxId) -> bool {
+    let at = b
+    let n = w.old.boxes[b.i].node
+    // Its style may be another one now.
+    let by_height = goes_by_height(w.c.styles[w.old.boxes[b.i].style]) || goes_by_height(w.c.style(n))
+    // In quirks mode what is in it can go by the height of a box further up.
+    let in_it = if w.d.quirks { n } else { dom.NONE }
+    while in_it.is_some() && !by_height {
+        by_height = w.d.is_element(in_it) && goes_by_height(w.c.style(in_it))
+        in_it = w.d.following(in_it, n)
+    }
+    while by_height {
+        at = w.old.boxes[at.i].parent
+        if at.is_none() { return false }
+        // What is in a link, or in a box that no element has, goes by the height of what is around that.
+        if w.old.boxes[at.i].kind == .Inline || w.old.boxes[at.i].node.is_none() { continue }
+        let i = w.old_info[at.i]
+        let (k, last) = (i.known, i.last ?? return false)
+        while k != 0 {
+            let x = w.sizes[k - 1]
+            k = x.before
+            if x.round >= i.round && x.space.width >= 0.0 && (x.space.height, x.space.fixed_height) != (last.height, last.fixed_height) { return true }
+        }
+        let s: view css.Style = w.c.styles[w.old.boxes[at.i].style]
+        by_height = goes_by_height(s) || w.d.quirks && s.height is .Auto
+    }
+    false
+}
+
+/// Whether the height around it says how high such a box is.
+fn goes_by_height(s: css.Style) -> bool { s.calculated || [s.height, s.min_height, s.max_height].any({ x => has_percent(x) || x is .Stretch }) }
+
+/// Whether the content of a box around was laid out for no other width than the one that it has, or nobody goes by that.
+priv fn Work.fits_rooms(w: Work, b: BoxId) -> bool {
+    let k = w.old_info[b.i].known
+    while k != 0 {
+        let x = w.sizes[k - 1]
+        k = x.before
+        if x.round >= w.old_info[b.i].round && x.space.width >= 0.0 && x.width != w.old.boxes[b.i].width { return false }
+    }
+    true
+}
+
+/// Whether nothing but the size of a box counts for what is in one that it holds: it goes on nowhere else, has no say in its first line or letter, and its
+/// lines run as on most pages. An inline element may be around it, unless places are counted from that.
+priv fn Work.is_plain_around(w: Work, b: BoxId) -> bool {
+    let x: view Box = w.old.boxes[b.i]
+    let fits = x.kind == .Block || x.kind == .Inline && !holds_placed(w.c.style(x.node), false, true, false)
+    fits && w.old_info[b.i].is_upright() && !w.old.is_cut(b) && w.c.pseudo(x.node, .FirstLine).is_none() && w.c.pseudo(x.node, .FirstLetter).is_none()
+}
+
+/// Whether the lines in a box and around it run from left to right.
+priv fn Info.is_upright(i: Info) -> bool { i.mode == .HorizontalTb && i.outer == .HorizontalTb }
+
+/// The corner of a box on the page.
+priv fn place_in(t: Tree, b: BoxId) -> (f32, f32) {
+    let (x, y, at) = (0.0f32, 0.0f32, b)
+    while at.is_some() {
+        x += t.boxes[at.i].x
+        y += t.boxes[at.i].y
+        at = t.boxes[at.i].parent
+    }
+    (x, y)
+}
+
+/// Whether widths that somebody knew of a box are those of box `n`, as far as they wanted to know.
+priv fn Work.is_as_wide(mut w: Work, n: BoxId, widths: Option<Widths>, inside: Option<Widths>) -> bool {
+    let out = true
+    if widths is .Some(known) {
+        w.least = known.max == NOT_ASKED_FOR
+        out = w.widths(n).is_like(known)
+    }
+    if inside is .Some(known) {
+        w.least = known.max == NOT_ASKED_FOR
+        out = out && w.content_widths(n, w.block_style(n)).is_like(known)
+    }
+    w.least = false
+    out
+}
+
+fn Widths.is_like(a: Widths, known: Widths) -> bool { a.min == known.min && (a.max == known.max || known.max == NOT_ASKED_FOR) }
+
+/// Whether the new box `n` and all in it reach as far as `b` did, so that nobody around has more or less to scroll.
+priv fn Work.reaches_as_far(w: Work, n: BoxId, b: BoxId) -> bool {
+    let (x, y) = (w.t.boxes[n.i], w.old.boxes[b.i])
+    if x.margin != y.margin || (x.x, x.y, x.width, x.height) != (y.x, y.y, y.width, y.height) || w.c.styles[x.style].transform != w.c.styles[y.style].transform { return false }
+    // What turns by itself had another transform under the same number.
+    if w.c.styles[y.style].transform != 0 && w.c.rewritten.contains(y.style) { return false }
+    let (now, was) = (shown_reach(w.t, w.d, w.c, w.info, n), shown_reach(w.old, w.d, w.c, w.old_info, b))
+    (now.left, now.top, now.right, now.bottom) == (was.left, was.top, was.right, was.bottom)
+}
+
+// --- Into its place -----------------------------------------------------------------------------
+
+/// Things in a list that others take the place of: those from `from` on were there, those from `new` on come.
+@derive(Copy)
+struct Patch {
+    priv from: u32
+    priv len: u32
+    priv new: u32
+    priv count: u32
+}
+
+/// How everything gets the number that it has afterwards.
+struct Graft {
+    /// The box, how many there were with those in it, and the same here.
+    priv b: BoxId
+    /// The box around it, by the number that it had.
+    priv up: BoxId
+    priv size: u32
+    priv n: BoxId
+    priv count: u32
+    /// What `finish` made for it, and for those that are placed in it, one after the other.
+    priv pieces: Vec<Patch>
+    priv lines: Vec<Patch>
+    priv runs: Vec<Patch>
+}
+
+/// How many more things there are before place `at` afterwards.
+priv fn more_before(all: Vec<Patch>, at: u32) -> u32 {
+    let out: u32 = 0
+    for x in all { if x.from + x.len <= at { out = out.wrapping_add(x.count).wrapping_sub(x.len) } }
+    out
+}
+
+/// Whether all boxes that a box knows keep their numbers.
+@inline
+priv fn Graft.leaves(g: Graft, x: Box, i: Info) -> bool {
+    let end = g.b.i + g.size
+    x.parent.i < end && x.first.i < end && x.last.i < end && x.next.i < end && x.more.i < end && i.within.i < end && i.origin.i < end && i.absolute_in.i < end && i.fixed_in.i < end
+}
+
+/// The number of a box that was outside of it, or of `b` itself.
+@inline
+fn Graft.moved(g: Graft, b: BoxId) -> BoxId {
+    if b.i < g.b.i + g.size { return b }
+    BoxId { i: b.i.wrapping_add(g.count).wrapping_sub(g.size).wrapping_add(more_before(g.pieces, b.i)) }
+}
+
+/// Gives a box outside of it the numbers that everything has afterwards. For the rest, see `moved_range`.
+priv fn Graft.renumber(g: Graft, mut x: Box, mut i: Info, after: [bool; 2], holds: bool) {
+    x.parent = g.moved(x.parent)
+    x.first = g.moved(x.first)
+    x.last = g.moved(x.last)
+    x.next = g.moved(x.next)
+    x.more = g.moved(x.more)
+    x.lines = moved_range(x.lines, g.lines, after, false)
+    x.runs = moved_range(x.runs, g.runs, after, false)
+    i.within = g.moved(i.within)
+    i.origin = g.moved(i.origin)
+    i.absolute_in = g.moved(i.absolute_in)
+    i.fixed_in = g.moved(i.fixed_in)
+    i.made.pieces = moved_range(i.made.pieces, g.pieces, after, holds)
+    g.move_pieces(mut i.made.pieces)
+    i.made.lines = moved_range(i.made.lines, g.lines, after, holds)
+    i.made.runs = moved_range(i.made.runs, g.runs, after, holds)
+}
+
+/// Pieces are behind all boxes, and there are more or fewer of those now. Not everything was finished.
+@inline
+priv fn Graft.move_pieces(g: Graft, mut r: Range) { if r.from > 0 { r.from = r.from.wrapping_add(g.count).wrapping_sub(g.size) } }
+
+/// Where a range is of something that `finish` made `after` these or before. `holds`: it is that of a box around, and has the first of them in it.
+priv fn moved_range(r: Range, all: Vec<Patch>, after: [bool; 2], holds: bool) -> Range {
+    if r.from == VACANT.from { return r }
+    let from = r.from
+    for i in 0..all.len() {
+        let x = all[i]
+        if i == 0 && holds && r.from <= x.from && r.from + r.len >= x.from + x.len { return Range { from: r.from, len: r.len + x.count - x.len } }
+        if x.from + x.len < r.from || x.from + x.len == r.from && (x.len > 0 || after[i]) { from = from.wrapping_add(x.count).wrapping_sub(x.len) }
+    }
+    Range { from, len: r.len }
+}
+
+/// The number that a box from here gets, where the first ones stand for those around.
+priv fn Graft.brought(g: Graft, chain: Vec<BoxId>, b: BoxId) -> BoxId {
+    if b.is_none() { return NO_BOX }
+    if b.i >= g.n.i && b.i < g.n.i + g.count { return BoxId { i: b.i - g.n.i + g.b.i } }
+    if b.i < g.n.i { return if b.i.to_u64() <= chain.len() { g.moved(chain[b.i - 1]) } else { NO_BOX } }
+    for k in 0..g.pieces.len() {
+        let x = g.pieces[k]
+        if b.i >= x.new && b.i < x.new + x.count { return BoxId { i: brought_range(Range { from: b.i, len: 0 }, g.pieces, k).from.wrapping_add(g.count).wrapping_sub(g.size) } }
+    }
+    NO_BOX
+}
+
+/// Where a range from here goes that is one of the things of number `part`.
+priv fn brought_range(r: Range, all: Vec<Patch>, part: u64) -> Range {
+    if r.from == VACANT.from { return r }
+    let x = all[part]
+    // Not everything was finished.
+    if r.from < x.new { return NOTHING }
+    let from = x.from + r.from - x.new
+    for k in 0..part { from = from.wrapping_add(all[k].count).wrapping_sub(all[k].len) }
+    Range { from, len: r.len }
+}
+
+/// Puts box `n` with everything in it into the last layout, in the place of box `b`. `reached`: boxes around have more or less to scroll.
+priv fn Work.graft(mut w: Work, n: BoxId, b: BoxId, mut news: Changes, sees: bool, reached: bool) -> Graft {
+    let size = w.old_info[b.i].size
+    let (first, last) = (first_of(w.old_out, b.i + 1), first_of(w.old_out, b.i + size))
+    let g = Graft { b, up: w.old.boxes[b.i].parent, size, n, count: w.info[n.i].size, pieces: [], lines: [], runs: [] }
+    // The boxes around it, and those among them that have its lines, too: none beyond the one that is placed on its own with it, if there is one.
+    let (chain, holders, at, apart): (Vec<BoxId>, Vec<BoxId>, BoxId, u32) = ([], [], b, 0)
+    while at.is_some() {
+        if at != b {
+            chain.push(at)
+            if apart == 0 { holders.push(at) }
+        }
+        let k = first_of(w.old_out, at.i)
+        if apart == 0 && k < w.old_out.len() && w.old_out[k] == at { apart = at.i }
+        at = w.old.boxes[at.i].parent
+    }
+    chain.reverse()
+    // Those that are placed elsewhere are finished one after the other, when all that is in the flow of `<html>` is. Before the first in here comes this one.
+    let flow = w.old_info[w.old.boxes[PAGE.i].first.i].made
+    let before = if first > 0 { w.old_info[w.old_out[first - 1].i].made } else { flow }
+    for (x, y) in [(w.old_info[b.i].made, w.info[n.i].made), (made_for(w.old_info, w.old_out, first, last, before), made_for(w.info, w.out, 0, w.out.len(), w.info[n.i].made))] {
+        g.pieces.push(Patch { from: x.pieces.from, len: x.pieces.len, new: y.pieces.from, count: y.pieces.len })
+        g.lines.push(Patch { from: x.lines.from, len: x.lines.len, new: y.lines.from, count: y.lines.len })
+        g.runs.push(Patch { from: x.runs.from, len: x.runs.len, new: y.runs.from, count: y.runs.len })
+    }
+
+    // What looks different from the last picture.
+    let still = g.count == size && w.out.len() == last - first && g.pieces.all({ x => x.count == x.len })
+    if sees {
+        let is_said = false
+        if move std.mem.replace(mut w.old.stage, .None) is .Some(stage) {
+            let view = stage.widen(w.old.beyond)
+            is_said = w.compare(stage, b, n, mut news)
+            stage.panes[0].clip = view
+            w.old.stage = .Some(move stage)
+        }
+        if !is_said { news.areas.push(EVERYWHERE) }
+    }
+    if sees && reached && w.old.stage is .Some(stage) {
+        for o in chain { if w.c.styles[w.old.boxes[o.i].style].overflow_y != .Visible { for a in stage.edges(o) { news.areas.push(stage.on_page(a)) } } }
+    }
+
+    // What is placed in it, or fixed, hangs on these, which can be pieces in a line and no boxes around it.
+    let (own, node) = (w.old_info[b.i], w.old.boxes[b.i].node)
+    let holder = g.moved(if own.absolute_in == b { w.holder_around(node, false) } else { own.absolute_in })
+    let fixer = g.moved(if own.fixed_in == b { w.holder_around(node, true) } else { own.fixed_in })
+
+    // Numbers that nobody has go with it, and come.
+    for k in b.i..b.i + size { if w.old.boxes[k].lines.from == VACANT.from { w.gaps[0] -= 1 } }
+    for x in g.pieces { for k in x.from..x.from + x.len { if w.old.boxes[k].lines.from == VACANT.from { w.gaps[0] -= 1 } } }
+    for x in g.lines {
+        for k in x.from..x.from + x.len { if w.old.lines[k].runs.from == VACANT.from { w.gaps[1] -= 1 } }
+        for k in x.new..x.new + x.count { if w.t.lines[k].runs.from == VACANT.from { w.gaps[1] += 1 } }
+    }
+    for x in g.runs {
+        for k in x.from..x.from + x.len { if w.old.runs[k].parent.is_none() { w.gaps[2] -= 1 } }
+        for k in x.new..x.new + x.count { if w.t.runs[k].parent.is_none() { w.gaps[2] += 1 } }
+    }
+
+    // What came out, with the numbers that it gets.
+    let (boxes, infos): (Vec<Box>, Vec<Info>) = ([], [])
+    for k in n.i..w.t.boxes.len().to_u32() {
+        let (x, i) = (w.t.boxes[k], w.info[k])
+        if x.lines.from == VACANT.from { w.gaps[0] += 1 }
+        // Whether it has its things with the box itself, or with one that is placed in it.
+        let y = g.pieces[1]
+        let part: u64 = if k >= y.new && k < y.new + y.count || w.out.any({ o => k >= o.i && k < o.i + w.info[o.i].size }) { 1 } else { 0 }
+        x.parent = g.brought(chain, x.parent)
+        x.first = g.brought(chain, x.first)
+        x.last = g.brought(chain, x.last)
+        x.next = g.brought(chain, x.next)
+        x.more = g.brought(chain, x.more)
+        x.lines = brought_range(x.lines, g.lines, part)
+        x.runs = brought_range(x.runs, g.runs, part)
+        if x.cuts.len > 0 {
+            let from = w.old.cuts.len().to_u32()
+            for j in x.cuts.from..x.cuts.from + x.cuts.len { w.old.cuts.push(w.t.cuts[j]) }
+            x.cuts.from = from
+        }
+        if x.rules is .Some(j) && j > 0 {
+            // A cell that is laid out alone has the same ones as before.
+            x.rules = if k == n.i { w.old.boxes[b.i].rules } else { .Some(w.old.rules.len().to_u32()) }
+            if k != n.i { w.old.rules.push(w.t.rules[j]) }
+        }
+        i.within = g.brought(chain, i.within)
+        i.origin = g.brought(chain, i.origin)
+        i.absolute_in = if i.absolute_in.is_some() { g.brought(chain, i.absolute_in) } else { holder }
+        i.fixed_in = if i.fixed_in.is_some() { g.brought(chain, i.fixed_in) } else { fixer }
+        let pieces = brought_range(i.made.pieces, g.pieces, part)
+        if pieces.from > 0 { pieces.from = pieces.from.wrapping_add(g.count).wrapping_sub(g.size) }
+        i.made = Made { pieces, lines: brought_range(i.made.lines, g.lines, part), runs: brought_range(i.made.runs, g.runs, part) }
+        i.stirred = false
+        boxes.push(x)
+        infos.push(i)
+    }
+    let own = w.old.boxes[b.i]
+    boxes[0].parent = g.moved(own.parent)
+    boxes[0].next = g.moved(own.next)
+    // In a line it stands between the same letters as before.
+    boxes[0].runs = own.runs
+    boxes[0].gone = own.gone
+    infos[0].origin = g.moved(w.old_info[b.i].origin)
+    infos[0].within = g.moved(w.old_info[b.i].within)
+    for k in b.i..b.i + size {
+        let x = w.old.boxes[k]
+        if x.node.is_some() && x.pseudo == .None && w.old.of_node[x.node.i].i == k { w.old.of_node[x.node.i] = NO_BOX }
+    }
+
+    // Everything else, if there are more things or fewer than before.
+    if !(still && g.lines.all({ x => x.count == x.len }) && g.runs.all({ x => x.count == x.len })) {
+        // The boxes that are placed elsewhere and that a box is in, each with its end, and what comes after `b`. Pieces are behind all boxes.
+        let (open, next, whole, later): (Vec<(u32, u32)>, u64, u32, Vec<bool>) = ([], 0, flow.pieces.from, finished_after(w.old, b, holders))
+        for k in 1..w.old.boxes.len().to_u32() {
+            while open.len() > 0 && open[open.len() - 1].1 <= k { open.truncate(open.len() - 1) }
+            if next < w.old_out.len() && w.old_out[next].i == k {
+                open.push((k, k + w.old_info[k].size))
+                next += 1
+            }
+            if k >= b.i && k < b.i + size { continue }
+            let turn = if open.is_empty() { 0 } else { open[open.len() - 1].0 }
+            let after = if k >= whole { [k >= g.pieces[0].from, k >= g.pieces[1].from] } else { [turn > apart || turn == apart && later[k], turn >= b.i + size] }
+            let around = k < b.i && k + w.old_info[k].size > b.i
+            // What comes before it, and was finished before it, stays as it is.
+            if k < b.i && !around && !after[0] && !after[1] && g.leaves(w.old.boxes[k], w.old_info[k]) {
+                g.move_pieces(mut w.old_info[k].made.pieces)
+                continue
+            }
+            g.renumber(mut w.old.boxes[k], mut w.old_info[k], after, around && holders.contains(BoxId { i: k }))
+            // Also where it was only found and is placed elsewhere.
+            if around { w.old_info[k].size = w.old_info[k].size + g.count - size }
+        }
+        for k in 0..w.old.lines.len() { w.old.lines[k].runs = moved_range(w.old.lines[k].runs, g.runs, [k.to_u32() >= g.lines[0].from, k.to_u32() >= g.lines[1].from], false) }
+        for k in 0..w.old.runs.len() { w.old.runs[k].parent = g.moved(w.old.runs[k].parent) }
+        for k in 0..w.old.of_node.len() { w.old.of_node[k] = g.moved(w.old.of_node[k]) }
+        for k in 0..w.old_out.len() { w.old_out[k] = g.moved(w.old_out[k]) }
+    }
+    // From the back, so that the places in front stay right.
+    for k in 0..g.pieces.len() {
+        let x = g.pieces[g.pieces.len() - 1 - k]
+        let from = x.new - n.i
+        let (some, more) = (boxes.slice(from.to_u64(), (from + x.count).to_u64()), infos.slice(from.to_u64(), (from + x.count).to_u64()))
+        put(mut w.old.boxes, x.from, x.len, move some)
+        put(mut w.old_info, x.from, x.len, move more)
+        let (y, z) = (g.lines[g.lines.len() - 1 - k], g.runs[g.runs.len() - 1 - k])
+        let lines = [Line { runs: brought_range(w.t.lines[j].runs, g.runs, g.pieces.len() - 1 - k), ..w.t.lines[j] } for j in y.new..y.new + y.count]
+        put(mut w.old.lines, y.from, y.len, move lines)
+        for j in z.new..z.new + z.count { w.t.runs[j].parent = g.brought(chain, w.t.runs[j].parent) }
+        w.put_runs(z)
+    }
+    boxes.truncate(g.count.to_u64())
+    infos.truncate(g.count.to_u64())
+    for k in 0..boxes.len() {
+        let x = boxes[k]
+        if x.node.is_some() && x.pseudo == .None && w.t.of_node[x.node.i].i.to_u64() == n.i.to_u64() + k { w.old.of_node[x.node.i] = BoxId { i: b.i + k.to_u32() } }
+    }
+    put(mut w.old.boxes, b.i, size, move boxes)
+    put(mut w.old_info, b.i, size, move infos)
+    put(mut w.old_out, first.to_u32(), (last - first).to_u32(), [g.brought(chain, o) for o in w.out])
+    // Sizes that boxes around had in other rooms before that may be others now.
+    for o in chain { w.forget_old_sizes(g.moved(o)) }
+    g
+}
+
+/// The boxes that `finish` comes to after box `b` in those `around` it, from the inside out: whatever stands behind it there. By their numbers
+/// floats would come later than they do, and boxes in lines that run to the left the other way round.
+priv fn finished_after(t: Tree, b: BoxId, around: Vec<BoxId>) -> Vec<bool> {
+    let (out, todo, at): (Vec<bool>, Vec<BoxId>, BoxId) = (Vec.filled<bool>(t.boxes.len(), false), [], b)
+    for up in around {
+        todo.push(t.boxes[at.i].next)
+        at = up
+    }
+    while todo.try_pop() is .Some(x) {
+        if x.is_none() { continue }
+        out[x.i] = true
+        todo.push(t.boxes[x.i].next)
+        todo.push(t.boxes[x.i].first)
+    }
+    out
+}
+
+/// What `finish` made for the boxes from place `from` up to `to` in a list, or an empty place after what it made `before`.
+priv fn made_for(info: Vec<Info>, all: Vec<BoxId>, from: u64, to: u64, before: Made) -> Made {
+    let (a, z) = if from == to { (before, before) } else { (info[all[from].i].made, info[all[to - 1].i].made) }
+    let some = from < to
+    Made { pieces: up_to(a.pieces, z.pieces, some), lines: up_to(a.lines, z.lines, some), runs: up_to(a.runs, z.runs, some) }
+}
+
+priv fn up_to(a: Range, z: Range, some: bool) -> Range { if some { Range { from: a.from, len: z.from + z.len - a.from } } else { Range { from: z.from + z.len, len: 0 } } }
+
+/// Puts `by` in the place of `len` things from `from` on.
+priv fn put<T: std.Copy>(mut v: Vec<T>, from: u32, len: u32, move by: Vec<T>) {
+    let (at, old, new) = (from.to_u64(), len.to_u64(), by.len())
+    let rest = v.len() - at - old
+    if new > old { for i in old..new { v.push(by[i].clone()) } }
+    if new != old { v.copy_within(at + new, at + old, rest) }
+    if new < old { v.truncate(at + new + rest) }
+    for i in 0..new { v[at + i] = by[i].clone() }
+}
+
+/// The same for runs from here.
+priv fn Work.put_runs(mut w: Work, x: Patch) {
+    let (at, old, new, end) = (x.from.to_u64(), x.len.to_u64(), x.count.to_u64(), w.old.runs.len())
+    if new > old {
+        for _ in old..new { w.old.runs.push(Run { node: dom.NONE, parent: NO_BOX, style: 0, text: "", from: 0, to: 0, x: 0.0, y: 0.0, width: 0.0, ascent: 0.0, descent: 0.0, glyphs: NOTHING }) }
+        for k in 0..end - at - old { w.old.runs.swap(end - 1 - k, end - 1 - k + new - old) }
+    }
+    if new < old {
+        for k in at + old..end { w.old.runs.swap(k, k - old + new) }
+        w.old.runs.truncate(end - old + new)
+    }
+    for k in 0..new { std.mem.swap(mut w.old.runs[at + k], mut w.t.runs[x.new.to_u64() + k]) }
+}
+
+priv fn Work.forget_old_sizes(mut w: Work, b: BoxId) {
+    let (k, chain): (u32, Vec<u32>) = (w.old_info[b.i].known, [])
+    while k != 0 {
+        if w.sizes[k - 1].round >= w.old_info[b.i].round { chain.push(k) }
+        k = w.sizes[k - 1].before
+    }
+    w.old_info[b.i].known = 0
+    while chain.try_pop() is .Some(k) {
+        w.sizes[k - 1].before = w.old_info[b.i].known
+        w.old_info[b.i].known = k
+    }
+}

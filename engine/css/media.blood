@@ -1,0 +1,322 @@
+namespace css
+
+/// What a condition is about: the view, as in `@media`, what the engine can do, as in `@supports`, a container, its custom properties,
+/// as in `style()`, or its scrolling, as in `scroll-state()`. An `if()` can ask for the view, the engine and custom properties, each in
+/// a function of its own.
+@derive(Copy, Eq)
+pub enum Asks { View, Support, Container, Style, Scroll, Choice }
+
+/// How a feature of the view has to compare to a value.
+@derive(Copy, Eq)
+enum Compare { Equal, Less, AtMost, More, AtLeast }
+
+/// Whether a list of media queries, in `tokens[from..to]` of a sheet, fits the view.
+pub fn Cascade.media_fits(mut k: Cascade, mut c: Css, s: Sheet, from: u64, to: u64, view: Viewport) -> bool {
+    let i = skip_space(s.tokens, from, to)
+    if i >= to { return true }
+    let x = Cx.of_view(view)
+    loop {
+        let end = find_kind(s.tokens, i, to, .Comma)
+        if k.media_query(mut c, s, i, end, x) == .Some(true) { return true }
+        if end >= to { return false }
+        i = end + 1
+    }
+}
+
+/// Relative units in media queries are of what a page starts with, not of its own root element.
+fn Cx.of_view(view: Viewport) -> Cx {
+    let x = Cx.new(Style.initial(), view)
+    x.asked = view.sheet ?? (view.width, view.height)
+    x
+}
+
+/// `not screen and (width > 1px)`
+priv fn Cascade.media_query(mut k: Cascade, mut c: Css, s: Sheet, from: u64, stop: u64, x: Cx) -> Option<bool> {
+    let v: [Token] = s.tokens
+    let (i, to) = trim(v, from, stop)
+    if i >= to { return .None }
+    let word = name_at(c, v, i, to)
+    let next = skip_space(v, i + 1, to)
+    let modified = (word == "not" || word == "only") && name_at(c, v, next, to) != ""
+    if !modified && (word == "" || word == "not") { return k.condition(mut c, s, i, to, .View, x, 0) }
+    if modified { i = next }
+    let kind = name_at(c, v, i, to)
+    if kind is "and" | "or" | "not" | "only" | "layer" { return .None }
+    let out: Option<bool> = .Some(kind == "all" || kind == (if x.view.is_paper() { "print" } else { "screen" }))
+    i = skip_space(v, i + 1, to)
+    if i < to {
+        if name_at(c, v, i, to) != "and" { return .None }
+        out = both(out, k.condition(mut c, s, i + 1, to, .View, x, 0))
+    }
+    if modified && word == "not" { negated(out) } else { out }
+}
+
+/// The name at token `i` in lower case, or "" for anything else.
+pub fn name_at(c: Css, v: [Token], i: u64, to: u64) -> str { if i < to && v[i].kind == .Name { lower(c, v[i].word) } else { "" } }
+
+priv fn negated(a: Option<bool>) -> Option<bool> { if a is .Some(x) { .Some(!x) } else { .None } }
+
+/// Whether both are true. `None` as long as that isn't known.
+priv fn both(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == .Some(false) || b == .Some(false) { return .Some(false) }
+    if a.is_none() || b.is_none() { .None } else { .Some(true) }
+}
+
+/// Works out `not (a)`, `(a) and (b)`, `(a) or (b)`. `None` when it isn't valid, or not known. The size it asks
+/// for is `x.asked`, and lengths in it are worked out in `x`.
+pub fn Cascade.condition(
+    mut k: Cascade, mut c: Css, s: Sheet, from: u64, stop: u64, asks: Asks, x: Cx, depth: u32,
+) -> Option<bool> {
+    let v: [Token] = s.tokens
+    let (i, to) = trim(v, from, stop)
+    if i >= to || depth > NESTING { return .None }
+    let flips = name_at(c, v, i, to) == "not"
+    if flips { i = skip_space(v, i + 1, to) }
+    // Anything else than brackets is a mistake, and not only something we don't know.
+    if i >= to || !(v[i].kind is .Function | .OpenRound) { return .None }
+    let out = k.operand(mut c, s, i, to, asks, x, depth)
+    i = skip_space(v, after(v, i), to)
+    if flips { return if i < to { .None } else { negated(out) } }
+    let first = ""
+    while i < to {
+        let word = name_at(c, v, i, to)
+        // The two can't be mixed without brackets.
+        if !(word is "and" | "or") || first != "" && word != first { return .None }
+        i = skip_space(v, i + 1, to)
+        if i >= to || !(v[i].kind is .Function | .OpenRound) { return .None }
+        let next = k.operand(mut c, s, i, to, asks, x, depth)
+        out = if x.is_picky && (out.is_none() || next.is_none()) { .None } else if word == "and" { both(out, next) } else { negated(both(negated(out), negated(next))) }
+        first = word
+        i = skip_space(v, after(v, i), to)
+    }
+    out
+}
+
+/// What is in one pair of brackets of a condition.
+priv fn Cascade.operand(
+    mut k: Cascade, mut c: Css, s: Sheet, i: u64, to: u64, asks: Asks, x: Cx, depth: u32,
+) -> Option<bool> {
+    let v: [Token] = s.tokens
+    let t = v[i]
+    let (a, b) = trim(v, i + 1, std.num.min(i + t.n.to_u64(), to))
+    if t.kind == .Function {
+        if asks is .Container | .Choice && a < b {
+            // What is alone in there needs no brackets.
+            let bare = v[a].kind != .OpenRound && name_at(c, v, a, b) != "not"
+            match lower(c, t.word) {
+                "style" => return if bare { k.style_feature(mut c, s, a, b, x) } else { k.condition(mut c, s, a, b, .Style, x, depth + 1) }
+                "scroll-state" if asks == .Container => return if bare { scroll_feature(c, v, a, b, x) } else { k.condition(mut c, s, a, b, .Scroll, x, depth + 1) }
+                "media" if asks == .Choice => {
+                    let y = Cx.of_view(x.view)
+                    return if bare { feature(mut c, v, a, b, y) } else { k.condition(mut c, s, a, b, .View, y, depth + 1) }
+                }
+                "supports" if asks == .Choice => return if s.is_decl(c, a, b) { .Some(k.scratch.check_decl(mut c, s, v[a].word, skip_space(v, a + 1, b) + 1, b).is_some()) } else { k.condition(mut c, s, a, b, .Support, x, depth + 1) }
+                _ => {}
+            }
+        }
+        if asks != .Support { return .None }
+        return .Some(match lower(c, t.word) {
+            "selector" => {
+                // Its names don't have to last.
+                let d = dom.Dom.new()
+                let all = Selectors.new()
+                let q = Source { words: c.words, text: s.texts[s.texts.len() - 1], v, spaces: s.spaces }
+                find_kind(v, a, b, .Comma) == b && all.read_list(mut d, q, a, b, Reading { strict: true }).is_some()
+            }
+            "font-format" => knows_format(name_at(c, v, a, b)) && b == a + 1
+            "font-tech" => knows_tech(name_at(c, v, a, b)) && b == a + 1
+            "at-rule" => {
+                let name = if b == a + 1 && v[a].kind == .At { lower(c, v[a].word) } else { "" }
+                at_rule(name, true).is_some() || at_rule(name, false).is_some() || alternate_kind(name).is_some()
+            }
+            // Anchors are found where transforms put them, and a box can scroll one way and cut off the other.
+            "named-feature" => b == a + 1 && name_at(c, v, a, b) is "anchor-position-follows-transforms" | "single-axis-scroll-container"
+            _ => false
+        })
+    }
+    if a >= b { return if asks == .Support { .Some(false) } else { .None } }
+    if holds_condition(c, v, a, b, asks) { return k.condition(mut c, s, a, b, asks, x, depth + 1) }
+    // A container without a size is only asked about the rest, see `Cascade.holds`.
+    if asks == .Container { return if x.is_picky { size_feature(mut c, v, a, b, x) } else { .None } }
+    if asks == .View { return feature(mut c, v, a, b, x) }
+    if asks == .Style { return k.style_feature(mut c, s, a, b, x) }
+    if asks == .Scroll { return scroll_feature(c, v, a, b, x) }
+    if asks == .Choice { return .None }
+    .Some(s.is_decl(c, a, b) && k.scratch.check_decl(mut c, s, v[a].word, skip_space(v, a + 1, b) + 1, b).is_some())
+}
+
+/// Whether what is in a pair of brackets is a condition of its own, and not something that is asked.
+fn holds_condition(c: Css, v: [Token], a: u64, b: u64, asks: Asks) -> bool {
+    let next = skip_space(v, a + 1, b)
+    v[a].kind == .OpenRound || name_at(c, v, a, b) == "not" && next < b && v[next].kind is .OpenRound | .Function
+        || v[a].kind == .Function && (asks is .Support | .Choice || asks == .Container && !is_math(lower(c, v[a].word)))
+}
+
+/// Whether a container has a feature. It only knows how large it is.
+fn size_feature(mut c: Css, v: [Token], from: u64, to: u64, x: Cx) -> Option<bool> {
+    let i = from
+    while i < to && v[i].kind != .Name { i = after(v, i) }
+    let name = name_at(c, v, i, to)
+    let at: u64 = if name.starts_with("min-") || name.starts_with("max-") { 4 } else { 0 }
+    if name[at..] is "width" | "height" | "inline-size" | "block-size" | "aspect-ratio" | "orientation" { feature(mut c, v, from, to, x) } else { .None }
+}
+
+/// Whether the view has a feature: `min-width: 400px`, `400px <= width < 90em` or `hover`.
+priv fn feature(mut c: Css, v: [Token], from: u64, to: u64, x: Cx) -> Option<bool> {
+    let colon = find_kind(v, from, to, .Colon)
+    if colon < to {
+        if v[from].kind != .Name || skip_space(v, from + 1, to) != colon { return .None }
+        let name = lower(c, v[from].word).replace("-webkit-", "")
+        let op = Compare.Equal
+        if name.starts_with("min-") { op = .AtLeast } else if name.starts_with("max-") { op = .AtMost }
+        if op != .Equal { name = name[4..].clone().trim_matches("-") }
+        let (a, b) = trim(v, colon + 1, to)
+        return compare(mut c, name, op, v[a..b], x)
+    }
+    let (first, op) = find_compare(v, from, to)
+    if first == to {
+        // Whether there is any of it.
+        if to != from + 1 || v[from].kind != .Name { return .None }
+        let name = lower(c, v[from].word)
+        if c.told_of(name) is .Some(word) { return .Some(!(word is "none" | "no-preference" | "0")) }
+        if x.word(name) is .Some(word) { return .Some(word != "none" && word != "no-preference") }
+        return if x.number(name) is .Some(have) { .Some(have.0 != 0.0) } else { .None }
+    }
+    let start = first + op.width()
+    let (a, b) = trim(v, from, first)
+    let (second, op2) = find_compare(v, start, to)
+    let (e, f) = trim(v, start, second)
+    if second < to {
+        if !op.goes_with(op2) { return .None }
+        let (g, h) = trim(v, second + op2.width(), to)
+        let name = name_at(c, v, e, f)
+        if f != e + 1 { return .None }
+        return both(compare(mut c, name, op.flipped(), v[a..b], x), compare(mut c, name, op2, v[g..h], x))
+    }
+    let left = name_at(c, v, a, b)
+    if b == a + 1 && left != "" { return compare(mut c, left, op, v[e..f], x) }
+    let right = name_at(c, v, e, f)
+    if f == e + 1 && right != "" { return compare(mut c, right, op.flipped(), v[a..b], x) }
+    .None
+}
+
+/// The first `<`, `<=`, `>`, `>=` or `=` in `v[from..to]`, or `to`.
+priv fn find_compare(v: [Token], from: u64, to: u64) -> (u64, Compare) {
+    let i = from
+    while i < to {
+        let equal = i + 1 < to && v[i + 1].is_delim('=')
+        if v[i].is_delim('<') { return (i, if equal { .AtMost } else { .Less }) }
+        if v[i].is_delim('>') { return (i, if equal { .AtLeast } else { .More }) }
+        if v[i].is_delim('=') { return (i, .Equal) }
+        i = after(v, i)
+    }
+    (to, .Equal)
+}
+
+/// As it is written.
+fn Compare.text(op: Compare) -> str { match op { .Equal => "=", .Less => "<", .AtMost => "<=", .More => ">", .AtLeast => ">=" } }
+
+/// How many tokens it takes.
+fn Compare.width(op: Compare) -> u64 { if op is .AtMost | .AtLeast { 2 } else { 1 } }
+
+/// Whether two of them can stand around the same thing: `1 < x <= 2`.
+fn Compare.goes_with(op: Compare, other: Compare) -> bool { op is .Less | .AtMost && other is .Less | .AtMost || op is .More | .AtLeast && other is .More | .AtLeast }
+
+priv fn Compare.holds(op: Compare, a: f64, b: f64) -> bool {
+    match op {
+        .Equal => a == b
+        .Less => a < b
+        .AtMost => a <= b
+        .More => a > b
+        .AtLeast => a >= b
+    }
+}
+
+/// The same for numbers with units, which have to be alike. A plain 0 can be a length.
+fn Compare.fits(op: Compare, a: (f64, i64), b: (f64, i64)) -> bool {
+    let alike = a.1 == b.1 || a == (0.0, 0) && b.1 == LENGTH || b == (0.0, 0) && a.1 == LENGTH
+    alike && op.holds(a.0, b.0)
+}
+
+/// The same for the other side: `1 < x` is `x > 1`.
+priv fn Compare.flipped(op: Compare) -> Compare {
+    match op {
+        .Equal => .Equal
+        .Less => .More
+        .AtMost => .AtLeast
+        .More => .Less
+        .AtLeast => .AtMost
+    }
+}
+
+/// What somebody says of a feature, whatever it is.
+priv fn Css.told_of(c: Css, name: str) -> Option<str> { if c.told.find_index({ t => t.0 == name }) is .Some(i) { .Some(c.told[i].1.clone()) } else { .None } }
+
+/// Compares a feature of the view to a value.
+priv fn compare(mut c: Css, name: str, op: Compare, v: [Token], x: Cx) -> Option<bool> {
+    if name == "prefers-color-scheme" { c.asks_scheme = true }
+    let told = c.told_of(name)
+    let told_number: Option<(f64, i64)> = if told is .Some(t) && (try std.num.parse_f64(t)) is .Ok(n) { .Some((n, NUMBER)) } else { .None }
+    if told_number.is_none() && (if told.is_some() { told } else { x.word(name) }) is .Some(word) {
+        if op != .Equal || v.len() != 1 || v[0].kind != .Name { return .None }
+        let said = lower(c, v[0].word)
+        // Whoever has a mouse and a touch screen has both.
+        return .Some(said == word || name == "any-pointer" && said == "coarse" && x.view.fingers && told.is_none())
+    }
+    let .Some((have, unit)) = (if told_number.is_some() { told_number } else { x.number(name) }) else { return .None }
+    let r = Reader.new(x, .Width, v)
+    let want: f64 = try {
+        let n = r.term(mut c, unit, ANY)?.x
+        if name.ends_with("aspect-ratio") && r.slash() { n = n / r.term(mut c, unit, ANY)?.x }
+        if !r.done() { fail Bad {} }
+        n
+    } catch { Bad => return .None }
+    .Some(op.holds(have, want))
+}
+
+/// A feature with a number for a value, and its unit.
+priv fn Cx.number(x: Cx, name: str) -> Option<(f64, i64)> {
+    let width = x.asked.0.to_f64()
+    let height = x.asked.1.to_f64()
+    let down = x.s.writing_mode.is_vertical()
+    .Some(match name {
+        "device-width" if x.view.screen_width > 0.0 => (x.view.screen_width.to_f64(), LENGTH)
+        "device-height" if x.view.screen_height > 0.0 => (x.view.screen_height.to_f64(), LENGTH)
+        "width" | "device-width" => (width, LENGTH)
+        "height" | "device-height" => (height, LENGTH)
+        "inline-size" => (if down { height } else { width }, LENGTH)
+        "block-size" => (if down { width } else { height }, LENGTH)
+        "aspect-ratio" | "device-aspect-ratio" => (width / height, NUMBER)
+        "resolution" => ((x.view.scale * x.view.shrunk).to_f64(), RESOLUTION)
+        "device-pixel-ratio" | "-webkit-device-pixel-ratio" => ((x.view.scale * x.view.shrunk).to_f64(), NUMBER)
+        "color" => (8.0, NUMBER)
+        "transform-3d" | "-webkit-transform-3d" => (1.0, NUMBER)
+        "color-index" | "monochrome" | "grid" => (0.0, NUMBER)
+        _ => return .None
+    })
+}
+
+/// A feature with a word for a value.
+priv fn Cx.word(x: Cx, name: str) -> Option<str> {
+    let view = x.view
+    .Some(match name {
+        "orientation" => if x.asked.1 >= x.asked.0 { "portrait" } else { "landscape" }
+        "prefers-color-scheme" => if view.dark { "dark" } else { "light" }
+        "prefers-reduced-motion" => if view.reduced_motion { "reduce" } else { "no-preference" }
+        "prefers-contrast" => if view.contrast || view.forced.is_some() { "more" } else { "no-preference" }
+        "prefers-reduced-transparency" | "prefers-reduced-data" => "no-preference"
+        "forced-colors" => if view.forced.is_some() { "active" } else { "none" }
+        "inverted-colors" => "none"
+        "hover" | "any-hover" => if view.touch { "none" } else { "hover" }
+        "pointer" | "any-pointer" => if view.touch { "coarse" } else { "fine" }
+        "update" => if view.is_paper() { "none" } else { "fast" }
+        "overflow-block" => if view.is_paper() { "paged" } else { "scroll" }
+        "overflow-inline" => if view.is_paper() { "none" } else { "scroll" }
+        "scan" => "progressive"
+        "color-gamut" => "srgb"
+        "dynamic-range" | "video-dynamic-range" => "standard"
+        "scripting" => if view.no_scripts { "none" } else { "enabled" }
+        "display-mode" => if view.little { "picture-in-picture" } else { "browser" }
+        _ => return .None
+    })
+}

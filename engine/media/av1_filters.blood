@@ -1,0 +1,953 @@
+namespace media
+
+// What is done to an AV1 picture once its blocks are there: clauses 7.14 to 7.18. First the edges between transforms are smoothed, then
+// rings around sharp things are taken away, and then it is restored in parts. Grain comes last, and only for those who see it.
+
+// --- Edges --------------------------------------------------------------------------------------
+
+/// Smooths the edges between transforms: clause 7.14. All that run down come before those that run across, of which the first ones have to wait for
+/// the rows above.
+fn Band1.smooth_edges<T: Dot + std.Copy>(g: Band1, x: Av1Plan, mut d: [T]) {
+    for p in 0..x.q.planes {
+        if !x.smooths(p) { continue }
+        g.smooth_rows(x, p, true, 0, g.rows[p] / 4, mut d)
+        g.smooth_rows(x, p, false, 1, g.rows[p] / 4, mut d)
+    }
+}
+
+fn Band1.smooth_first<T: Dot + std.Copy>(g: Band1, x: Av1Plan, mut d: [T]) { for p in 0..x.q.planes { if x.smooths(p) && g.rows[p] > 0 { g.smooth_rows(x, p, false, 0, 1, mut d) } } }
+
+@overflow(wrap)
+priv fn Band1.smooth_rows<T: Dot + std.Copy>(g: Band1, x: Av1Plan, p: u64, is_down: bool, from: u64, to: u64, mut d: [T]) {
+    let (long, stride, start) = (g.longs[p], g.strides[p], g.place(p, 0, g.tops[p]))
+    // Four parts of an edge at a time, which are 16 samples: each has a strength and a reach of its own.
+    let (step_y, step_k, next) = if is_down { (4u64, 1u64, long) } else { (1u64, 4u64, 1u64) }
+    let y = from
+    while y < to {
+        let k: u64 = 0
+        while k < long {
+            let e = if is_down { g.down[p].view_of() } else { g.across[p].view_of() }
+            let at = y * long + k
+            let four = [e[at], e[at + next], e[at + next * 2], e[at + next * 3]]
+            if four[0] | four[1] | four[2] | four[3] != 0 {
+                let lanes = [0u8; 32]
+                for i in 0..4u64 { std.bytes.store_u64_le_slice(mut lanes, i * 8, four[i].to_u64() * 0x1_0001_0001_0001) }
+                smooth_edge16(mut d, start + y * 4 * stride + k * 4, stride, is_down, std.simd.i16x16.load(lanes, 0), x.h.sharpness, (x.q.depth - 8).to_i32(), p > 0)
+            }
+            k += step_k
+        }
+        y += step_y
+    }
+}
+
+/// Smooths 16 lines of samples across an edge, of which the first sample behind it is at `at`: clause 7.14.6. `how` has the strength for each of them, and
+/// 256 times how far it may reach.
+@overflow(wrap)
+priv fn smooth_edge16<T: Dot + std.Copy>(mut d: [T], at: u64, stride: u64, is_down: bool, how: simd<i16, 16>, sharpness: i32, shift: i32, is_colour: bool) {
+    let (level, size, deep) = (how & many(63), how >> 8, shift.to_i16())
+    // `limit`, `blimit` and `thresh`: clause 7.14.6.2.
+    let limit = level >> (if sharpness > 4 { 2 } else if sharpness > 0 { 1 } else { 0 })
+    if sharpness > 0 { limit = limit.min(many(9 - sharpness)) }
+    limit = limit.max(many(1))
+    let whole = level + level + many(4) + limit << deep
+    limit = limit << deep
+    let near = if is_down { columns16(d, at - 4, stride) } else { rows16(d, at - stride * 4, stride) }
+    let (p3, p2, p1, p0) = (near[0], near[1], near[2], near[3])
+    let (q0, q1, q2, q3) = (near[4], near[5], near[6], near[7])
+    let (none, one, middle) = (many(0), many(1 << shift), apart(p0, q0))
+    let rough = apart(p1, p0).max(apart(q1, q0))
+    let steps = apart(p2, p1).max(apart(q2, q1))
+    let uneven = rough.max(apart(p2, p0)).max(apart(q2, q0))
+    if !is_colour {
+        steps = steps.max(apart(p3, p2)).max(apart(q3, q2))
+        uneven = uneven.max(apart(p3, p0)).max(apart(q3, q0))
+    }
+    let is_far = size > many(2)
+    let there = (level > none) & (rough <= limit) & (middle + middle + (apart(p1, q1) >> 1) <= whole) & (std.simd.i16x16.select(is_far, steps, none) <= limit)
+    if !there.any() { return }
+    // The narrow one changes one sample on each side, or two where there is no sharp edge beside it.
+    let (low, high, most) = (many(-(128 << shift)), many((128 << shift) - 1), many((256 << shift) - 1))
+    let is_sharp = rough > level >> 4 << deep
+    let step = q0 - p0
+    let by = (std.simd.i16x16.select(is_sharp, (p1 - q1).max(low).min(high), none) + step + step + step).max(low).min(high)
+    by = std.simd.i16x16.select(there, by, none)
+    let (a, b) = ((by + many(4)).min(high) >> 3, (by + many(3)).min(high) >> 3)
+    let half = std.simd.i16x16.select(is_sharp, none, a + many(1) >> 1)
+    let out = [p3, p2, (p1 + half).max(none).min(most), (p0 + b).max(none).min(most), (q0 - a).max(none).min(most), (q1 - half).max(none).min(most), q2, q3]
+    // Where it is flat already, it gets smoother.
+    let flat = there & is_far & (uneven <= one)
+    if flat.any() {
+        if is_colour {
+            let sum = p2 + p1 + p0 + q0 + many(4)
+            out[2] = std.simd.i16x16.select(flat, sum + p2 + p2 + p1 + p0 >> 3, out[2])
+            out[3] = std.simd.i16x16.select(flat, sum + p1 + p0 + q0 + q1 >> 3, out[3])
+            sum = p0 + q0 + q1 + q2 + many(4)
+            out[4] = std.simd.i16x16.select(flat, sum + p1 + p0 + q0 + q1 >> 3, out[4])
+            out[5] = std.simd.i16x16.select(flat, sum + q0 + q1 + q2 + q2 >> 3, out[5])
+        } else {
+            let smoother = mean_of_eight(near)
+            for i in 0..6 { out[i + 1] = std.simd.i16x16.select(flat, smoother[i], out[i + 1]) }
+            let deeper = flat & (size > many(3))
+            if deeper.any() {
+                let (front, back) = if is_down { (columns16(d, at - 8, stride), columns16(d, at, stride)) } else { (rows16(d, at - stride * 8, stride), rows16(d, at, stride)) }
+                let far = apart(front[1], p0).max(apart(front[2], p0)).max(apart(front[3], p0)).max(apart(back[4], q0)).max(apart(back[5], q0)).max(apart(back[6], q0))
+                deeper = deeper & (far <= one)
+                if deeper.any() {
+                    let wide = mean_of_thirteen(front, back)
+                    for i in 0..4 {
+                        front[i + 4] = out[i]
+                        back[i] = out[i + 4]
+                    }
+                    for i in 0..6 {
+                        front[i + 2] = std.simd.i16x16.select(deeper, wide[i], front[i + 2])
+                        back[i] = std.simd.i16x16.select(deeper, wide[i + 6], back[i])
+                    }
+                    if is_down {
+                        put_columns16(mut d, at - 8, stride, front)
+                        put_columns16(mut d, at, stride, back)
+                    } else {
+                        for i in 2..8 { put_dots(mut d, at - (8 - i) * stride, front[i], 16) }
+                        for i in 0..6 { put_dots(mut d, at + i * stride, back[i], 16) }
+                    }
+                    return
+                }
+            }
+        }
+    }
+    if is_down { put_columns16(mut d, at - 4, stride, out) } else { for i in 1..7 { put_dots(mut d, at + i * stride - 4 * stride, out[i], 16) } }
+}
+
+/// The six samples on each side of an edge as the mean of 13 around each, of which the three in the middle count twice. What is further out is like the last.
+/// `front` has eight samples before the edge, and `back` eight behind it.
+@overflow(wrap)
+priv fn mean_of_thirteen(front: [simd<i16, 16>; 8], back: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 12] {
+    let x = [many(0); 14]
+    for i in 0..7 {
+        x[i] = front[i + 1]
+        x[i + 7] = back[i]
+    }
+    let six = x[0] + x[0] + x[0]
+    let sum = six + six + x[0] + x[1] + x[1] + x[2] + x[2] + x[3] + x[4] + x[5] + x[6] + x[7] + many(8)
+    let out = [many(0); 12]
+    for i in 1..13 {
+        // With 12 bits the sum takes the place of the sign, too.
+        out[i - 1] = sum >> 4 & many(4095)
+        if i < 12 { sum = sum - x[if i > 6 { i - 6 } else { 0 }] + x[if i < 6 { i + 7 } else { 13 }] - x[i - 1] + x[i + 2] }
+    }
+    out
+}
+
+/// Eight rows of 16 samples.
+@inline(always)
+@overflow(wrap)
+priv fn rows16<T: Dot>(d: [T], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
+    let x = [many(0); 8]
+    for i in 0..8 { x[i] = dots16(d, at + i * stride) }
+    x
+}
+
+/// Eight columns of 16 samples.
+@inline(always)
+@overflow(wrap)
+priv fn columns16<T: Dot>(d: [T], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
+    let x = [many(0); 8]
+    for i in 0..8 {
+        let both = [0u8; 32]
+        dots8(d, at + i * stride).store(mut both, 0)
+        dots8(d, at + (i + 8) * stride).store(mut both, 16)
+        x[i] = std.simd.i16x16.load(both, 0)
+    }
+    weave16(weave16(weave16(x)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_columns16<T: Dot>(mut d: [T], at: u64, stride: u64, x: [simd<i16, 16>; 8]) {
+    let x = weave16(weave16(weave16(x)))
+    for i in 0..8 {
+        let both = [0u8; 32]
+        x[i].store(mut both, 0)
+        put_dots8(mut d, at + i * stride, std.simd.i16x8.load(both, 0))
+        put_dots8(mut d, at + (i + 8) * stride, std.simd.i16x8.load(both, 16))
+    }
+}
+
+/// Eight rows of eight numbers each become columns when this is done three times; twice at once, since each half is for itself.
+@inline(always)
+priv fn weave16(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    [
+        woven16(v[0], v[4], 0), woven16(v[0], v[4], 8), woven16(v[1], v[5], 0), woven16(v[1], v[5], 8), woven16(v[2], v[6], 0), woven16(v[2], v[6], 8), woven16(v[3], v[7], 0), woven16(v[3], v[7], 8),
+    ]
+}
+
+/// Four numbers of each half of `a` and of `b` in turns: the first four, or the last ones if `from` is 8.
+@inline(always)
+priv fn woven16(a: simd<i16, 16>, b: simd<i16, 16>, from: u8) -> simd<i16, 16> {
+    let (x, y) = ([0u8; 32], [0u8; 32])
+    a.store(mut x, 0)
+    b.store(mut y, 0)
+    let twice = std.simd.u8x32.from_array([0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7]) + all32(from)
+    let second = std.simd.u8x32.from_array([0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1]) > all32(0)
+    let out = [0u8; 32]
+    std.simd.u8x32.select(second, std.simd.u8x32.swizzle(std.simd.u8x32.load(y, 0), twice), std.simd.u8x32.swizzle(std.simd.u8x32.load(x, 0), twice)).store(mut out, 0)
+    std.simd.i16x16.load(out, 0)
+}
+
+// --- Rings --------------------------------------------------------------------------------------
+
+/// Room for the filters that come after the edges.
+struct CleanRoom {
+    /// The direction in which each 8x8 of a chunk changes least, and how clear that is.
+    ways: Vec<(u64, i32)>
+    /// Blocks without rings of the last two rows of blocks, and where they belong. They wait, since the next row needs the samples as they were.
+    blocks: [Vec<i16>; 2]
+    places: [Vec<u32>; 2]
+    /// Four rows between two stripes as they were before, and those of a stripe with some around it.
+    before: Vec<i16>
+    rows: Vec<i16>
+    guided: Guided
+}
+
+fn CleanRoom.new() -> CleanRoom { CleanRoom { ways: [], blocks: [[], []], places: [[], []], before: [], rows: [], guided: Guided.new() } }
+
+/// Stands for a sample outside of the picture. It is so far from any other that it counts for nothing.
+priv const OUTSIDE: i16 = 30000
+
+/// Does all that comes after the edges to the rows of a chunk: CDEF, widening and restoration. Clause 7.4. Above and below them are two rows more, which
+/// stay as they are.
+@overflow(wrap)
+fn Band1.clean<T: Dot + std.Copy>(mut g: Band1, x: Av1Plan, s: Shot1<T>, k: u64, mut d: [T]) {
+    let is_wider = x.h.wide != x.h.full_wide
+    let (top, last) = ((k * s.square).to_i64() - LATER.to_i64(), (x.rows * 4).to_i64())
+    for p in 0..x.q.planes {
+        let (sx, sy) = x.q.halves(p)
+        let (from, to) = (std.num.max(top, 0) >> sy.to_i64(), std.num.min(top + s.square.to_i64(), last) >> sy.to_i64())
+        if from >= to { continue }
+        // The first row of the chunk that is in the picture.
+        let skipped = (from - (top >> sy.to_i64())).to_u64()
+        let (rows, stride, at) = ((to - from).to_u64(), g.strides[p], g.starts[p] + (MORE + skipped) * g.strides[p] + SIDE)
+        let (coded, wide) = (x.cols * 4 >> sx, s.plane(p).0)
+        // In a large square there are two stripes to restore, and what is where they meet has to be kept as it is now.
+        let border = (64 >> sy) - skipped
+        let has_two = x.h.restore[p] != 0 && s.square == 128 && rows > border
+        if has_two {
+            if g.clean.before.len() != stride * 4 { g.clean.before = Vec.filled(stride * 4, 0) }
+            for y in 0..std.num.min(4, rows + 4 - border) { for i in 0..coded { g.clean.before[y * stride + i] = dot_at(d, at + (border + y - 2) * stride + i).to_i16() } }
+        }
+        if x.q.has_cdef && !x.h.is_lossless { g.unring(x, p, from, rows, mut d, at) }
+        if is_wider {
+            let narrow = x.h.wide + sx >> sx
+            let (above, below) = if x.h.restore[p] != 0 { (2u64, 2u64) } else { (0u64, 0u64) }
+            widen(mut d, at - above * stride, stride, narrow, wide, coded, rows + above + below, x.q.depth)
+            if has_two { widen(mut g.clean.before, 0, stride, narrow, wide, coded, 4, x.q.depth) }
+        }
+        if x.h.restore[p] != 0 { restore(x, s, p, from, rows, mut d, at, mut g.clean) }
+    }
+}
+
+/// Takes rings away around sharp things in some rows, of which `first` is the first one in the picture: clause 7.15.
+@overflow(wrap)
+priv fn Band1.unring<T: Dot + std.Copy>(mut g: Band1, x: Av1Plan, p: u64, first: i64, rows: u64, mut d: [T], at: u64) {
+    let (sx, sy) = x.q.halves(p)
+    let (shift, stride, cols, long) = ((x.q.depth - 8).to_i32(), g.strides[p], x.cols / 2, g.longs[0] / 2)
+    let (wide8, high8) = (8 >> sx, 8 >> sy)
+    let (row0, all_rows) = (first.to_u64() / high8, x.rows / 2)
+    let across = (x.cols + 31) / 32 * 2
+    // The first row of blocks that this band knows is the last one of the band before.
+    let known = g.tops[0] / 8 - 1
+    // The colours go by the brightness, which comes first.
+    if p == 0 { refill(mut g.clean.ways, rows / 8 * cols, (0u64, 0i32)) }
+    for c in 0..2 { if g.clean.blocks[c].len() < cols * 64 { g.clean.blocks[c] = Vec.filled(cols * 64, 0) } }
+    let around = [0i16; 192]
+    for i in 0..rows / high8 {
+        let (row, c) = (row0 + i, i & 1)
+        g.clean.places[c].clear()
+        for col in 0..cols {
+            if !g.busy[(row - known) * long + col] { continue }
+            let kind = x.cdef_kinds[row / 8 * across + col / 8]
+            if kind == 255 { continue }
+            let k = x.h.cdef[kind]
+            if k == [0; 4] { continue }
+            let here = at + i * high8 * stride + col * wide8
+            // The block and two samples around it.
+            for y in 0..high8 + 4 { dots16(d, here + y * stride - 2 * stride - 2).store_slice(mut around, y * 16) }
+            // Only the first strengths go by the direction.
+            if p == 0 && (k[0] != 0 || k[2] != 0) { g.clean.ways[i * cols + col] = way_of(around, 34, 16, shift) }
+            let (way, much) = g.clean.ways[i * cols + col]
+            let (one, two, damping) = if p == 0 {
+                let more = if much >> 6 > 0 { std.num.min(31 - (much >> 6).to_u32().leading_zeros().to_i32(), 12) } else { 0 }
+                (if much > 0 { (k[0] << shift) * (4 + more) + 8 >> 4 } else { 0 }, k[1] << shift, x.h.damping + shift)
+            } else { (k[2] << shift, k[3] << shift, x.h.damping + shift - 1) }
+            if one == 0 && two == 0 { continue }
+            for y in 0..2u64 {
+                if row == 0 { many(OUTSIDE.to_i32()).store_slice(mut around, y * 16) }
+                if row + 1 == all_rows { many(OUTSIDE.to_i32()).store_slice(mut around, (high8 + 2 + y) * 16) }
+            }
+            for y in 0..high8 + 4 {
+                for j in 0..2u64 {
+                    if col == 0 { around[y * 16 + j] = OUTSIDE }
+                    if col + 1 == cols { around[y * 16 + 2 + wide8 + j] = OUTSIDE }
+                }
+            }
+            let turned = if (if p == 0 { k[0] } else { k[2] }) == 0 { 0u64 } else if p > 0 && sx != sy { if sx == 1 { [7u64, 0, 2, 4, 5, 6, 6, 6][way] } else { [1u64, 2, 2, 2, 3, 4, 6, 0][way] } } else { way }
+            unring_block(around, 34, 16, mut g.clean.blocks[c], g.clean.places[c].len() * 64, 8, wide8, high8, turned, one, two, damping, shift)
+            g.clean.places[c].push(here.to_u32())
+        }
+        if i > 0 { g.clean.put_blocks(1 - c, wide8, high8, stride, mut d) }
+    }
+    if rows >= high8 { g.clean.put_blocks((rows / high8 - 1) & 1, wide8, high8, stride, mut d) }
+}
+
+/// Puts blocks where they belong.
+@overflow(wrap)
+priv fn CleanRoom.put_blocks<T: Dot + std.Copy>(r: CleanRoom, c: u64, wide: u64, high: u64, stride: u64, mut d: [T]) {
+    for i in 0..r.places[c].len() {
+        let at = r.places[c][i].to_u64()
+        for y in 0..high {
+            let line = i * 64 + y * 8
+            if wide == 8 { put_dots8(mut d, at + y * stride, std.simd.i16x8.load_slice(r.blocks[c], line)) } else { for k in 0..4u64 { put_dot(mut d, at + y * stride + k, r.blocks[c][line + k].to_i32()) } }
+        }
+    }
+}
+
+/// The direction in which a block of 8x8 changes least, and how clear that is: clause 7.15.2.
+@overflow(wrap)
+priv fn way_of(d: [i16], at: u64, stride: u64, shift: i32) -> (u64, i32) {
+    // Rows with zeros on both sides: moved by one more each, they add up along a line.
+    let rows = [0i16; 256]
+    for i in 0..8u64 { ((std.simd.i16x8.load_slice(d, at + i * stride) >> shift.to_i16()) - few(128)).store_slice(mut rows, i * 32 + 8) }
+    let (steep, flat, down, pairs) = ([many(0); 2], [many(0); 2], many(0), [0i16; 256])
+    let cost = [0i32; 8]
+    for i in 0..8u64 {
+        steep[0] = steep[0] + std.simd.i16x16.load_slice(rows, i * 32 + 8 - i)
+        steep[1] = steep[1] + std.simd.i16x16.load_slice(rows, i * 32 + 1 + i)
+        let x = std.simd.i16x8.load_slice(rows, i * 32 + 8)
+        let two = x.madd(few(1)).to_array()
+        for k in 0..4 { pairs[i * 32 + 8 + k] = two[k].to_i16() }
+        let all = two[0] + two[1] + two[2] + two[3]
+        cost[2] += all * all
+    }
+    let (left, right) = (many(0), many(0))
+    for i in 0..8u64 {
+        flat[0] = flat[0] + std.simd.i16x16.load_slice(pairs, i * 32 + 8 - i)
+        flat[1] = flat[1] + std.simd.i16x16.load_slice(pairs, i * 32 + 1 + i)
+        // Each two rows count as one.
+        let row = i * 32 + 8
+        down = down + std.simd.i16x16.load_slice(rows, row)
+        left = left + std.simd.i16x16.load_slice(rows, row - i / 2)
+        right = right + std.simd.i16x16.load_slice(rows, row - 3 + i / 2)
+    }
+    cost[2] = cost[2] * 105
+    cost[6] = down.madd(down).reduce_add() * 105
+    // Sums of fewer samples count more: `Div_Table`.
+    let (long_even, long_odd) = (std.simd.i32x8.from_array([840, 280, 168, 120, 120, 168, 280, 840]), std.simd.i32x8.from_array([420, 210, 140, 105, 140, 210, 420, 0]))
+    let (short_even, short_odd) = (std.simd.i32x8.from_array([420, 140, 105, 105, 140, 420, 0, 0]), std.simd.i32x8.from_array([210, 105, 105, 105, 210, 0, 0, 0]))
+    cost[0] = squares_of(steep[0], long_even, long_odd)
+    cost[4] = squares_of(steep[1], long_even, long_odd)
+    cost[1] = squares_of(flat[0], short_even, short_odd)
+    cost[3] = squares_of(flat[1], short_even, short_odd)
+    cost[5] = squares_of(right, short_even, short_odd)
+    cost[7] = squares_of(left, short_even, short_odd)
+    let (best, way) = (0i32, 0u64)
+    for i in 0..8u64 {
+        if cost[i] > best {
+            best = cost[i]
+            way = i
+        }
+    }
+    (way, best - cost[way + 4 & 7] >> 10)
+}
+
+/// The squares of 16 numbers, each times what those at even places and at odd ones are worth, all together.
+@inline(always)
+@overflow(wrap)
+priv fn squares_of(x: simd<i16, 16>, even: simd<i32, 8>, odd: simd<i32, 8>) -> i32 {
+    let all = as_eight(x)
+    let (a, b) = (all << 16 >> 16, all >> 16)
+    (a * a * even + b * b * odd).reduce_add()
+}
+
+/// `Cdef_Directions`: how far down and to the right the next two samples are.
+priv const WAYS_AROUND: [[(i64, i64); 2]; 8] = [
+    [(-1, 1), (-2, 2)], [(0, 1), (-1, 2)], [(0, 1), (0, 2)], [(0, 1), (1, 2)], [(1, 1), (2, 2)], [(1, 0), (2, 1)], [(1, 0), (2, 0)], [(1, 0), (2, -1)],
+]
+
+@inline(always)
+priv fn few(x: i32) -> simd<i16, 8> { std.simd.i16x8.splat(x.to_i16()) }
+
+/// How fast a sample counts less that is too different.
+priv fn fade_of(strength: i32, damping: i32) -> i32 { if strength == 0 { 0 } else { std.num.max(damping - 31 + strength.to_u32().leading_zeros().to_i32(), 0) } }
+
+/// Takes rings away in a block: clause 7.15.3.
+@overflow(wrap)
+priv fn unring_block(from: [i16], at: u64, n: u64, mut d: [i16], to: u64, stride: u64, wide: u64, tall: u64, way: u64, first: i32, second: i32, damping: i32, shift: i32) {
+    // `Cdef_Pri_Taps`
+    let taps = if first >> shift & 1 == 1 { [3i32, 3] } else { [4i32, 2] }
+    let (fade1, fade2) = (fade_of(first, damping), fade_of(second, damping))
+    // Where the samples are that count, how much each does, and whether it goes by the first strength.
+    let around = [(0i64, 0i32, false); 12]
+    let count: u64 = 0
+    for k in 0..2u64 {
+        for (w, is_first) in [(way, true), (way + 2 & 7, false), (way + 6 & 7, false)] {
+            if (if is_first { first } else { second }) == 0 { continue }
+            let (y, x) = WAYS_AROUND[w][k]
+            let by = y * n.to_i64() + x
+            let tap = if is_first { taps[k] } else { 2 - k.to_i32() }
+            around[count] = (by, tap, is_first)
+            around[count + 1] = (-by, tap, is_first)
+            count += 2
+        }
+    }
+    // Two rows of eight samples at a time, or four rows of four.
+    let (far, none, step) = (many(OUTSIDE.to_i32()), many(0), if wide == 8 { 2u64 } else { 4 })
+    let i: u64 = 0
+    while i < tall {
+        let start = at + i * n
+        let x = some_rows(from, start, n, wide)
+        let (sum, least, most) = (none, x, x)
+        for k in 0..count {
+            let (by, tap, is_first) = around[k]
+            let s = some_rows(from, (start.to_i64() + by).to_u64(), n, wide)
+            least = least.min(s)
+            most = most.max(std.simd.i16x16.select(s == far, x, s))
+            // `constrain`: what is too different counts less, and then not at all.
+            let by = s - x
+            let size = by.max(none - by)
+            let (strength, fade) = if is_first { (first, fade1) } else { (second, fade2) }
+            let much = (many(strength) - (size >> fade.to_i16())).max(none).min(size)
+            sum = sum + std.simd.i16x16.select(by < none, none - much, much) * many(tap)
+        }
+        let more = sum + many(8) + (sum >> 15) >> 4
+        let out = (x + more).max(least).min(most).to_array()
+        for k in 0..step {
+            let place = to + (i + k) * stride
+            if wide == 8 { std.simd.i16x8.load_slice(out, k * 8).store_slice(mut d, place) } else { for c in 0..4u64 { d[place + c] = out[k * 4 + c] } }
+        }
+        i += step
+    }
+}
+
+/// Two rows of eight samples, or four rows of four.
+@inline(always)
+@overflow(wrap)
+priv fn some_rows(d: [i16], at: u64, n: u64, wide: u64) -> simd<i16, 16> {
+    let all = [0u8; 40]
+    if wide == 8 {
+        std.simd.i16x8.load_slice(d, at).store(mut all, 0)
+        std.simd.i16x8.load_slice(d, at + n).store(mut all, 16)
+    } else { for k in 0..4u64 { std.simd.i16x8.load_slice(d, at + k * n).store(mut all, k * 8) } }
+    std.simd.i16x16.load(all, 0)
+}
+
+// --- Widening -----------------------------------------------------------------------------------
+
+/// Makes rows as wide as they should be, for pictures that were packed narrower: clause 7.16.
+@overflow(wrap)
+priv fn widen<T: Dot + std.Copy>(mut d: [T], at: u64, stride: u64, from: u64, to: u64, most: u64, rows: u64, depth: u64) {
+    let step = ((from << 14) + to / 2) / to
+    let error = (to * step).to_i64() - (from << 14).to_i64()
+    let start = (-(((to - from) << 13).to_i64()) + (to / 2).to_i64()) / to.to_i64() + 128 - error / 2 & 16383
+    let last = (1i32 << depth.to_i32()) - 1
+    let row = Vec.filled<i32>(most, 0)
+    for y in 0..rows {
+        for x in 0..most { row[x] = dot_at(d, at + y * stride + x) }
+        for x in 0..to {
+            let place = start + (x * step).to_i64() - 16384
+            let (whole, part) = (place >> 14, ((place & 16383) >> 8).to_u64())
+            let sum: i32 = 64
+            for k in 0..8u64 {
+                let i = std.num.clamp(whole + k.to_i64() - 3, 0, most.to_i64() - 1).to_u64()
+                let tap = if part <= 32 { WIDENING[part][k].to_i32() } else { WIDENING[64 - part][7 - k].to_i32() }
+                sum += row[i] * tap
+            }
+            put_dot(mut d, at + y * stride + x, std.num.clamp(sum >> 7, 0, last))
+        }
+    }
+}
+
+// --- Restoration --------------------------------------------------------------------------------
+
+/// Restores some rows of a plane, from the row `first` on: clause 7.17. They go by stripes of 64 rows of brightness, as chunks do. Beyond a stripe two rows
+/// count as they were before CDEF: they are those around the chunk, or in `CleanRoom.before`.
+@overflow(wrap)
+priv fn restore<T: Dot + std.Copy>(x: Av1Plan, s: Shot1<T>, p: u64, first: i64, count: u64, mut d: [T], at: u64, mut room: CleanRoom) {
+    let (sy, stride) = (x.q.halves(p).1, s.strides[p])
+    let (wide, high) = s.plane(p)
+    let (across, down) = x.h.units(x.q, p)
+    let unit = x.h.unit[p]
+    // Three samples more on all sides.
+    let long = wide + 32
+    if room.rows.len() < long * (64 + 6) + 16 { room.rows = Vec.filled(long * (64 + 6) + 16, 0) }
+    let last = std.num.min(first + count.to_i64(), high.to_i64()) - 1
+    let (from, border) = (first, -8i64)
+    while from <= last {
+        // `StripeStartY` and `StripeEndY`
+        let stripe = (from << sy.to_i64()) + 8 >> 6
+        let (start, end) = (stripe * 64 - 8 >> sy.to_i64(), (stripe * 64 + 56 >> sy.to_i64()) - 1)
+        let to_row = std.num.min(end, last)
+        if from == first && to_row < last { border = to_row + 1 }
+        let k: u64 = 0
+        for y in from - 3..to_row + 4 {
+            let row = std.num.clamp(std.num.clamp(y, 0, high.to_i64() - 1), start - 2, end + 2)
+            let (to, i) = (k * long + 3, 0u64)
+            let is_kept = (row < start || row > end) && row >= border - 2 && row < border + 2
+            let place = (at.to_i64() + (row - first) * stride.to_i64()).to_u64()
+            while i < wide {
+                (if is_kept { std.simd.i16x16.load_slice(room.before, (row - border + 2).to_u64() * stride + std.num.min(i, stride - 16)) } else { dots16(d, place + i) }).store_slice(mut room.rows, to + i)
+                i += 16
+            }
+            for i in 0..3u64 {
+                room.rows[to - 1 - i] = room.rows[to]
+                room.rows[to + wide + i] = room.rows[to + wide - 1]
+            }
+            k += 1
+        }
+        let row = std.num.min(down - 1, ((stripe.to_u64() * 64) >> sy) / unit)
+        let (place, tall) = (at + (from - first).to_u64() * stride, (to_row - from + 1).to_u64())
+        for i in 0..across {
+            let r = x.repairs[p][row * across + i]
+            let left = i * unit
+            let right = if i + 1 == across { wide } else { left + unit }
+            let from = 3 * long + 3 + left
+            if r.kind == 1 { wiener(room.rows, long, from, right - left, tall, r, mut d, place + left, stride, x.q.depth.to_i32()) }
+            if r.kind == 2 { guided(room.rows, long, from, right - left, tall, r, mut d, place + left, stride, x.q.depth.to_i32(), mut room.guided) }
+        }
+        from = to_row + 1
+    }
+}
+
+/// Room for `wiener` and `guided`.
+priv struct Guided {
+    sums: Vec<u32>
+    squares: Vec<u32>
+    a: Vec<i32>
+    b: Vec<i32>
+    fine: [Vec<i32>; 2]
+}
+
+priv fn Guided.new() -> Guided { Guided { sums: [], squares: [], a: [], b: [], fine: [[], []] } }
+
+/// Seven taps across and seven down: clause 7.17.4.
+@overflow(wrap)
+priv fn wiener<T: Dot + std.Copy>(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [T], place: u64, stride: u64, depth: i32) {
+    let taps = [[many(0); 4]; 2]
+    for k in 0..2 {
+        let c = [r.taps[k][0].to_i16(), r.taps[k][1].to_i16(), r.taps[k][2].to_i16()]
+        taps[k] = all_taps([c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2]), c[2], c[1], c[0], 0], 0)
+    }
+    let (first, second) = if depth == 12 { (5i32, 9i32) } else { (3i32, 11i32) }
+    let (low, round, last) = (-(1i32 << (depth + 6 - first)), all8(1 << (first - 1)), many((1i32 << depth) - 1))
+    let (least, most, half) = (all8(low), all8((1i32 << (depth + 8 - first)) - 1 + low), all8(1 << (second - 1)))
+    // One column of 16 after the other. Each two rows are put beside each other once, and used several times.
+    let (even, odd) = ([many(0); 70], [many(0); 70])
+    let k: u64 = 0
+    while k < wide {
+        let before = many(0)
+        for y in 0..tall + 7 {
+            let x = many(0)
+            if y < tall + 6 {
+                let row = d[at + y * n + k - 3 * n - 3..at + y * n + k - 3 * n + 21]
+                let (a, b) = (round, round)
+                for j in 0..4u64 {
+                    a = a + std.simd.i16x16.load_slice(row, j * 2).madd(taps[1][j])
+                    b = b + std.simd.i16x16.load_slice(row, j * 2 + 1).madd(taps[1][j])
+                }
+                x = in_turns((a >> first).max(least).min(most), (b >> first).max(least).min(most))
+            }
+            if y > 0 {
+                let (a, b) = in_pairs(before, x)
+                even[y - 1] = a
+                odd[y - 1] = b
+            }
+            before = x
+        }
+        for y in 0..tall {
+            let (a, b) = (half, half)
+            for j in 0..4u64 {
+                a = a + even[y + j * 2].madd(taps[0][j])
+                b = b + odd[y + j * 2].madd(taps[0][j])
+            }
+            put_dots(mut to, place + y * stride + k, in_turns(a >> second, b >> second).max(many(0)).min(last), wide - k)
+        }
+        k += 16
+    }
+}
+
+/// The guided filter: a mixture of the samples and of two pictures that are smoother where nothing happens. Clause 7.17.2.
+@overflow(wrap)
+priv fn guided<T: Dot + std.Copy>(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: Repair, mut to: [T], place: u64, stride: u64, depth: i32, mut room: Guided) {
+    let g = GUIDES[r.set.to_u64()]
+    for pass in 0..2u64 { if g[pass * 2] > 0 { smoother(d, n, at, wide, tall, g[pass * 2].to_u64(), g[pass * 2 + 1].to_u32(), pass == 0, depth, mut room) } }
+    let (w0, w1) = (r.weights[0], r.weights[1])
+    let w2 = 128 - w0 - w1
+    let last = (1i32 << depth) - 1
+    for y in 0..tall {
+        for x in 0..wide {
+            let u = d[at + y * n + x].to_i32() << 4
+            let v = w1 * u + w0 * (if g[0] > 0 { room.fine[0][y * wide + x] } else { u }) + w2 * if g[2] > 0 { room.fine[1][y * wide + x] } else { u }
+            put_dot(mut to, place + y * stride + x, std.num.clamp(v + 1024 >> 11, 0, last))
+        }
+    }
+}
+
+/// Makes a picture smoother with boxes of `2 * r + 1` samples: clause 7.17.3. The first of the two only looks at every second row.
+@overflow(wrap)
+priv fn smoother(d: [i16], n: u64, at: u64, wide: u64, tall: u64, r: u64, eps: u32, is_first: bool, depth: i32, mut room: Guided) {
+    // Sums of all samples above and to the left, so that a box is the difference of four.
+    let (w, h) = (wide + 6, tall + 6)
+    let long = w + 1
+    if room.sums.len() < long * (h + 1) {
+        room.sums = Vec.filled(long * (h + 1), 0)
+        room.squares = Vec.filled(long * (h + 1), 0)
+    }
+    for x in 0..long {
+        room.sums[x] = 0
+        room.squares[x] = 0
+    }
+    for y in 0..h {
+        let (sum, square) = (0u32, 0u32)
+        let start = at + y * n - 3 * n - 3
+        let here = (y + 1) * long
+        room.sums[here] = 0
+        room.squares[here] = 0
+        for x in 0..w {
+            let c = d[start + x].to_u32()
+            sum += c
+            square += c * c
+            room.sums[here + x + 1] = room.sums[here - long + x + 1] + sum
+            room.squares[here + x + 1] = room.squares[here - long + x + 1] + square
+        }
+    }
+    let count = ((2 * r + 1) * (2 * r + 1)).to_u32()
+    let scale = ((1u32 << 20) + count * count * eps / 2) / (count * count * eps)
+    let part = (4096 + count / 2) / count
+    let shift = (depth - 8).to_u32()
+    let row = wide + 2
+    if room.a.len() < row * (tall + 2) { room.a = Vec.filled(row * (tall + 2), 0) }
+    if room.b.len() < row * (tall + 2) { room.b = Vec.filled(row * (tall + 2), 0) }
+    for i in 0..tall + 2 {
+        // Row 0 is the one above.
+        if is_first && i & 1 == 1 { continue }
+        let (top, bottom) = ((i + 2 - r) * long, (i + 3 + r) * long)
+        for j in 0..row {
+            let (left, right) = (j + 2 - r, j + 3 + r)
+            let square = room.squares[bottom + right] - room.squares[bottom + left] - room.squares[top + right] + room.squares[top + left]
+            let sum = room.sums[bottom + right] - room.sums[bottom + left] - room.sums[top + right] + room.sums[top + left]
+            let (a, b) = if shift == 0 { (square, sum) } else { (square + (1 << (2 * shift - 1)) >> 2 * shift, sum + (1 << (shift - 1)) >> shift) }
+            let p = (a * count).saturating_sub(b * b)
+            let z = ((p.to_u64() * scale.to_u64() + (1 << 19)) >> 20).to_u32()
+            let much = if z >= 255 { 256u32 } else if z == 0 { 1 } else { ((z << 8) + z / 2) / (z + 1) }
+            room.a[i * row + j] = much.to_i32()
+            room.b[i * row + j] = ((256 - much) * sum * part + 2048 >> 12).to_i32()
+        }
+    }
+    let k: u64 = if is_first { 0 } else { 1 }
+    if room.fine[k].len() < wide * tall { room.fine[k] = Vec.filled(wide * tall, 0) }
+    for y in 0..tall {
+        let (up, mid, low) = (y * row + 1, (y + 1) * row + 1, (y + 2) * row + 1)
+        for x in 0..wide {
+            let c = d[at + y * n + x].to_i32()
+            let (a, b, bits) = if !is_first {
+                (box_sum(room.a, up + x, mid + x, low + x), box_sum(room.b, up + x, mid + x, low + x), 9i32)
+            } else if y & 1 == 0 {
+                // Between two rows that count.
+                (pair_sum(room.a, up + x) + pair_sum(room.a, low + x), pair_sum(room.b, up + x) + pair_sum(room.b, low + x), 9i32)
+            } else { (pair_sum(room.a, mid + x), pair_sum(room.b, mid + x), 8i32) }
+            room.fine[k][y * wide + x] = a * c + b + (1 << (bits - 1)) >> bits
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn box_sum(d: [i32], up: u64, mid: u64, low: u64) -> i32 { (d[up] + d[mid - 1] + d[mid] + d[mid + 1] + d[low]) * 4 + (d[up - 1] + d[up + 1] + d[low - 1] + d[low + 1]) * 3 }
+
+@inline(always)
+@overflow(wrap)
+priv fn pair_sum(d: [i32], at: u64) -> i32 { d[at] * 6 + (d[at - 1] + d[at + 1]) * 5 }
+
+// --- What restores each part --------------------------------------------------------------------
+
+/// `read_lr`: how the parts are restored that begin in a square.
+fn Av1Tile.read_repairs(mut t: Av1Tile, v: Av1, row: u64, col: u64, size: u64) {
+    if v.h.has_copies { return }
+    for p in 0..v.q.planes {
+        if v.h.restore[p] == 0 { continue }
+        let (sx, sy) = v.q.halves(p)
+        let unit = v.h.unit[p]
+        let (across, down) = v.h.units(v.q, p)
+        let (top, bottom) = ((row * (4 >> sy) + unit - 1) / unit, std.num.min(((row + size) * (4 >> sy) + unit - 1) / unit, down))
+        // In a picture that is widened later, the parts are those of the wide one.
+        let (over, under) = if v.h.wide != v.h.full_wide || v.h.denominator != 8 { ((4 >> sx) * v.h.denominator, unit * 8) } else { (4 >> sx, unit) }
+        let (left, right) = ((col * over + under - 1) / under, std.num.min(((col + size) * over + under - 1) / under, across))
+        for y in top..bottom { for x in left..right { t.repairs.push((p.to_u8(), (y * across + x).to_u32(), t.read_repair(v, p))) } }
+    }
+}
+
+/// `read_lr_unit`. What it says is close to the last one of its kind.
+fn Av1Tile.read_repair(mut t: Av1Tile, v: Av1, p: u64) -> Repair {
+    let kind: u64 = match v.h.restore[p] {
+        1 => if t.s.flag(AT_WIENER) { 1 } else { 0 }
+        2 => if t.s.flag(AT_GUIDED) { 2 } else { 0 }
+        _ => t.s.read(AT_RESTORE, 3)
+    }
+    let out = NO_REPAIR
+    out.kind = kind.to_u8()
+    if kind == 1 {
+        for pass in 0..2u64 {
+            out.taps[pass][0] = 0
+            for j in (if p > 0 { 1u64 } else { 0 })..3 {
+                let (low, high) = ([-5i32, -23, -17][j], [10i32, 8, 46][j])
+                out.taps[pass][j] = t.s.close_to(low, high + 1, j + 1, t.last_repair[p].taps[pass][j])
+                t.last_repair[p].taps[pass][j] = out.taps[pass][j]
+            }
+        }
+    }
+    if kind == 2 {
+        out.set = t.s.number(4).to_u8()
+        let g = GUIDES[out.set.to_u64()]
+        for i in 0..2u64 {
+            let (low, high) = ([-96i32, -32][i], [31i32, 95][i])
+            out.weights[i] = if g[i * 2] > 0 { t.s.close_to(low, high + 1, 4, t.last_repair[p].weights[i]) } else if i == 1 { std.num.clamp(128 - t.last_repair[p].weights[0], low, high) } else { 0 }
+            t.last_repair[p].weights[i] = out.weights[i]
+        }
+    }
+    out
+}
+
+/// `decode_signed_subexp_with_ref_bool`: a number from `low` up to `high` that takes fewer bits the closer it is to `near`.
+@overflow(wrap)
+fn Symbols.close_to(mut s: Symbols, low: i32, high: i32, k: u64, near: i32) -> i32 {
+    let all = high - low
+    // `decode_subexp_bool`
+    let (i, start, x) = (0u64, 0i32, 0i32)
+    loop {
+        let bits = if i > 0 { k + i - 1 } else { k }
+        let size = 1i32 << bits.to_i32()
+        if all <= start + 3 * size {
+            x = s.below((all - start).to_u32()).to_i32() + start
+            break
+        }
+        if s.number(1) == 0 {
+            x = s.number(bits).to_i32() + start
+            break
+        }
+        i += 1
+        start += size
+    }
+    beside(low, all, near, x)
+}
+
+// --- Grain --------------------------------------------------------------------------------------
+
+/// Noise like that of film, which goes on top: clause 5.9.30.
+@derive(Copy)
+struct Grain {
+    is_on: bool
+    seed: u32
+    /// How strong it is, by how bright a sample is: points of a line for brightness and colours, and how many there are.
+    points: [[(i32, i32); 16]; 3]
+    counts: [u64; 3]
+    /// `chroma_scaling_from_luma`
+    by_light: bool
+    scale: i32
+    /// `ar_coeff_lag`, `ar_coeffs_y_plus_128` and so on, and `ar_coeff_shift_minus_6`.
+    lag: i64
+    taps: [[i32; 25]; 3]
+    taps_shift: i32
+    noise_shift: i32
+    /// `cb_mult`, `cb_luma_mult` and `cb_offset`, and those of the other colour.
+    mix: [[i32; 3]; 2]
+    overlaps: bool
+    is_limited: bool
+}
+
+priv const NO_GRAIN: Grain = Grain {
+    is_on: false, seed: 0, points: [[(0, 0); 16]; 3], counts: [0; 3], by_light: false, scale: 8, lag: 0, taps: [[0; 25]; 3], taps_shift: 6, noise_shift: 0, mix: [[0; 3]; 2], overlaps: false, is_limited: false,
+}
+
+/// `film_grain_params`, behind `update_grain`.
+priv fn read_grain(mut b: Bits, q: Av1Series, seed: u32) -> Grain fails { Broken } {
+    let g = NO_GRAIN
+    g.is_on = true
+    g.seed = seed
+    g.read_points(mut b, 0)
+    let has_colours = q.planes > 1
+    g.by_light = has_colours && b.flag()
+    if has_colours && !g.by_light && !(q.sub_x == 1 && q.sub_y == 1 && g.counts[0] == 0) {
+        g.read_points(mut b, 1)
+        g.read_points(mut b, 2)
+    }
+    for p in 0..3u64 { for i in 1..g.counts[p] { if g.points[p][i].0 <= g.points[p][i - 1].0 { fail Broken { why: "grain without an order" } } } }
+    g.scale = b.take(2).to_i32() + 8
+    g.lag = b.take(2).to_i64()
+    let count = (2 * g.lag * (g.lag + 1)).to_u64()
+    if g.counts[0] > 0 { for i in 0..count { g.taps[0][i] = b.take(8).to_i32() - 128 } }
+    for p in 1..3u64 { if g.by_light || g.counts[p] > 0 { for i in 0..count + if g.counts[0] > 0 { 1 } else { 0 } { g.taps[p][i] = b.take(8).to_i32() - 128 } } }
+    g.taps_shift = b.take(2).to_i32() + 6
+    g.noise_shift = b.take(2).to_i32()
+    for p in 0..2u64 { if g.counts[p + 1] > 0 { g.mix[p] = [b.take(8).to_i32() - 128, b.take(8).to_i32() - 128, b.take(9).to_i32() - 256] } }
+    g.overlaps = b.flag()
+    g.is_limited = b.flag()
+    g
+}
+
+fn Grain.read_points(mut g: Grain, mut b: Bits, p: u64) {
+    g.counts[p] = std.num.min(b.take(4), 14).to_u64()
+    for i in 0..g.counts[p] { g.points[p][i] = (b.take(8).to_i32(), b.take(8).to_i32()) }
+}
+
+/// `get_random_number`
+@overflow(wrap)
+priv fn chance(mut register: u32, bits: u32) -> u64 {
+    let bit = (register ^ register >> 1 ^ register >> 3 ^ register >> 12) & 1
+    register = register >> 1 | bit << 15
+    (register >> (16 - bits) & (1 << bits) - 1).to_u64()
+}
+
+/// Puts grain on a picture: clause 7.18.3.
+@overflow(wrap)
+priv fn add_grain(mut s: Still, g: Grain) {
+    let shift = (s.depth - 8).to_i32()
+    let (least, most) = (-(128i32 << shift), (128i32 << shift) - 1)
+    // A piece of noise for each plane, 82 by 73 or half of that, in which each sample follows those before.
+    let noise: [Vec<i32>; 3] = [[], [], []]
+    let down = 12 - s.depth.to_i32() + g.noise_shift
+    for p in 0..s.planes.len() {
+        let (sx, sy) = if p == 0 { (0u64, 0u64) } else { (s.sub_x, s.sub_y) }
+        let (w, h) = (if sx == 1 { 44u64 } else { 82 }, if sy == 1 { 38u64 } else { 73 })
+        let has_noise = g.counts[p] > 0 || p > 0 && g.by_light
+        let register = g.seed ^ [0u32, 0xB524, 0x49D8][p]
+        let n = Vec.filled<i32>(w * h, 0)
+        if has_noise { for i in 0..w * h { n[i] = rounded_down(GRAINS[chance(mut register, 11)].to_i32(), down) } }
+        for y in 3..h {
+            for x in 3..w - 3 {
+                let (sum, k) = (0i32, 0u64)
+                for dy in -g.lag..1 {
+                    for dx in -g.lag..g.lag + 1 {
+                        if dy == 0 && dx == 0 { break }
+                        sum += n[((y.to_i64() + dy) * w.to_i64() + x.to_i64() + dx).to_u64()] * g.taps[p][k]
+                        k += 1
+                    }
+                }
+                if p > 0 && g.counts[0] > 0 {
+                    // Colours follow the brightness, too.
+                    let light: i32 = 0
+                    for i in 0..sy + 1 { for j in 0..sx + 1 { light += noise[0][(((y - 3) << sy) + 3 + i) * 82 + ((x - 3) << sx) + 3 + j] } }
+                    sum += rounded_down(light, (sx + sy).to_i32()) * g.taps[p][k]
+                }
+                n[y * w + x] = std.num.clamp(n[y * w + x] + rounded_down(sum, g.taps_shift), least, most)
+            }
+        }
+        noise[p] = move n
+    }
+    let strengths = [grain_curve(g, 0), grain_curve(g, if g.by_light { 0 } else { 1 }), grain_curve(g, if g.by_light { 0 } else { 2 })]
+    let (low, high) = if g.is_limited { (16i32 << shift, 235i32 << shift) } else { (0i32, (256i32 << shift) - 1) }
+    let high_colour = if g.is_limited && s.matrix != 0 { 240i32 << shift } else { high }
+    // Colours first, since they go by the brightness without grain.
+    for k in 0..s.planes.len() {
+        let p = s.planes.len() - 1 - k
+        if g.counts[p] == 0 && !(p > 0 && g.by_light) { continue }
+        let (sx, sy) = if p == 0 { (0u64, 0u64) } else { (s.sub_x, s.sub_y) }
+        let (wide, tall) = (s.wide + sx >> sx, s.high + sy >> sy)
+        let all = spread_grain(g, noise[p], s.wide, s.high, sx, sy, least, most)
+        let stride = s.planes[p].stride
+        for y in 0..tall {
+            for x in 0..wide {
+                let at = y * stride + x
+                let here = s.planes[p].data[at].to_i32()
+                let by = here
+                if p > 0 {
+                    let row = std.num.min(y << sy, s.high - 1) * s.planes[0].stride
+                    let light = s.planes[0].data[row + (x << sx)].to_i32()
+                    if sx == 1 { light = light + s.planes[0].data[row + std.num.min((x << 1) + 1, s.wide - 1)].to_i32() + 1 >> 1 }
+                    let m = g.mix[p - 1]
+                    by = if g.by_light { light } else { std.num.clamp((light * m[1] + here * m[0] >> 6) + (m[2] << shift), 0, (256 << shift) - 1) }
+                }
+                let more = rounded_down(strength_at(strengths[p], by, shift) * all[y * wide + x], g.scale)
+                s.planes[p].data[at] = std.num.clamp(here + more, low, if p == 0 { high } else { high_colour }).to_i16()
+            }
+        }
+    }
+}
+
+/// `Round2`
+@inline(always)
+@overflow(wrap)
+priv fn rounded_down(x: i32, bits: i32) -> i32 { if bits == 0 { x } else { x + (1 << (bits - 1)) >> bits } }
+
+/// How strong grain is for each of 256 values, along the line through some points: clause 7.18.3.4.
+@overflow(wrap)
+priv fn grain_curve(g: Grain, p: u64) -> [i32; 257] {
+    let out = [0i32; 257]
+    let count = g.counts[p]
+    if count == 0 { return out }
+    let all = g.points[p]
+    for x in 0..all[0].0.to_u64() { out[x] = all[0].1 }
+    for i in 0..count - 1 {
+        let (across, up) = (all[i + 1].0 - all[i].0, all[i + 1].1 - all[i].1)
+        let step = up * ((65536 + (across >> 1)) / across)
+        for x in 0..across { out[(all[i].0 + x).to_u64()] = all[i].1 + (x * step + 32768 >> 16) }
+    }
+    for x in all[count - 1].0.to_u64()..257 { out[x] = all[count - 1].1 }
+    out
+}
+
+/// `scale_lut`
+@inline
+@overflow(wrap)
+priv fn strength_at(curve: [i32; 257], x: i32, shift: i32) -> i32 {
+    let i = (x >> shift).to_u64()
+    let (from, to) = (curve[i], curve[i + 1])
+    if shift == 0 || i == 255 { from } else { from + rounded_down((to - from) * (x & (1 << shift) - 1), shift) }
+}
+
+/// Where two squares meet: each counts more on its own side.
+@inline
+@overflow(wrap)
+priv fn where_met(old: i32, new: i32, i: u64, is_half: bool) -> i32 {
+    let (a, b) = if is_half { (23i32, 22i32) } else if i == 0 { (27i32, 17i32) } else { (17i32, 27i32) }
+    old * a + new * b + 16 >> 5
+}
+
+/// Covers a plane with squares of 32 samples from random places of the noise, which run into each other: clause 7.18.3.5.
+@overflow(wrap)
+priv fn spread_grain(g: Grain, noise: Vec<i32>, wide: u64, high: u64, sx: u64, sy: u64, least: i32, most: i32) -> Vec<i32> {
+    let (w, h) = (wide + sx >> sx, high + sy >> sy)
+    let row = if sx == 1 { 44u64 } else { 82 }
+    let (across, down) = (34u64 >> sx, 34u64 >> sy)
+    let step_y = 32u64 >> sy
+    let out = Vec.filled<i32>(w * h, 0)
+    let (above, stripe) = (Vec.filled<i32>((w + 64) * down, 0), Vec.filled<i32>((w + 64) * down, 0))
+    let long = w + 64
+    let number: u32 = 0
+    let y: u64 = 0
+    while y < (high + 1) / 2 {
+        std.mem.swap(mut above, mut stripe)
+        let register = g.seed ^ (number * 37 + 178 & 255) << 8 ^ number * 173 + 105 & 255
+        let x: u64 = 0
+        while x < (wide + 1) / 2 {
+            let place = chance(mut register, 8)
+            let (from_x, from_y) = (if sx == 1 { 6 + (place >> 4) } else { 9 + (place >> 4) * 2 }, if sy == 1 { 6 + (place & 15) } else { 9 + (place & 15) * 2 })
+            let left = x * 2 >> sx
+            for i in 0..down {
+                for j in 0..across {
+                    let n = noise[(from_y + i) * row + from_x + j]
+                    let at = i * long + left + j
+                    stripe[at] = if g.overlaps && x > 0 && j < 2 >> sx { std.num.clamp(where_met(stripe[at], n, j, sx == 1), least, most) } else { n }
+                }
+            }
+            x += 16
+        }
+        let top = y * 2 >> sy
+        for i in 0..std.num.min(step_y, h.saturating_sub(top)) {
+            for x in 0..w {
+                let n = stripe[i * long + x]
+                out[(top + i) * w + x] = if g.overlaps && number > 0 && i < 2 >> sy { std.num.clamp(where_met(above[(i + step_y) * long + x], n, i, sy == 1), least, most) } else { n }
+            }
+        }
+        number += 1
+        y += 16
+    }
+    out
+}

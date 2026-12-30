@@ -1,0 +1,366 @@
+/// Messages over D-Bus: with IBus and with screen readers, which have a bus of their own each, and with the user's desktop.
+/// https://dbus.freedesktop.org/doc/dbus-specification.html
+namespace hemo.window
+
+struct Bus {
+    /// -1: there is none, and nothing here does anything.
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    /// The number of the last message.
+    serial: u32
+    /// It let us in, and what we said before that.
+    is_open: bool
+    early: std.bytes.Bytes
+    /// What it calls us, once it said that, and the number of the call that it answers with it.
+    name: str = ""
+    hello: u32 = 0
+    /// Descriptors may come along with what is said, for `sharing.blood`.
+    passes: bool = false
+}
+
+/// What somebody said: an answer to the call `answers`, an error about it, or a signal or a call to us, with the name that it has.
+struct Letter {
+    kind: u8
+    answers: u32
+    name: str
+    body: Vec<u8>
+    /// Of a call to us: what `answer` needs, and whether nobody waits for that.
+    serial: u32 = 0
+    sender: str = ""
+    is_quiet: bool = false
+    path: str = ""
+    interface: str = ""
+}
+
+const CALLED: u8 = 1
+const ANSWERED: u8 = 2
+const FAILED: u8 = 3
+const SIGNAL: u8 = 4
+
+/// Nobody has more to say at once.
+priv const MAX_NEWS: u64 = 1024 * 1024
+
+fn Bus.new(fd: i32) -> Bus { Bus { fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), serial: 0, is_open: false, early: std.bytes.Bytes.new() } }
+
+/// Connects to the bus with this address.
+fn Bus.open(address: str) -> Bus needs { std.os.Libc } {
+    let path = path_of(address)
+    if path == "" { return Bus.new(-1) }
+    let b = Bus.new(std.os.into_raw(std.os.unix_connect_nonblocking(path) catch { std.os.Errno { .. } => return Bus.new(-1) }))
+    // The kernel tells the bus whether that is true.
+    let digits: [u8] = "${std.os.current_euid() ?? 0}"
+    b.outbox.push_byte(0)
+    b.outbox.push_str("AUTH EXTERNAL ")
+    for d in digits { b.outbox.push_str("3${d - '0'}") }
+    b.outbox.push_str("\r\n")
+    b
+}
+
+/// The path in an address such as `unix:path=/run/user/1000/bus,guid=6b2e`.
+priv fn path_of(address: str) -> str { if address.starts_with("unix:path=") { address[10..].clone().split(",")[0].clone() } else { "" } }
+
+/// Queues a call, and answers its number. `kinds`: the types of what is in the body. `starts`: a program that isn't there is started for it.
+fn Bus.call(mut b: Bus, to: str, path: str, interface: str, name: str, kinds: str, body: [u8], starts: bool = true) -> u32 {
+    let no_start: u8 = 2
+    b.write(CALLED, if starts { 0 } else { no_start }, [(1u8, "o", path.clone()), (6, "s", to.clone()), (2, "s", interface.clone()), (3, "s", name.clone()), (8, "g", kinds.clone())], 0, body)
+}
+
+/// Tells everybody who listens.
+fn Bus.signal(mut b: Bus, path: str, interface: str, name: str, kinds: str, body: [u8]) {
+    let _ = b.write(SIGNAL, NO_ANSWER, [(1u8, "o", path.clone()), (2, "s", interface.clone()), (3, "s", name.clone()), (8, "g", kinds.clone())], 0, body)
+}
+
+/// Answers a call.
+fn Bus.answer(mut b: Bus, l: Letter, kinds: str, body: [u8]) { if !l.is_quiet { let _ = b.write(ANSWERED, NO_ANSWER, [(6u8, "s", l.sender.clone()), (8, "g", kinds.clone())], l.serial, body) } }
+
+/// Says no to a call: `error` such as `UnknownMethod`, and what to tell a person.
+fn Bus.refuse(mut b: Bus, l: Letter, error: str, why: str) {
+    let v = Values.new()
+    v.text(why)
+    if !l.is_quiet { let _ = b.write(FAILED, NO_ANSWER, [(6u8, "s", l.sender.clone()), (4, "s", "org.freedesktop.DBus.Error.$error"), (8, "g", "s")], l.serial, v.bytes) }
+}
+
+priv const NO_ANSWER: u8 = 1
+
+priv fn Bus.write(mut b: Bus, kind: u8, flags: u8, texts: [(u8, str, str)], answers: u32, body: [u8]) -> u32 {
+    let fields = std.bytes.Bytes.new()
+    for (code, type, text) in texts {
+        if text == "" { continue }
+        align(mut fields, 8)
+        fields.push_byte(code)
+        fields.push_byte(1)
+        fields.push_str(type)
+        fields.push_byte(0)
+        if type == "g" { fields.push_byte(text.len().to_u8()) } else { fields.push_u32_le(text.len().to_u32()) }
+        fields.push_str(text)
+        fields.push_byte(0)
+    }
+    if answers != 0 {
+        align(mut fields, 8)
+        fields.push_bytes(b"\x05\x01u\0")
+        fields.push_u32_le(answers)
+    }
+    b.serial = b.serial.wrapping_add(1)
+    if b.fd < 0 { return b.serial }
+    let out = std.bytes.Bytes.new()
+    // Little-endian, and the version of the protocol.
+    out.push_bytes(['l', kind, flags, 1])
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(b.serial)
+    out.push_u32_le(fields.len().to_u32())
+    align(mut fields, 8)
+    out.push_bytes(fields)
+    out.push_bytes(body)
+    if b.is_open { b.outbox.push_bytes(out) } else { b.early.push_bytes(out) }
+    b.serial
+}
+
+priv fn align(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0 { out.push_byte(0) } }
+
+priv fn aligned(at: u64, to: u64) -> u64 { (at + to - 1) / to * to }
+
+/// Adds a text to a body.
+priv fn put_text(mut body: std.bytes.Bytes, text: str) {
+    align(mut body, 4)
+    body.push_u32_le(text.len().to_u32())
+    body.push_str(text)
+    body.push_byte(0)
+}
+
+/// Sends what it takes right now. Answers whether something is left.
+fn Bus.flush(mut b: Bus) -> bool needs { std.os.Libc } {
+    if b.outbox.is_empty() || b.fd < 0 { return false }
+    let fd = std.os.from_raw(b.fd)
+    let result: Result<u64, std.os.Errno> = try std.os.send(fd, b.outbox)
+    let _ = std.os.into_raw(move fd)
+    // An end shows when reading.
+    if result is .Ok(n) { b.outbox.consume(n) }
+    !b.outbox.is_empty()
+}
+
+/// Everything that was said since the last time, or nothing any more when the bus is gone.
+fn Bus.read(mut b: Bus) -> Option<Vec<Letter>> needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.zeroed_u8(16 * 1024)
+    loop {
+        let n = try {
+            std.sys.read_raw(b.fd, mut chunk)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { break }
+                return .None
+            }
+        }
+        if n == 0 || b.inbox.len() > MAX_NEWS { return .None }
+        b.inbox.push_bytes(chunk[..n])
+        if n < chunk.len() { break }
+    }
+    b.digest()
+}
+
+/// Takes every whole message out of the inbox. Once the bus let us in, `is_open` turns true, and what we said goes there.
+fn Bus.digest(mut b: Bus) -> Option<Vec<Letter>> {
+    let letters: Vec<Letter> = []
+    if !b.is_open {
+        let answer = std.text.from_utf8_lossy(b.inbox)
+        if !answer.ends_with("\r\n") { return .Some(letters) }
+        b.inbox.clear()
+        if b.passes && answer.starts_with("OK ") {
+            b.outbox.push_str("NEGOTIATE_UNIX_FD\r\n")
+            return .Some(letters)
+        }
+        if !answer.starts_with(if b.passes { "AGREE_UNIX_FD" } else { "OK " }) { return .None }
+        b.is_open = true
+        b.outbox.push_str("BEGIN\r\n")
+        b.hello = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+        b.outbox.push_bytes(b.early)
+        b.early.clear()
+    }
+    let inbox = std.mem.take(mut b.inbox)
+    let at: u64 = 0
+    while at + 16 <= inbox.len() {
+        let head = inbox.view_range(at, inbox.len())
+        let size = aligned(16 + word_at(head, 12).to_u64(), 8) + word_at(head, 4).to_u64()
+        if head[0] != 'l' || size > MAX_NEWS { return .None }
+        if at + size > inbox.len() { break }
+        let l = read_letter(inbox.view_range(at, at + size))
+        if l.kind == ANSWERED && l.answers == b.hello { b.name = text_at(l.body, 0) }
+        letters.push(l)
+        at += size
+    }
+    b.inbox.push_bytes(inbox.view_range(at, inbox.len()))
+    .Some(letters)
+}
+
+priv fn read_letter(message: [u8]) -> Letter {
+    let l = Letter { kind: message[1], answers: 0, name: "", body: [], serial: word_at(message, 8), is_quiet: message[2] & NO_ANSWER != 0 }
+    let end = 16 + word_at(message, 12).to_u64()
+    let at: u64 = 16
+    while at < end {
+        // A number for what it is, its type, and then it.
+        at = aligned(at, 8)
+        let (what, kind) = (byte_at(message, at), byte_at(message, at + 2))
+        at += 4
+        if kind == 'u' {
+            if what == 5 { l.answers = word_at(message, at) }
+            at += 4
+        } else if kind == 'g' {
+            at += byte_at(message, at).to_u64() + 2
+        } else {
+            let text = text_at(message, at)
+            match what { 1 => l.path = text, 2 => l.interface = text, 3 | 4 => l.name = text, 7 => l.sender = text, _ => {} }
+            at += word_at(message, at).to_u64() + 5
+        }
+    }
+    l.body = message[std.num.min(aligned(end, 8), message.len())..].to_vec()
+    l
+}
+
+/// A text after its length. What isn't there is empty.
+priv fn text_at(m: [u8], at: u64) -> str {
+    let (from, to) = (at + 4, at + 4 + word_at(m, at).to_u64())
+    if to > m.len() { "" } else { std.text.from_utf8_lossy(m[from..to]) }
+}
+
+/// Words that settings are made of.
+const NO_WORD: u32 = 0
+const OTHER_WORD: u32 = 1
+const RGBA: u32 = 2
+const BGR: u32 = 3
+const UPRIGHT: u32 = 4
+const MAXIMIZE: u32 = 5
+const MINIMIZE: u32 = 6
+const LOWER: u32 = 7
+const MENU: u32 = 8
+
+/// The number in a variant, or in one that is in another: `v` and then `u`, `b`, `d` in thousandths, `s`, which is one of the words above, or `(ddd)`, a
+/// colour whose parts go from 0 to 1, as 0xRRGGBB. Nothing if it is something else.
+priv fn number_in(body: [u8], from: u64) -> Option<u32> {
+    let at = from
+    // How long the type is, the type, and a zero.
+    while byte_at(body, at) == 1 && byte_at(body, at + 1) == 'v' { at += 3 }
+    let kind = byte_at(body, at + 1)
+    if at < body.len() && body[at..].starts_with(b"\x05(ddd)\0") {
+        let (begins, out) = (aligned(at + 7, 8), 0u32)
+        if begins + 24 > body.len() { return .None }
+        for i in 0..3u64 {
+            let part = f64.from_bits(std.bytes.load_u64_le(body, begins + i * 8))
+            // With any other the desktop says that it has no such colour.
+            if !(part >= 0.0 && part <= 1.0) { return .None }
+            out = out << 8 | (part * 255.0).round().to_u32()
+        }
+        return .Some(out)
+    }
+    let (place, size): (u64, u64) = if kind == 'd' { (aligned(at + 3, 8), 8) } else { (aligned(at + 3, 4), 4) }
+    if byte_at(body, at) != 1 || place + size > body.len() { return .None }
+    match kind {
+        'u' | 'b' => .Some(word_at(body, place))
+        'd' => .Some((f64.from_bits(std.bytes.load_u64_le(body, place)) * 1000.0).max(0.0).min(1.0e6).round().to_u32())
+        's' => .Some(match text_at(body, place) { "none" => NO_WORD, "rgba" => RGBA, "bgr" => BGR, "vrgb" | "vbgr" => UPRIGHT, "toggle-maximize" => MAXIMIZE, "minimize" => MINIMIZE, "lower" => LOWER, "menu" => MENU, _ => OTHER_WORD })
+        _ => .None
+    }
+}
+
+/// The text in a variant, or in one that is in another. "" if it is something else.
+priv fn words_in(body: [u8], from: u64) -> str {
+    let at = from
+    while byte_at(body, at) == 1 && byte_at(body, at + 1) == 'v' { at += 3 }
+    if byte_at(body, at) == 1 && byte_at(body, at + 1) == 's' { text_at(body, aligned(at + 3, 4)) } else { "" }
+}
+
+// --- Values of every type -----------------------------------------------------------------------
+
+/// A body as it is built, one value after the other. Whoever sends it says of which types they are.
+struct Values { bytes: std.bytes.Bytes }
+
+fn Values.new() -> Values { Values { bytes: std.bytes.Bytes.new() } }
+
+/// A `u`.
+fn Values.word(mut v: Values, x: u32) {
+    align(mut v.bytes, 4)
+    v.bytes.push_u32_le(x)
+}
+
+/// An `i`.
+fn Values.int(mut v: Values, x: i32) { v.word(x.cast_unsigned()) }
+
+/// A `b`.
+fn Values.yes(mut v: Values, x: bool) { v.word(if x { 1 } else { 0 }) }
+
+/// A `d`.
+fn Values.number(mut v: Values, x: f64) {
+    align(mut v.bytes, 8)
+    v.bytes.push_u64_le(x.to_bits())
+}
+
+/// An `x`.
+fn Values.long(mut v: Values, x: i64) {
+    align(mut v.bytes, 8)
+    v.bytes.push_u64_le(x.cast_unsigned())
+}
+
+/// An `s` or an `o`. No text may have a zero in it.
+fn Values.text(mut v: Values, x: str) { if x.contains("\0") { put_text(mut v.bytes, x.replace("\0", " ")) } else { put_text(mut v.bytes, x) } }
+
+/// The type of what comes next, for a `v`.
+fn Values.of(mut v: Values, types: str) {
+    v.bytes.push_byte(types.len().to_u8())
+    v.bytes.push_str(types)
+    v.bytes.push_byte(0)
+}
+
+/// What comes next is a struct, or an entry of a dictionary.
+fn Values.group(mut v: Values) { align(mut v.bytes, 8) }
+
+/// Begins a list of things that stand at multiples of `to` bytes: 4, or 8 for structs. `end` needs what this answers.
+fn Values.begin(mut v: Values, to: u64) -> u64 {
+    v.word(0)
+    let at = v.bytes.len() - 4
+    align(mut v.bytes, to)
+    at
+}
+
+fn Values.end(mut v: Values, at: u64, to: u64) { v.bytes.put_u32_le(at, (v.bytes.len() - aligned(at + 4, to)).to_u32()) }
+
+/// The values in a body, one after the other. What isn't there reads as nothing.
+struct Given { body: Vec<u8>, at: u64 = 0 }
+
+fn Letter.given(l: Letter) -> Given { Given { body: l.body.clone() } }
+
+fn Given.word(mut g: Given) -> u32 {
+    g.at = aligned(g.at, 4) + 4
+    word_at(g.body, g.at - 4)
+}
+
+fn Given.int(mut g: Given) -> i32 { g.word().cast_signed() }
+
+fn Given.text(mut g: Given) -> str {
+    let n = g.word().to_u64()
+    if g.at + n >= g.body.len() { return "" }
+    g.at += n + 1
+    std.text.from_utf8_lossy(g.body.view_of()[g.at - n - 1..g.at - 1])
+}
+
+/// The type of what is in a `v`.
+fn Given.type(mut g: Given) -> str {
+    let n = byte_at(g.body, g.at).to_u64()
+    if g.at + 1 + n >= g.body.len() { return "" }
+    g.at += n + 2
+    std.text.from_utf8_lossy(g.body.view_of()[g.at - n - 1..g.at - 1])
+}
+
+fn Given.number(mut g: Given) -> f64 { std.f64.from_bits(g.long().cast_unsigned()) }
+
+fn Given.long(mut g: Given) -> i64 {
+    g.at = aligned(g.at, 8) + 8
+    if g.at > g.body.len() { 0 } else { std.bytes.load_u64_le(g.body, g.at - 8).cast_signed() }
+}
+
+/// Where a list ends that begins here, whose things stand at multiples of `to` bytes.
+fn Given.list(mut g: Given, to: u64) -> u64 {
+    let n = g.word().to_u64()
+    g.at = aligned(g.at, to)
+    std.num.min(g.at + n, g.body.len())
+}
+
+fn Given.group(mut g: Given) { g.at = aligned(g.at, 8) }

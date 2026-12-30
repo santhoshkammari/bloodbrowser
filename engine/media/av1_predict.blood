@@ -1,0 +1,401 @@
+namespace media
+
+// How the samples of an AV1 picture are guessed from those around them or from others in the same picture: clause 7.11.
+
+/// `predict_palette`
+@overflow(wrap)
+fn Band1.paint_inks<T: Dot + std.Copy>(g: Band1, x: Av1Plan, t: Av1Tile, b: Av1Block, p: u64, x4: u64, y4: u64, cut: (u64, u64), mut d: [T]) {
+    let (sx, sy) = x.q.halves(p)
+    let c: view Palette = t.palettes[b.palette]
+    // The map has whole blocks of 4x4.
+    let long = std.num.max(1u64 << b.wide.to_u64() >> sx, 4)
+    let from = c.maps[if p == 0 { 0 } else { 1 }].to_u64() + ((y4 - (b.row.to_u64() >> sy)) * long + (x4 - (b.col.to_u64() >> sx))) * 4
+    let (at, stride) = (g.place(p, x4 * 4, y4 * 4), g.strides[p])
+    for i in 0..1u64 << cut.1 { for j in 0..1u64 << cut.0 { put_dot(mut d, at + i * stride + j, c.inks[p][t.inks[from + i * long + j]].to_i32()) } }
+}
+
+/// `predict_chroma_from_luma`: colours that change along with the brightness.
+@overflow(wrap)
+fn Band1.follow_light<T: Dot + std.Copy>(mut g: Band1, x: Av1Plan, b: Av1Block, p: u64, x0: u64, y0: u64, cut: (u64, u64), mut d: [T]) {
+    let (w, h) = (1u64 << cut.0, 1u64 << cut.1)
+    let (sx, sy) = (x.q.sub_x, x.q.sub_y)
+    // Beyond what was made the brightness goes on like at its edge.
+    let (made_x, made_y) = (std.num.min((g.most.0 >> sx) - x0, w), std.num.min((g.most.1 >> sy) - y0, h))
+    let sum: i32 = 0
+    for i in 0..h {
+        if i < made_y {
+            let (at, next, k) = (g.place(0, x0 << sx, y0 + i << sy), g.strides[0] * sy, 0u64)
+            // Eight times as large as the brightness, or its mean.
+            while k < made_x {
+                if sx == 0 { dots16(d, at + k).store_slice(mut g.light, i * 32 + k) } else {
+                    let two = (dots16(d, at + k * 2) + dots16(d, at + k * 2 + next)).madd(many(1)).to_array()
+                    for c in 0..8 { g.light[i * 32 + k + c] = two[c].to_i16() }
+                }
+                k += if sx == 0 { 16 } else { 8 }
+            }
+            let more: i16 = if sx == 0 { 3 } else { 1 }
+            for c in 0..made_x { g.light[i * 32 + c] = g.light[i * 32 + c] << more }
+            for c in made_x..w { g.light[i * 32 + c] = g.light[i * 32 + made_x - 1] }
+        } else { for c in 0..w { g.light[i * 32 + c] = g.light[(made_y - 1) * 32 + c] } }
+        for c in 0..w { sum += g.light[i * 32 + c].to_i32() }
+    }
+    let shift = (cut.0 + cut.1).to_i32()
+    let mean = sum + (1 << (shift - 1)) >> shift
+    let (alpha, most, half) = (all8(b.alphas[p - 1].to_i32()), all8((1i32 << x.q.depth.to_i32()) - 1), all8(32))
+    for i in 0..h {
+        let (at, k) = (g.place(p, x0, y0 + i), 0u64)
+        while k < w {
+            let by = alpha * (std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(g.light, i * 32 + k)) - all8(mean))
+            // `Round2Signed`
+            let c = (std.simd.i32x8.widen_i16(dots8(d, at + k)) + (by + half + (by >> 31) >> 6)).max(all8(0)).min(most).to_array()
+            let line = [0i16; 16]
+            for j in 0..8 { line[j] = c[j].to_i16() }
+            put_dots(mut d, at + k, std.simd.i16x16.from_array(line), std.num.min(w - k, 8))
+            k += 8
+        }
+    }
+}
+
+// --- From the edges -----------------------------------------------------------------------------
+
+/// Where the first sample of an edge is in its array. Some come before it, and behind an edge there is room for all that a row can ask for.
+priv const FIRST: u64 = 16
+
+/// `predict_intra`: guesses samples from those above and on the left. `x0` and `y0` are samples of the plane.
+@overflow(wrap)
+fn Band1.guess<T: Dot + std.Copy>(
+    mut g: Band1, x: Av1Plan, t: Av1Tile, b: Av1Block, p: u64, x0: u64, y0: u64, has_left: bool, has_above: bool, has_right: bool, has_below: bool, mode: u64, cut: (u64, u64), mut d: [T],
+) {
+    let (w, h) = (1u64 << cut.0, 1u64 << cut.1)
+    let (sx, sy) = x.q.halves(p)
+    let (across, down) = (x.cols * 4 >> sx, x.rows * 4 >> sy)
+    let (at, stride) = (g.place(p, x0, y0), g.strides[p])
+    let half = 1i16 << (x.q.depth - 1).to_i16()
+    // `AboveRow` and `LeftCol`
+    let (above, beside) = ([0i16; 288], [0i16; 288])
+    // Only directions look beyond the block.
+    let all = if is_direction(mode) { w + h } else { std.num.max(w, h) }
+    if has_above {
+        let count = std.num.min(std.num.min(across - x0, if has_right { 2 * w } else { w }), all)
+        let k: u64 = 0
+        while k < count {
+            dots16(d, at - stride + k).store_slice(mut above, FIRST + k)
+            k += 16
+        }
+        fill_edge(mut above, FIRST + count, all - count, above[FIRST + count - 1])
+    } else { fill_edge(mut above, FIRST, all, if has_left { dot_at(d, at - 1).to_i16() } else { half - 1 }) }
+    if has_left {
+        let count = std.num.min(std.num.min(down - y0, if has_below { 2 * h } else { h }), all)
+        for i in 0..count { beside[FIRST + i] = dot_at(d, at + i * stride - 1).to_i16() }
+        fill_edge(mut beside, FIRST + count, all - count, beside[FIRST + count - 1])
+    } else { fill_edge(mut beside, FIRST, all, if has_above { dot_at(d, at - stride).to_i16() } else { half + 1 }) }
+    let corner = if has_above && has_left { dot_at(d, at - stride - 1).to_i16() } else if has_above { dot_at(d, at - stride).to_i16() } else if has_left { dot_at(d, at - 1).to_i16() } else { half }
+    above[FIRST - 1] = corner
+    beside[FIRST - 1] = corner
+    if p == 0 && b.filter > 0 { return guess_filtered(mut d, at, stride, above, beside, w, h, b.filter.to_u64() - 1, x.q.depth) }
+    if is_direction(mode) { return guess_along(x, t, b, p, (x0, y0), has_left, has_above, mode, cut, mut above, mut beside, mut d, at, stride) }
+    match mode {
+        0 => {
+            // `DC_PRED`
+            let (sum, count) = (0u32, 0u32)
+            if has_above || !has_left {
+                for i in 0..w { sum += above[FIRST + i].to_u32() }
+                count += w.to_u32()
+            }
+            if has_left || !has_above {
+                for i in 0..h { sum += beside[FIRST + i].to_u32() }
+                count += h.to_u32()
+            }
+            let mean = many(if has_above || has_left { ((sum + count / 2) / count).to_i32() } else { half.to_i32() })
+            for i in 0..h {
+                let k: u64 = 0
+                while k < w {
+                    put_dots(mut d, at + i * stride + k, mean, w - k)
+                    k += 16
+                }
+            }
+        }
+        9 | 10 | 11 => {
+            // `SMOOTH_PRED`, down, across, or both: by how near a sample is to the edges.
+            let (last, right) = (many(beside[FIRST + h - 1].to_i32()), above[FIRST + w - 1].to_u16().to_i32())
+            let (by_x, by_y) = ([0i16; 64], NEARNESS[h - 4..h * 2 - 4])
+            for i in 0..w { by_x[i] = NEARNESS[w - 4 + i].to_i16() }
+            let (half, bits) = if mode == 9 { (all8(256), 9i32) } else { (all8(128), 8i32) }
+            let k: u64 = 0
+            while k < w {
+                let near = std.simd.i16x16.load_slice(by_x, k)
+                let ((a, b), (e, f)) = (in_pairs(std.simd.i16x16.load_slice(above, FIRST + k), last), in_pairs(near, many(256) - near))
+                for i in 0..h {
+                    let (n, l) = (by_y[i].to_i32(), beside[FIRST + i].to_u16().to_i32())
+                    let (tall, wide) = (as_sixteen(all8(n | 256 - n << 16)), as_sixteen(all8(l | right << 16)))
+                    let (x, y) = (half, half)
+                    if mode != 11 {
+                        x = x + a.madd(tall)
+                        y = y + b.madd(tall)
+                    }
+                    if mode != 10 {
+                        x = x + e.madd(wide)
+                        y = y + f.madd(wide)
+                    }
+                    put_dots(mut d, at + i * stride + k, in_turns(x >> bits, y >> bits), w - k)
+                }
+                k += 16
+            }
+        }
+        _ => {
+            // `PAETH_PRED`: the one of the three that is closest to what they add up to.
+            let c = many(corner.to_i32())
+            for i in 0..h {
+                let l = many(beside[FIRST + i].to_i32())
+                let by_a = apart(l, c)
+                let k: u64 = 0
+                while k < w {
+                    let a = std.simd.i16x16.load_slice(above, FIRST + k)
+                    let (by_l, both) = (apart(a, c), a - c + l - c)
+                    let by_c = both.max(many(0) - both)
+                    let near = std.simd.i16x16.select(by_a <= by_c, a, c)
+                    put_dots(mut d, at + i * stride + k, std.simd.i16x16.select((by_l <= by_a) & (by_l <= by_c), l, near), w - k)
+                    k += 16
+                }
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fill_edge(mut edge: [i16; 288], from: u64, count: u64, x: i16) { for i in from..from + count { edge[i] = x } }
+
+/// The recursive way: each piece of 4 by 2 comes from the seven samples above and on the left of it.
+@overflow(wrap)
+priv fn guess_filtered<T: Dot + std.Copy>(mut d: [T], at: u64, stride: u64, above: [i16; 288], beside: [i16; 288], w: u64, h: u64, kind: u64, depth: u64) {
+    let taps = EDGE_TAPS[kind]
+    let most = (1i32 << depth.to_i32()) - 1
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let to = at + y * stride + x
+            let near = [0i32; 7]
+            for i in 0..5u64 {
+                near[i] = if y == 0 { above[FIRST + x + i - 1].to_i32() } else if x == 0 && i == 0 { beside[FIRST + y - 1].to_i32() } else { dot_at(d, to - stride + i - 1) }
+            }
+            for i in 0..2u64 { near[5 + i] = if x == 0 { beside[FIRST + y + i].to_i32() } else { dot_at(d, to + i * stride - 1) } }
+            for k in 0..8u64 {
+                let sum: i32 = 0
+                for i in 0..7u64 { sum += taps[k][i].to_i32() * near[i] }
+                put_dot(mut d, to + k / 4 * stride + k % 4, std.num.clamp(if sum < 0 { -(8 - sum >> 4) } else { sum + 8 >> 4 }, 0, most))
+            }
+            x += 4
+        }
+        y += 2
+    }
+}
+
+/// `is_smooth`: whether a block was guessed smoothly.
+priv fn is_smooth(b: Av1Block, p: u64) -> bool { (if p == 0 { b.mode } else if b.is_inter { 0 } else { b.colour_mode }) is 9 | 10 | 11 }
+
+/// Whether what is around was guessed smoothly, so that edges have to be smoother, too: clause 7.11.2.8.
+@overflow(wrap)
+priv fn has_smooth_edge(x: Av1Plan, t: Av1Tile, b: Av1Block, p: u64) -> bool {
+    let (sx, sy) = x.q.halves(p)
+    let ((up, left), row, col) = (edges_of(x.q, t, b, p), b.row.to_u64(), b.col.to_u64())
+    // Colours belong to the last block of brightness that they cover.
+    if up && is_smooth(t.block_at(row - 1 - if sy == 1 && row & 1 == 1 { 1 } else { 0 }, col + if sx == 1 && col & 1 == 0 { 1 } else { 0 }), p) { return true }
+    left && is_smooth(t.block_at(row + if sy == 1 && row & 1 == 0 { 1 } else { 0 }, col - 1 - if sx == 1 && col & 1 == 1 { 1 } else { 0 }), p)
+}
+
+/// The directional way: samples go on along a line, clause 7.11.2.4.
+@overflow(wrap)
+priv fn guess_along<T: Dot + std.Copy>(
+    x: Av1Plan, t: Av1Tile, b: Av1Block, p: u64, place: (u64, u64), has_left: bool, has_above: bool, mode: u64, cut: (u64, u64), mut above: [i16; 288], mut beside: [i16; 288], mut d: [T], at: u64, stride: u64,
+) {
+    let (w, h) = (1u64 << cut.0, 1u64 << cut.1)
+    let (sx, sy) = x.q.halves(p)
+    let angle = [0i32, 90, 180, 45, 135, 113, 157, 203, 67][mode] + b.angles[if p == 0 { 0 } else { 1 }].to_i32() * 3
+    if angle == 90 || angle == 180 {
+        for i in 0..h {
+            let k: u64 = 0
+            while k < w {
+                put_dots(mut d, at + i * stride + k, if angle == 90 { std.simd.i16x16.load_slice(above, FIRST + k) } else { many(beside[FIRST + i].to_i32()) }, w - k)
+                k += 16
+            }
+        }
+        return
+    }
+    let (twice_above, twice_beside) = (false, false)
+    if x.q.has_edge_filter {
+        if angle > 90 && angle < 180 && w + h >= 24 {
+            let corner = ((beside[FIRST].to_u32() + above[FIRST].to_u32()) * 5 + above[FIRST - 1].to_u32() * 6 + 8 >> 4).to_i16()
+            above[FIRST - 1] = corner
+            beside[FIRST - 1] = corner
+        }
+        let is_smooth = has_smooth_edge(x, t, b, p)
+        let most = (1i32 << x.q.depth.to_i32()) - 1
+        if has_above {
+            let count = std.num.min(w, (x.cols * 4 >> sx) - place.0) + (if angle < 90 { h } else { 0 }) + 1
+            soften_edge(mut above, count, edge_strength(w + h, is_smooth, (angle - 90).abs()))
+        }
+        if has_left {
+            let count = std.num.min(h, (x.rows * 4 >> sy) - place.1) + (if angle > 180 { w } else { 0 }) + 1
+            soften_edge(mut beside, count, edge_strength(w + h, is_smooth, (angle - 180).abs()))
+        }
+        twice_above = is_doubled(w + h, is_smooth, (angle - 90).abs())
+        if twice_above { double_edge(mut above, w + if angle < 90 { h } else { 0 }, most) }
+        twice_beside = is_doubled(w + h, is_smooth, (angle - 180).abs())
+        if twice_beside { double_edge(mut beside, h + if angle > 180 { w } else { 0 }, most) }
+    }
+    let (ua, ub) = (if twice_above { 1i32 } else { 0 }, if twice_beside { 1i32 } else { 0 })
+    if angle < 90 {
+        let (dx, end) = (SLANTS[angle.to_u64()].to_i32(), (w + h - 1).to_i32() << ua)
+        // Behind the end of the edge all is like its last sample.
+        fill_edge(mut above, FIRST + end.to_u64() + 1, 80, above[FIRST + end.to_u64()])
+        for i in 0..h {
+            let idx = (i.to_i32() + 1) * dx
+            let (first, part) = (std.num.min(idx >> 6 - ua, end), (idx << ua) >> 1 & 31)
+            let k: u64 = 0
+            while k < w {
+                put_dots(mut d, at + i * stride + k, along(above, first + (k.to_i32() << ua), part, ua), w - k)
+                k += 16
+            }
+        }
+    } else if angle > 180 {
+        // The same from the left, and then turned over.
+        let (dy, end) = (SLANTS[(270 - angle).to_u64()].to_i32(), (w + h - 1).to_i32() << ub)
+        fill_edge(mut beside, FIRST + end.to_u64() + 1, 80, beside[FIRST + end.to_u64()])
+        let c: u64 = 0
+        while c < w {
+            // Eight columns at a time.
+            let r: u64 = 0
+            while r < h {
+                let v = [many(0); 8]
+                for j in 0..std.num.min(w - c, 8) {
+                    let idx = ((c + j).to_i32() + 1) * dy
+                    v[j] = along(beside, std.num.min(idx >> 6 - ub, end) + (r.to_i32() << ub), (idx << ub) >> 1 & 31, ub)
+                }
+                let v = weave16(weave16(weave16(v)))
+                for i in 0..std.num.min(h - r, 16) {
+                    let all = v[i & 7].to_array()
+                    let line = std.simd.i16x8.load_slice(all, (i >> 3) * 8)
+                    let to = at + (r + i) * stride + c
+                    if w >= 8 { put_dots8(mut d, to, line) } else { for j in 0..w { put_dot(mut d, to + j, all[(i >> 3) * 8 + j].to_i32()) } }
+                }
+                r += 16
+            }
+            c += 8
+        }
+    } else {
+        let (dx, dy) = (SLANTS[(180 - angle).to_u64()].to_i32(), SLANTS[(angle - 90).to_u64()].to_i32())
+        for i in 0..h {
+            let from = -(i.to_i32() + 1) * dx
+            // The first samples of a row come from the left, and the others from above.
+            let count = std.num.min(std.num.max((-(1 << ua) - (from >> 6 - ua) + (1 << ua) - 1) >> ua, 0).to_u64(), w)
+            for j in 0..count {
+                let idx = (i.to_i32() << 6) - (j.to_i32() + 1) * dy
+                put_dot(mut d, at + i * stride + j, part_way(beside, idx >> 6 - ub, (idx << ub) >> 1 & 31))
+            }
+            let k = count
+            while k < w {
+                put_dots(mut d, at + i * stride + k, along(above, (from >> 6 - ua) + (k.to_i32() << ua), (from << ua) >> 1 & 31, ua), w - k)
+                k += 16
+            }
+        }
+    }
+}
+
+/// 16 samples from a place of an edge on, or eight of an edge that has some in between: each is `part` 32nds of the way to the next one.
+@inline(always)
+@overflow(wrap)
+priv fn along(edge: [i16; 288], from: i32, part: i32, doubled: i32) -> simd<i16, 16> {
+    let (at, taps) = ((FIRST.to_i32() + from).to_u64(), as_sixteen(all8(32 - part | part << 16)))
+    let a = std.simd.i16x16.load_slice(edge, at).madd(taps) + all8(16) >> 5
+    if doubled == 0 { return in_turns(a, std.simd.i16x16.load_slice(edge, at + 1).madd(taps) + all8(16) >> 5) }
+    let (first, second) = (a.to_array(), (std.simd.i16x16.load_slice(edge, at + 16).madd(taps) + all8(16) >> 5).to_array())
+    let out = [0i16; 16]
+    for i in 0..8 {
+        out[i] = first[i].to_i16()
+        out[i + 8] = second[i].to_i16()
+    }
+    std.simd.i16x16.from_array(out)
+}
+
+/// What is `part` 32nds of the way from one sample of an edge to the next.
+@inline(always)
+@overflow(wrap)
+priv fn part_way(edge: [i16; 288], base: i32, part: i32) -> i32 {
+    let i = (FIRST.to_i32() + base).to_u64()
+    edge[i].to_i32() * (32 - part) + edge[i + 1].to_i32() * part + 16 >> 5
+}
+
+/// How much an edge is smoothed, by the size of the block and how far the direction is from straight: clause 7.11.2.9.
+priv fn edge_strength(size: u64, is_smooth: bool, d: i32) -> u64 {
+    if !is_smooth {
+        if size <= 8 { return if d >= 56 { 1 } else { 0 } }
+        if size <= 16 { return if d >= 40 { 1 } else { 0 } }
+        if size <= 24 { return if d >= 32 { 3 } else if d >= 16 { 2 } else if d >= 8 { 1 } else { 0 } }
+        if size <= 32 { return if d >= 32 { 3 } else if d >= 4 { 2 } else { 1 } }
+        return 3
+    }
+    if size <= 8 { return if d >= 64 { 2 } else if d >= 40 { 1 } else { 0 } }
+    if size <= 16 { return if d >= 48 { 2 } else if d >= 20 { 1 } else { 0 } }
+    if size <= 24 { return if d >= 4 { 3 } else { 0 } }
+    3
+}
+
+/// Whether an edge gets samples in between: clause 7.11.2.10.
+priv fn is_doubled(size: u64, is_smooth: bool, d: i32) -> bool { d > 0 && d < 40 && size <= if is_smooth { 8 } else { 16 } }
+
+/// Smooths `count` samples of an edge from the one before the first on: clause 7.11.2.12.
+@overflow(wrap)
+priv fn soften_edge(mut edge: [i16; 288], count: u64, strength: u64) {
+    if strength == 0 { return }
+    let taps: [i32; 3] = match strength { 1 => [8, 4, 0], 2 => [6, 5, 0], _ => [4, 4, 2] }
+    // What is before the first one is like it, and what is behind the last one.
+    let from = [0i16; 160]
+    for i in 0..count + 4 { from[i] = edge[FIRST - 1 + std.num.min(std.num.max(i, 2) - 2, count - 1)] }
+    let (first, k) = (edge[FIRST - 1], 0u64)
+    while k < count {
+        let sum = std.simd.i16x16.load_slice(from, k + 2) * many(taps[0]) + (std.simd.i16x16.load_slice(from, k + 1) + std.simd.i16x16.load_slice(from, k + 3)) * many(taps[1]) + (std.simd.i16x16.load_slice(from, k) + std.simd.i16x16.load_slice(from, k + 4)) * many(taps[2])
+        // With 12 bits the sum takes the place of the sign, too.
+        let x = (sum + many(8) >> 4 & many(4095)).to_array()
+        for i in 0..std.num.min(count - k, 16) { edge[FIRST - 1 + k + i] = x[i] }
+        k += 16
+    }
+    edge[FIRST - 1] = first
+}
+
+/// Puts a sample between any two of an edge: clause 7.11.2.11.
+@overflow(wrap)
+priv fn double_edge(mut edge: [i16; 288], count: u64, most: i32) {
+    let from = edge
+    edge[FIRST - 2] = from[FIRST - 1]
+    for i in 0..count {
+        let a = from[if i == 0 { FIRST - 1 } else { FIRST + i - 2 }].to_i32()
+        let d = from[FIRST + if i + 1 < count { i + 1 } else { count - 1 }].to_i32()
+        let s = 9 * (from[FIRST + i - 1].to_i32() + from[FIRST + i].to_i32()) - a - d + 8 >> 4
+        edge[FIRST + 2 * i - 1] = std.num.clamp(s, 0, most).to_i16()
+        edge[FIRST + 2 * i] = from[FIRST + i]
+    }
+}
+
+// --- Copies -------------------------------------------------------------------------------------
+
+/// Copies a block: `predict_inter` for this picture itself. Colours may come from between two samples.
+@overflow(wrap)
+fn Band1.copy_block<T: Dot + std.Copy>(g: Band1, x: Av1Plan, b: Av1Block, has_colour: bool, mut d: [T]) {
+    let (my, mx) = (b.moves[0].y.to_i64() >> 3, b.moves[0].x.to_i64() >> 3)
+    for p in 0..(if has_colour { 3u64 } else { 1 }) {
+        let (sx, sy) = x.q.halves(p)
+        let (w, h) = (1u64 << std.num.max(b.wide.to_u64() - sx, 2), 1u64 << std.num.max(b.high.to_u64() - sy, 2))
+        let stride = g.strides[p]
+        let to = g.place(p, (b.col.to_u64() >> sx) * 4, (b.row.to_u64() >> sy) * 4)
+        let from = (to.to_i64() + (my >> sy.to_i64()) * stride.to_i64() + (mx >> sx.to_i64())).to_u64()
+        let (right, below) = ((mx & sx.to_i64()).to_u64(), (my & sy.to_i64()).to_u64() * stride)
+        for i in 0..h {
+            for j in 0..w {
+                let k = from + i * stride + j
+                put_dot(mut d, to + i * stride + j, if right == 0 && below == 0 { dot_at(d, k) } else { dot_at(d, k) + dot_at(d, k + right) + dot_at(d, k + below) + dot_at(d, k + right + below) + 2 >> 2 })
+            }
+        }
+    }
+}

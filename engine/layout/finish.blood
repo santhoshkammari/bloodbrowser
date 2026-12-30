@@ -1,0 +1,787 @@
+/// The last step, once every size is known: the lines, runs and glyphs of the `Tree`, and a piece of
+/// each inline element on every line it is on.
+namespace layout
+
+/// An inline element on the line that is being finished.
+@derive(Copy)
+pub struct Begun {
+    /// Its piece on this line, and the corner of that, from the corner of the block.
+    priv box: BoxId
+    priv x: f32
+    priv y: f32
+    /// How far `position: relative` moves what is in it.
+    priv moved_x: f32
+    priv moved_y: f32
+    priv level: u32
+    /// Its first run.
+    priv run: u32
+}
+
+/// Finishes what is in `b`, but for absolutely positioned boxes.
+pub fn Work.finish(mut w: Work, b: BoxId) {
+    if w.info[b.i].was.is_some() { return w.take_over(b) }
+    let seen = w.info[b.i].now
+    if w.turns { w.face(b, w.info[b.i].mode) }
+    let (pieces, lines, runs) = w.so_far()
+    if w.info[b.i].passage.is_some() { w.finish_lines(b) }
+    // Flex and grid containers have moved their items themselves.
+    let moves = !(w.info[b.i].role is .Flex | .InlineFlex | .Grid | .InlineGrid)
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if !w.is_out(c) {
+            if w.t.boxes[c.i].kind == .Marker && w.info[b.i].role == .ListItem && !w.style(b).list_inside { w.place_marker(c, b) }
+            w.finish(c)
+            if moves {
+                let (x, y) = w.relative_offset(c)
+                w.t.boxes[c.i].x += x
+                w.t.boxes[c.i].y += y
+                w.info[c.i].moved = (x, y)
+            }
+        }
+        c = w.t.boxes[c.i].next
+    }
+    let now = w.so_far()
+    w.info[b.i].made = Made { pieces: since(pieces, now.0), lines: since(lines, now.1), runs: since(runs, now.2) }
+    if w.turns {
+        w.face_page(b)
+        w.face(b, seen)
+    }
+}
+
+priv fn since(from: u32, to: u32) -> Range { Range { from, len: to - from } }
+
+/// How far `position: relative` moves a box.
+fn Work.relative_offset(w: Work, b: BoxId) -> (f32, f32) {
+    if w.c.styles[w.t.boxes[b.i].style].position != .Relative { return (0.0, 0.0) }
+    let inset = if w.turns { w.style(b).inset } else { w.c.styles[w.t.boxes[b.i].style].inset }
+    // Pieces around blocks and parts of tables have no room of their own.
+    let (width, height) = if w.info[b.i].last is .Some(space) && w.info[b.i].role != .TableCell { (space.width, space.height) } else { (w.t.boxes[b.i].width, w.settled_height(w.t.boxes[b.i].parent)) }
+    if height is .None && w.info[b.i].role != .TableCell { height = w.cell_inside(w.t.boxes[b.i].parent) }
+    // Of a box with lines that cross those around it, that is the room as it looks from inside.
+    if w.is_crossed(b) {
+        height = if w.info[b.i].loose { .None } else { .Some(width) }
+        width = w.info[b.i].basis
+    }
+    let (left, right) = (w.inset(inset.left, .Some(width)), w.inset(inset.right, .Some(width)))
+    if right.is_some() && w.is_rtl(w.block_from(w.t.boxes[b.i].parent)) { left = .None }
+    let x = left ?? -(right ?? 0.0)
+    let y = w.inset(inset.top, height) ?? -(w.inset(inset.bottom, height) ?? 0.0)
+    (x, y)
+}
+
+/// How high the cell is inside that `b` is, or is right in, if percentages count there: with a height of its own, or where that of the table makes it higher.
+/// Nobody knew that before all rows had their heights.
+priv fn Work.cell_inside(w: Work, b: BoxId) -> Option<f32> {
+    let up = b
+    while up.is_some() && w.info[up.i].role != .TableCell {
+        if up == PAGE || !w.is_plain(up) { return .None }
+        up = w.t.boxes[up.i].parent
+    }
+    if up.is_none() || !(w.info[up.i].last ?? return .None).later { return .None }
+    let high = (w.t.boxes[up.i].height - w.around(up).1).max(0.0)
+    if is_fixed(w.heights_set(up).0) || high > w.info[up.i].content + SLACK { .Some(high) } else { .None }
+}
+
+/// The height that percentages in what is in `b` are of, as far as its style or whoever placed it says it.
+priv fn Work.settled_height(w: Work, b: BoxId) -> Option<f32> {
+    if w.cell_inside(b) is .Some(h) { return .Some(h) }
+    let up = b
+    while up != PAGE && up.is_some() && w.is_plain(up) { up = w.t.boxes[up.i].parent }
+    if up == PAGE { return .Some(w.view.height) }
+    let space = w.info[up.i].last ?? Space { width: 0.0 }
+    let (across, down) = w.around(up)
+    if space.loose { return ratio_inside(w, up, w.style(up), Inner { width: (w.t.boxes[up.i].width - across).max(0.0), height: .None, around: space.height }) }
+    let height = if space.fixed_height is .Some(h) { h } else { w.set_height(w.style(up), space, down)? }
+    .Some((height - down).max(0.0))
+}
+
+/// `top`, `left` and so on in pixels; `None` for `auto` and for percentages of something unknown.
+pub fn Work.inset(w: Work, size: css.Size, basis: Option<f32>) -> Option<f32> {
+    let .Length(l) = size else { return .None }
+    if basis is .None && l.is_share() { return .None }
+    .Some(w.px(l, basis ?? 0.0))
+}
+
+/// The height of a list item with nothing but its bullet in it.
+pub fn Work.marker_height(mut w: Work, item: BoxId) -> f32 {
+    let line = w.strut(w.info[item.i].text_style)
+    if w.marker_reach(item) is .Some(high) { high.max(line.above) + line.below } else { 0.0 }
+}
+
+/// In old pages the marker of an item that begins with another list has a line of its own above that, as in Chrome.
+fn Work.marks_alone(w: Work, b: BoxId) -> bool {
+    if !w.d.quirks || w.info[b.i].role != .ListItem || w.t.boxes[b.i].first.is_none() { return false }
+    let c = w.t.boxes[w.t.boxes[b.i].first.i].next
+    c.is_some() && w.t.boxes[c.i].node.is_some() && w.d.nodes[w.t.boxes[c.i].node.i].tag is .Ul | .Ol && w.is_in_flow(c, b) && w.style_float(c) == .None
+}
+
+/// How far the marker beside the list item `b` reaches above the line it stands on. A picture stands on the line itself.
+fn Work.marker_reach(mut w: Work, b: BoxId) -> Option<f32> {
+    if w.info[b.i].role != .ListItem || w.style(b).list_inside { return .None }
+    let marker = w.t.boxes[b.i].first
+    if marker.is_none() || w.t.boxes[marker.i].kind != .Marker { return .None }
+    let high = w.strut(w.info[marker.i].text_style, goes_by_middle(w.c.styles[w.info[b.i].text_style])).above
+    .Some(if w.info[marker.i].natural is .Some(n) && !w.is_bullet(marker) { high.max(n.height) } else { high })
+}
+
+/// The first line in the list items up to `f.beside` comes in `b`, at `f.y` and with its baseline so far below that. What is in an
+/// item goes down until its marker has room beside the line, as in Chrome. Answers whether something did.
+// shortcut: floats in a block that goes down stay where they are, until a page has one there beside a larger marker
+fn Work.meet_markers(mut w: Work, b: BoxId, mut f: Flow, baseline: f32) -> bool {
+    let last = std.mem.replace(mut f.beside, NO_BOX)
+    let (x, top, from) = (b, f.y, f.y)
+    loop {
+        let more = (w.marker_reach(x) ?? -FAR_AWAY) - (f.y + baseline - top)
+        if more > SLACK {
+            f.y += more
+            let c = b
+            while c != x {
+                w.t.boxes[c.i].y += more
+                // Elsewhere it wouldn't be the same, so nobody may take it over.
+                w.info[c.i].lettered = true
+                c = w.t.boxes[c.i].parent
+            }
+        }
+        if x == last || w.t.boxes[x.i].parent.is_none() { break }
+        top = w.t.boxes[x.i].y
+        x = w.t.boxes[x.i].parent
+    }
+    x = b
+    loop {
+        w.info[x.i].pushed_in = f.y
+        if x == last || w.t.boxes[x.i].parent.is_none() { return f.y > from }
+        x = w.t.boxes[x.i].parent
+    }
+}
+
+/// A marker stands beside the text of its list item `b`, and so on the other side of floats that this goes around, but for those in the item itself. `y`: where the
+/// first line comes.
+fn Work.push_marker(mut w: Work, b: BoxId, f: Flow, y: f32) {
+    if w.info[b.i].role != .ListItem { return }
+    let left = if w.starts_flow(b) { 0.0 } else { w.t.boxes[b.i].x + w.corner(b).0 }
+    let right = left + w.t.boxes[b.i].width - w.around(b).0
+    let ((l, r), back) = (f.floats.room(y, 0.0, left, right), w.is_rtl(b))
+    let edge = if back { r } else { l }
+    if edge != left && edge != right { edge = w.own_float(b, y, back) ?? edge }
+    w.info[b.i].pushed_in = if back { edge.min(right) - right } else { edge.max(left) - left }
+}
+
+/// Where the first of the floats in `b` begins that are beside `y`, from the side where lines begin: the right for `back`.
+priv fn Work.own_float(w: Work, b: BoxId, y: f32, back: bool) -> Option<f32> {
+    let (out, inner): (Option<f32>, Vec<BoxId>) = (.None, w.items(b))
+    if w.info[b.i].passage is .Some(p) { for item in w.passages[p].items { if item.kind == .Float { inner.push(item.box) } } }
+    for c in inner {
+        let (side, x) = (w.style_float(c), w.t.boxes[c.i])
+        let edge: Option<f32> = if side == .None { if w.is_apart(c) { .None } else { w.own_float(c, y, back) } }
+            else if (side == .Right) != back || y < x.y - x.margin.top || y >= x.y + x.height + x.margin.bottom { .None }
+            else if back { .Some(x.x + x.width + x.margin.right) } else { .Some(x.x - x.margin.left) }
+        if edge is .Some(e) { out = .Some(if out is .Some(o) { if back { o.max(e) } else { o.min(e) } } else { e }) }
+    }
+    out
+}
+
+/// Puts a bullet beside its list item, on the first line in there.
+priv fn Work.place_marker(mut w: Work, marker: BoxId, item: BoxId) {
+    let own: Option<f32> = if w.marks_alone(item) { .None } else { w.baseline(item, false) }
+    w.place(marker, Space { width: FAR_AWAY, shrink: true })
+    let x = w.t.boxes[marker.i]
+    let (width, gap, bottom) = (x.width, x.margin.right, x.height + x.margin.bottom)
+    let below = w.baseline(marker, false) ?? bottom
+    if own is .Some(y) && w.is_bullet(marker) && goes_by_middle(w.c.styles[w.info[item.i].text_style]) { own = .Some(y + w.strut(w.info[item.i].text_style, true).drop) }
+    let line = own ?? if w.info[marker.i].natural.is_none() { below } else { w.strut(w.info[item.i].text_style).above }
+    w.t.boxes[marker.i].x = w.info[item.i].pushed_in + if w.is_rtl(item) { w.t.boxes[item.i].width + gap } else { -width - gap }
+    w.t.boxes[marker.i].y = line - below
+}
+
+priv fn Work.finish_lines(mut w: Work, b: BoxId) {
+    let .Some(n) = w.info[b.i].passage else { return }
+    let p = std.mem.replace(mut w.passages[n], Passage.new(0, []))
+    let (across, _) = w.around(b)
+    let width = w.t.boxes[b.i].width - across
+    for item in p.items {
+        if item.kind == .Open { w.frame_inline(item.box, width) }
+        if item.kind == .Float { w.link(b, item.box) }
+    }
+    let open = p.open.clone()
+    let (first, piece) = (w.finished.len(), w.t.boxes.len())
+    let lines = w.info[b.i].lines
+    // In a line the tops of the letters come first, whether or not the first lines do.
+    let flips = w.info[b.i].mode == .VerticalLr
+    for i in lines.from..lines.from + lines.len {
+        let at = w.t.lines[i]
+        if flips { at.y = w.t.boxes[b.i].height - at.y - at.height }
+        if i == lines.from && w.info[b.i].lead is .Some(m) {
+            // In its own passage, and with a piece around it.
+            let q = std.mem.replace(mut w.passages[m], Passage.new(0, []))
+            let line = w.broken[i]
+            let whole = q.open.clone()
+            w.fit = line.fit
+            w.finish_line(b, q, line, at, mut whole, width)
+            w.fit = 1.0
+            let _ = whole.try_remove(open.len())
+            open = move whole
+            w.passages[m] = move q
+            continue
+        }
+        w.fit = w.broken[i].fit
+        w.finish_line(b, p, w.broken[i], at, mut open, width)
+        w.fit = 1.0
+    }
+    for c in p.rubies { if c.box.is_some() && w.t.boxes[c.box.i].parent.is_none() { w.link(b, c.box) } }
+    w.t.boxes[b.i].lines = Range { from: first.to_u32(), len: (w.finished.len() - first).to_u32() }
+    w.passages[n] = move p
+    if w.shallow { w.note_late(b, piece) }
+}
+
+/// Finishes one line of `b`. `open` are the inline elements it begins in, by their latest piece.
+priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Line, mut open: Vec<BoxId>, width: f32) {
+    if p.mixed { return w.finish_mixed(b, p, line, at, mut open, width) }
+    let _ = w.align(p, line.from, line.to, open)
+    w.open_line(p, line.from)
+    w.close_line(p, line.to)
+    let (left, _) = w.corner(b)
+    let (first_run, feed) = (w.t.runs.len().to_u32(), at.feed)
+    let begun: Vec<Begun> = [Begun { box: b, x: 0.0, y: 0.0, moved_x: 0.0, moved_y: 0.0, level: 0, run: first_run }]
+    let pen = at.x
+    let level: u32 = 1
+    for piece in mut open {
+        let whole = w.clones(piece)
+        piece = w.another_piece(piece)
+        w.frame_inline(piece, width)
+        w.t.boxes[piece.i].begins = whole
+        if !whole {
+            w.t.boxes[piece.i].margin.left = 0.0
+            w.t.boxes[piece.i].border.left = 0.0
+            w.t.boxes[piece.i].padding.left = 0.0
+        }
+        pen = w.begin_piece(piece, line, at, level, pen, width, mut begun)
+        level += 1
+    }
+    let ((gap, stretched), open_gap) = (w.stretch(p, line, at), true)
+    let limit = w.text_limit(b, line, at, false)
+    // Whether some of it is cut off, and whether anything stands on it yet. The first letter or box always does.
+    let (cut, begins) = (false, true)
+    // Where text began whose reading is still to come, how many readings have their place, and as in `fill_line`.
+    let (bases, perch): (Vec<(u32, f32)>, u64) = ([], 0)
+    let (near, spent, settled) = (FAR_AWAY, 0.0f32, 0u32)
+    // Runs whose glyphs still count in all of the text, since readings look at those before them: see `own_glyphs`.
+    let texts: Vec<(u32, u32, u32)> = []
+    // Where the piece of text begins that the pen is in.
+    let piece_x = pen
+    // The text that a sign takes the place of: the item, its glyphs, where that ends and its run.
+    let rest: Vec<(u64, u32, u32, u32, Run)> = []
+    // The glyphs of this line.
+    let (lo, hi): (u32, u32) = if p.rubies.is_empty() { (0, 0) } else { (p.glyph_from(line.from), std.num.min(p.glyph_from(line.to), line.trim)) }
+    for i in line.from.item.to_u64()..line.to.end() {
+        let item = p.items[i]
+        let around = begun[begun.len() - 1]
+        let baseline = at.baseline + w.levels[around.level].shift
+        if !cut && p.needs_place(i, line.hyphen) {
+            w.seat_empty(p, item, around, at, pen, baseline, false)
+            continue
+        }
+        match item.kind {
+            .Text | .Tab => {
+                let (from, to, last) = p.glyphs_on(line, i.to_u32())
+                if to <= from { continue }
+                if !p.rubies.is_empty() { near = if item.kind == .Text { w.font_size(item.style) } else { FAR_AWAY } }
+                if item.kind == .Tab && i.to_u32() >= settled { w.t.glyphs[item.glyphs].advance = w.tab_width(item, p.style, line.begins + pen - at.x) }
+                if gap != 0.0 { open_gap = w.widen_spaces(p.text, item, from, to, stretched, gap, open_gap) }
+                if i == line.from.item.to_u64() || !p.is_same_piece(i.to_u32()) { piece_x = pen }
+                let (x, y, wide) = (pen - at.x + around.moved_x, baseline + around.moved_y, w.advance(from, to))
+                if p.ends_piece(i.to_u32(), line.to.end()) { wide = piece_x + piece_width(pen + wide - piece_x) - pen }
+                pen += wide
+                // How much of it shows.
+                let (end, ends) = (if cut { from } else { to }, !cut && pen > limit + SLACK)
+                if ends {
+                    cut = true
+                    end = w.cut(from, to, limit - (pen - wide), begins).0
+                }
+                let shown = if end == to { wide } else { piece_width(w.advance(from, end)) }
+                if end < to { rest.push((i, end, to, last, new_run(item, around.box, x + shown, y, wide - shown, false))) }
+                if cut && !ends { continue }
+                begins = false
+                if end > from {
+                    let begin = w.add_run(p, item, from, end, last, new_run(item, around.box, x, y, shown, false))
+                    if p.rubies.is_empty() { w.own_glyphs(from, end, begin, false) } else { texts.push((from, end, begin)) }
+                }
+                if ends { w.add_dots(p, line, at, item, around, x + shown, false) }
+            }
+            .Atom => {
+                open_gap = false
+                w.seat_atom(item.box, around, at, pen, level)
+                let wide = w.outer_width(item.box)
+                if !begins && pen + wide > limit + SLACK {
+                    w.t.boxes[item.box.i].gone = true
+                    if !cut { w.add_dots(p, line, at, item, around, pen - at.x + around.moved_x, false) }
+                    cut = true
+                }
+                begins = false
+                pen += wide
+                level += 1
+                near = FAR_AWAY
+            }
+            .Base => if p.opens(item) {
+                let c = p.rubies[item.from]
+                pen -= if c.spaces { w.overhang(p, i.to_u32(), false, c.before, lo, hi, spent, 0.0).0 } else if near <= c.size { c.before.min(c.hang) } else { 0.0 }
+                bases.push((item.from, pen))
+                pen += c.before
+                near = FAR_AWAY
+            }
+            .Reading => {
+                let c = p.rubies[item.from]
+                pen += c.after
+                near = FAR_AWAY
+                if bases.try_pop() is .Some((_, x)) {
+                    w.seat_reading(c, around, at, x, pen, perch)
+                    perch += 1
+                }
+                if c.spaces {
+                    let reach = w.overhang(p, i.to_u32(), true, c.after, lo, hi, 0.0, pen - left)
+                    spent = reach.0
+                    settled = reach.1
+                } else { spent = if w.size_after(p, line, i) <= c.size { c.after.min(c.hang) } else { 0.0 } }
+                pen -= spent
+            }
+            .Open => {
+                open.push(item.box)
+                pen = w.begin_piece(item.box, line, at, level, pen, width, mut begun)
+                level += 1
+            }
+            .Close => {
+                pen = w.end_piece(begun[begun.len() - 1], pen, true)
+                begun.truncate(begun.len() - 1)
+                open.truncate(open.len() - 1)
+            }
+            .Break => {
+                if item.box.is_some() { w.seat_break(p, item.box, around, at, pen, baseline) }
+                feed = Feed { node: item.node, at: item.at, x: pen - at.x + around.moved_x, style: item.style }
+            }
+            .Absolute => w.note_in_line(b, item.box, around, at, line, pen, left, width, pen == at.x && p.comes_first(line, i), false)
+            .Float => {
+                // It goes along with the inline elements that it is in.
+                w.t.boxes[item.box.i].x += around.moved_x
+                w.t.boxes[item.box.i].y += around.moved_y
+            }
+            .Wrap | .Hyphen => {}
+        }
+    }
+    for x in texts { w.own_glyphs(x.0, x.1, x.2, false) }
+    // Elements that go on in the next line end here, without an edge unless each line has it.
+    let around = begun[begun.len() - 1]
+    while bases.try_pop() is .Some((ruby, x)) {
+        w.seat_reading(p.rubies[ruby], around, at, x, pen, perch)
+        perch += 1
+    }
+    let y = at.baseline + w.levels[around.level].shift + around.moved_y
+    if line.hyphen && !cut || line.clamped && !cut {
+        // It continues the last text, or stands alone.
+        let k = line.to.end() - 1
+        while k > line.from.item.to_u64() && p.items[k].kind != .Text { k -= 1 }
+        let x = pen - at.x + around.moved_x
+        if line.clamped { w.add_dots(p, line, at, p.items[k], around, x, false) }
+        if line.hyphen {
+            let style = p.hyphen_style(line, k)
+            pen += w.add_sign(p, w.hyphen(style), style, p.items[k], around, x, y, false)
+        }
+    }
+    while begun.len() > 1 {
+        pen = w.end_piece(begun[begun.len() - 1], pen, false)
+        begun.truncate(begun.len() - 1)
+    }
+    if line.ghost { return }
+    let runs = Range { from: first_run, len: w.t.runs.len().to_u32() - first_run }
+    for (i, from, to, last, run) in rest {
+        let begin = w.add_run(p, p.items[i], from, to, last, run.clone())
+        w.own_glyphs(from, to, begin, false)
+    }
+    w.finished.push(Line { runs, feed, ..at })
+}
+
+/// A run of a text item, without its text.
+fn new_run(item: Item, parent: BoxId, x: f32, y: f32, width: f32, back: bool) -> Run {
+    Run { node: item.node, parent, style: item.style, text: "", from: 0, to: 0, x, y, width, ascent: 0.0, descent: 0.0, glyphs: NOTHING, back }
+}
+
+/// Makes the first word of a line as wide as it is there. A space that an element begins with is nothing: see `fill_line`.
+fn Work.open_line(mut w: Work, p: Passage, from: Spot) {
+    for i in from.item..p.items.len().to_u32() {
+        let item = p.items[i]
+        if item.kind is .Open | .Close | .Wrap | .Float | .Absolute | .Hyphen { continue }
+        if item.kind != .Text || item.words.len == 0 || from.glyph > 0 { return }
+        let k = if i == from.item { from.word } else { 0 }
+        let (word, g) = (p.words[item.words.from + k], p.glyph_at(Spot { item: i, word: k, glyph: 0 }))
+        if word.is_bare(g) && i > from.item && p.items[i - 1].kind == .Open { for j in g..word.end { w.t.glyphs[j].advance = 0.0 } }
+        let lead = word.lead * w.fit
+        if lead != 0.0 {
+            // What runs to the left begins at the right.
+            if item.level & 1 == 0 { w.t.glyphs[g].x += lead }
+            w.t.glyphs[g].advance += lead
+        }
+        return
+    }
+}
+
+/// Makes the last letter of a line as wide as it is there, if the line ends in the middle of text, and the first of the next one if no space is between them.
+fn Work.close_line(mut w: Work, p: Passage, to: Spot) {
+    // Elements may end behind the last space.
+    let (i, inside) = (to.end(), to.word > 0 || to.glyph > 0)
+    while !inside && i > 0 && p.items[i - 1].kind == .Close { i -= 1 }
+    if i == 0 || p.items[i - 1].kind != .Text || p.items[i - 1].words.len == 0 { return }
+    let item = p.items[i - 1]
+    let (begin, end, parts) = (item.glyphs, to.glyph, true)
+    if end == 0 {
+        let k = item.words.from + (if inside { to.word } else { item.words.len }) - 1
+        let word = p.words[k]
+        if if word.gap > 0.0 { !item.exact } else { !inside } { return }
+        end = word.space
+        parts = word.gap == 0.0
+        // One without any glyph can be all there is on the line, and what comes before it has gone into the last one.
+        if k > item.words.from { begin = p.words[k - 1].end }
+    }
+    if end > begin { w.free_glyph(p, item, end - 1, false) }
+    if parts && end < p.words[item.words.from + item.words.len - 1].end { w.free_glyph(p, item, end, true) }
+}
+
+/// The glyphs of text item `i` on a line, and where those of the whole item end.
+pub fn Passage.glyphs_on(p: Passage, line: Broken, i: u32) -> (u32, u32, u32) {
+    let (from, to, last) = p.glyphs_between(line.from, line.to, i)
+    (from, std.num.min(to, line.trim), last)
+}
+
+/// The same with the spaces that vanish at the end of the line.
+pub fn Passage.glyphs_between(p: Passage, a: Spot, b: Spot, i: u32) -> (u32, u32, u32) {
+    let item = p.items[i]
+    let last = if item.kind == .Tab { item.glyphs + 1 } else { p.words[item.words.from + item.words.len - 1].end }
+    (if i == a.item { p.glyph_at(a) } else { item.glyphs }, if i == b.item { p.glyph_at(b) } else { last }, last)
+}
+
+/// Puts a box that stands in the line like a letter at `pen`. `level` is its place in `Work.levels`.
+pub fn Work.seat_atom(mut w: Work, b: BoxId, around: Begun, at: Line, pen: f32, level: u32) {
+    let margin = w.t.boxes[b.i].margin
+    let (shift, above) = (w.levels[level].shift, w.levels[level].strut.above)
+    if w.is_bullet(b) { above = margin.top + w.t.boxes[b.i].height + margin.bottom - if w.turns && w.filling_goes_by_middle(b) { w.strut(w.info[b.i].text_style, true).drop } else { 0.0 } }
+    w.t.boxes[b.i].x = pen + margin.left - around.x
+    w.t.boxes[b.i].y = at.y + at.baseline + shift - above + margin.top + w.captions(b).0 - around.y
+    // It is painted before the text after it.
+    w.t.boxes[b.i].runs = Range { from: w.t.runs.len().to_u32(), len: 0 }
+    w.link(around.box, b)
+}
+
+/// A caret needs a run even when the text has no glyphs of its own.
+fn Passage.needs_place(p: Passage, i: u64, hyphen: bool) -> bool {
+    let x = p.items[i]
+    if x.kind == .Text {
+        if x.words.len == 0 || p.words[x.words.from + x.words.len - 1].end != x.glyphs { return false }
+        // Not the second letter of a ligature.
+        for c: u32 in p.text[x.from..x.to].chars() { if !font.is_hidden(c) { return false } }
+        return true
+    }
+    if !(x.kind is .Wrap | .Hyphen) || x.at == x.until || hyphen && x.kind == .Hyphen { return false }
+    // A range can already find this place in a run of the same node beside it.
+    if i > 0 && p.items[i - 1].kind == .Text && p.items[i - 1].node == x.node { return false }
+    i + 1 == p.items.len() || p.items[i + 1].kind != .Text || p.items[i + 1].node != x.node
+}
+
+fn Work.seat_empty(mut w: Work, p: Passage, item: Item, around: Begun, at: Line, pen: f32, baseline: f32, back: bool) {
+    let run = new_run(item, around.box, pen - at.x + around.moved_x, baseline + around.moved_y, 0.0, back)
+    let _ = w.add_run(p, item, item.glyphs, item.glyphs, item.glyphs, move run)
+}
+
+/// Notes where a `<br>` is: at `pen`, as high as its text would be.
+pub fn Work.seat_break(mut w: Work, p: Passage, b: BoxId, around: Begun, at: Line, pen: f32, baseline: f32) {
+    let s = w.strut(w.info[b.i].text_style, goes_by_middle(w.c.styles[p.style]))
+    w.t.boxes[b.i].x = pen - around.x
+    w.t.boxes[b.i].y = at.y + baseline - s.ascent - around.y
+    w.t.boxes[b.i].height = s.ascent + s.descent
+    w.link(around.box, b)
+}
+
+/// Opens the piece of an inline element at `pen`, and answers where its content starts.
+pub fn Work.begin_piece(mut w: Work, piece: BoxId, line: Broken, at: Line, level: u32, pen: f32, width: f32, mut begun: Vec<Begun>) -> f32 {
+    let around = begun[begun.len() - 1]
+    let x = pen + w.t.boxes[piece.i].margin.left
+    let (to_x, to_y) = w.corner(piece)
+    let (_, down) = w.around(piece)
+    let (above, below) = (w.levels[level].strut.ascent, w.levels[level].strut.descent)
+    let trim = w.style(piece).text_box_trim
+    if trim != .None {
+        let edges = w.text_edges(w.t.boxes[piece.i].style, w.levels[level].strut.drop != 0.0)
+        // There the first lines are on the side where letters end.
+        let flips = w.info[begun[0].box.i].mode == .VerticalLr
+        if trim != (if flips { css.TextBoxTrim.TrimStart } else { .TrimEnd }) { above = edges.0 }
+        if trim != (if flips { css.TextBoxTrim.TrimEnd } else { .TrimStart }) { below = edges.1 }
+    }
+    let (y, height) = if line.ghost { (at.y, 0.0f32) } else { (at.y + at.baseline + w.levels[level].shift - above - to_y, above + below + down) }
+    w.link(around.box, piece)
+    w.t.boxes[piece.i].x = x - around.x
+    w.t.boxes[piece.i].y = y - around.y
+    w.t.boxes[piece.i].height = height
+    w.info[piece.i].last = .Some(Space { width, height: if w.style(piece).position == .Relative { w.settled_height(begun[0].box) } else { .None } })
+    let (moved_x, moved_y) = w.relative_offset(piece)
+    begun.push(Begun {
+        box: piece, x, y, moved_x: around.moved_x + moved_x, moved_y: around.moved_y + moved_y, level,
+        run: w.t.runs.len().to_u32(),
+    })
+    x + to_x
+}
+
+/// Closes a piece at `pen`, where the element ends (`last`) or only the line. Answers where the line
+/// goes on.
+pub fn Work.end_piece(mut w: Work, b: Begun, pen: f32, last: bool) -> f32 {
+    let i = b.box.i
+    let last = last || w.clones(b.box)
+    if !last {
+        w.t.boxes[i].margin.right = 0.0
+        w.t.boxes[i].border.right = 0.0
+        w.t.boxes[i].padding.right = 0.0
+    }
+    let end = pen + w.t.boxes[i].padding.right + w.t.boxes[i].border.right
+    w.t.boxes[i].ends = last
+    w.t.boxes[i].width = (end - b.x).max(0.0)
+    w.t.boxes[i].runs = Range { from: b.run, len: w.t.runs.len().to_u32() - b.run }
+    end + w.t.boxes[i].margin.right
+}
+
+/// Adds the run for glyphs `from` up to `to` of a text item, which itself ends at glyph `last`. Answers where its text
+/// begins in the passage, for `own_glyphs`.
+pub fn Work.add_run(mut w: Work, p: Passage, item: Item, from: u32, to: u32, last: u32, move run: Run) -> u32 {
+    let begin = if from == item.glyphs { item.from } else { w.t.glyphs[from].at }
+    let end = if to == last { item.to } else { w.t.glyphs[to].at }
+    let s = w.strut(item.style, goes_by_middle(w.c.styles[p.style]))
+    let r = move run
+    r.text = p.text[begin..end].clone()
+    r.from = if begin == item.from { item.at } else { item.at + (begin - item.from) }
+    r.to = if end == item.to { item.until } else { item.at + (end - item.from) }
+    // Its letters stand on a baseline, whatever the line goes by.
+    r.y += s.drop
+    r.ascent = s.ascent + s.drop
+    r.descent = s.descent - s.drop
+    r.glyphs = Range { from, len: to - from }
+    r.stand = item.stand
+    r.fit = w.fit
+    w.t.runs.push(move r)
+    begin
+}
+
+/// Makes the glyphs of a run count in its own text, and puts them in the order they are seen in. Runs of the same
+/// text must have been added by then, since they find their ends by these glyphs.
+pub fn Work.own_glyphs(mut w: Work, from: u32, to: u32, begin: u32, back: bool) {
+    for g in from..to { w.t.glyphs[g].at -= begin }
+    if back { font.turn_around(mut w.t.glyphs, from.to_u64(), to.to_u64()) }
+}
+
+/// Adds what a line that is cut off ends with. It looks like the block, and is where that would have letters, whatever the element around the
+/// text does. `back`: the paragraph runs from right to left.
+pub fn Work.add_dots(mut w: Work, p: Passage, line: Broken, at: Line, item: Item, around: Begun, x: f32, back: bool) {
+    let _ = w.add_sign(p, w.cut_sign(p.style, line), p.style, item, around, x, at.baseline + w.levels[0].shift + around.moved_y, back)
+    w.t.runs[w.t.runs.len() - 1].dots = true
+}
+
+/// Adds a hyphen or an ellipsis after the text of `item`, and answers its width.
+pub fn Work.add_sign(mut w: Work, p: Passage, sign: str, style: u32, item: Item, around: Begun, x: f32, y: f32, back: bool) -> f32 {
+    let glyphs = std.mem.take(mut w.t.glyphs)
+    let from = glyphs.len().to_u32()
+    let q = w.c.styles[style].standing_font()
+    w.fonts.shape_line(q, w.font_size(style), sign, back, mut glyphs)
+    let to = glyphs.len().to_u32()
+    w.t.glyphs = move glyphs
+    let s = w.strut(style, goes_by_middle(w.c.styles[p.style]))
+    let after = if w.t.runs.len() > around.run { w.t.runs[w.t.runs.len() - 1].to } else { item.at }
+    let width = w.advance(from, to)
+    w.t.runs.push(Run {
+        node: item.node, parent: around.box, style, text: sign.clone(), from: after, to: after, x, y: y + s.drop, width,
+        ascent: s.ascent + s.drop, descent: s.descent - s.drop, glyphs: Range { from, len: to - from }, stand: if q.down { .Down } else { .Along }, fit: w.fit,
+    })
+    width
+}
+
+/// How far a line may go before a sign has to take the place of the rest: to the right, or to the left
+/// in a paragraph that runs that way (`back`). Where there is no room at all it takes none.
+pub fn Work.text_limit(mut w: Work, b: BoxId, line: Broken, at: Line, back: bool) -> f32 {
+    let style = w.info[b.i].text_style
+    let s: view css.Style = w.c.styles[style]
+    let along = if w.turns && w.info[b.i].mode.is_vertical() { s.overflow_y } else { s.overflow_x }
+    let n = w.t.boxes[b.i].node
+    // Who writes sees all of it.
+    let writes = n.is_some() && (n == w.d.focus && w.d.is_text_field(n) || w.d.caret.is_some() && w.d.is_around(n, w.d.caret))
+    let over = s.text_overflow != .Clip && along != .Visible && (if back { line.free.0 } else { line.free.1 }) < -w.slack() && at.width + line.free.0 + line.free.1 > 0.0 && !writes
+    if !over && !line.clamped { return FAR_AWAY }
+    let wide = w.cut_width(style, line)
+    if back { at.x - line.free.0 + wide } else { at.x + at.width + line.free.1 - wide }
+}
+
+/// What stands at the end of a line that is cut off: a text of the page's own, or an ellipsis. Three periods look better than an
+/// ellipsis of another font. `line-clamp` always has one.
+pub fn Work.cut_sign(mut w: Work, style: u32, line: Broken) -> str {
+    if !line.clamped && w.c.styles[style].text_overflow is .Text(i) {
+        // What would end a line is a space.
+        let text = w.c.strings[i].clone()
+        for end in ["\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}"] { text = text.replace(end, " ") }
+        return std.text.join(std.text.split_whitespace(text), " ")
+    }
+    if w.fonts.first_has(w.c.styles[style].font(), w.font_size(style), 0x2026) { "…" } else { "..." }
+}
+
+/// The style of the hyphen at the end of a line, whose last text is item `k`: that of the element the soft hyphen is in.
+fn Passage.hyphen_style(p: Passage, line: Broken, k: u64) -> u32 {
+    for i in k + 1..line.to.end() { if p.items[i].kind == .Hyphen { return p.items[i].style } }
+    p.items[k].style
+}
+
+/// What shows where a word is cut: the hyphen of the font, or the one of a keyboard.
+pub fn Work.hyphen(mut w: Work, style: u32) -> str {
+    if w.c.styles[style].hyphen_text is .Some(n) { return w.c.strings[n].clone() }
+    if w.fonts.first_has(w.c.styles[style].font(), w.font_size(style), 0x2010) { "\u{2010}" } else { "-" }
+}
+
+pub fn Work.cut_width(mut w: Work, style: u32, line: Broken) -> f32 {
+    let glyphs: Vec<font.Glyph> = []
+    let sign = w.cut_sign(style, line)
+    w.fonts.shape_line(w.c.styles[style].standing_font(), w.font_size(style), sign, w.c.styles[style].direction == .Rtl, mut glyphs)
+    glyphs.fold(0.0f32, { sum, g => sum + g.advance })
+}
+
+/// What each space of a justified line gets to fill it, and the glyph after its last letter, or `NOWHERE` if something else comes after
+/// that. Text without spaces between words is spread between its letters.
+pub fn Work.stretch(w: Work, p: Passage, line: Broken, at: Line) -> (f32, u32) {
+    let free = line.room - at.width
+    if line.room == 0.0 || free <= 0.0 { return (0.0, NOWHERE) }
+    let (gaps, end) = (w.gaps(p, line), w.letters_end(p, line))
+    let i = line.to.end()
+    while end == NOWHERE && i > line.from.item.to_u64() {
+        i -= 1
+        if p.items[i].kind is .Atom | .Tab { break }
+        let (from, to, _) = if p.items[i].kind == .Text { p.glyphs_on(line, i.to_u32()) } else { (0u32, 0u32, 0u32) }
+        if to > from { end = to }
+    }
+    (if gaps == 0 { 0.0 } else { free / gaps.to_f32() }, end)
+}
+
+/// The glyph after the last letter of a line, if spaces hang behind it, or `NOWHERE`.
+pub fn Work.letters_end(w: Work, p: Passage, line: Broken) -> u32 {
+    let end = NOWHERE
+    for k in line.from.item.to_u64()..line.to.end() {
+        let i = line.to.end() - 1 - (k - line.from.item.to_u64())
+        let item = p.items[i]
+        if item.kind is .Atom | .Tab | .Reading { return end }
+        if item.kind != .Text { continue }
+        if w.white_space(p, item.style) is .Pre | .BreakSpaces { return end }
+        let (from, to, _) = p.glyphs_on(line, i.to_u32())
+        let g = to
+        while g > from && hangs_at_end(p.text.scalar_at(w.t.glyphs[g - 1].at.to_u64())) { g -= 1 }
+        if g < to { end = g }
+        if g > from { return end }
+    }
+    end
+}
+
+/// How many places in a line can get wider.
+fn Work.gaps(w: Work, p: Passage, line: Broken) -> u32 {
+    // Nothing gets wider before the first letter, nor after the last one.
+    let (gaps, open, end) = (0u32, true, w.letters_end(p, line))
+    for i in line.from.item.to_u64()..line.to.end() {
+        let item = p.items[i]
+        if item.kind == .Atom { open = false }
+        if item.kind != .Text { continue }
+        let (from, to, _) = p.glyphs_on(line, i.to_u32())
+        let (more, last) = w.gaps_in(p.text, item, from, std.num.min(to, end), open)
+        gaps += more
+        open = last
+    }
+    if open && gaps > 0 { gaps - 1 } else { gaps }
+}
+
+/// How many of these places are at the glyphs from one to another, and whether one is after the last. `open`: one is before the first
+/// already, or the line begins there.
+fn Work.gaps_in(w: Work, text: str, item: Item, from: u32, to: u32, open: bool) -> (u32, bool) {
+    if item.still { return (0, false) }
+    let (gaps, last) = (0u32, open)
+    for g in from..to {
+        let (before, after) = w.gaps_at(text, item.style, g, last)
+        gaps += (if before { 1u32 } else { 0 }) + if after { 1 } else { 0 }
+        last = after
+    }
+    (gaps, last)
+}
+
+/// Makes them wider up to glyph `end`, where the line has its last letter, and answers whether one is after the last glyph.
+pub fn Work.widen_spaces(mut w: Work, text: str, item: Item, from: u32, to: u32, end: u32, gap: f32, open: bool) -> bool {
+    if item.still { return false }
+    let last = open
+    for g in from..std.num.min(to, end) {
+        let (before, after) = w.gaps_at(text, item.style, g, last)
+        if before {
+            w.t.glyphs[g].x += gap
+            w.t.glyphs[g].advance += gap
+        }
+        if after && g + 1 != end { w.t.glyphs[g].advance += gap }
+        last = after
+    }
+    last
+}
+
+/// Whether justified text can stretch before glyph `g`, and after it.
+fn Work.gaps_at(w: Work, text: str, style: u32, g: u32, open: bool) -> (bool, bool) {
+    let how = w.c.styles[style].text_justify
+    let c = text.scalar_at(w.t.glyphs[g].at.to_u64())
+    if how == .None { return (false, false) }
+    // Letters that are joined, as in Arabic, stay so.
+    if how is .InterCharacter | .Distribute {
+        if c >= 0x600 && c < 0x900 { return (false, false) }
+        // A box comes before it, or such letters.
+        let after_box = !open && !is_spacing(c) && (g == 0 || w.t.glyphs[g - 1].at != w.t.glyphs[g].at)
+        return (after_box, g.to_u64() + 1 == w.t.glyphs.len() || w.t.glyphs[g + 1].at != w.t.glyphs[g].at)
+    }
+    if c is ' ' | 0xA0 { return (false, true) }
+    let apart = how == .Auto && c >= APART[0] && (c >= 0x4E00 && c < 0xA000 || APART.partition_point({ x => x <= c }) % 2 == 1)
+    (apart && !open, apart)
+}
+
+/// The characters of East Asia and the signs that stand apart from each other in justified text, as Chrome has them: from one number up
+/// to the next, and so on.
+priv const APART: [u32; 256] = [
+    0x2C7, 0x2C8, 0x2CA, 0x2CC, 0x2D9, 0x2DA, 0x2020, 0x2022, 0x2030, 0x2031, 0x203B, 0x203D, 0x2042, 0x2043, 0x2047, 0x204A, 0x2051, 0x2052,
+    0x2100, 0x2101, 0x2103, 0x2104, 0x2105, 0x2106, 0x2109, 0x210B, 0x2113, 0x2114, 0x2116, 0x2117, 0x2121, 0x2122, 0x212B, 0x212C, 0x213B, 0x213C,
+    0x2150, 0x2153, 0x2156, 0x215B, 0x2160, 0x216C, 0x2170, 0x217C, 0x217F, 0x2180, 0x2189, 0x218A, 0x2194, 0x2196, 0x2307, 0x2308, 0x2312, 0x2313,
+    0x231A, 0x231C, 0x23BE, 0x23CD, 0x23CE, 0x23CF, 0x23E9, 0x23ED, 0x23F0, 0x23F1, 0x23F3, 0x23F4, 0x2423, 0x2424, 0x2460, 0x2493, 0x249C, 0x2500,
+    0x25A0, 0x25A3, 0x25AA, 0x25AC, 0x25B1, 0x25B4, 0x25B6, 0x25B8, 0x25BC, 0x25BE, 0x25C0, 0x25C2, 0x25C6, 0x25C8, 0x25C9, 0x25CA, 0x25CB, 0x25CD,
+    0x25CE, 0x25D4, 0x25E2, 0x25E7, 0x25EF, 0x25F0, 0x25FD, 0x25FF, 0x2600, 0x2604, 0x2605, 0x2607, 0x260E, 0x260F, 0x2614, 0x2618, 0x261D, 0x261E,
+    0x2620, 0x2621, 0x2640, 0x2641, 0x2642, 0x2643, 0x2648, 0x2654, 0x2660, 0x2670, 0x2672, 0x267E, 0x267F, 0x2680, 0x2693, 0x2694, 0x2695, 0x2697,
+    0x26A0, 0x26A2, 0x26A7, 0x26A8, 0x26AA, 0x26AC, 0x26BD, 0x26BF, 0x26C4, 0x26C6, 0x26CE, 0x26CF, 0x26D3, 0x26D5, 0x26EA, 0x26EB, 0x26F2, 0x26F4,
+    0x26F5, 0x26F6, 0x26F9, 0x26FB, 0x26FD, 0x26FE, 0x2705, 0x2706, 0x2708, 0x2709, 0x270A, 0x270E, 0x2713, 0x2714, 0x271A, 0x271B, 0x2728, 0x2729,
+    0x273F, 0x2741, 0x2744, 0x2745, 0x274C, 0x274D, 0x274E, 0x274F, 0x2753, 0x2758, 0x2763, 0x2765, 0x2776, 0x2780, 0x2795, 0x2798, 0x27A1, 0x27A2,
+    0x27B0, 0x27B1, 0x27BF, 0x27C0, 0x2B1A, 0x2B1D, 0x2B50, 0x2B51, 0x2B55, 0x2B56, 0x2E80, 0x302A, 0x3031, 0x3097, 0x309B, 0x3130, 0x3190, 0x31F0,
+    0x3200, 0xA000, 0xF900, 0xFADA, 0xFE10, 0xFE13, 0xFE19, 0xFE1A, 0xFE30, 0xFE6C, 0xFF01, 0xFF0D, 0xFF0E, 0xFF1B, 0xFF1D, 0xFF1E, 0xFF1F, 0xFF9E,
+    0xFFA1, 0xFFEF, 0x16FE0, 0x16FE4, 0x16FF2, 0x18B00, 0x1B000, 0x1B123, 0x1B170, 0x1B2FC, 0x1F004, 0x1F005, 0x1F0CF, 0x1F0D0, 0x1F100, 0x1F101,
+    0x1F110, 0x1F12A, 0x1F130, 0x1F14A, 0x1F150, 0x1F16A, 0x1F170, 0x1F18A, 0x1F18E, 0x1F18F, 0x1F191, 0x1F19B, 0x1F1E6, 0x1F3FB, 0x1F400, 0x1F6FD,
+    0x1F7E0, 0x1F7F1, 0x1F900, 0x1FA00, 0x1FA70, 0x1FAF9, 0x20000, 0x2FA1E,
+]
+
+/// Whether nothing is on a line before item `i` but beginnings of elements and what is out of the flow. As in Chrome, an empty element that ended counts.
+pub fn Passage.comes_first(p: Passage, line: Broken, i: u64) -> bool {
+    for k in line.from.item.to_u64()..i {
+        let x = p.items[k]
+        if x.kind is .Open | .Float | .Absolute || x.kind == .Text && x.words.len == 0 { continue }
+        if x.kind != .Text { return false }
+        let (from, to, _) = p.glyphs_on(line, k.to_u32())
+        if to > from { return false }
+    }
+    true
+}
+
+/// Notes where the absolutely positioned box `a` would be if it stood in this line: at the pen, or for a
+/// block at the start of a line of its own, unless it `is_first` in this one. Without any line (`ghost`) that block has all of
+/// the width. `back`: the text there runs from right to left.
+pub fn Work.note_in_line(mut w: Work, b: BoxId, a: BoxId, around: Begun, at: Line, line: Broken, pen: f32, left: f32, width: f32, is_first: bool, back: bool) {
+    let in_line = w.c.styles[w.t.boxes[a.i].style].was_inline
+    let began = if is_first { line.began } else { (0.0f32, 0.0f32) }
+    // It moves along with the inline elements around it.
+    let (at, pen, left) = (Line { x: at.x + around.moved_x, y: at.y + around.moved_y, ..at }, pen + around.moved_x + began.0, left + line.aside + around.moved_x)
+    // Back from the tops of the letters to where the first line is.
+    let y = began.1 + if w.info[b.i].mode == .VerticalLr { w.t.boxes[b.i].height - at.y - at.height } else { at.y }
+    if line.ghost && !in_line { return w.stand_in(a, b, left, width, y, 0.0, w.is_rtl(b)) }
+    if line.ghost { return w.stand_alone(a, back, pen, y) }
+    let x = if in_line { pen } else if w.is_rtl(b) { left + width } else { left }
+    w.stand_in(a, b, x, 0.0, if in_line || is_first { y } else { y + at.height }, at.height, if in_line { back } else { w.is_rtl(b) })
+}

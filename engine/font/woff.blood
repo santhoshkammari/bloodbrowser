@@ -1,0 +1,314 @@
+/// Fonts as the web packs them: WOFF, whose tables are compressed one by one, and WOFF2, which
+/// compresses them together and writes outlines in a shape that packs better.
+namespace font
+
+/// Larger fonts than this aren't unpacked.
+priv const MAX_FILE: u64 = 64_000_000
+
+/// A table on its way into a file.
+priv struct Unpacked {
+    priv name: Vec<u8>
+    priv data: Vec<u8>
+}
+
+/// The plain font file in a packed one. Plain files stay as they are.
+priv fn unpack(move data: Vec<u8>) -> Vec<u8> fails { BadFont } {
+    match u32_at(data, 0) {
+        // `wOFF` and `wOF2`
+        0x774F_4646 => unpack_woff(data)?
+        0x774F_4632 => unpack_woff2(data)?
+        _ => data
+    }
+}
+
+/// Writes a font file.
+priv fn pack(flavor: u64, tables: Vec<Unpacked>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(flavor.to_u32())
+    out.push_u16_be(tables.len().to_u16())
+    // Three numbers that help to search the list. We don't.
+    for _ in 0..3u32 { out.push_u16_be(0) }
+    let at = 12 + 16 * tables.len()
+    for t in tables {
+        out.push_bytes(t.name)
+        out.push_u32_be(0)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(t.data.len().to_u32())
+        at += t.data.len()
+    }
+    for t in tables { out.push_bytes(t.data) }
+    out
+}
+
+priv fn unpack_woff(d: [u8]) -> Vec<u8> fails { BadFont } {
+    let tables: Vec<Unpacked> = []
+    let room = MAX_FILE
+    for i in 0..u16_at(d, 12) {
+        let entry = 44 + 20 * i
+        let size = u32_at(d, entry + 12)
+        if u32_at(d, entry + 8) > size { fail BadFont { message: "a table is larger packed than plain" } }
+        if size > room { fail BadFont { message: "the font is too large" } }
+        room -= size
+        let packed = part(d, u32_at(d, entry + 4), u32_at(d, entry + 8))
+        // A table that didn't get smaller is there as it was.
+        let data = if packed.len() >= size { packed.to_vec() } else {
+            std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: size }) catch { _ => fail BadFont { message: "a table can't be unpacked" } }
+        }
+        tables.push(Unpacked { name: part(d, entry, 4).to_vec(), data })
+    }
+    pack(u32_at(d, 4), tables)
+}
+
+// --- WOFF2 --------------------------------------------------------------------------------------
+
+/// The tables that WOFF2 has numbers for, in their order.
+priv const KNOWN: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+/// A number of up to 32 bits in as many bytes as it needs, and no more, seven bits in each.
+priv fn read_long(d: [u8], mut at: u64) -> u64 fails { BadFont } {
+    let n: u64 = 0
+    for i in 0..5u32 {
+        let b = u8_at(d, at)
+        at += 1
+        if i == 0 && b == 128 || n >= 1 << 25 { break }
+        n = n * 128 + (b & 127)
+        if b < 128 { return n }
+    }
+    fail BadFont { message: "a number is too long" }
+}
+
+/// A 16-bit number that is mostly small.
+priv fn read_short(d: [u8], mut at: u64) -> u64 {
+    let b = u8_at(d, at)
+    at += 1
+    match b {
+        253 => {
+            at += 2
+            u16_at(d, at - 2)
+        }
+        254 => {
+            at += 1
+            u8_at(d, at - 1) + 506
+        }
+        255 => {
+            at += 1
+            u8_at(d, at - 1) + 253
+        }
+        _ => b
+    }
+}
+
+/// Files that aren't exactly what the standard says are none, as in other browsers.
+// shortcut: collections in WOFF2 aren't read, until a site serves one
+priv fn unpack_woff2(d: [u8]) -> Vec<u8> fails { BadFont } {
+    if u32_at(d, 4) == 0x7474_6366 { fail BadFont { message: "a collection in WOFF2" } }
+    let known: [u8] = KNOWN
+    // The name of each table, how it was changed, and its size as it is in the file.
+    let entries: Vec<(Vec<u8>, u64, u64)> = []
+    let at: u64 = 48
+    let total: u64 = 0
+    let list_size: Option<u64> = .None
+    for _ in 0..u16_at(d, 12) {
+        let flags = u8_at(d, at)
+        at += 1
+        let name = if flags & 63 < 63 { known[4 * (flags & 63)..4 * (flags & 63) + 4].to_vec() } else {
+            at += 4
+            part(d, at - 4, 4).to_vec()
+        }
+        // Outlines are changed unless they say otherwise, widths only if they say so, and nothing else is.
+        let is_list = std.bytes.eq(name, b"loca")
+        let outlines = is_list || std.bytes.eq(name, b"glyf")
+        let changed = if outlines { flags >> 6 == 0 } else { flags >> 6 != 0 }
+        let fits = if outlines { flags >> 6 is 0 | 3 } else { flags >> 6 == 0 || flags >> 6 == 1 && std.bytes.eq(name, b"hmtx") }
+        if !fits { fail BadFont { message: "a table was changed in an unknown way" } }
+        let size = read_long(d, mut at)?
+        if is_list && changed { list_size = .Some(size) }
+        if changed { size = read_long(d, mut at)? }
+        // What is made from the outlines has nothing of its own.
+        if is_list && changed && size != 0 { fail BadFont { message: "a list that can't have anything in it" } }
+        total += size
+        entries.push((name, if changed { 1 } else { 0 }, size))
+    }
+    if total > MAX_FILE { fail BadFont { message: "the font is too large" } }
+    // The tables, notes and private data follow each other, each from the next multiple of four on, and then there is nothing.
+    let end = (at + u32_at(d, 20) + 3) / 4 * 4
+    for k in [28u64, 40] {
+        let from = u32_at(d, k)
+        if from != 0 && from != end { fail BadFont { message: "there is something between its parts" } }
+        if from != 0 { end = (from + u32_at(d, k + 4) + 3) / 4 * 4 }
+    }
+    if u32_at(d, 8) != d.len() || (d.len() + 3) / 4 * 4 != end { fail BadFont { message: "it isn't as long as it says" } }
+    let all = brotli.decompress(part(d, at, u32_at(d, 20)), total) catch { _ => fail BadFont { message: "the font can't be unpacked" } }
+    let tables: Vec<Unpacked> = []
+    let from: u64 = 0
+    // What has to be put together again, once all tables are known.
+    let outlines: Option<u64> = .None
+    let widths: Option<u64> = .None
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let data = part(all, from, e.2)
+        from += e.2
+        if e.1 != 0 {
+            if std.bytes.eq(e.0, b"glyf") { outlines = .Some(i) }
+            if std.bytes.eq(e.0, b"hmtx") { widths = .Some(i) }
+        }
+        tables.push(Unpacked { name: e.0.clone(), data: data.to_vec() })
+    }
+    if outlines is .Some(i) {
+        let (glyf, loca, lefts) = rebuild_outlines(tables[i].data)?
+        if list_size != .Some((lefts.len() + 1) * if u16_at(tables[i].data, 6) == 0 { 2 } else { 4 }) { fail BadFont { message: "the list of outlines has another size" } }
+        for t in mut tables {
+            // Once: a hostile font can name it thousands of times.
+            if std.bytes.eq(t.name, b"loca") { t.data = std.mem.take(mut loca) }
+            // Offsets take 32 bits now.
+            if std.bytes.eq(t.name, b"head") && t.data.len() >= 52 { t.data.put_u16_be(50, 1) }
+        }
+        tables[i].data = move glyf
+        if widths is .Some(k) {
+            let own: u64 = 0
+            for t in tables { if std.bytes.eq(t.name, b"hhea") { own = u16_at(t.data, 34) } }
+            tables[k].data = rebuild_widths(tables[k].data, own, lefts)?
+        }
+    }
+    pack(u32_at(d, 4), tables)
+}
+
+/// Puts `hmtx` together again. It leaves out where glyphs begin when that is where their outlines do.
+priv fn rebuild_widths(d: [u8], own: u64, lefts: Vec<i32>) -> Vec<u8> fails { BadFont } {
+    let flags = u8_at(d, 0)
+    if !(flags is 1 | 2 | 3) { fail BadFont { message: "widths that were changed in no way" } }
+    let count = std.num.min(own, lefts.len())
+    let at = 1 + 2 * count
+    let out: Vec<u8> = []
+    for i in 0..lefts.len() {
+        if i < count { out.push_u16_be(u16_at(d, 1 + 2 * i).to_u16()) }
+        // One bit for the glyphs with a width of their own, one for the rest.
+        let given = flags & (if i < count { 1 } else { 2 }) == 0
+        out.push_u16_be((if given { i16_at(d, at) } else { lefts[i] }).to_u16())
+        if given { at += 2 }
+    }
+    out
+}
+
+/// Puts `glyf` and `loca` together again, and answers the left edge of every glyph too. The parts of
+/// the glyphs come in streams: contours, points, flags, coordinates, composites, boxes, instructions.
+priv fn rebuild_outlines(d: [u8]) -> (Vec<u8>, Vec<u8>, Vec<i32>) fails { BadFont } {
+    let count = u16_at(d, 4)
+    let starts: Vec<u64> = [36]
+    for i in 0..7u64 { starts.push(starts[i] + u32_at(d, 8 + 4 * i)) }
+    let (contours, points_at, flags_at, way_at, part_at) = (starts[0], starts[1], starts[2], starts[3], starts[4])
+    let (box_bits, steps_at) = (starts[5], starts[6])
+    let box_at = box_bits + (count + 31) / 32 * 4
+    if starts[7] > d.len() { fail BadFont { message: "outlines are cut short" } }
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    let lefts: Vec<i32> = []
+    for g in 0..count {
+        // Points can take five times the bytes they came in.
+        if glyf.len() > MAX_FILE { fail BadFont { message: "the font is too large" } }
+        loca.push_u32_be(glyf.len().to_u32())
+        let start = glyf.len()
+        let n = i16_at(d, contours + 2 * g)
+        let has_box = u8_at(d, box_bits + g / 8) & (128 >> (g % 8)) != 0
+        // Those made of others need one, and nothing can't have any.
+        if n == 0 && has_box || n < 0 && !has_box { fail BadFont { message: "a glyph with a wrong box" } }
+        if n == 0 {
+            lefts.push(0)
+            continue
+        }
+        glyf.push_u16_be(n.to_u16())
+        for _ in 0..4u32 { glyf.push_u16_be(0) }
+        if n < 0 {
+            // Made of other glyphs: copied.
+            let from = part_at
+            let has_instructions = false
+            loop {
+                let flags = u16_at(d, part_at)
+                part_at += part_size(flags)
+                has_instructions = has_instructions || flags & 0x100 != 0
+                if flags & 0x20 == 0 || part_at >= starts[5] { break }
+            }
+            glyf.push_bytes(part(d, from, part_at - from))
+            if has_instructions { copy_steps(d, mut way_at, mut steps_at, mut glyf) }
+        } else {
+            // The last point of each contour. Each takes a byte at least.
+            if points_at + n.to_u64() > starts[2] { fail BadFont { message: "a glyph has too many contours" } }
+            let points: u64 = 0
+            for _ in 0..n {
+                points += read_short(d, mut points_at)
+                glyf.push_u16_be((points - std.num.min(points, 1)).to_u16())
+            }
+            if flags_at + points > starts[3] || points > 0xFFFF { fail BadFont { message: "a glyph has too many points" } }
+            let flags = part(d, flags_at, points)
+            flags_at += points
+            // Behind the instructions, whose length comes last.
+            let across: Vec<u8> = []
+            for f in flags { across.push(if f < 128 { 1 } else { 0 }) }
+            // All ways to the right, then all up. The box around the points is on the way.
+            let ups: Vec<u8> = []
+            let (x, y) = (0i32, 0i32)
+            let (left, bottom, right, top) = (std.i32.MAX, std.i32.MAX, std.i32.MIN, std.i32.MIN)
+            for f in flags {
+                let (dx, dy) = read_way(d, f & 127, mut way_at)
+                across.push_u16_be(dx.to_u16())
+                ups.push_u16_be(dy.to_u16())
+                x += dx
+                y += dy
+                if std.num.min(x, y) < -0x8000 || std.num.max(x, y) > 0x7FFF { fail BadFont { message: "a point is too far out" } }
+                left = std.num.min(left, x)
+                right = std.num.max(right, x)
+                bottom = std.num.min(bottom, y)
+                top = std.num.max(top, y)
+            }
+            copy_steps(d, mut way_at, mut steps_at, mut glyf)
+            glyf.push_bytes(across)
+            glyf.push_bytes(ups)
+            let edges = [left, bottom, right, top]
+            for k in 0..4u64 { glyf.put_u16_be(start + 2 + 2 * k, edges[k].to_u16()) }
+        }
+        if has_box {
+            for k in 0..4u64 { glyf.put_u16_be(start + 2 + 2 * k, u16_at(d, box_at + 2 * k).to_u16()) }
+            box_at += 8
+        }
+        lefts.push(i16_at(glyf, start + 2))
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+    (glyf, loca, lefts)
+}
+
+/// The instructions of a glyph, which only Windows runs: `Fonts.hinted`. Elsewhere it has none.
+priv fn copy_steps(d: [u8], mut length_at: u64, mut at: u64, mut glyf: Vec<u8>) {
+    let n = read_short(d, mut length_at)
+    let steps = part(d, at, if std.os.windows() { n } else { 0 })
+    at += n
+    glyf.push_u16_be(steps.len().to_u16())
+    glyf.push_bytes(steps)
+}
+
+/// Reads the way from one point to the next. `form`, from 0 to 127, says how many bits follow for each
+/// direction, what to add to them, and their signs.
+priv fn read_way(d: [u8], form: u8, mut at: u64) -> (i32, i32) {
+    let n = form.to_u64()
+    if n < 20 {
+        // Straight up or down, or sideways: 8 bits, more by 256 for every second form.
+        let way = (n % 10 / 2 * 256 + u8_at(d, at)).to_i32()
+        at += 1
+        let signed = if n % 2 == 1 { way } else { -way }
+        return if n < 10 { (0, signed) } else { (signed, 0) }
+    }
+    // The bits for a direction, and how many ranges it has; both directions have the same.
+    let (first, bits, ranges): (u64, u64, u64) = if n < 84 { (20, 4, 4) } else if n < 120 { (84, 8, 3) } else if n < 124 { (120, 12, 1) } else { (124, 16, 1) }
+    let both: u64 = 0
+    for _ in 0..bits / 4 {
+        both = both * 256 + u8_at(d, at)
+        at += 1
+    }
+    let x = both >> bits
+    let y = both & ((1u64 << bits) - 1)
+    let k = n - first
+    if ranges > 1 {
+        x += 1 + (k / 4 / ranges << bits)
+        y += 1 + (k / 4 % ranges << bits)
+    }
+    (if k & 1 != 0 { x.to_i32() } else { -x.to_i32() }, if k & 2 != 0 { y.to_i32() } else { -y.to_i32() })
+}

@@ -1,0 +1,286 @@
+/// `new Text("a")` and the other interfaces scripts can construct, and DOMParser.
+namespace web
+
+@derive(Copy, js.Builtins)
+@js.Builtins(length: 2)
+pub enum ParserDo { ParseFromString }
+
+@derive(Copy, js.Builtins)
+@js.Builtins(length: 1)
+pub enum SerializerDo { SerializeToString }
+
+/// Functions of `window` that belong here.
+@derive(Copy, js.Builtins)
+pub enum ViewDo { @js.Builtins(length: 1) GetComputedStyle, GetSelection }
+
+priv fn construct(mut p: page.Page, x: Interface, a: js.Args) -> js.Value fails { js.Throw } {
+    let proto = proto_for(mut p, a, p.web.proto(x))?
+    let n = match x {
+        .Text => {
+            let text = if p.vm.arg(a, 0).is_undefined() { "" } else { text_arg(mut p, a, 0)? }
+            p.dom.new_text(move text)
+        }
+        .Comment => {
+            let text = if p.vm.arg(a, 0).is_undefined() { "" } else { text_arg(mut p, a, 0)? }
+            p.dom.new_comment(move text)
+        }
+        .DocumentFragment => p.dom.add(.Fragment)
+        .Document => {
+            let made = p.dom.new_document("application/xml")
+            p.dom.nodes[made.i].flags |= dom.BLANK
+            made
+        }
+        .Range => {
+            let at = dom.Point { node: dom.DOCUMENT, at: 0 }
+            return new_range(mut p, proto, dom.Span { from: at, to: at }).value()
+        }
+        .StaticRange => { return new_static_range(mut p, proto, p.vm.arg(a, 0))? }
+        .DOMParser | .XMLSerializer => { return p.vm.add_obj(proto, .Host { class: PARSER, id: 0 }, js.EXTENSIBLE).value() }
+        .DOMRect | .DOMRectReadOnly => {
+            let v: Vec<f64> = []
+            for i in 0..4u32 { v.push(if i < a.len { js.to_number(mut p, p.vm.arg(a, i))? } else { 0.0 }) }
+            return new_rect(mut p, proto, v[0], v[1], v[2], v[3])
+        }
+        .DOMException => {
+            let message = if p.vm.arg(a, 0).is_undefined() { "" } else { text_arg(mut p, a, 0)? }
+            return new_exception(mut p, proto, if p.vm.arg(a, 1).is_undefined() { "Error" } else { text_arg(mut p, a, 1)? }, message).value()
+        }
+        .QuotaExceededError => {
+            let message = if p.vm.arg(a, 0).is_undefined() { "" } else { text_arg(mut p, a, 0)? }
+            let numbers: Vec<js.Value> = []
+            for name in ["quota", "requested"] {
+                let v = option(mut p, p.vm.arg(a, 1), name)?
+                let n = if v.is_undefined() { 0.0 } else { js.to_number(mut p, v)? }
+                if !n.is_finite() { fail js.type_error(mut p, "The provided double value is non-finite.") }
+                if n < 0.0 { fail js.range_error(mut p, "$name can't be negative.") }
+                numbers.push(if v.is_undefined() { js.NULL } else { js.Value.num(n) })
+            }
+            if numbers[0].is_num() && numbers[1].is_num() && numbers[1].as_num() < numbers[0].as_num() { fail js.range_error(mut p, "requested can't be less than quota.") }
+            let o = new_quota_error(mut p, message, numbers[0], numbers[1])
+            p.vm.replace_proto(o, proto)
+            return o.value()
+        }
+        .MutationObserver => { return new_observer(mut p, a, proto)? }
+        .CustomElementRegistry => { return add_registry(mut p, proto).value() }
+        _ => { return construct_custom(mut p, x, a, proto)? }
+    }
+    let v = wrap(mut p, n)
+    if p.vm.proto_of(v.as_obj()) != proto { p.vm.replace_proto(v.as_obj(), proto) }
+    v
+}
+
+/// `new Image(width, height)`, `new Audio(address)`, `new Option(text, value, defaultSelected, selected)`
+priv fn construct_short(mut p: page.Page, tag: dom.Tag, a: js.Args) -> js.Value fails { js.Throw } {
+    if a.new_target.is_undefined() { fail js.type_error(mut p, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    let n = p.dom.new_element(tag.text())
+    let given: Vec<Option<str>> = []
+    for i in 0..2u32 { given.push(if p.vm.arg(a, i).is_undefined() { .None } else { .Some(text_arg(mut p, a, i)?) }) }
+    match tag {
+        .Img => for i in 0..2u64 {
+            if given[i] is .Some(v) { p.dom.set_attr(n, if i == 0 { "width" } else { "height" }, "${parse_int(v) ?? 0}") }
+        }
+        .Audio => {
+            p.dom.set_attr(n, "preload", "auto")
+            if given[0] is .Some(v) { p.dom.set_attr(n, "src", v.clone()) }
+        }
+        _ => {
+            if given[0] is .Some(v) { p.dom.replace_children_with_text(n, v.clone()) }
+            if given[1] is .Some(v) { p.dom.set_attr(n, "value", v.clone()) }
+            if p.vm.to_bool(p.vm.arg(a, 2)) { p.dom.set_attr(n, "selected", "") }
+            if a.len > 2 { p.dom.set_selected(n, p.vm.to_bool(p.vm.arg(a, 3))) }
+        }
+    }
+    changed(mut p)?
+    wrap(mut p, n)
+}
+
+/// `new DOMParser().parseFromString(text, type)`
+priv fn parse_from_text(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
+    need(mut p, a, 2)?
+    let text = sink_text(mut p, p.vm.arg(a, 0), .Html, "DOMParser parseFromString")?
+    let media = text_arg(mut p, a, 1)?
+    match media {
+        "text/html" => {
+            let doc = p.dom.new_document("")
+            write_to(mut p, doc, text, false)
+            wrap(mut p, doc)
+        }
+        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => {
+            let doc = p.dom.new_document(media)
+            parse_xml(mut p, doc, text) catch {
+                dom.BadXml { message, at } => {
+                    p.dom.replace(doc, dom.NONE, dom.NONE)
+                    let problem = p.dom.new_element_of("http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror")
+                    let line = text[..text.floor_char_boundary(at)].count("\n") + 1
+                    p.dom.append(doc, problem)
+                    p.dom.replace_children_with_text(problem, "error on line $line: $message")
+                }
+            }
+            wrap(mut p, doc)
+        }
+        _ => { fail js.type_error(mut p, "The provided value '$media' is not a valid enum value of type SupportedType.") }
+    }
+}
+
+/// Parses `text` as the XML of a document that scripts made. Its scripts never run, wherever they go later.
+priv fn parse_xml(mut p: page.Page, doc: dom.NodeId, text: str) fails { dom.BadXml } {
+    p.dom.parse_xml(doc, text)?
+    let n = p.dom.following(doc, doc)
+    while n.is_some() {
+        if p.dom.is_element(n) && p.dom.tag_name(n) == "script" { p.dom.nodes[n.i].flags |= dom.STARTED }
+        n = p.dom.following(n, doc)
+    }
+}
+
+/// What scripts write piece by piece: a document without a window, or what goes into a stream of `streamHTML` and its kin.
+pub struct Writing {
+    /// The number of the stream, or 0 for a document.
+    id: u32
+    /// The document, or what the stream goes into.
+    doc: dom.NodeId
+    parser: htm.Parser
+    /// A script has to run before the parser can go on.
+    waits: bool = false
+    /// The last script that the parser came to, and those that run at the end.
+    script: dom.NodeId = dom.NONE
+    late: Vec<dom.NodeId> = []
+}
+
+pub fn Writing.held(w: Writing) -> Vec<dom.NodeId> {
+    let out = w.parser.holds()
+    out.push(w.doc)
+    if w.script.is_some() { out.push(w.script) }
+    out.append_copy(w.late)
+    out
+}
+
+/// Whether a stream still reads what is in an element, or decides when a script runs.
+pub fn is_streamed(p: page.Page, n: dom.NodeId) -> bool { p.web.api.writings.any { w => w.script == n || w.parser.is_inside(n) || w.late.contains(n) } }
+
+/// `n.streamHTML(options)` and its kin: a WritableStream whose HTML goes to its place as it comes.
+priv fn stream_html(mut p: page.Page, n: dom.NodeId, spot: HtmlSpot, is_safe: bool, name: str, a: js.Args) -> js.Value fails { js.Throw } {
+    // As in `put_html`.
+    if is_safe || !p.dom.guards_sinks { let _ = spot_for_stream(mut p, n, spot, name)? }
+    let how = reading_in(mut p, p.vm.arg(a, 0), is_safe, "${owner_of_html(p.dom, n, spot)} $name", true, false)?
+    let into = spot_for_stream(mut p, n, spot, name)?
+    let context = html_context(p.dom, into)
+    let parser = htm.Parser.inside(mut p.dom, context, scripts_run_in(p, p.dom.nodes[context.i].doc), into)
+    parser.go_before(match spot { .Prepend => p.dom.nodes[into.i].first, .Before => n, .After | .Replace => p.dom.nodes[n.i].next, _ => dom.NONE }, how.runs)
+    parser.allow_shadows()
+    if how.cleans { parser.clean(mut p.web.api.rules) }
+    // The next one makes them anew.
+    p.web.api.rules_text = ""
+    let id = p.take_id()
+    p.web.api.writings.push(Writing { id, doc: into, parser: move parser })
+    if spot is .Set | .Replace {
+        leave_focus(mut p, n, spot == .Set)
+        if spot == .Set { p.dom.replace(into, dom.NONE, dom.NONE) } else if p.dom.nodes[n.i].parent == into { p.dom.remove(n) }
+        changed(mut p)?
+    }
+    let f = part_value(mut p, "sanitizer", "streamOf")
+    js.call(mut p, f, js.UNDEFINED, [js.Value.int(id.to_u64())])?
+}
+
+/// What the HTML of a stream goes into.
+priv fn spot_for_stream(mut p: page.Page, n: dom.NodeId, spot: HtmlSpot, name: str) -> dom.NodeId fails { js.Throw } {
+    let into = spot_for_html(mut p, n, spot, name)?
+    if into.is_none() { fail dom_error(mut p, "HierarchyRequestError", "Failed to execute '$name': there is nothing around it.") }
+    if p.dom.is_script(html_context(p.dom, into)) { fail dom_error(mut p, "NotSupportedError", "Failed to execute '$name': a script can't get HTML.") }
+    into
+}
+
+priv fn drop_stream(mut p: page.Page, id: u32) {
+    let i = p.web.api.writings.find_index({ w => w.id == id }) ?? return
+    let w = p.web.api.writings.try_remove(i) ?? return
+    w.parser.abort(mut p.dom)
+    if w.waits { p.forget_script(w.script) }
+}
+
+/// More for a stream, or its end. Gives the script that has to run before it goes on, `true` once all is read, or `undefined`. `goes_on`: that
+/// script ran.
+priv fn feed_stream(mut p: page.Page, id: u32, text: str, is_last: bool, goes_on: bool) -> js.Value fails { js.Throw } {
+    let i = p.web.api.writings.find_index({ w => w.id == id }) ?? return js.UNDEFINED
+    let is_lost = !is_last && !goes_on && p.web.api.writings[i].parser.has_moved(p.dom)
+    if !is_lost {
+        p.web.api.writings[i].parser.feed(text)
+        if is_last { p.web.api.writings[i].parser.end() }
+        if p.web.api.writings[i].waits && !goes_on { return js.UNDEFINED }
+        p.web.api.writings[i].waits = true
+    }
+    loop {
+        // What runs meanwhile can end this stream, and begin others.
+        let k = p.web.api.writings.find_index({ w => w.id == id }) ?? return js.UNDEFINED
+        let step: htm.Step = .Hungry
+        if !is_lost {
+            step = p.web.api.writings[k].parser.run(mut p.dom, scripts_run_in(p, p.dom.nodes[html_context(p.dom, p.web.api.writings[k].doc).i].doc))
+            p.web.api.writings[k].script = if step is .Script(n) { n } else { dom.NONE }
+            is_lost = p.web.api.writings[k].parser.is_lost()
+        }
+        if is_lost { drop_stream(mut p, id) }
+        changed(mut p)?
+        if is_lost { fail dom_error(mut p, "HierarchyRequestError", "The node that the HTML goes before was moved.") }
+        match step {
+            .Hungry => {
+                if p.web.api.writings.find_index({ w => w.id == id }) is .Some(k) { p.web.api.writings[k].waits = false }
+                return js.UNDEFINED
+            }
+            .Script(n) => match p.prepare_streamed(n) {
+                .Over => {}
+                .Late => { if p.web.api.writings.find_index({ w => w.id == id }) is .Some(k) { p.web.api.writings[k].late.push(n) } }
+                .First => return wrap(mut p, n)
+            }
+            // Only the parser of the page's own document asks for these.
+            .Custom | .Placed | .Link(_) => {}
+            .Done => {
+                let k = p.web.api.writings.find_index({ w => w.id == id }) ?? return js.TRUE
+                let w = p.web.api.writings.try_remove(k) ?? return js.TRUE
+                for n in w.late { p.prepare(n, false) }
+                return js.TRUE
+            }
+        }
+    }
+}
+
+/// `doc.open()` for such a document.
+priv fn open_apart(mut p: page.Page, doc: dom.NodeId) {
+    close_apart(mut p)
+    p.dom.replace(doc, dom.NONE, dom.NONE)
+    let parser = htm.Parser.new()
+    parser.root = doc
+    p.web.api.writings.push(Writing { id: 0, doc, parser })
+}
+
+/// `doc.write(text)`. The parser waits for more until somebody closes the document, or writes another one.
+priv fn write_apart(mut p: page.Page, doc: dom.NodeId, text: str) {
+    if !p.web.api.writings.any({ w => w.id == 0 && w.doc == doc }) { open_apart(mut p, doc) }
+    let i = p.web.api.writings.find_index({ w => w.id == 0 }) ?? return
+    p.web.api.writings[i].parser.write(text)
+    while p.web.api.writings[i].parser.run_written(mut p.dom, false) is .Script(n) { p.dom.nodes[n.i].flags |= dom.STARTED }
+}
+
+/// `doc.close()`
+priv fn close_apart(mut p: page.Page) {
+    let i = p.web.api.writings.find_index({ w => w.id == 0 }) ?? return
+    let w = p.web.api.writings.try_remove(i) ?? return
+    w.parser.end()
+    while w.parser.run(mut p.dom, false) is .Script(n) { p.dom.nodes[n.i].flags |= dom.STARTED }
+}
+
+/// Nobody can write a document in XML, nor can the constructor of a custom element that its parser waits for.
+priv fn need_html(mut p: page.Page, doc: dom.NodeId, name: str) fails { js.Throw } {
+    if doc == dom.DOCUMENT && p.web.custom.for_parser != 0 { fail dom_error(mut p, "InvalidStateError", "Failed to execute '$name' on 'Document': Custom Element constructor should not use $name().") }
+    if !p.dom.nodes[doc.i].text.is_empty() { fail dom_error(mut p, "InvalidStateError", "Failed to execute '$name' on 'Document': Only HTML documents support $name().") }
+}
+
+/// Parses `text` as the HTML of a document that scripts made. Its scripts never run. `is_new`: for `parseHTML` and its kin, where templates can
+/// become shadow roots.
+priv fn write_to(mut p: page.Page, doc: dom.NodeId, text: str, is_new: bool, how: Reading = Reading {}) {
+    let parser = htm.Parser.new()
+    parser.root = doc
+    if is_new { parser.allow_shadows() }
+    if how.cleans { parser.clean(mut p.web.api.rules) }
+    parser.feed(text)
+    parser.end()
+    while parser.run(mut p.dom, false) is .Script(n) { p.dom.nodes[n.i].flags |= dom.STARTED }
+    if how.cleans { parser.clean(mut p.web.api.rules) }
+}

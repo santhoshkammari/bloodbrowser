@@ -1,0 +1,672 @@
+/// Painting text: glyphs and their shadows, the selection and the caret.
+namespace layout
+
+/// Behind what is selected and of its letters, unless the page or the user says otherwise, and the same for what the address of the page is about.
+const PICKED: (css.Color, Option<css.Color>) = (css.Color { rgba: 0x0041_C6CC }, .Some(css.WHITE))
+const AIMED: (css.Color, Option<css.Color>) = (css.Color { rgba: 0xE9D2_FDFF }, .Some(css.BLACK))
+/// Behind what was found, whose text keeps its colour.
+const FOUND: [css.Color; 2] = [css.Color { rgba: 0xFFE0_82FF }, css.Color { rgba: 0x6B52_00FF }]
+/// The same over text that nobody sees: it stands for that in a picture below, which has to show through.
+const FOUND_THIN: css.Color = css.Color { rgba: 0xFFC4_0066 }
+
+/// By node: whether some of its text is selected. Empty without a selection.
+priv fn selected_nodes(d: dom.Dom, state: PaintState) -> Vec<bool> {
+    if state.from == state.to || state.from.node.is_none() || state.to.node.is_none() { return [] }
+    let out = Vec.filled<bool>(d.nodes.len(), false)
+    let (w, is_in) = (css.FlatWalk.over(dom.DOCUMENT), false)
+    while w.next(d) is .Some((n, _)) {
+        is_in = is_in || n == state.from.node
+        out[n.i] = is_in
+        if is_in && n == state.to.node { return out }
+    }
+    // It ends before it starts, so there is no text in it.
+    []
+}
+
+/// The bytes of a text node with that style that are selected.
+priv fn chosen_bytes(w: Scene, n: dom.NodeId, s: css.Style) -> (u32, u32) {
+    if n.i >= w.selected.len() || !w.selected[n.i] || s.user_select == .None { return (0, 0) }
+    (if n == w.state.from.node { w.state.from.at } else { 0 }, if n == w.state.to.node { w.state.to.at } else { std.u32.MAX })
+}
+
+/// What lies behind a text in a drawing, from which of its bytes to which, from the bottom to the top.
+pub fn grounds_behind(w: Scene, n: dom.NodeId, s: css.Style) -> Vec<(u32, u32, css.Color)> {
+    let out: Vec<(u32, u32, css.Color)> = []
+    if w.state.lit.parts.get_view(n.i) is .Some(all) { for i in 0..all.len() { out.push((all[i].from, all[i].to, ground_of_lit(w, all[i].style, s, if all[i].aimed { AIMED.0 } else { css.TRANSPARENT }))) } }
+    let color = FOUND[if s.scheme.dark || w.dark { 1 } else { 0 }]
+    if w.state.marks.get_view(n.i) is .Some(marks) { for i in 0..marks.len() { out.push((marks[i].0, marks[i].1, color)) } }
+    let (from, to) = chosen_bytes(w, n, s)
+    if from < to { out.push((from, to, ground_of_lit(w, w.state.lit.chosen.get_cloned(n.i) ?? 0, s, picked_in(w, s).0))) }
+    out
+}
+
+/// What lies behind selected text in the style `s`, and the colour that its letters get, if they get one.
+fn picked_in(w: Scene, s: css.Style) -> (css.Color, Option<css.Color>) {
+    if w.state.picked is .Some((light, dark)) { (if s.scheme.dark || w.dark { dark } else { light }, .None) } else { PICKED }
+}
+
+/// The colour that the style of a highlight has behind a text in the style `s`, or its `own` if the page gives it none.
+priv fn ground_of_lit(w: Scene, style: u32, s: css.Style, own: css.Color) -> css.Color {
+    let lit: view css.Style = w.s.c.styles[style]
+    if style == 0 || !lit.dressed { own } else if lit.background_color == css.BELOW { s.ink() } else { lit.background_color }
+}
+
+/// The part of a run's text that is selected, as bytes of it.
+priv fn selected_part(w: Scene, r: u32) -> (u64, u64) {
+    let d = w.s.d
+    let run = w.s.t.runs[r]
+    let n = run.node
+    let (from, to) = if d.is_element(n) { field_part(w, n) } else { chosen_bytes(w, n, w.s.c.styles[run.style]) }
+    if from >= run.to || to <= run.from { return (0, 0) }
+    (shown_at(run, from), shown_at(run, to))
+}
+
+/// The bytes that are selected of what a field shows: what somebody chose in there, or all of it if it is among what is selected on the page.
+priv fn field_part(w: Scene, n: dom.NodeId) -> (u32, u32) {
+    let d = w.s.d
+    if n == d.focus && w.field.0 < w.field.1 { return w.field }
+    if n.i < w.selected.len() && w.selected[n.i] && (d.is_text_field(n) || d.is_tag(n, .Select)) && w.s.c.style(n).user_select != .None { (0, std.u32.MAX) } else { (0, 0) }
+}
+
+/// Where byte `at` of the node's text is in the text of a run. The bytes of both are in step, or the
+/// run is a single character.
+priv fn shown_at(run: Run, at: u32) -> u64 {
+    let n = run.text.len()
+    if at <= run.from { 0 } else if at >= run.to { n } else if (run.to - run.from).to_u64() == n { (at - run.from).to_u64() } else { 0 }
+}
+
+/// The byte of the node's text that is at byte `at` of the text of a run.
+priv fn source_at(run: Run, at: u64) -> u32 {
+    if (run.to - run.from).to_u64() == run.text.len() { run.from + at.to_u32() } else if at == 0 { run.from } else { run.to }
+}
+
+priv fn next_char(text: [u8], i: u64) -> u64 {
+    let out = i + 1
+    while out < text.len && text[out] & 0xC0 == 0x80 { out += 1 }
+    out
+}
+
+/// How far from the start of a run byte `at` of its text is.
+priv fn x_in_run(t: Tree, run: Run, at: u64) -> f32 {
+    let glyphs = t.glyphs.view_of()[run.glyphs.from.to_u64()..(run.glyphs.from + run.glyphs.len).to_u64()]
+    let x = 0.0f64
+    let next: u64 = 0
+    // Where the characters of a glyph end in a text that is read from right to left: where those of the glyph before it start.
+    let (first, end) = (run.text.len(), run.text.len())
+    for i in 0..glyphs.len {
+        let g = glyphs[i]
+        // A ligature is as wide as its characters together.
+        if run.back {
+            if g.at.to_u64() != first {
+                end = first
+                first = g.at.to_u64()
+            }
+            if first >= at { x += g.advance.to_f64() } else if at < end { x += g.advance.to_f64() * (1.0 - share_before(run.text, first, end, at)) }
+            continue
+        }
+        if g.at >= at { break }
+        if next <= i {
+            next = i + 1
+            while next < glyphs.len && glyphs[next].at == g.at { next += 1 }
+        }
+        let end: u64 = if next < glyphs.len { glyphs[next].at.to_u64() } else { run.text.len() }
+        x += g.advance.to_f64() * if at >= end { 1.0 } else { share_before(run.text, g.at.to_u64(), end, at) }
+    }
+    x.to_f32()
+}
+
+/// From where to where a part of a run's text is, counted from the start of the run. It covers all 64ths of a pixel that it touches.
+priv fn reach_in_run(t: Tree, run: Run, from: u64, to: u64) -> (f32, f32) {
+    let (a, b) = (run.x + x_in_run(t, run, out_of_letter(run.text, from, false)), run.x + x_in_run(t, run, if from == to { from } else { out_of_letter(run.text, to, true) }))
+    let left = (a.min(b) * 64.0).floor() / 64.0
+    (left - run.x, if a == b { left - run.x } else { up_to_64ths(a.max(b)) - run.x })
+}
+
+/// How much of a glyph that stands for the text between two bytes is before byte `at`: all of its letters have the same part.
+priv fn share_before(text: str, from: u64, to: u64, at: u64) -> f64 {
+    let (i, all, before) = (from, 0u32, 0u32)
+    while i < to {
+        // What nobody sees takes none.
+        if i == from || !font.is_hidden(text.scalar_at(i)) {
+            all += 1
+            if i < at { before += 1 }
+        }
+        i = std.text.next_grapheme_bytes(text, i)
+    }
+    before.to_f64() / std.num.max(all, 1).to_f64()
+}
+
+/// Byte `at`, or where the letter begins or `ends` that it is in the middle of. A non-joiner is on its own.
+priv fn out_of_letter(text: str, at: u64, ends: bool) -> u64 {
+    if at == 0 || at >= text.len() || text.byte(at) == 0xE2 && text.scalar_at(at) == 0x200C { return at }
+    let from = std.text.prev_grapheme_bytes(text, at)
+    let to = std.text.next_grapheme_bytes(text, from)
+    if to <= at { at } else if ends { to } else { from }
+}
+
+/// The byte of a run's text whose edge is nearest to `x`, counted from the start of the run.
+priv fn byte_at(t: Tree, run: Run, x: f32) -> u64 {
+    let text: [u8] = run.text
+    // The first byte that isn't before `x`. A run can be the whole of a file, so it isn't tried byte by
+    // byte.
+    let (lo, hi) = (0u64, text.len)
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        let at = x_in_run(t, run, middle)
+        if if run.back { at > x } else { at < x } { lo = middle + 1 } else { hi = middle }
+    }
+    while lo < text.len && text[lo] & 0xC0 == 0x80 { lo += 1 }
+    if lo == 0 { return 0 }
+    // Only edges of letters with all of their signs count: the one before, and the next.
+    let before = run.text.prev_grapheme(lo)
+    let after = run.text.next_grapheme(before)
+    if (x_in_run(t, run, before) - x).abs() < (x_in_run(t, run, after) - x).abs() { before } else { after }
+}
+
+/// One run of text with everything that belongs to it.
+pub fn Painter.text(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step) {
+    if w.s.c.styles[w.s.t.runs[step.run].style].visibility != .Visible { return }
+    let (seat, line) = (w.s.seats[step.b.i], w.s.t.lines[step.line])
+    // An inline element that sticks takes its text along.
+    p.enter(w, w.s.seats[w.s.t.runs[step.run].parent.i].inner)
+    if line.turn == .None { return p.text_at(w, mut fonts, step, seat.left + line.x, seat.top + line.y) }
+    let before = p.lie(line, seat.left, seat.top)
+    p.text_at(w, mut fonts, step, 0.0, 0.0)
+    p.get_up(before)
+}
+
+/// Turns everything so that a line lies before the reader, with its start in the corner. Answers how it was, for `get_up`.
+fn Painter.lie(mut p: Painter, line: Line, left: f32, top: f32) -> (paint.Matrix, Area) {
+    let way = line.matrix(left, top)
+    let (m, seen) = (p.m, p.seen)
+    p.canvas.save()
+    p.canvas.transform(way)
+    p.m = m.after(way)
+    if way.inverse() is .Some(back) { p.seen = seen.through(back) }
+    (m, seen)
+}
+
+fn Painter.get_up(mut p: Painter, before: (paint.Matrix, Area)) {
+    p.canvas.restore()
+    p.m = before.0
+    p.seen = before.1
+}
+
+/// The colour `ink` for the text of a style.
+fn Scene.ink(w: Scene, s: css.Style, ink: css.Color) -> css.Color { if w.state.bare { readable(w.s.c, s, ink) } else { ink } }
+
+/// The same on paper without backgrounds: what is too pale for white paper is darker there, as much as the Web Content Accessibility Guidelines ask of text, unless the
+/// page wants to be printed exactly.
+fn readable(c: css.Css, s: css.Style, ink: css.Color) -> css.Color {
+    if contrast(ink, css.WHITE) >= 4.5 || c.says(s, .PrintColorAdjust, "exact") { return ink }
+    // In parts of light, less of each keeps the hue. This is how much may come from the ink, and how much does.
+    let (w, by) = (ink.wide().to(.SrgbLinear), ((1.05 / 4.5 - 0.05) / (0.05 * contrast(ink, css.BLACK) - 0.05)).to_f64())
+    css.Wide { v: [w.v[0] * by, w.v[1] * by, w.v[2] * by], ..w }.color()
+}
+
+/// The same on a line whose corner is there, now that the canvas is turned like it.
+priv fn Painter.text_at(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step, start: f32, top: f32) {
+    let t = w.s.t
+    let run = t.runs[step.run]
+    let own: view css.Style = w.s.c.styles[run.style]
+    let fitted: Vec<css.Style> = if run.fit == 1.0 { [] } else { [css.Style { font_size: own.font_size * run.fit, ..own.to_owned() }] }
+    let s: view css.Style = if fitted.is_empty() { own } else { fitted[0] }
+    // Many websites want letters as thin as the font has them. Chrome and Safari listen to that on a Mac, where they are thicker otherwise.
+    let (strength, stripes) = (p.canvas.grid.strength, p.canvas.grid.stripes)
+    if stripes != .None && !w.s.has_ground(step, w.state.clear) { p.canvas.grid.stripes = .None }
+    if strength.grows && (w.s.c.says(s, .FontSmoothing, "antialiased") || w.s.c.says(s, .FontSmoothing, "none")) { p.canvas.grid.strength = paint.Strength {} }
+    // The hint in a text field has no box of its own that could be drawn aside.
+    let faint = (s.opacity < 1.0 || s.filter != 0) && t.boxes[step.b.i].kind == .Replaced && run.style != t.boxes[step.b.i].style
+    if faint { p.canvas.push_effects(s.opacity.max(0.0), w.s.effects(mut fonts, w.images, step.b, s.filter, p.m.scale()), paint.IDENTITY, .Below) }
+    let m = p.m
+    let line = t.lines[step.line]
+    let (_, high) = line.size()
+    let x = start + run.x
+    let base = upright_y(top + run.y, m)
+    let glyphs = t.glyphs.view_of()[run.glyphs.from.to_u64()..(run.glyphs.from + run.glyphs.len).to_u64()]
+    let stood = if run.stand == .Along { [] } else { stood_glyphs(glyphs, run.stand) }
+    if run.stand != .Along { glyphs = stood.view_of() }
+    let masks = p.one_ink.is_some()
+    let ink = p.one_ink ?? w.ink(s, s.ink())
+    let layers: Vec<Layer> = if masks { [] } else { layers_over(w, mut fonts, step, s) }
+    if !masks { p.canvas.tell(run.text) }
+    let left = p.whole_left(x)
+    let lines = p.lines_of(w, mut fonts, step, x, left, base, start, top)
+    if s.text_shadow != 0 && !masks { p.shade(w, mut fonts, step, s, s.text_shadow, s.color, glyphs, x, x + run.width, base, left, lines) }
+    // The lines of the highlights, and the whole pixel that they start from.
+    let more: Vec<(f32, Vec<TextLine>)> = []
+    for i in 0..layers.len() {
+        let l = layers[i]
+        let (a, b) = reach_in_run(t, run, l.from, l.to)
+        // A highlight is as high as an element there would be, and what is selected or found at least as the line.
+        let y = top + run.y
+        let area = Area { left: x + a, top: y - run.ascent, right: x + b, bottom: y + run.descent }
+        if l.tall {
+            area.top = area.top.min(top)
+            area.bottom = area.bottom.max(top + high)
+            if run.back { area.left -= l.beyond } else { area.right += l.beyond }
+        }
+        // What is selected has colours that go together. On any other ground letters that keep theirs were readable before.
+        p.draws(w, .Keep)
+        p.canvas.fill_rect(snapped(area, m).rect(), .Color(l.ground))
+        if w.dark && l.style != 0 && !is_clear(l.ground) { p.canvas.lay_picture(area.rect(), .None) }
+        p.draws(w, .Ink)
+        if l.style == 0 { continue }
+        let lit: view css.Style = w.s.c.styles[l.style]
+        let below = ink_over(layers.view_of()[..i + 1], l.from) ?? ink
+        let own = p.lines_over(w, mut fonts, step, s, lit, below, x, x + a, x + b)
+        if lit.text_shadow != 0 {
+            let (first, pen) = (0u64, x)
+            while first < glyphs.len && !(glyphs[first].at >= l.from && glyphs[first].at < l.to) {
+                pen += glyphs[first].advance
+                first += 1
+            }
+            let end = first
+            while end < glyphs.len && glyphs[end].at >= l.from && glyphs[end].at < l.to { end += 1 }
+            p.shade(w, mut fonts, step, s, lit.text_shadow, below, glyphs[first..end], pen, x + b, base, p.whole_left(x + a), own)
+        }
+        if !own.is_empty() { more.push((p.whole_left(x + a), move own)) }
+    }
+    let caret: Option<u64> = if masks { .None } else { caret_in(w, step.run) }
+    if caret is .Some(at) && s.caret.shape == .Block { p.caret_at(w, mut fonts, run, s, at, x, base) }
+    p.own_lines(t, run, layers, lines, false, x, left, base)
+    for (left, some) in more { p.text_lines(some, false, left, base, .None) }
+    let (pen, foot) = p.stand_at(run.stand, x, base)
+    let i: u64 = 0
+    while i < glyphs.len {
+        let color = ink_over(layers, glyphs[i].at.to_u64())
+        let bare = is_lit(layers, glyphs[i].at.to_u64())
+        let (begin, after) = (i, pen)
+        while i < glyphs.len && (layers.is_empty() || ink_over(layers, glyphs[i].at.to_u64()) == color && is_lit(layers, glyphs[i].at.to_u64()) == bare) {
+            after += glyphs[i].advance
+            i += 1
+        }
+        // Highlights have no line around letters.
+        p.draws(w, if color.is_some() { .Keep } else { .Ink })
+        if bare { p.canvas.draw_glyphs(mut fonts, glyphs[begin..i], s.font_size, pen, foot, color ?? ink) } else { p.letters(mut fonts, glyphs[begin..i], s, pen, foot, color ?? ink) }
+        pen = after
+    }
+    p.draws(w, .Ink)
+    if run.stand != .Along { p.canvas.restore() }
+    if s.marks.sign != .None { p.marks(w, mut fonts, step, s, layers, x, base) }
+    p.own_lines(t, run, layers, lines, true, x, left, base)
+    for (left, some) in more { p.text_lines(some, true, left, base, .None) }
+    if !masks && w.state.draft is .Some((n, a, b)) && n == run.node.i && a < run.to && b > run.from {
+        let (a, b) = (x_in_run(t, run, shown_at(run, a)), x_in_run(t, run, shown_at(run, b)))
+        let below = base + (run.descent * 0.5).max(1.0)
+        p.canvas.fill_rect(snapped(Area { left: x + a.min(b), top: below, right: x + a.max(b), bottom: below + (s.font_size / 14.0).max(1.0) }, m).rect(), .Color(ink))
+    }
+    if faint { p.canvas.pop_layer() }
+    if caret is .Some(at) && s.caret.shape != .Block { p.caret_at(w, mut fonts, run, s, at, x, base) }
+    p.canvas.grid.strength = strength
+    p.canvas.grid.stripes = stripes
+}
+
+/// Something that lies over a part of a run, by the bytes of its text: a highlight, what was found, or the selection.
+@derive(Copy)
+priv struct Layer {
+    from: u64
+    to: u64
+    ground: css.Color
+    /// The colour of the letters, unless it stays that below.
+    ink: Option<css.Color>
+    /// Of a highlight, or 0.
+    style: u32
+    /// It covers the whole height of the line, and as much behind its end.
+    tall: bool = false
+    beyond: f32 = 0.0
+}
+
+
+/// All that lies over a run in the style `s`, from the bottom to the top.
+priv fn layers_over(w: Scene, mut fonts: font.Fonts, step: Step, s: css.Style) -> Vec<Layer> {
+    let run = w.s.t.runs[step.run]
+    let out: Vec<Layer> = []
+    if w.state.lit.parts.get_view(run.node.i) is .Some(all) {
+        for i in 0..all.len() {
+            let x = all[i]
+            if x.from < run.to && x.to > run.from { put_layer(mut out, w, s, shown_at(run, x.from), shown_at(run, x.to), x.style, if x.aimed { .Some(AIMED) } else { .None }) }
+        }
+    }
+    let (from, to) = selected_part(w, step.run)
+    if w.state.marks.get_view(run.node.i) is .Some(marks) {
+        let is_thin = is_clear(s.ink())
+        let ground = if is_thin { FOUND_THIN } else if s.scheme.dark || w.dark { FOUND[1] } else { FOUND[0] }
+        for i in 0..marks.len() {
+            let (a, b) = (shown_at(run, marks[i].0), shown_at(run, marks[i].1))
+            // Together with the selection it would hide what is below.
+            if marks[i].0 >= run.to || marks[i].1 <= run.from || is_thin && a >= from && b <= to { continue }
+            out.push(Layer { from: a, to: b, ground, ink: .None, style: 0, tall: true })
+        }
+    }
+    if from < to {
+        let first = out.len()
+        put_layer(mut out, w, s, from, to, w.state.lit.chosen.get_cloned(run.node.i) ?? 0, .Some(picked_in(w, s)))
+        for i in first..out.len() { out[i].tall = true }
+        if to == run.text.len() && ends_selected(w, step) { out[out.len() - 1].beyond = wide_as_space(mut fonts, s) }
+    }
+    out
+}
+
+/// How much of what is selected shows behind the end of a line.
+priv fn wide_as_space(mut fonts: font.Fonts, s: css.Style) -> f32 {
+    let space: Vec<font.Glyph> = []
+    fonts.shape_line(s.font(), s.font_size, " ", false, mut space)
+    space.fold(0.0f32, { sum, g => sum + g.advance })
+}
+
+/// Whether the break that ends a line is selected.
+priv fn takes_break(w: Scene, feed: Feed) -> bool {
+    if feed.node.is_none() { return false }
+    let is_field = w.s.d.is_element(feed.node) && !w.s.d.is_tag(feed.node, .Br)
+    let (from, to) = if is_field { field_part(w, feed.node) } else { chosen_bytes(w, feed.node, w.s.c.styles[feed.style]) }
+    from <= feed.at && feed.at < to
+}
+
+/// Whether what is selected goes on behind the line that ends with a run.
+priv fn ends_selected(w: Scene, step: Step) -> bool {
+    let (t, state) = (w.s.t, w.state)
+    let run: view Run = t.runs[step.run]
+    let line = t.lines[step.line]
+    if step.run + 1 != line.runs.from + line.runs.len || run.back != (w.style(step.b).direction == .Rtl) { return false }
+    let is_last = if run.back { run.x < 0.5 } else { run.x + run.width > line.size().0 - 0.5 }
+    if !is_last || line.feed.node.is_some() { return is_last && takes_break(w, line.feed) }
+    if w.s.d.is_element(run.node) { return field_part(w, run.node).1 > run.to }
+    // Spaces at the end of a text are nothing that goes on.
+    run.node != state.to.node || state.to.at > run.to && w.s.d.nodes[run.node.i].text[run.to.to_u64()..state.to.at.to_u64()].trim() != ""
+}
+
+/// The break that ends a line, if it is selected: as wide as a space, and as high as the line. Where the text before it is selected, too, that shows it.
+fn Painter.break_mark(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step) {
+    let (line, seat) = (w.s.t.lines[step.line], w.s.seats[step.b.i])
+    let s: view css.Style = w.s.c.styles[line.feed.style]
+    if s.visibility != .Visible || !takes_break(w, line.feed) { return }
+    if line.runs.len > 0 {
+        let run = line.runs.from + line.runs.len - 1
+        let (from, to) = selected_part(w, run)
+        if from < to && to == w.s.t.runs[run].text.len() && ends_selected(w, Step { run, ..step }) { return }
+    }
+    let x = line.feed.x
+    let end = x + wide_as_space(mut fonts, s) * if w.style(step.b).direction == .Rtl { -1.0 } else { 1.0 }
+    p.enter(w, seat.inner)
+    let before = p.lie(line, seat.left, seat.top)
+    p.canvas.fill_rect(snapped(Area { left: x.min(end), top: 0.0, right: x.max(end), bottom: line.size().1 }, p.m).rect(), .Color(ground_of_lit(w, w.state.lit.chosen.get_cloned(line.feed.node.i) ?? 0, s, picked_in(w, s).0)))
+    p.get_up(before)
+}
+
+/// Puts a highlight of the style number `style` on top. `own`: the colours behind and of the letters that it has unless the page gives
+/// it one. Where it goes by the colour below it, it is cut where that changes.
+priv fn put_layer(mut out: Vec<Layer>, w: Scene, s: css.Style, from: u64, to: u64, style: u32, own: Option<(css.Color, Option<css.Color>)>) {
+    let lit: view css.Style = w.s.c.styles[style]
+    if own is .Some((ground, ink)) && (style == 0 || !lit.dressed) { return out.push(Layer { from, to, ground, ink, style }) }
+    if lit.color != css.BELOW { return out.push(Layer { from, to, ground: lit.background_color, ink: .Some(lit.color), style }) }
+    let cuts: Vec<u64> = [from, to]
+    for l in out { if l.ink.is_some() { for x in [l.from, l.to] { if x > from && x < to { cuts.push(x) } } } }
+    cuts.sort()
+    cuts.dedup()
+    for i in 1..cuts.len() {
+        let ground = if lit.background_color == css.BELOW { ink_over(out, cuts[i - 1]) ?? s.ink() } else { lit.background_color }
+        out.push(Layer { from: cuts[i - 1], to: cuts[i], ground, ink: .None, style })
+    }
+}
+
+/// The colour that the layers give the letter at a byte, if one does.
+priv fn ink_over(layers: [Layer], at: u64) -> Option<css.Color> {
+    let out: Option<css.Color> = .None
+    for l in layers { if l.ink.is_some() && at >= l.from && at < l.to { out = l.ink } }
+    out
+}
+
+priv fn is_lit(layers: [Layer], at: u64) -> bool { layers.any({ l => !l.tall && at >= l.from && at < l.to }) }
+
+/// The lines that a text has itself. Where a layer has a colour for the letters they take it too.
+priv fn Painter.own_lines(mut p: Painter, t: Tree, run: Run, layers: Vec<Layer>, lines: Vec<TextLine>, through: bool, x: f32, left: f32, base: f32) {
+    if lines.is_empty() { return }
+    let cuts: Vec<u64> = [0, run.text.len()]
+    for l in layers { if l.ink.is_some() { cuts.append_copy([l.from, l.to]) } }
+    if cuts.len() == 2 { return p.text_lines(lines, through, left, base, p.one_ink) }
+    cuts.sort()
+    cuts.dedup()
+    for i in 1..cuts.len() {
+        let (a, b) = reach_in_run(t, run, cuts[i - 1], cuts[i])
+        p.canvas.save()
+        p.canvas.clip_rect(snapped(Area { left: x + a, right: x + b, ..p.seen }, p.m).rect())
+        p.text_lines(lines, through, left, base, ink_over(layers, cuts[i - 1]))
+        p.canvas.restore()
+    }
+}
+
+/// The shadows of a part of a run that goes from `x` to `end`, by their number in `Css.shadows`, with those of its lines. `s` is the
+/// style of the text.
+priv fn Painter.shade(
+    mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step, s: css.Style, shadows: u32, ink: css.Color, glyphs: [font.Glyph], x: f32, end: f32, base: f32,
+    left: f32, lines: Vec<TextLine>,
+) {
+    let run = w.s.t.runs[step.run]
+    let (m, turn) = (p.m, w.s.t.lines[step.line].turn)
+    let all = w.s.c.shadows[shadows]
+    p.draws(w, .Shadow)
+    for i in 0..all.len() {
+        let shadow = all[all.len() - 1 - i]
+        if shadow.color == css.BELOW { shadow.color = ink }
+        if is_clear(shadow.color) { continue }
+        // It falls the same way on the page, whichever way the line runs.
+        let (by_x, by_y) = (shadow.x, shadow.y)
+        if turn != .None {
+            shadow.x = if turn == .Right { by_y } else { -by_y }
+            shadow.y = if turn == .Right { -by_x } else { by_x }
+        }
+        if shadow.blur > 0.0 {
+            let area = Area { left: x, top: base - run.ascent, right: end, bottom: base + run.descent }
+            for l in lines {
+                let (high, low) = l.reach()
+                area.top = area.top.min(base + high / m.scale().max(1.0e-6))
+                area.bottom = area.bottom.max(base + low / m.scale().max(1.0e-6))
+            }
+            p.canvas.save()
+            p.canvas.clip_rect(snapped(cast(area, shadow).grow(2.0 + s.text_stroke_width), m).rect())
+            // A blur in CSS counts twice the deviation that a filter does.
+            p.canvas.push_layer(1.0, [css.Filter.Blur(shadow.blur * 0.5)])
+        }
+        p.text_lines(lines, false, left + shadow.x, base + shadow.y, .Some(shadow.color))
+        let (pen, foot) = p.stand_at(run.stand, x + shadow.x, base + shadow.y)
+        p.canvas.shade_glyphs(mut fonts, glyphs, s.font_size, pen, foot, shadow.color)
+        p.canvas.stroke_glyphs(mut fonts, glyphs, s.font_size, pen, foot, s.text_stroke_width, shadow.color)
+        if run.stand != .Along { p.canvas.restore() }
+        p.text_lines(lines, true, left + shadow.x, base + shadow.y, .Some(shadow.color))
+        if shadow.blur > 0.0 {
+            p.canvas.pop_layer()
+            p.canvas.restore()
+        }
+    }
+    p.draws(w, .Ink)
+}
+
+/// Turns the canvas for letters that stand upright, and answers where the pen starts then.
+priv fn Painter.stand_at(mut p: Painter, stand: Stand, x: f32, base: f32) -> (f32, f32) {
+    if stand == .Along { return (x, base) }
+    p.canvas.save()
+    p.canvas.transform(paint.Matrix { e: x, f: base, ..stand.matrix() })
+    (0.0, 0.0)
+}
+
+/// Glyphs of letters that stand upright, each at its place on a canvas that is turned for them.
+priv fn stood_glyphs(glyphs: [font.Glyph], stand: Stand) -> Vec<font.Glyph> {
+    let share = if stand is .Together(k) { k } else { 1.0 }
+    let out: Vec<font.Glyph> = []
+    let pen = 0.0f32
+    for g in glyphs {
+        out.push(font.Glyph { advance: 0.0, x: -g.y / share, y: pen + g.x, ..g })
+        pen += g.advance
+    }
+    out
+}
+
+/// Glyphs with the line around them, if there is one.
+priv fn Painter.letters(mut p: Painter, mut fonts: font.Fonts, glyphs: [font.Glyph], s: css.Style, x: f32, base: f32, color: css.Color) {
+    let line = p.one_ink ?? (s.text_stroke ?? s.color)
+    // Markers, which are 2, have no place here.
+    let order = s.paint_order
+    let line_first = order != 0 && (if order & 3 == 2 { order >> 2 & 3 } else { order & 3 }) == 1
+    if line_first { p.canvas.stroke_glyphs(mut fonts, glyphs, s.font_size, x, base, s.text_stroke_width, line) }
+    if !is_clear(color) { p.canvas.draw_glyphs(mut fonts, glyphs, s.font_size, x, base, color) }
+    if !line_first { p.canvas.stroke_glyphs(mut fonts, glyphs, s.font_size, x, base, s.text_stroke_width, line) }
+}
+
+/// The marks of `text-emphasis`: one over each letter or under it, but not over spaces and punctuation.
+priv fn Painter.marks(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step, s: css.Style, layers: Vec<Layer>, x: f32, base: f32) {
+    let (t, c, own) = (w.s.t, w.s.c, w.s.t.runs[step.run].glyphs)
+    // A hyphen and what stands for cut text have none.
+    if t.runs[step.run].from == t.runs[step.run].to { return }
+    let glyphs = t.glyphs.view_of()[own.from.to_u64()..(own.from + own.len).to_u64()]
+    // shortcut: none where a reading stands in the same place, put them above that once a page has both
+    let up = t.runs[step.run].parent
+    while up.is_some() && t.boxes[up.i].kind == .Inline {
+        let around: view css.Style = c.styles[t.boxes[up.i].style]
+        if around.display == .Ruby && (around.ruby_position == .Under) == s.marks_under() { return }
+        up = t.boxes[up.i].parent
+    }
+    let (size, sign, middle) = (s.font_size / 2.0, c.mark(s), goes_by_middle(s))
+    // Whether they stand upright doesn't depend on the letters.
+    let stand: Stand = if middle && !sign.is_empty() && (s.text_orientation == .Upright || font.stands(sign.scalar_at(0))) { .Down } else { .Along }
+    let mark: Vec<font.Glyph> = []
+    fonts.shape_line(font.Query { down: stand == .Down, ..s.font() }, size, sign, false, mut mark)
+    let width = mark.fold(0.0f32, { sum, g => sum + g.advance })
+    if stand == .Down { mark = stood_glyphs(mark.view_of(), stand) }
+    let (m, own) = (fonts.metrics(s.font(), s.font_size), fonts.metrics(s.font(), size).em)
+    // They stand where a reading would, over the letters in the fonts that these come from.
+    let (letters, last) = ((0.0f32, 0.0f32), std.u32.MAX)
+    for g in glyphs {
+        if g.face == last { continue }
+        last = g.face
+        let (ascent, descent, _) = fonts.heights(last, s.font_size)
+        let known = ascent + descent > 0.0
+        let (above, below) = if middle { letters_by_middle(if known { ascent } else { m.ascent }, if known { descent } else { m.descent }, s.font_size, m.grid) } else if known { letters_of(fonts.em(last, s.font_size), ascent, descent, m.grid) } else { letters_of(m.em, m.ascent, m.descent, m.grid) }
+        letters = (letters.0.max(above), letters.1.max(below))
+    }
+    let y = base - if middle { below_middle(m.ascent, m.descent, m.grid) } else { 0.0 } + if s.marks_under() { letters.1 + pixel_above(own.0, m.grid) } else { -letters.0 - pixel_above(own.1, m.grid) }
+    let pen = x
+    let i: u64 = 0
+    while i < glyphs.len {
+        let (from, start) = (i, pen)
+        while i < glyphs.len && glyphs[i].at == glyphs[from].at {
+            pen += glyphs[i].advance
+            i += 1
+        }
+        if !takes_mark(t.runs[step.run].text.scalar_at(glyphs[from].at.to_u64())) { continue }
+        // The room after a letter isn't part of it.
+        let (left, foot) = p.stand_at(stand, (start + pen - s.letter_spacing - width) / 2.0, y)
+        p.canvas.draw_glyphs(mut fonts, mark, size, left, foot, p.one_ink ?? ink_over(layers, glyphs[from].at.to_u64()) ?? s.marks.color ?? s.color)
+        if stand != .Along { p.canvas.restore() }
+    }
+}
+
+priv fn takes_mark(c: u32) -> bool {
+    let .Some(x) = std.text.Char.check(c) else { return false }
+    std.text.is_alphanumeric(x) || c is '#' | '%' | '&' | '@' || c > ' ' && !std.text.is_whitespace(x) && !is_punctuation(c) && !(c is '-' | '_') && !(c >= 0x2010 && c < 0x2030)
+}
+
+priv fn upright_y(y: f32, m: paint.Matrix) -> f32 { if m.is_upright() && m.d != 0.0 { snap(y, m.d, m.f) } else if lies(m) { snap(y, m.c, m.e) } else { y } }
+
+// --- The caret ----------------------------------------------------------------------------------
+
+/// Where in a run's text the caret is, if it is there and shows.
+priv fn caret_in(w: Scene, r: u32) -> Option<u64> {
+    if !w.state.caret { return .None }
+    let d = w.s.d
+    let runs = w.s.t.runs
+    let run = runs[r]
+    let field = d.is_element(run.node)
+    let at = if field { w.field.0 } else { w.state.from.at }
+    if at < run.from || at > run.to { return .None }
+    // Where a line breaks, the caret belongs to the start of the next one, unless it went to the end of this.
+    if !w.state.ends && at == run.to && r + 1 < runs.len() && runs[r + 1].node == run.node && runs[r + 1].from == at { return .None }
+    if w.state.ends && at == run.from && r > 0 && runs[r - 1].node == run.node && runs[r - 1].to == at { return .None }
+    let here = if field { run.node == d.focus && w.field.0 == w.field.1 && takes_caret(d, run.node) } else { w.state.from == w.state.to && run.node == w.state.from.node }
+    if here { .Some(shown_at(run, at)) } else { .None }
+}
+
+/// Draws the caret at byte `at` of a run that starts at `x`.
+priv fn Painter.caret_at(mut p: Painter, w: Scene, mut fonts: font.Fonts, run: Run, s: css.Style, at: u64, x: f32, base: f32) {
+    let from = x_in_run(w.s.t, run, at)
+    let wide = if at < run.text.len() { x_in_run(w.s.t, run, std.text.next_grapheme(run.text, at)) - from } else { wide_as_zero(mut fonts, s, run.back) }
+    p.caret(s, x + from, wide, base - run.ascent, base + run.descent)
+}
+
+/// How far a caret goes that has no letter behind it, in lines that run from right to left with `back`.
+priv fn wide_as_zero(mut fonts: font.Fonts, s: css.Style, back: bool) -> f32 { fonts.metrics(s.font(), s.font_size).zero_width * if back { -1.0 } else { 1.0 } }
+
+/// The caret of an editor that no text has. It lies over everything that is around it or in the same box.
+fn Painter.caret_apart(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, r: paint.Rect) {
+    let s: view css.Style = w.s.c.styles[w.s.c.of_node[w.s.t.boxes[b.i].node.i]]
+    let seat = w.s.seats[b.i]
+    p.enter(w, seat.inner)
+    p.draws(w, .Ink)
+    let .Some(back) = w.s.panes[seat.inner].to_view.inverse() else { return }
+    let (left, top) = page_scroll(w.s.t, w.s.d)
+    let place = back.bounds(paint.Rect { x: r.x - left, y: r.y - top, ..r })
+    let line = Line { x: place.x, y: place.y, width: place.w, height: place.h, baseline: 0.0, runs: NOTHING, turn: turn_of(s.writing_mode) }
+    let before = p.lie(line, 0.0, 0.0)
+    p.caret(s, 0.0, wide_as_zero(mut fonts, s, s.direction == .Rtl && s.caret.shape is .Block | .Underscore), 0.0, line.size().1)
+    p.get_up(before)
+}
+
+/// The caret at `x`. The letter behind it is so `wide`, to the left with a minus.
+pub fn Painter.caret(mut p: Painter, s: css.Style, x: f32, wide: f32, top: f32, bottom: f32) {
+    let m = p.m
+    let one = line_width(1.0, m.scale())
+    // It begins on the pixel that the place is in.
+    let is_bar = !(s.caret.shape is .Block | .Underscore)
+    let x = if is_bar && wide >= 0.0 { x - one * 0.49 } else { x }
+    let end = if is_bar { x } else { x + wide }
+    let area = snapped(Area { left: x.min(end), top, right: x.max(end), bottom }, m)
+    match s.caret.shape {
+        .Block => {}
+        .Underscore => { area.top = area.bottom - one }
+        _ => if wide < 0.0 { area.left = area.right - one } else { area.right = area.left + one }
+    }
+    // A letter has to show in a block of its own colour.
+    let ink = if s.caret.shape == .Block { css.Color { rgba: s.color.rgba & 0xFFFF_FF00 | ((s.color.rgba & 255) + 1) / 2 } } else { s.color }
+    p.canvas.fill_rect(area.rect(), .Color(s.caret.color ?? ink))
+}
+
+// --- Text as a mask -----------------------------------------------------------------------------
+
+/// Draws all text in a box in black, with the lines and marks at it, for a background that only shows there. The caller has opened
+/// a layer of the canvas for that.
+fn Painter.text_mask(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId) {
+    let t = w.s.t
+    let steps: Vec<Step> = []
+    let holds = line_holder(t, b)
+    if holds != b {
+        let runs = t.boxes[b.i].runs
+        for run in runs.from..runs.from + runs.len { if line_of(t, holds, run) is .Some(line) { steps.push(Step { does: .Text, b: holds, line, run }) } }
+    } else {
+        let at = b
+        while at.is_some() {
+            let lines = t.boxes[at.i].lines
+            for line in lines.from..lines.from + lines.len {
+                let runs = t.lines[line].runs
+                for run in runs.from..runs.from + runs.len { steps.push(Step { does: .Text, b: at, line, run }) }
+            }
+            let next = t.boxes[at.i].first
+            while next.is_none() && at != b {
+                next = t.boxes[at.i].next
+                at = t.boxes[at.i].parent
+            }
+            at = next
+        }
+    }
+    // The panes that are open now stay so in there.
+    let (floor, pane) = (p.panes.len(), if p.panes.is_empty() { 0 } else { p.panes[p.panes.len() - 1] })
+    p.layers.push((floor, p.device))
+    p.one_ink = .Some(css.BLACK)
+    for x in steps {
+        let seat = w.s.seats[x.b.i]
+        if run_area(t, seat, x.line, x.run).touches(w.s.panes[seat.inner].seen) { p.text(w, mut fonts, x) }
+    }
+    p.one_ink = .None
+    let _ = p.layers.try_pop()
+    p.panes.truncate(floor)
+    p.enter(w, pane)
+}

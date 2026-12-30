@@ -1,0 +1,593 @@
+/// From text to glyphs. Text is cut at its spaces, unless the font joins letters across them, and what a word came out
+/// as is remembered.
+namespace font
+
+/// Shaped words. Distances are in units of their fonts, so that one entry serves all sizes.
+pub struct Words {
+    /// By a hash of the text and the stack.
+    priv index: Map<u64, Word>
+    priv text: Vec<u8>
+    priv glyphs: Vec<Glyph>
+}
+
+/// Where a word's text and glyphs are.
+@derive(Copy)
+pub struct Word {
+    priv stack: u32
+    /// Which way it runs, and how it goes on at its ends: `BACK`, `JOINED_BEFORE`, `JOINED_AFTER`.
+    priv how: u8
+    priv text: u32
+    priv len: u32
+    priv from: u32
+    priv to: u32
+}
+
+/// Longer words are shaped in pieces of this many bytes. Text without spaces, such as Chinese, is
+/// cut here too.
+priv const MAX_WORD: u64 = 128
+/// When this many glyphs or bytes of text are kept, all are forgotten.
+priv const MAX_KEPT: u64 = 1_000_000
+
+pub fn Words.new() -> Words { Words { index: Map.new(), text: [], glyphs: [] } }
+
+pub fn Words.clear(mut w: Words) {
+    w.index.clear()
+    w.text.clear()
+    w.glyphs.clear()
+}
+
+priv const BACK: u8 = 1
+priv const JOINED_BEFORE: u8 = 2
+priv const JOINED_AFTER: u8 = 4
+/// It has a middle dot, and the letters nearest to that are Hangul or kana.
+priv const AMONG_SYLLABLES: u8 = 8
+/// The sign before it lets its first one do without the empty half, or the one behind it the last. See `Font.close_up`.
+priv const CLOSE_BEFORE: u8 = 16
+priv const CLOSE_AFTER: u8 = 32
+
+/// Appends the glyphs for a whole text in the order they stand in from left to right, whichever way its
+/// parts run. `back`: the text around it runs from right to left.
+pub fn Fonts.shape_line(mut f: Fonts, q: Query, size: f32, text: str, back: bool, mut out: Vec<Glyph>) {
+    if !back && !runs_back(text) { return f.shape(q, size, text, 0, text.len(), false, mut out) }
+    let chars: Vec<u32> = []
+    let places: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let x = text.decode_char(at)
+        let c: u32 = x.c
+        chars.push(c)
+        places.push(at)
+        at += x.len
+    }
+    let levels = bidi_levels(chars, .Some(if back { 1 } else { 0 }))
+    // Parts of one level each.
+    let parts: Vec<u8> = []
+    let starts: Vec<u64> = []
+    for i in 0..chars.len() {
+        if i == 0 || levels[i] != levels[i - 1] {
+            starts.push(places[i])
+            parts.push(levels[i])
+        }
+    }
+    starts.push(text.len())
+    for k in visual_order(parts) {
+        let turned = parts[k] & 1 == 1
+        let from = out.len()
+        f.shape(q, size, text, starts[k], starts[k + 1], turned, mut out)
+        if turned { turn_around(mut out, from, out.len()) }
+    }
+}
+
+/// Puts glyphs that run from right to left into the order they stand in from left to right.
+pub fn turn_around(mut glyphs: Vec<Glyph>, from: u64, to: u64) {
+    for k in 0..(to - from) / 2 {
+        let g = glyphs[from + k]
+        glyphs[from + k] = glyphs[to - 1 - k]
+        glyphs[to - 1 - k] = g
+    }
+}
+
+/// Appends the glyphs for `text[from..to]`, which runs one way, in the order of reading: mapping
+/// characters to glyphs, falling back to other fonts, applying ligatures and kerning. `back`: from right
+/// to left, and then `turn_around` has to follow. Spacing properties and tabs are the caller's business.
+pub fn Fonts.shape(mut f: Fonts, q: Query, size: f32, text: str, from: u64, to: u64, back: bool, mut out: Vec<Glyph>) {
+    let (first, stack) = (out.len(), f.shown_stack(q, size))
+    let (face, shown, unit, apart, low) = (NO_FACE, NO_FACE, 0.0f64, 0.0f64, 0.0f32)
+    let bytes: [u8] = text
+    let end = std.num.min(to, bytes.len())
+    // The part of a font that has the space isn't needed for text without one.
+    let spaces = if f.by_words { Spaces.Plain } else { f.stacks[stack].spaces ?? if std.bytes.find_byte(bytes, from, end, ' ') < end { f.spaces(stack) } else { .Plain } }
+    let dot = next_dot(bytes, from, end)
+    let at = from
+    while at < end {
+        let start = at
+        if bytes[at] <= 32 {
+            at += 1
+            // A space, or a control character that counts as one. If the font cares, it goes with its word, but as in Chrome not with one in another script than the text before.
+            if spaces == .Plain || bytes[start] != ' ' || at == end || bytes[at] <= 32 || turns_script(text, start) {
+                // Others are to be seen.
+                out.push(if bytes[start] is '\t' | '\n' | '\r' | ' ' { f.space(stack, size, start) } else { f.unknown(stack, size, start) })
+                continue
+            }
+        }
+        let stop = word_end(text, bytes, at, end)
+        let last = at
+        while stop + 1 < end && bytes[stop] == ' ' && bytes[stop + 1] > 32 && spaces is .Joined(chars) {
+            let next = word_end(text, bytes, stop + 1, end)
+            if next > start + MAX_WORD || !looks_across(chars, bytes[last..next]) { break }
+            last = stop + 1
+            stop = next
+        }
+        // The space after the word can move its last letter.
+        let how = if q.down { 0 } else { (if back { BACK } else { 0 }) | joined_outside(text, at, stop) }
+        if dot < stop {
+            if among_syllables(text, dot) { how |= AMONG_SYLLABLES }
+            dot = next_dot(bytes, stop, end)
+        }
+        if bytes[start] >= 0xE2 || bytes[stop - 1] >= 0x80 { how |= closed_outside(text, start, stop) }
+        let w = f.word(stack, text, start, if spaces != .Plain && stop < end && bytes[stop] == ' ' { stop + 1 } else { stop }, how)
+        for i in w.from..w.to {
+            let g = f.words.glyphs[i]
+            if g.face != face {
+                face = g.face
+                let own = f.swell(face, size) ?? (face, f.unit(face, size), 0.0)
+                shown = own.0
+                unit = own.1
+                low = if q.down { 0.0 } else { own.2 }
+                apart = if q.down { 0.0 } else { f.apart(face, size) }
+            }
+            // An accent has no width, and stays over its letter, which the pen has passed unless it goes from right to left.
+            let (wide, x) = if g.advance == 0.0 { (0.0f64, g.x.to_f64() * unit - if back { 0.0 } else { apart }) } else { (g.advance.to_f64() * unit + apart, g.x.to_f64() * unit) }
+            out.push(Glyph { face: shown, id: g.id, at: start.to_u32() + g.at, advance: f.rounded(wide), x: x.to_f32(), y: (g.y.to_f64() * unit).to_f32() + low })
+        }
+        at = stop
+    }
+    if q.down { f.stand(size, first, back, mut out) }
+}
+
+/// A font size as Chrome takes it, or a line that just fits there wouldn't here: in hundredths of a pixel of the screen, as `Fonts.grid` has them. Some of
+/// these are a little less than themselves as such a number: 16.8 comes out as 16.79.
+fn cut_size(size: f32, grid: f32) -> f32 { (size * grid * 100.0).floor() / 100.0 / grid }
+
+/// The font size that distances go by: whole 64ths of a pixel of that.
+fn measured(size: f32, grid: f32) -> f32 { whole_64ths(cut_size(size * grid, 1.0)) / grid }
+
+/// How long a unit of a face's font is in text of this size. As in Chrome it is a whole number of 65536ths of a 64th of a pixel of the screen, and what the pen moves by is
+/// one of 65536ths: tools/letter_widths.html.
+fn Fonts.unit(f: Fonts, face: u32, size: f32) -> f64 {
+    let look = f.faces[face].look
+    if look.adjust <= 0.0 { return 0.0 }
+    let own = whole_64ths(cut_size(size * look.adjust * f.grid, 1.0)) * (look.scale / look.adjust)
+    (own.to_f64() * 64.0 * 65536.0 / f.fonts[look.font].units.to_f64()).round() / 64.0 / 65536.0 / f.grid.to_f64()
+}
+
+priv fn Fonts.rounded(f: Fonts, wide: f64) -> f32 {
+    let fine = 65536.0 * f.grid.to_f64()
+    ((wide * fine + 0.5).floor() / fine).to_f32()
+}
+
+/// `Font.tracking` of a face for text of this size.
+priv fn Fonts.apart(f: Fonts, face: u32, size: f32) -> f64 {
+    let look = f.faces[face].look
+    f.fonts[look.font].tracking(size * look.adjust).to_f64() * f.unit(face, size)
+}
+
+fn whole_64ths(x: f32) -> f32 { (x * 64.0).floor() / 64.0 }
+
+/// Where the word that starts at `at` ends.
+@inline
+priv fn word_end(text: str, bytes: [u8], at: u64, end: u64) -> u64 {
+    let stop = at
+    let limit = std.num.min(end, at + MAX_WORD)
+    while stop < limit && bytes[stop] > 32 { stop += 1 }
+    if stop == end || bytes[stop] <= 32 { return stop }
+    // Too long: cut it, but never between a letter and its accents.
+    let cut = at
+    loop {
+        let next = std.text.next_grapheme_bytes(bytes, cut)
+        if next > limit && cut > at { return cut }
+        if next >= limit { return std.num.min(next, end) }
+        cut = next
+    }
+}
+
+/// The glyph for the space at `at`.
+priv fn Fonts.space(mut f: Fonts, stack: u64, size: f32, at: u64) -> Glyph {
+    let (face, id) = f.space_glyph(stack)
+    f.lone_glyph(face, id, size, at)
+}
+
+/// The box that stands for a character without a glyph.
+priv fn Fonts.unknown(mut f: Fonts, stack: u64, size: f32, at: u64) -> Glyph {
+    let q = f.stacks[stack].query
+    let face = f.face_number(Look { font: 0, weight: q.weight, tilted: false, size: 0, bold: false, slant: q.angle() })
+    f.lone_glyph(face, f.fonts[0].glyph(0), size, at)
+}
+
+@inline
+fn Fonts.lone_glyph(f: Fonts, face: u32, id: u32, size: f32, at: u64) -> Glyph {
+    let wide = f.fonts[f.faces[face].look.font].advance(f.faces[face], id).to_f64() * f.unit(face, size) + f.apart(face, size)
+    Glyph { face, id, at: at.to_u32(), advance: f.rounded(wide), x: 0.0, y: 0.0 }
+}
+
+@inline
+pub fn Fonts.space_glyph(mut f: Fonts, stack: u64) -> (u32, u32) {
+    if f.stacks[stack].space is .Some(s) { return s }
+    let s = f.find(stack, ' ')
+    f.stacks[stack].space = .Some(s)
+    s
+}
+
+/// Whether the font of a stack moves or changes letters next to a space, as kerning often does.
+priv fn Fonts.spaces(mut f: Fonts, stack: u64) -> Spaces {
+    if f.stacks[stack].query.down { return .Plain }
+    if f.stacks[stack].spaces is .Some(known) { return known }
+    let (face, space) = f.space_glyph(stack)
+    let n = f.faces[face].look.font
+    let features = f.features_at(stack, face)
+    let plan = f.fonts[n].plan(LATIN, f.stacks[stack].query.language, f.faces[face].forms, features, known_list(f.settings, features))
+    // Try it: every ASCII character between two spaces.
+    let ids: Vec<u32> = []
+    for c in 33..127u32 {
+        ids.push(f.fonts[n].glyph(c))
+        ids.push(space)
+    }
+    for id in ids { f.run.pieces.push(Piece { id, at: 0 }) }
+    f.run.back = false
+    let font = f.fonts[n]
+    let looks = f.faces[face]
+    font.arrange(plan, looks, mut f.run)
+    let minds = f.run.pieces.len() != ids.len()
+    for p in f.run.pieces { if p.x != 0.0 || p.advance != font.advance(looks, p.id) || !ids.contains(p.id) { minds = true } }
+    f.run.pieces.clear()
+    let across = font.look_across(plan, space)
+    let spaces: Spaces = if across != [0, 0] { .Joined(across) } else if minds { .Minded } else { .Plain }
+    f.stacks[stack].spaces = .Some(spaces)
+    spaces
+}
+
+/// Whether one of these characters is among `chars`, as in `Spaces.Joined`. Signs beyond ASCII may be, and letters there are like others.
+priv fn looks_across(chars: [u64; 2], bytes: [u8]) -> bool {
+    for b in bytes {
+        if b is 0xC2 | 0xE2 { return true }
+        let c: u64 = if b < 128 { b.to_u64() } else { 'a' }
+        if (chars[c / 64] >> (c % 64)) & 1 != 0 { return true }
+    }
+    false
+}
+
+/// The shaped word `text[from..to]`. A space at its end only shows the font what comes next.
+priv fn Fonts.word(mut f: Fonts, stack: u64, text: str, from: u64, to: u64, how: u8) -> Word {
+    let bytes: [u8] = text
+    let key = std.hash.wyhash(bytes[from..to], stack * 64 + how.to_u64())
+    let known = f.words.index.get_cloned(key)
+    if known is .Some(w) && w.stack == stack && w.how == how && std.bytes.eq(part(f.words.text, w.text.to_u64(), w.len.to_u64()), bytes[from..to]) { return w }
+    if f.words.glyphs.len() + f.words.text.len() > MAX_KEPT { f.words.clear() }
+    let start = f.words.glyphs.len().to_u32()
+    f.strayed = false
+    f.shape_word(stack, text, from, to, how)
+    if f.strayed && f.strays.len() < MOST_STRAYS && text.is_char_boundary(from) && text.is_char_boundary(to) {
+        f.strays.push(Stray { stack, text: text[from..to].clone(), how, glyphs: [g for g in f.words.glyphs.slice(start.to_u64(), f.words.glyphs.len())] })
+    }
+    if bytes[to - 1] == ' ' {
+        while f.words.glyphs.len() > start && f.words.glyphs[f.words.glyphs.len() - 1].at.to_u64() == to - 1 - from { f.words.glyphs.truncate(f.words.glyphs.len() - 1) }
+    }
+    let w = Word { stack: stack.to_u32(), how, text: f.words.text.len().to_u32(), len: (to - from).to_u32(), from: start, to: f.words.glyphs.len().to_u32() }
+    f.words.text.push_bytes(bytes[from..to])
+    f.words.index.insert(key, w)
+    w
+}
+
+/// Shapes a word and adds its glyphs to `words`.
+fn Fonts.shape_word(mut f: Fonts, stack: u64, text: str, from: u64, to: u64, how: u8) {
+    let (back, down) = (how & BACK != 0, f.stacks[stack].query.down)
+    // Letters below each other don't join.
+    let forms = if down { [] } else { letter_forms(text, from, to, how) }
+    f.run.back = back
+    f.run.before = if how & CLOSE_BEFORE != 0 { .Closes } else { .None }
+    let face = NO_FACE
+    let script: u32 = 0
+    let at = from
+    while at < to {
+        // One cluster: a character and what goes on it.
+        let start = (at - from).to_u32()
+        let end = std.num.min(std.text.next_grapheme_bytes(text, at), to)
+        let lead = std.text.decode_char_bounded(text, at, end)
+        let first: u32 = lead.c
+        // Most are of one character.
+        let all: Vec<u32> = if lead.len == end - at { [] } else { [x for x: u32 in text[at..end].chars()] }
+        let wanted = look_of(first, all.view_of()[std.num.min(1, all.len())..], f.stacks[stack].query.emoji)
+        if all.is_empty() && wanted != AS_FOUND { all.push(first) }
+        let whole = if wanted != AS_FOUND { f.find_look(stack, all, wanted) } else { Option<u32>.None }
+        if whole.is_none() && all.len() > 1 { whole = f.find_cluster(stack, all) }
+        if wanted != AS_FOUND && wanted != PLAIN && whole is .Some(one) {
+            // All of it goes to one font, which may have a picture for the whole.
+            if one != face || script != 0 {
+                f.finish_run(stack, face, script, half_of(first))
+                face = one
+                script = 0
+            }
+            let font = f.fonts[f.faces[one].look.font]
+            while at < end {
+                let here = std.text.decode_char_bounded(text, at, end)
+                let c: u32 = here.c
+                let id = font.glyph(c)
+                at += here.len
+                // A font that knows a sign with its selector has rules without that, such as for 1️⃣.
+                if at < end {
+                    let next = std.text.decode_char_bounded(text, at, end)
+                    if is_selector(next.c) && font.variant(c, next.c) is .Some(g) {
+                        id = g
+                        at += next.len
+                    }
+                }
+                if id != 0 || !is_hidden(c) { f.run.pieces.push(Piece { id, at: start }) }
+            }
+            continue
+        }
+        // The face of a small capital, which its accents are as small as.
+        let small: Option<u32> = .None
+        while at < end {
+            let here = std.text.decode_char_bounded(text, at, end)
+            let c: u32 = here.c
+            let form = if forms.is_empty() { 0 } else { forms[at - from] }
+            at += here.len
+            if back && c < 0xFF70 && way_of(c) == .On {
+                let other = mirrored(c)
+                if other == c { form = TURNED }
+                c = other
+            }
+            if is_hidden(c) {
+                // Most of these have nothing to do here. One keeps letters from joining, and in syllables both have a say.
+                if face != NO_FACE && (c == 0x200C || c == 0x200D && writing_of(script) is .Some(_)) {
+                    f.run.pieces.push(Piece { id: HIDDEN, at: start, kind: if c == 0x200C { 'Z' } else { 'J' } })
+                }
+                // In Mongolian they tell the font which shape a letter has.
+                if script == tag("mong") && c >= 0x180B && c <= 0x180F {
+                    let id = f.fonts[f.faces[face].look.font].glyph(c)
+                    if id != 0 { f.run.pieces.push(Piece { id, at: start }) }
+                }
+                continue
+            }
+            let (found, glyph) = f.find_in(if small.is_some() { small } else { whole }, stack, c, at < end)
+            // Vowels around a letter come apart. A letter with a dot does if the font for it has none.
+            let parts = parts_of(c)
+            if parts is .Some(x) {
+                let (other, _) = f.find_in(whole, stack, x[0], false)
+                let font = f.fonts[f.faces[other].look.font]
+                if x.all({ y => y == 0 || font.glyph(y) != 0 }) && (font.glyph(c) == 0 || !is_letter(kind_of(x[0]))) { found = other } else { parts = .None }
+            }
+            let sign = if down { down_form(c) } else { 0 }
+            if sign != 0 {
+                let font = f.fonts[f.faces[found].look.font]
+                let g = font.glyph(sign)
+                if g != 0 && !has_feature(font.table(GSUB), VERT) { glyph = g }
+            }
+            // Take the accent after it along if the font has one glyph for both.
+            while at < end {
+                let next = std.text.decode_char_bounded(text, at, end)
+                let both = composed(c, next.c)
+                let font = f.fonts[f.faces[found].look.font]
+                let g = if both != 0 { font.glyph(both) } else if is_selector(next.c) { font.variant(c, next.c) ?? font.glyph(c) } else { 0 }
+                if g == 0 { break }
+                if both != 0 { c = both }
+                glyph = g
+                at += next.len
+            }
+            let q = f.stacks[stack].query
+            let caps: u8 = if q.without & NO_SMALL_CAPS == 0 { q.caps } else { 0 }
+            // `SS` for `ß`, if the font has them.
+            let capitals: Vec<u32> = if caps == 0 || small.is_some() { [] } else if js.special_upper(c) is .Some(two) { [x for x: u32 in two.chars()] } else { [std.text.upper_char(std.text.Char(c))] }
+            if capitals.len() > 1 && !f.fonts[f.faces[found].look.font].has_all(capitals) { capitals = [c] }
+            if !capitals.is_empty() && (caps == 2 || capitals[0] != c) && f.fonts[f.faces[found].look.font].caps < caps {
+                c = capitals[0]
+                let (large, g) = f.find_in(whole, stack, c, false)
+                // Browsers give these a whole number of pixels of the screen.
+                let size = f.stacks[stack].size.to_f32() / 64.0
+                found = f.face_number(Look { scale: f.faces[large].look.adjust * (size * 0.7 + 0.5).floor().max(1.0) / size, ..f.faces[large].look })
+                glyph = g
+                small = .Some(found)
+            }
+            // An accent that nobody has would only hide its letter behind a box.
+            if glyph == 0 && way_of(c) == .Nsm { continue }
+            // Unicode counts the middle dot to Han and Latin, but not to Hangul and kana. Among those it goes with no script, and so the
+            // font's narrow one for Korean doesn't count. Between one of them and another letter it goes with that.
+            let own = if c != 0xB7 { script_of(c) } else if how & AMONG_SYLLABLES != 0 { tag("DFLT") } else if is_syllabic(script) { LATIN } else { 0 }
+            if found != face || (own != script && own != 0 && script != 0) {
+                f.finish_run(stack, face, script, half_of(c))
+                face = found
+                script = 0
+            }
+            if script == 0 { script = own }
+            if parts is .Some(x) {
+                let font = f.fonts[f.faces[found].look.font]
+                // The ring of a vowel in Thai goes below the tone mark.
+                let i = f.run.pieces.len()
+                while i > 0 && f.run.pieces[i - 1].kind == 'T' { i -= 1 }
+                for k in 0..3u64 {
+                    // As a part, this one isn't a halant.
+                    let p = Piece { id: font.glyph(x[k]), at: start, kind: if x[k] == 0xDCA { 'c' } else { kind_of(x[k]) } }
+                    if x[k] != 0 { f.run.pieces.insert(if k == 0 { i } else { f.run.pieces.len() }, p) catch { NotFound {} => {} } }
+                }
+                continue
+            }
+            let blank = if is_blank(c) && f.fonts[f.faces[found].look.font].own_glyph(c) == 0 { c } else { 0 }
+            let made = if glyph == 0 { f.made_of(f.faces[found].look.font, c) } else { [] }
+            if !made.is_empty() { glyph = f.fonts[f.faces[found].look.font].glyph(made[0]) }
+            f.run.pieces.push(Piece { id: glyph, at: start, form, kind: kind_of(c), half: half_of(c), blank })
+            for k in 1..made.len() { f.run.pieces.push(Piece { id: f.fonts[f.faces[found].look.font].glyph(made[k]), at: start }) }
+            if small.is_some() && capitals.len() > 1 { for x in capitals.slice(1, capitals.len()) { f.run.pieces.push(Piece { id: f.fonts[f.faces[found].look.font].glyph(x), at: start }) } }
+        }
+    }
+    f.finish_run(stack, face, script, if how & CLOSE_AFTER != 0 { .Closes } else { .None })
+}
+
+/// Arranges the run, which is all of one face and script, and moves it to `words`. `next`: the sign behind it.
+priv fn Fonts.finish_run(mut f: Fonts, stack: u64, face: u32, script: u32, next: Half) {
+    if f.run.pieces.is_empty() { return }
+    f.stacks[stack].hides = f.stacks[stack].hides || f.is_unseen(face)
+    let n = f.faces[face].look.font
+    // Signs and digits alone go with Latin.
+    let features = f.features_at(stack, face)
+    let plan = f.fonts[n].plan(if script == 0 { LATIN } else { script }, f.stacks[stack].query.language, f.faces[face].forms, features, known_list(f.settings, features), f.stacks[stack].query.down)
+    f.fonts[n].arrange(plan, f.faces[face], mut f.run)
+    f.fonts[n].close_up(plan, f.faces[face], next, mut f.run)
+    // Signs without a width leave nothing, and rules of a font may take letters away.
+    if !f.run.pieces.is_empty() { f.run.before = f.run.pieces[f.run.pieces.len() - 1].half }
+    // What is left of these once it has doesn't show. The other one of Mongolian, U+180E, is a narrow space.
+    let selectors: Vec<u32> = if script == tag("mong") { [f.fonts[n].glyph(c) for c in [0x180Bu32, 0x180C, 0x180D, 0x180F]] } else if f.fonts[n].colors != .None { [f.fonts[n].glyph(c) for c in [PICTURE, PLAIN, 0x200D]] } else { [] }
+    let down = f.stacks[stack].query.down
+    for p in f.run.pieces {
+        // How far down the pen goes if that isn't as usual, as less than nothing, for `stand`.
+        let advance = if down && p.blank != 0 { -f.fonts[n].blank(f.faces[face], p.blank, true) } else if down && p.fall != 0.0 { -p.fall - f.fonts[n].fall(f.faces[face], p.id, f.fonts[n].units).0 } else { p.advance }
+        if p.id == 0 || !selectors.contains(p.id) { f.words.glyphs.push(Glyph { face, id: p.id, at: p.at, advance, x: p.x, y: -p.y }) }
+    }
+    if !f.fonts[n].letters.short.is_empty() { f.bring(n.to_u64(), [p.id for p in f.run.pieces], down) }
+    f.run.pieces.clear()
+}
+
+priv fn is_syllabic(script: u32) -> bool { script == tag("hang") || script == tag("kana") }
+
+/// Where the first middle dot in `bytes[from..to]` is, or `to`.
+priv fn next_dot(bytes: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i + 1 < to {
+        if bytes[i] == 0xC2 && bytes[i + 1] == 0xB7 { return i }
+        i += 1
+    }
+    to
+}
+
+/// The script of the letter nearest to a place, before it, or 0 if there is none for a while.
+priv fn script_before(text: str, at: u64) -> u32 {
+    let bytes: [u8] = text
+    let (script, place) = (0u32, at)
+    for _ in 0..64 {
+        if place == 0 || script != 0 { break }
+        place -= 1
+        while place > 0 && bytes[place] & 0xC0 == 0x80 { place -= 1 }
+        script = script_of(std.text.decode_char_bounded(text, place, at).c)
+    }
+    script
+}
+
+/// Whether a letter of another script than the text before comes right behind the space at `at`.
+@inline
+priv fn turns_script(text: str, at: u64) -> bool {
+    let bytes: [u8] = text
+    if at > 0 && std.text.is_ascii_alpha(bytes[at - 1]) && bytes[at + 1] < 0x80 { return false }
+    let next = script_of(std.text.decode_char_bounded(text, at + 1, bytes.len).c)
+    let before = if next == 0 { 0 } else { script_before(text, at) }
+    before != 0 && before != next
+}
+
+/// Whether the letters nearest to a place, before and behind it, are Hangul or kana. There can be none on one side.
+priv fn among_syllables(text: str, at: u64) -> bool {
+    let bytes: [u8] = text
+    let (before, after) = (script_before(text, at), 0u32)
+    let place = at
+    for _ in 0..16 {
+        if place >= bytes.len || after != 0 { break }
+        let next = std.text.decode_char_bounded(text, place, bytes.len)
+        after = script_of(next.c)
+        place += next.len
+    }
+    (before == 0 || is_syllabic(before)) && (after == 0 || is_syllabic(after)) && before + after != 0
+}
+
+/// Whether the signs right before `text[from..to]` and behind it close up with those at its ends, whatever font they have.
+priv fn closed_outside(text: str, from: u64, to: u64) -> u8 {
+    let (before, first) = (half_before(text, from), half_of(std.text.decode_char_bounded(text, from, to).c))
+    let (last, after) = (half_before(text, to), if to < text.len() { half_of(std.text.decode_char_bounded(text, to, text.len()).c) } else { Half.None })
+    (if first == .Opens && !(before is .None | .NarrowCloses) { CLOSE_BEFORE } else { 0 }) | if last is .Closes | .Dot && !(after is .None | .Opens | .NarrowOpens) { CLOSE_AFTER } else { 0 }
+}
+
+/// What the character that ends at `to` is.
+priv fn half_before(text: str, to: u64) -> Half {
+    let bytes: [u8] = text
+    let at = to
+    while at > 0 {
+        at -= 1
+        if bytes[at] & 0xC0 != 0x80 { return half_of(std.text.decode_char_bounded(text, at, to).c) }
+    }
+    .None
+}
+
+// --- Letters that join --------------------------------------------------------------------------
+
+/// Whether the letters at the ends of `text[from..to]` join others outside of it.
+priv fn joined_outside(text: str, from: u64, to: u64) -> u8 {
+    let bytes: [u8] = text
+    // The first letters that join are Arabic.
+    if bytes[from] < 0xD8 && bytes[to - 1] < 0x80 { return 0 }
+    let out: u8 = 0
+    // Nobody puts more accents on a letter than this.
+    let at = from
+    for _ in 0..16 {
+        if at == 0 { break }
+        at -= 1
+        while at > 0 && bytes[at] & 0xC0 == 0x80 { at -= 1 }
+        let how = joins(std.text.decode_char_bounded(text, at, from).c)
+        if how == 4 { continue }
+        if how & 2 != 0 { out |= JOINED_BEFORE }
+        break
+    }
+    at = to
+    for _ in 0..16 {
+        if at >= bytes.len { break }
+        let next = std.text.decode_char_bounded(text, at, bytes.len)
+        let how = joins(next.c)
+        at += next.len
+        if how == 4 { continue }
+        if how & 1 != 0 { out |= JOINED_AFTER }
+        break
+    }
+    out
+}
+
+/// Bits for the first two of `FORMS`. A letter that joins the one after it as well has the third or the
+/// fourth.
+priv const ALONE: u8 = 1
+priv const LAST: u8 = 2
+priv const MIDDLE: u8 = 4
+priv const FIRST: u8 = 8
+
+/// The form of each letter of a word, by the byte where it starts. Empty if no letter in it joins others.
+priv fn letter_forms(text: str, from: u64, to: u64, how: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes: [u8] = text
+    // The first character with a say in this is U+300.
+    if !bytes[from..to].any({ b => b >= 0xCC }) { return out }
+    // Whether the last letter joins the next one, and where it is, if it's in this word.
+    let reaches = how & JOINED_BEFORE != 0
+    let last: Option<u64> = .None
+    let at = from
+    while at < to {
+        let here = std.text.decode_char_bounded(text, at, to)
+        let i = at - from
+        at += here.len
+        let own = joins(here.c)
+        if own == 4 { continue }
+        if own != 0 && out.is_empty() { out = Vec.filled<u8>(to - from, 0) }
+        let held = reaches && own & 1 != 0
+        if held && last is .Some(k) { out[k] = go_on(out[k]) }
+        if own != 0 { out[i] = if held { LAST } else { ALONE } }
+        reaches = own & 2 != 0
+        last = if own == 0 { .None } else { .Some(i) }
+    }
+    if reaches && how & JOINED_AFTER != 0 && last is .Some(k) { out[k] = go_on(out[k]) }
+    out
+}
+
+/// The form of a letter once another one joins it.
+priv fn go_on(form: u8) -> u8 { if form == ALONE { FIRST } else { MIDDLE } }
+
+/// Characters that ask for another look of the one before them.
+priv fn is_selector(c: u32) -> bool { (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xE0100 && c <= 0xE01EF) }
+
+/// Characters that have no looks of their own: joiners, marks for direction, selectors.
+pub fn is_hidden(c: u32) -> bool {
+    c == 0x85 || c == 0xAD || c == 0x34F || c == 0x61C || c == 0x17B4 || c == 0x17B5 || (c >= 0x180B && c <= 0x180F) || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF
+        || (c >= 0xE0000 && c < 0xE1000)
+}

@@ -1,0 +1,275 @@
+/// Other windows: tabs that scripts of this page open, whoever opened this one, and what a `target` means.
+namespace web
+
+/// A tab that a script of this page opened, or the page that opened this one: `page.OPENER`.
+pub struct Opened {
+    pub id: u32
+    name: str = ""
+    /// Its address, if that is of this page's origin.
+    url: str = ""
+    /// A script closed it, and the browser will.
+    closing: bool = false
+}
+
+/// Where a link, a form or `window.open` leads. Without anything it is this page itself.
+priv struct Goal {
+    new_tab: bool = false
+    target: str = ""
+    window: u32 = 0
+}
+
+pub fn has_window(p: page.Page, id: u32) -> bool { p.web.api.windows.any { w => w.id == id } }
+
+// Places in lists. They stand apart for the same reason as `page.Profile.keep_below`.
+priv fn place_of_window(p: page.Page, id: u32) -> Option<u64> { p.web.api.windows.find_index { w => w.id == id } }
+priv fn place_of_frames(p: page.Page, window: u32) -> Option<u64> { p.web.api.far_frames.find_index { x => x.0 == window } }
+
+/// Whether it is there and not about to close.
+priv fn stays_open(p: page.Page, id: u32) -> bool { p.web.api.windows.any { w => w.id == id && !w.closing } }
+
+/// The browser says what one of them shows now, or that it is closed.
+pub fn window_at(mut p: page.Page, id: u32, url: str) { for w in mut p.web.api.windows { if w.id == id { w.url = url.clone() } } }
+
+/// The page before this one opened these.
+pub fn windows_come(mut p: page.Page, move all: Vec<(u32, str, str)>) { for (id, name, url) in move all { p.web.api.windows.push(Opened { id, name: move name, url: move url }) } }
+
+/// The page in the frame `id` of this one leaves, which lives in `realm`. Scripts may keep its window, and that is the
+/// window of whatever comes into the frame.
+pub fn frame_leaves(mut p: page.Page, id: u32, realm: u8) {
+    p.web.api.windows_known.insert(id, (p.vm.global_of(realm), true))
+    let f = p.web.hooks[Hook.index(.FrameLeft)]
+    if !f.is_undefined() { p.first.push_back(.Call { f, this: js.UNDEFINED, args: [js.Value.int(id.to_u64())] }) }
+}
+
+/// The object that becomes the window of a page which comes into a frame, if scripts know one.
+pub fn window_for(mut p: page.Page, id: u32) -> js.Object { if p.web.api.windows_known.remove(id) is .Some((o, _)) { o } else { js.NO_OBJECT } }
+
+/// The browser says which frames another page of the tab has now.
+pub fn frames_at(mut p: page.Page, window: u32, move frames: Vec<(u32, str)>) {
+    if place_of_frames(p, window) is .Some(i) {
+        let (_, old) = p.web.api.far_frames.swap_remove(i) ?? return
+        for (id, _) in old { if id != page.NOBODY && !frames.any({ x => x.0 == id }) { forget_frame(mut p, id) } }
+    }
+    if !frames.is_empty() { p.web.api.far_frames.push((window, move frames)) }
+}
+
+/// A message already in the inbox still gives the very same window as its source.
+priv fn forget_window(mut p: page.Page, id: u32) {
+    if p.web.api.posted.get_cloned(id) is .Some((n, _)) { p.web.api.posted.insert(id, (n, true)) }
+    else { let _ = p.web.api.windows_known.remove(id) }
+}
+
+/// A frame is gone, with everything in it.
+pub fn forget_frame(mut p: page.Page, id: u32) {
+    forget_window(mut p, id)
+    frames_at(mut p, id, [])
+}
+
+/// The place of a frame in the page `window` of the tab, by its place in the order or by its name.
+fn frame_in(p: page.Page, window: u32, key: str) -> Option<u32> {
+    let i = place_of_frames(p, window)?
+    let all = p.web.api.far_frames[i].1
+    for k in 0..all.len() { if "$k" == key { return .Some(all[k].0) } }
+    .Some(all[all.find_index({ x => x.1 == key && key != "" })?].0)
+}
+
+/// The page around the one that this page calls `window`. Whoever goes from one to the next gets to the page of the tab.
+fn window_around(p: page.Page, window: u32) -> u32 {
+    if p.has_child(window) { return page.SELF }
+    let top: u32 = if p.opening.kind != .Frame { page.SELF } else if p.opening.is_deep { page.TOP } else { 0 }
+    if window == top { return top }
+    if p.web.api.far_frames.find_index({ x => x.1.any({ f => f.0 == window }) }) is .Some(i) { p.web.api.far_frames[i].0 } else { top }
+}
+
+/// A tab closes, whose page lives in `realm`. Scripts that have its window read there what was in it, as with that of a frame that was taken out.
+pub fn window_closes(mut p: page.Page, id: u32, realm: u8) { if p.web.api.windows_known.get_cloned(id) is .Some((o, false)) { p.vm.trade(o, p.vm.global_of(realm)) } }
+
+pub fn window_gone(mut p: page.Page, id: u32) {
+    if id != 0 { forget_window(mut p, id) }
+    p.web.api.windows.retain { w => w.id != id }
+    if find_part("little") is .Some(i) && p.web.api.parts[i].is_obj() {
+        let f = part_value(mut p, "little", "gone")
+        p.later(.Call { f, this: js.UNDEFINED, args: [js.Value.int(id.to_u64())] })
+    }
+}
+
+/// What a `target` leads to. `known`: a tab that opens for it can reach this page with `opener`.
+priv fn goal_of(mut p: page.Page, target: str, known: bool) -> Goal {
+    let word = target.ascii_lower_str()
+    match word {
+        "" | "_self" => return Goal {}
+        "_parent" | "_top" => return if p.opening.kind == .Frame { Goal { target: word } } else { Goal {} }
+        "_blank" => {}
+        _ => {
+            if target == p.web.api.name { return Goal {} }
+            if window_named(mut p, target) is .Some(window) {
+                // A tab that is there already comes to the front, or a link to it would seem to do nothing.
+                if has_window(p, window) { p.out.push(.Window { id: window, close: false }) }
+                return Goal { window }
+            }
+        }
+    }
+    let name = if word == "_blank" { "" } else { target.clone() }
+    let window: u32 = if known { p.take_id() } else { 0 }
+    if known { p.web.api.windows.push(Opened { id: window, name: name.clone(), url: "about:blank" }) }
+    Goal { new_tab: true, target: name, window }
+}
+
+/// The number of a frame in this page or of a tab that it opened, by name.
+priv fn window_named(mut p: page.Page, name: str) -> Option<u32> {
+    for n in frames_of(p.dom) { if p.dom.attr_or_empty(n, "name") == name { return p.frame_for(n) } }
+    // A page that lives here says itself what it is called now.
+    for w in p.web.api.windows {
+        if !w.closing && name == (if p.near_tab(p.realm, w.id) is .Some(realm) { p.of_realm(realm).web.api.name.clone() } else { w.name.clone() }) { return .Some(w.id) }
+    }
+    .None
+}
+
+/// The object that stands for a window with a number.
+fn window_object(mut p: page.Page, id: u32) -> js.Value {
+    let f = part_value(mut p, "remotes", "windowFrom")
+    let r = try js.call(mut p, f, js.UNDEFINED, [js.Value.int(id.to_u64())])
+    match r { .Ok(v) => v, .Err(_) => js.NULL }
+}
+
+/// `window.open(address, target, features)`
+priv fn open_window(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
+    let text = if p.vm.arg(a, 0).is_undefined() { "" } else { text_arg(mut p, a, 0)? }
+    let target = if p.vm.arg(a, 1).is_undefined() { "" } else { text_arg(mut p, a, 1)? }
+    let features = window_features(if p.vm.arg(a, 2).is_nullish() { "" } else { text_arg(mut p, a, 2)? })
+    // The address counts from the page whose script began this, and that is who led there: `parent.open` in a frame, or `opener.open`.
+    let by = p.vm.entry_realm()
+    let .Some(u) = (if text == "" { parse_url("about:blank") } else { resolve(p.of_realm(by), text) }) else {
+        fail dom_error(mut p, "SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '$text'.")
+    }
+    let silent = has_feature(features, "noreferrer")
+    let known = !silent && !has_feature(features, "noopener")
+    let (referrer, policy) = (if silent { "" } else { own_referrer(p.of_realm(by)) }, if by == p.realm { "" } else { p.of_realm(by).referrer_policy() })
+    let goal = goal_of(mut p, if target == "" { "_blank" } else { target }, known)
+    // A script runs in the empty page of the new tab.
+    let script: Option<url.Url> = if goal.new_tab && u.scheme == "javascript" { .Some(u.clone()) } else { .None }
+    if script.is_some() { u = parse_url("about:blank") ?? return js.NULL }
+    if !goal.new_tab && goal.window == 0 && goal.target == "" {
+        if text != "" { let _ = go_there(mut p, u, false, referrer, policy) }
+        return p.vm.global.value()
+    }
+    let active = user_is_active(p) || p.opening.may_open
+    if goal.new_tab && (!active || is_forbidden(p, "allow-popups")) { window_gone(mut p, goal.window) }
+    if goal.new_tab && is_forbidden(p, "allow-popups") { return js.NULL }
+    // The browser tells the user about those that it refuses.
+    if goal.new_tab || text != "" {
+        // Scripts reach into tabs of their own origin, and right away, before anything has come.
+        let near: u32 = 0
+        let (view, is_apart) = (p.view, goal.new_tab && wants_window(features))
+        if is_apart {
+            if feature_number(features, "width") is .Some(x) && x > 0.0 { view.width = x.clamp(100.0, 10000.0) }
+            if feature_number(features, "height") is .Some(x) && x > 0.0 { view.height = x.clamp(100.0, 10000.0) }
+        }
+        if goal.new_tab && goal.window != 0 && active && page_origin(p) != "null" && (u.scheme == "about" || has_own_origin(p, u.text())) {
+            near = p.make_tab(goal.window, goal.target, view, u.scheme != "about")
+        }
+        p.leave(page.Navigation {
+            url: u.text(), method: "GET", body: [], content_type: "", replace: false, new_tab: goal.new_tab, reload: false, by_user: active,
+            referrer, policy, target: goal.target.clone(), window: goal.window, near,
+            // Where there are no windows, only a size makes a difference.
+            size: if is_apart && (view != p.view || !p.opening.may_open) { .Some((view.width, view.height)) } else { .None },
+        })
+    }
+    if goal.new_tab { use_up_click(mut p) }
+    if script is .Some(code) && p.near_tab(p.realm, goal.window) is .Some(realm) {
+        let home = p.realm
+        js.turn(mut p, realm)
+        run_address(mut p, code, home, false)
+        js.turn(mut p, home)
+    }
+    if !known && (goal.new_tab || !(goal.target is "_top" | "_parent")) { return js.NULL }
+    match goal.target {
+        "_top" if !goal.new_tab => top_window(mut p)
+        "_parent" if !goal.new_tab => window_get(mut p, .Parent)?
+        _ => if goal.window == 0 || goal.new_tab && !active { js.NULL } else { window_object(mut p, goal.window) }
+    }
+}
+
+/// Opens the small window with an empty page of this process, which scripts can use at once. Answers its number, or 0 if there is no room.
+priv fn open_little(mut p: page.Page, kind: page.Little, size: (f32, f32)) -> u32 {
+    let (id, view) = (p.take_id(), page.View { width: size.0.clamp(100.0, 10000.0), height: size.1.clamp(100.0, 10000.0), is_little: true, ..p.view })
+    p.web.api.windows.push(Opened { id, url: "about:blank" })
+    let near = p.make_tab(id, "", view, false)
+    if near == 0 {
+        window_gone(mut p, id)
+        return 0
+    }
+    p.leave(page.Navigation {
+        url: "about:blank", method: "GET", body: [], content_type: "", replace: false, new_tab: true, reload: false, by_user: true, referrer: own_referrer(p), window: id, near,
+        size: .Some((view.width, view.height)), little: .Some(kind),
+    })
+    use_up_click(mut p)
+    id
+}
+
+/// What the third argument of `window.open` says: names in lower case, each with its value, which may be missing.
+priv fn window_features(text: str) -> Vec<(str, str)> {
+    let b: [u8] = text
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && is_between(b[i]) { i += 1 }
+        let name = i
+        while i < b.len() && !is_between(b[i]) { i += 1 }
+        let end = i
+        while i < b.len() && is_between(b[i]) && b[i] != ',' { i += 1 }
+        // Without a `=` the next word is a name of its own.
+        let has_value = text[end..i].contains("=")
+        let value = i
+        if has_value { while i < b.len() && !is_between(b[i]) { i += 1 } }
+        let word = text[name..end].clone().ascii_lower_str()
+        let known = match word { "innerwidth" => "width", "innerheight" => "height", "screenx" => "left", "screeny" => "top", _ => word.clone() }
+        if known != "" { out.push((known, if has_value { text[value..i].clone().ascii_lower_str() } else { "" })) }
+    }
+    out
+}
+
+priv fn is_between(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' | 12 | '=' | ',' }
+
+/// Whether these ask for a window and not for a tab: "check if a popup window is requested".
+priv fn wants_window(all: Vec<(str, str)>) -> bool {
+    if all.view_of().all({ f => f.0 is "noopener" | "noreferrer" }) { return false }
+    if all.view_of().any({ f => f.0 == "popup" }) { return has_feature(all, "popup") }
+    !has_feature(all, "location") && !has_feature(all, "toolbar") || !has_feature(all, "menubar") || !has_feature(all, "scrollbars") || !has_feature(all, "status")
+        || all.view_of().any({ f => f.0 == "resizable" }) && !has_feature(all, "resizable")
+}
+
+/// The number at the start of the value that a feature got last.
+priv fn feature_number(all: Vec<(str, str)>, name: str) -> Option<f32> {
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].0 != name { continue }
+        let text: view str = all[i].1
+        let end: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+        while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+        return .Some((std.num.parse_f64(text[..end]) ?? return .None).to_f32())
+    }
+    .None
+}
+
+/// Whether a feature that is on or off is on: alone, or with a value other than 0.
+priv fn has_feature(all: Vec<(str, str)>, name: str) -> bool {
+    let last = ""
+    let found = false
+    for (word, value) in all { if word == name { last = value.clone(); found = true } }
+    found && (last is "" | "yes" | "true" || (feature_number(all, name) ?? 0.0) != 0.0)
+}
+
+test "the features of window.open" {
+    let all = window_features("noopener, width=401.5,InnerHeight = 300 left=-7, , top , popup=no=x")
+    assert has_feature(all, "noopener") && !has_feature(all, "noreferrer") && has_feature(all, "top") && !has_feature(all, "popup")
+    assert feature_number(all, "width") == .Some(401.0) && feature_number(all, "height") == .Some(300.0) && feature_number(all, "left") == .Some(-7.0) && feature_number(all, "top").is_none()
+    for (text, on) in [("noopener", true), ("=noopener", true), ("noopener=", true), ("noopener=0", false), ("noopener=1", true), ("noopener=yes", true), ("noopener=false", false), ("x=noopener", false), ("noopener=1,noopener=0", false)] {
+        assert has_feature(window_features(text), "noopener") == on
+    }
+    let whole = "toolbar,menubar,scrollbars,status"
+    for (text, on) in [("", false), ("noopener,noreferrer", false), ("popup", true), ("popup=0,width=300", false), ("width=300,height=200", true), ("$whole", false), ("$whole,resizable=no", true), ("toolbar", true), ("noopener,left=3", true)] {
+        assert wants_window(window_features(text)) == on
+    }
+}

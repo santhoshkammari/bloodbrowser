@@ -1,0 +1,341 @@
+namespace web
+
+/// `Blob`, `File`, `FileList` and `FileReader`. What is in them sits where Blood finds it too, with
+/// `$.setBlob`; `blob.blood` says how. `$.use('blob')` has for that:
+/// - `sizeOf(data)`, `cut(data, from, to)`, and `joined(list)`, which makes one of several.
+/// - `load(data, next, end, no)`: reads what isn't in memory. `next` gets the pieces, then comes `end`, or `no` with what went wrong. Answers with
+///   what to do when nobody wants the rest.
+/// - `read(data, ok, no, each)`: calls `ok` with all the bytes, at once if they are in memory, and otherwise before that `each` with how many came. `readNow(data)`
+///   stands still for them. `own(bytes, blob)`: those of nobody else, if they are still what is in the Blob.
+/// - `streamOf(data)`
+pub const SOURCE_BLOB: str = r##"
+const {
+  List, TypeError, Symbol, define, isObject, need, options, word, KEY, illegal, resolved, rejected, Math, Number, standStill,
+} = $.use('base')
+
+// How much a stream gives at a time, of what is in memory and of what is on the disk. Nothing can hold more than the last one in one piece.
+const MOST = 0x10000, MOST_READ = 0x100000, MOST_AT_ONCE = 0x7FFFFFFF
+
+// The data in a Blob is bytes, or a list of bytes and of parts of large files that stay on the user's disk: `[number, from, to]`.
+const lengthOf = x => $.isBytes(x) ? x.length : x[2] - x[1]
+const sizeOf = data => {
+  if ($.isBytes(data)) return data.length
+  let size = 0
+  for (let i = 0; i < data.length; i++) size += lengthOf(data[i])
+  return size
+}
+const joined = list => {
+  const all = new List
+  let bytes = new List
+  const flush = () => {
+    if (bytes.length) all.push($.joinBytes(bytes))
+    bytes = new List
+  }
+  const add = x => {
+    if ($.isBytes(x)) bytes.push(x)
+    else if (typeof x[0] === 'string') {
+      flush()
+      all.push(x)
+    } else for (let i = 0; i < x.length; i++) add(x[i])
+  }
+  add(list)
+  if (!all.length) return $.joinBytes(bytes)
+  flush()
+  return all
+}
+const cut = (data, from, to) => {
+  if ($.isBytes(data)) return $.sliceBytes(data, from, to)
+  const out = new List
+  for (let i = 0, at = 0; i < data.length; i++) {
+    const x = data[i], size = lengthOf(x), start = Math.max(from - at, 0), end = Math.min(to - at, size)
+    if (start < end) out.push($.isBytes(x) ? $.sliceBytes(x, start, end) : new List(x[0], x[1] + start, x[1] + end))
+    at += size
+  }
+  return joined(out)
+}
+
+const gone = () => $.domError('NotReadableError', 'The requested file could not be read, typically due to permission problems that have occurred after a reference to a file was acquired.')
+const load = (data, next, end, no) => {
+  const id = $.readData((what, bytes) => {
+    if (what === 'body') next(bytes)
+    else if (what === 'done') end()
+    else if (what === 'failed') no(gone())
+  }, data)
+  return () => $.abortRequest(id)
+}
+const read = (data, ok, no, each) => {
+  if ($.isBytes(data)) return ok(data)
+  if (sizeOf(data) > MOST_AT_ONCE) return $.later(no, gone())
+  const chunks = new List
+  return load(data, bytes => {
+    chunks.push(bytes)
+    each?.(bytes.length)
+  }, () => ok($.joinBytes(chunks)), no)
+}
+const readNow = data => {
+  if ($.isBytes(data)) return data
+  const id = sizeOf(data) <= MOST_AT_ONCE && $.readData(undefined, data), got = id && standStill(() => $.syncAnswer(id))
+  if (!got) throw gone()
+  return got[6]
+}
+const own = (bytes, blob) => bytes === $.blobData(blob) ? $.copyBytes(bytes) : bytes
+const streamOf = data => {
+  const size = sizeOf(data)
+  let at = 0
+  return $.use('streams').makeReadable({
+    pull(s) {
+      const give = bytes => {
+        if (!s.open) return
+        if (bytes) s.enqueue(bytes)
+        if (at < size) return
+        s.close()
+        if (s.places.length) s.respond(0)
+      }
+      if ($.isBytes(data)) return give(at < size && $.sliceBytes(data, at, at += MOST))
+      const p = $.promise()
+      read(cut(data, at, at += MOST_READ), bytes => {
+        give(bytes)
+        $.resolve(p)
+      }, e => $.reject(p, e))
+      return p
+    },
+  }, 0, undefined, true)
+}
+// A promise for what `f` makes of the bytes in a Blob.
+const made = (blob, f) => {
+  try {
+    const data = $.blobData(blob), p = $.promise()
+    if ($.isBytes(data)) return resolved(f(data))
+    read(data, bytes => $.resolve(p, f(bytes)), e => $.reject(p, e))
+    return p
+  } catch (e) { return rejected(e) }
+}
+
+// What a list of parts holds: bytes and text. The options come later, and say what to do with the
+// ends of lines.
+const partsIn = parts => {
+  const pieces = new List
+  if (parts === undefined) return pieces
+  if (!isObject(parts) || typeof parts[Symbol.iterator] !== 'function') throw new TypeError('The provided value cannot be converted to a sequence.')
+  for (const part of parts) {
+    if ($.isBytes(part)) pieces.push($.copyBytes(part))
+    else pieces.push($.isBlob(part) ? $.blobData(part) : $.usv(part))
+  }
+  return pieces
+}
+const join = (pieces, endings) => {
+  for (let i = 0; i < pieces.length; i++) {
+    const text = pieces[i]
+    if (typeof text === 'string') pieces[i] = $.encodeText(endings === 'native' ? text.replace(/\r\n?/g, '\n') : text)
+  }
+  return joined(pieces)
+}
+
+// `{ type, endings }`, checked.
+const blobOptions = init => {
+  init = options(init)
+  const { endings, type } = init
+  return {
+    endings: endings === undefined ? 'transparent' : word(endings, ['transparent', 'native'], 'EndingType'),
+    type: type === undefined ? '' : cleanType(type),
+  }
+}
+const cleanType = type => {
+  type = `${type}`
+  return /[^ -~]/.test(type) ? '' : type.toLowerCase()
+}
+
+// The nearest whole number, and of two the even one, as the standard rounds sizes.
+const nearest = v => {
+  const down = Math.floor(v)
+  if (v - down !== 0.5) return Math.round(v) || 0
+  return down % 2 ? down + 1 : down
+}
+
+class Blob {
+  constructor(parts = undefined, init = undefined) {
+    if (parts === KEY) return
+    const pieces = partsIn(parts)
+    const { endings, type } = blobOptions(init)
+    $.setBlob(this, join(pieces, endings), type)
+  }
+
+  get size() { return sizeOf($.blobData(this)) }
+  get type() { return $.blobType(this) }
+
+  slice(start = 0, end = undefined, type = '') {
+    const data = $.blobData(this), size = sizeOf(data)
+    const at = (v, fallback) => {
+      if (v === undefined) return fallback
+      v = nearest(Number(v))
+      return v < 0 ? Math.max(size + v, 0) : Math.min(v, size)
+    }
+    const from = at(start, 0), to = at(end, size)
+    return makeBlob(cut(data, from, Math.max(from, to)), cleanType(type))
+  }
+
+  stream() { return streamOf($.blobData(this)) }
+  textStream() { return $.use('codecs').textOf(this.stream()) }
+  text() { return made(this, bytes => $.utf8Text(bytes)) }
+  arrayBuffer() { return made(this, bytes => own(bytes, this).buffer) }
+  bytes() { return made(this, bytes => own(bytes, this)) }
+}
+
+class File extends Blob {
+  constructor(parts, name, init = undefined) {
+    super(KEY)
+    if (parts === KEY) return
+    need(arguments, 2, 'construct \'File\'')
+    const pieces = partsIn(parts ?? null)
+    name = $.usv(name)
+    const { endings, type } = blobOptions(init)
+    const { lastModified } = options(init)
+    const time = lastModified === undefined ? Math.floor($.today()) : Math.trunc(Number(lastModified)) || 0
+    $.setBlob(this, join(pieces, endings), type, name, time)
+  }
+
+  get name() { return $.fileName(this) }
+  get lastModified() { return $.fileTime(this) }
+  get webkitRelativePath() { return $.filePath(this) }
+}
+
+const makeBlob = (data, type) => {
+  const blob = new Blob(KEY)
+  $.setBlob(blob, data, type)
+  return blob
+}
+const makeFile = (data, type, name, time, path = '') => {
+  const file = new File(KEY)
+  $.setBlob(file, data, type, name, time, path)
+  return file
+}
+
+let filesOf
+
+class FileList {
+  #files
+  static { filesOf = list => [...list.#files] }
+  constructor(key, files) {
+    illegal(key)
+    this.#files = files
+    for (let i = 0; i < files.length; i++) define(this, i, { value: files[i], enumerable: true, configurable: true })
+  }
+  get length() { return this.#files.length }
+  item(i) {
+    need(arguments, 1, 'execute \'item\' on \'FileList\'')
+    return this.#files[i >>> 0] ?? null
+  }
+}
+define(FileList.prototype, Symbol.iterator, { value: $.proto('Array')[Symbol.iterator], writable: true, configurable: true })
+
+const makeUrl = blob => {
+  if (!$.isBlob(blob) && !$.loaded('media')?.isSource(blob)) throw new TypeError('Failed to execute \'createObjectURL\' on \'URL\': Overload resolution failed.')
+  return $.blobUrl(blob)
+}
+
+$.part({ Blob, File, FileList, makeBlob, makeFile, makeFileList: files => new FileList(KEY, files), filesOf, makeUrl, cleanType, sizeOf, cut, joined, load, read, readNow, own, streamOf })
+"##
+
+pub const SOURCE_READER: str = r##"
+const { TypeError, constants, need } = $.use('base')
+const { EventTarget, ProgressEvent, fire, handlers } = $.use('events')
+const { sizeOf, read, readNow, own } = $.use('blob')
+const EMPTY = 0, LOADING = 1, DONE = 2
+
+// What the kinds of reading make of the bytes.
+const buffer = (bytes, blob) => own(bytes, blob).buffer
+const dataUrl = (bytes, blob) => `data:${$.blobType(blob) || 'application/octet-stream'};base64,${$.toBase64(bytes)}`
+const text = (bytes, blob, label) => $.readText(bytes, label !== undefined && $.encodingName(label) || $.mediaType($.blobType(blob))?.[1])
+
+const check = (args, blob, name, Class) => {
+  need(args, 1, `execute '${name}' on '${Class}'`)
+  if (!$.isBlob(blob)) throw new TypeError(`Failed to execute '${name}' on '${Class}': parameter 1 is not of type 'Blob'.`)
+}
+
+class FileReader extends EventTarget {
+  #state = EMPTY
+  #result = null
+  #error = null
+  // Counts the reads, so that one that was stopped goes no further.
+  #turn = 0
+
+  get readyState() { return this.#state }
+  get result() { return this.#result }
+  get error() { return this.#error }
+
+  readAsArrayBuffer(blob) { this.#read(arguments, blob, 'readAsArrayBuffer', buffer) }
+  readAsBinaryString(blob) { this.#read(arguments, blob, 'readAsBinaryString', bytes => $.binaryText(bytes)) }
+  readAsDataURL(blob) { this.#read(arguments, blob, 'readAsDataURL', bytes => dataUrl(bytes, blob)) }
+  readAsText(blob, label = undefined) {
+    if (label !== undefined) label = `${label}`
+    this.#read(arguments, blob, 'readAsText', bytes => text(bytes, blob, label))
+  }
+
+  abort() {
+    if (this.#state !== LOADING) {
+      this.#result = null
+      return
+    }
+    this.#state = DONE
+    this.#result = null
+    this.#error = $.domError('AbortError', 'The read was aborted.')
+    const turn = ++this.#turn
+    this.#tell('abort', 0, 0)
+    if (this.#turn === turn) this.#tell('loadend', 0, 0)
+  }
+
+  #read(args, blob, name, convert) {
+    check(args, blob, name, 'FileReader')
+    if (this.#state === LOADING) $.fail('InvalidStateError', `Failed to execute '${name}' on 'FileReader': The object is already busy reading Blobs.`)
+    this.#state = LOADING
+    this.#result = this.#error = null
+    const turn = ++this.#turn
+    const data = $.blobData(blob), n = sizeOf(data)
+    // A new read or `abort` in the meantime ends this one.
+    const step = f => $.later(() => { if (this.#turn === turn) f() })
+    const end = (type, bytes, e = null) => {
+      this.#state = DONE
+      this.#result = bytes && convert(bytes, blob)
+      this.#error = e
+      const got = bytes ? n : 0
+      // Each event is a task of its own, so that promises settle in between.
+      step(() => this.#tell('loadend', got, n))
+      this.#tell(type, got, n)
+    }
+    step(() => {
+      this.#tell('loadstart', 0, n)
+      if ($.isBytes(data)) {
+        if (n) step(() => this.#tell('progress', n, n))
+        return step(() => end('load', data))
+      }
+      let got = 0, told = $.now()
+      const mine = f => x => { if (this.#turn === turn) f(x) }
+      const drop = read(data, mine(bytes => end('load', bytes)), mine(e => end('error', null, e)), size => {
+        if (this.#turn !== turn) return drop()
+        got += size
+        if (got < n && $.now() - told < 50) return
+        told = $.now()
+        this.#tell('progress', got, n)
+      })
+    })
+  }
+
+  #tell(type, loaded, total) { fire(this, new ProgressEvent(type, { lengthComputable: true, loaded, total })) }
+}
+constants(FileReader, { EMPTY, LOADING, DONE })
+handlers(FileReader, 'loadstart progress load abort error loadend')
+
+// Only for Workers: nobody has to see them wait.
+class FileReaderSync {
+  #bytes(args, blob, name) {
+    check(args, blob, name, 'FileReaderSync')
+    return readNow($.blobData(blob))
+  }
+  readAsArrayBuffer(blob) { return buffer(this.#bytes(arguments, blob, 'readAsArrayBuffer'), blob) }
+  readAsBinaryString(blob) { return $.binaryText(this.#bytes(arguments, blob, 'readAsBinaryString')) }
+  readAsDataURL(blob) { return dataUrl(this.#bytes(arguments, blob, 'readAsDataURL'), blob) }
+  readAsText(blob, label = undefined) { return text(this.#bytes(arguments, blob, 'readAsText'), blob, label === undefined ? label : `${label}`) }
+}
+
+$.part({ FileReader, FileReaderSync })
+"##

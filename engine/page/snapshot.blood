@@ -1,0 +1,1210 @@
+/// The page as text, for someone who can't see it: what can be read, and what can be used, under a name
+/// (`e12`) that commands understand. One line for each thing, as short as it can be.
+///
+///     heading 1 "Sign in"
+///     textbox "Email" e14 = "ada@example.com" (required)
+///     button "Sign in" e19 (disabled)
+///     link "Forgot your password?" e23 -> /reset
+///     row: Lamp | 12 € | button "Edit" e31
+///     item: link "Desk" e35 -> /desk | 140 € | 4.5 of 5
+namespace page
+
+struct Reader {
+    lines: Vec<str>
+    /// Text that waits for the end of its line.
+    text: str
+    depth: u64
+    /// The address of the page without its path, and the rest of it up to `#`, to shorten links.
+    origin: str
+    here: str
+    /// It reads a cell. There is no row in a row.
+    in_row: bool = false
+    /// The lines of `animated` things so far. One of each kind is enough.
+    signs: Vec<str> = []
+    /// The first large one that shows.
+    canvas: dom.NodeId = dom.NONE
+}
+
+/// How deep elements may be inside each other.
+const MAX_LEVELS: u64 = 512
+/// Names and values are cut after this many bytes, texts after ten times as many.
+const MAX_NAME: u64 = 120
+
+/// More lines than that are left out.
+const MAX_LINES: u64 = 20_000
+
+fn Reader.new(p: Page) -> Reader {
+    let (origin, address) = (web.page_origin(p), web.page_address(p).split("#")[0].clone())
+    let here = if address.starts_with(origin) { address[origin.len()..].clone() } else { "" }
+    Reader { lines: [], text: "", depth: 0, origin, here }
+}
+
+/// What is in `root`. Layout must be up to date.
+fn Page.sight(mut p: Page, root: dom.NodeId) -> Sight {
+    web.find_stages(mut p)
+    let (r, root) = (Reader.new(p), p.open_part(root))
+    r.read(p, root, 0)
+    r.flush()
+    r.lines.truncate(std.num.min(r.lines.len(), MAX_LINES))
+    let s = Sight { lines: std.text.join(r.lines, "\n"), wide: if root == dom.DOCUMENT { p.too_wide(true) } else { "" } }
+    // A game, or a map: whoever only reads would take the page for empty.
+    if r.canvas.is_some() && s.is_bare() { s.lines = "${s.lines}\ncanvas${mark_of(p, r.canvas)}: \"screenshot\" shows what scripts draw on it".trim().clone() }
+    s
+}
+
+/// What can be told of `n`: the editor that it is in, if nothing in there can.
+priv fn Page.open_part(p: Page, n: dom.NodeId) -> dom.NodeId {
+    let within = web.withheld_around(p, n)
+    if within.is_some() { within } else { n }
+}
+
+/// A spinner and an empty main part are worth telling, but neither gives anyone something to read or click.
+pub fn Sight.is_bare(s: Sight) -> bool {
+    if s.lines == "" { return true }
+    if !s.lines.contains("animated") && !s.lines.starts_with("main:") { return false }
+    for line in s.lines.lines() {
+        let x = line.trim()
+        if x is "main: (empty)" | "animated" || x.starts_with("animated ") { continue }
+        if x.ends_with(":") && is_group(x[..x.len() - 1]) { continue }
+        return false
+    }
+    true
+}
+
+priv fn Reader.flush(mut r: Reader) {
+    let text = plain(r.text)
+    r.text = ""
+    if text != "" { r.line(text) }
+}
+
+/// Whether text begins as the lines do that the browser adds to what is on a page: with a sign, or with a bracket where something is left out. No line
+/// of a page does, so whoever reads an answer knows who speaks.
+priv fn is_signed(text: str) -> bool { text != "" && text.byte(0) is '+' | '-' | '~' | '!' | '=' | '>' | '(' }
+
+/// The lines of a page's text for an answer, from this one on, in quotes where they are signed.
+pub fn unlike_ours(text: str, from: u64 = 0) -> str {
+    let lines = text.split("\n")
+    for i in from..lines.len() {
+        let line = seen(lines[i].trim().clone())
+        if is_signed(line) { lines[i] = "\"${web.escaped(line)}\"" }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// What lines about the parts of a page begin and end with.
+const PART_STARTS: [str; 4] = ["animated", "row:", "item:", "main:"]
+const PART_ENDS: [str; 3] = [": as before", ": (empty)", "\":"]
+
+/// Text of the page for a line of its own. It goes in quotes where it is signed, looks like a part of the page, or has something like `e12` in it.
+priv fn plain(text: str) -> str {
+    let text = cut(seen(one_line(text)), MAX_NAME * 10)
+    let looks = is_signed(text) || names_something(text) || PART_STARTS.any({ x => text.starts_with(x) }) || PART_ENDS.any({ x => text.ends_with(x) })
+    if looks { "\"${web.escaped(text)}\"" } else { text }
+}
+
+/// Whether there is an `e` with a number as a word in it.
+priv fn names_something(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] != 'e' || i > 0 && std.text.is_ascii_alnum(b[i - 1]) { continue }
+        let end = i + 1
+        while end < b.len() && std.text.is_ascii_digit(b[end]) { end += 1 }
+        if end > i + 1 && (end == b.len() || !std.text.is_ascii_alnum(b[end])) { return true }
+    }
+    false
+}
+
+priv fn Reader.line(mut r: Reader, text: str) { r.lines.push("${"  ".repeat(std.num.min(r.depth, 20))}$text") }
+
+fn one_line(text: str) -> str { std.text.join(text.split_whitespace(), " ") }
+
+/// Text without signs that say nothing: those at its start that nobody sees could hide what it begins with, those that
+/// turn the direction of writing could make it look like another line, those for private use are pictures of a font, and
+/// some that no text needs are marks of ours.
+priv fn seen(move text: str) -> str {
+    let bytes: [u8] = text
+    if text.is_ascii() && !bytes.any({ b => b < 32 }) { return text }
+    let out = ""
+    for c in text.chars() {
+        if c < 32 || c is 0x061C | 0x200E | 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2066 && c <= 0x2069 || c >= 0xE000 && c <= 0xF8FF { continue }
+        let hides = c is 0xAD | 0x034F | 0x115F | 0x1160 | 0x180E | 0x2800 | 0x3164 | 0xFEFF | 0xFFA0 || c >= 0x200B && c <= 0x200D || c >= 0x2060 && c <= 0x2064 || c >= 0xFE00 && c <= 0xFE0F
+        if out == "" && (hides || c == ' ' || c == 0xA0) { continue }
+        out.push_scalar(c)
+    }
+    out
+}
+
+fn cut(move text: str, most: u64) -> str {
+    if text.len() <= most { return text }
+    "${text[..text.floor_char_boundary(most)]}..."
+}
+
+/// What is shown inside `n`: its shadow tree instead of its children, in a slot what fills it, and only the summary of
+/// details that are closed.
+priv fn inside(p: Page, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let d: view dom.Dom = p.dom
+    if d.is_element(n) && p.css.style(n).skips() { return [] }
+    let field = web.field_on(p, n)
+    if field.is_some() { return [field] }
+    if d.is_tag(n, .Details) && !d.has_attr(n, "open") { return d.children(n).filter({ c => web.is_summary(d, c) }) }
+    let shadow = d.nodes[n.i].shadow
+    if shadow.is_some() { return d.children(shadow) }
+    // What these hold is only for browsers that can't show them.
+    if d.nodes[n.i].tag is .Iframe | .Video | .Audio || d.is_tag(n, .Object) && d.embedded(n) != .Nothing { return [] }
+    if d.is_tag(n, .Slot) {
+        let filled = d.assigned(n)
+        if !filled.is_empty() { return filled }
+    }
+    d.children(n)
+}
+
+/// Reads the page from `n` down, with the markers and buttons that scroll it.
+priv fn Reader.read(mut r: Reader, p: Page, n: dom.NodeId, level: u64) {
+    if !p.dom.is_element(n) || !p.css.has_leads() { return r.read_one(p, n, level) }
+    for behind in [false, true] {
+        for x in web.leads_told(p, n, behind) {
+            r.flush()
+            r.line(x)
+        }
+        if !behind { r.read_one(p, n, level) }
+    }
+}
+
+priv fn Reader.read_one(mut r: Reader, p: Page, n: dom.NodeId, level: u64) {
+    if level > MAX_LEVELS || r.lines.len() > MAX_LINES { return }
+    if p.dom.kind(n) == .Text {
+        let (text, around) = (p.dom.nodes[n.i].text.clone(), p.dom.parent_element(n))
+        // Code and tables of plain text have their own lines.
+        if r.in_row || !text.contains("\n") || around.is_none() || p.css.style(around).white_space is .Normal | .Nowrap { return r.text.push(text) }
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            if i > 0 { r.flush() }
+            r.text.push(lines[i])
+        }
+        return
+    }
+    if p.dom.kind(n) != .Element {
+        for c in inside(p, n) { r.read(p, c, level + 1) }
+        return
+    }
+    let tag = p.dom.nodes[n.i].tag
+    // Scripts are here as well if they show: Next.js puts its errors into one.
+    if tag is .Head | .Template { return }
+    let s: view css.Style = p.css.style(n)
+    if s.display == .None { return }
+    if s.animation != 0 && !r.in_row && is_sign(p, n) {
+        let line = "animated${mark_of(p, n)}"
+        if !r.signs.contains(line) {
+            r.flush()
+            r.line(line)
+            r.signs.push(line)
+        }
+        return
+    }
+    if p.dom.attr_or_empty(n, "aria-hidden").eq_ignore_ascii_case("true") { return }
+    let hidden = s.visibility != .Visible
+    if tag == .Br {
+        r.text.push(" ")
+        return
+    }
+    if web.is_formula(p.dom, n) && !hidden && used_inside(p, n).is_empty() {
+        let block = !s.display.is_inline()
+        if block { r.flush() }
+        r.text.push(" ${web.formula_text(p, n)} ")
+        return if block { r.flush() } else { () }
+    }
+    // The summary that we made for one without any is no element, so it goes by what it opens.
+    if tag == .Details && !hidden && !p.dom.children(n).any({ c => web.is_summary(p.dom, c) }) {
+        r.flush()
+        r.line("summary \"Details\" ${web.reference(p, n)} (${if p.dom.has_attr(n, "open") { "expanded" } else { "collapsed" }})")
+    }
+    let role = role_of(p, n)
+    if !hidden && role != "" {
+        if is_group(role) {
+            r.flush()
+            let name = given_name(p, n)
+            let focus = if p.dom.focus == n { FOCUS } else { "" }
+            // What is behind it can't be used now, although it is told, too.
+            let front = if is_in_front(p, n) { " (in front of everything)" } else { "" }
+            r.line(if name == "" { "$role$front:$focus" } else { "$role \"${web.escaped(cut(name, MAX_NAME))}\"$front:$focus" })
+            let at = r.lines.len()
+            r.depth += 1
+            for c in inside(p, n) { r.read(p, c, level + 1) }
+            r.flush()
+            r.depth -= 1
+            // Nobody needs to hear of an empty one, unless it is all that the page is for.
+            if r.lines.len() == at { r.lines.truncate(at - 1); if role == "main" { r.line("main: (empty)") } }
+            return
+        }
+        if role == "row" { return r.row(p, n, level) }
+        // What is more than a line comes below. So does what is in a button around a field: the search of many documentations is one, with all it finds.
+        if role == "draggable" && name_of(p, n, role).len() > MAX_NAME || role == "button" && !inside_that(p, n, .Field).is_empty() {
+            r.flush()
+            r.line("$role ${web.reference(p, n)}:${if p.dom.focus == n { FOCUS } else { "" }}")
+            r.depth += 1
+            for c in inside(p, n) { r.read(p, c, level + 1) }
+            r.flush()
+            r.depth -= 1
+            return
+        }
+        // Places inside of libraries, of which the errors of Vite are full, help nobody.
+        if role == "clickable" && is_place_in_library(one_line(shown_text(p, n, 0))) { return }
+        r.flush()
+        if role.starts_with("heading") {
+            // One line is enough for a heading that is a link.
+            let used = used_inside(p, n)
+            if used.len() == 1 && name_of(p, used[0], role_of(p, used[0])) == name_of(p, n, role) { return r.line("$role ${r.describe(p, used[0], role_of(p, used[0]))}") }
+        }
+        // A card and what is on it.
+        if role is "draggable" | "clickable" && !r.in_row {
+            let all: Vec<str> = [r.describe(p, n, role)]
+            for x in used_inside(p, n) { all.push(r.describe(p, x, role_of(p, x))) }
+            let line = std.text.join(all, " | ")
+            if all.len() > 1 && all.len() <= MAX_PARTS && line.len() <= MAX_ITEM * 2 { return r.line("item: $line") }
+        }
+        r.line(r.describe(p, n, role))
+        if role == "frame" {
+            r.depth += 1
+            for c in inside(p, n) { r.read(p, c, level + 1) }
+            r.flush()
+            r.depth -= 1
+            return
+        }
+        // What it says is its name. Only things to use inside of it are left.
+        if !(role is "button" | "link" | "option" | "textbox" | "searchbox" | "combobox" | "listbox") {
+            for x in used_inside(p, n) { r.line(r.describe(p, x, role_of(p, x))) }
+        }
+        let list = p.dom.list_of(n)
+        if list.is_some() { r.suggest(p, list) }
+        // Whoever asks for a field alone wants to know what there is to choose.
+        if role == "listbox" || level == 0 && p.dom.is_tag(n, .Select) {
+            r.depth += 1
+            for o in if p.dom.is_tag(n, .Select) { p.dom.options(n) } else { used_inside(p, n) } { r.line(r.describe(p, o, role_of(p, o))) }
+            r.depth -= 1
+        } else { r.offer(p, n) }
+        return
+    }
+    // The step of several that somebody is at.
+    let current = !hidden && is_current(p, n)
+    // The field says what its label does.
+    if !hidden && !r.in_row && tag != .Label && (r.row_like(p, n, level) || r.item_like(p, n, level)) {
+        if current { r.lines[r.lines.len() - 1].push(" (current)") }
+        return
+    }
+    if tag == .Canvas && !hidden && r.canvas.is_none() && p.tree.rects(p.dom, p.css, n).any({ x => x.w * x.h * 8.0 >= p.view.width * p.view.height }) { r.canvas = n }
+    let block = !(s.display == .Contents || s.display.is_inline() && s.display != .InlineTable)
+    if block { r.flush() }
+    let first = r.lines.len()
+    if tag == .Label && names_field(p, n) || tag == .Legend && caption_of(p, p.dom.nodes[n.i].parent) == n {
+        // The field says it as its name.
+        r.flush()
+        for x in used_inside(p, n) {
+            r.line(r.describe(p, x, role_of(p, x)))
+            r.offer(p, x)
+        }
+        return
+    }
+    if s.display == .TableCell && r.text != "" { r.text.push(" | ") }
+    // How the text before is spoken.
+    if s.display == .RubyText { r.text.push("(") }
+    if !hidden { r.text.push(web.made_text(p, n, .Before)) }
+    if tag == .Dl && !r.in_row { r.pairs(p, n, level) } else {
+        for c in inside(p, n) { if !hidden || p.dom.kind(c) != .Text { r.read(p, c, level + 1) } }
+    }
+    if !hidden { r.text.push(web.made_text(p, n, .After)) }
+    if current && one_line(r.text) != "" { r.text.push(" (current)") } else if current && r.lines.len() == first + 1 { r.lines[first].push(" (current)") }
+    if block { r.flush() } else if s.display == .RubyText { r.text.push(")") } else if !(s.display is .Inline | .Ruby) { r.text.push(" ") }
+}
+
+/// What a `<datalist>` suggests for the field before: values, and what else they are called.
+priv fn Reader.suggest(mut r: Reader, p: Page, list: dom.NodeId) {
+    let all = [o for o in p.dom.options(list) if p.dom.value(o) != "" && !p.dom.is_disabled(o)]
+    r.depth += 1
+    for i in 0..std.num.min(all.len(), MOST_SUGGESTED) {
+        let (value, name) = (one_line(seen(p.dom.value(all[i]))), one_line(seen(p.dom.option_label(all[i]))))
+        r.line("suggests \"${web.escaped(cut(value.clone(), MAX_NAME))}\"${if name == "" || name == value { "" } else { " (${web.escaped(cut(name, MAX_NAME))})" }}")
+    }
+    if all.len() > MOST_SUGGESTED { r.line("suggests ${all.len() - MOST_SUGGESTED} more") }
+    r.depth -= 1
+}
+
+const MOST_SUGGESTED: u64 = 20
+
+/// What a `<select>` has to choose from, if that is short: people see it with a click.
+priv fn Reader.offer(mut r: Reader, p: Page, n: dom.NodeId) {
+    if !p.dom.is_tag(n, .Select) || r.in_row { return }
+    let all = ["\"${web.escaped(one_line(seen(p.dom.option_label(o))))}\"" for o in p.dom.options(n) if !p.dom.is_disabled(o)]
+    let line = std.text.join(all, ", ")
+    if all.len() < 2 || line.len() > MOST_OFFERED { return }
+    r.depth += 1
+    r.line("choices: $line")
+    r.depth -= 1
+}
+
+const MOST_OFFERED: u64 = 200
+
+priv fn is_place_in_library(text: str) -> bool { text.contains("/node_modules/") && !text.contains(" ") && std.text.is_ascii_digit(text.byte(text.len() - 1)) }
+
+/// Whether a label only says what the line of its field says too.
+priv fn names_field(p: Page, label: dom.NodeId) -> bool {
+    let n = p.dom.labeled(label)
+    if n.is_none() || given_name(p, n) != "" || role_of(p, n) is "" | "button" { return false }
+    // Where a frame has the real field, as for the number of a card, this one is only there for the keyboard.
+    if p.dom.attr_or_empty(n, "aria-hidden").eq_ignore_ascii_case("true") && !inside_that(p, label, .Frame).is_empty() { return false }
+    p.css.style(n).visibility == .Visible && !p.tree.rects(p.dom, p.css, n).is_empty()
+}
+
+/// Tells `n` like the row of a table, although it is none: an item of a list, or one of several boxes of the same class, with a
+/// few short parts beside each other. So the button "Delete" stands beside what it deletes. Answers whether it is like that.
+priv fn Reader.row_like(mut r: Reader, p: Page, n: dom.NodeId, level: u64) -> bool {
+    let d: view dom.Dom = p.dom
+    let is_flex = p.css.style(n).display is .Flex | .Grid
+    if d.is_tag(n, .Li) { if !is_flex && used_inside(p, n).is_empty() { return false } } else if !is_flex || !is_one_of_many(d, n) { return false }
+    let (top, bottom, count) = (std.f32.NEG_INFINITY, std.f32.INFINITY, 0u64)
+    for c in inside(p, n) {
+        // Text without an element would be missing.
+        if d.kind(c) == .Text { if one_line(d.nodes[c.i].text) != "" { return false } else { continue } }
+        let boxes = if d.is_element(c) { p.tree.rects(d, p.css, c) } else { [] }
+        if boxes.is_empty() || boxes[0].w < 1.0 || boxes[0].h < 1.0 { continue }
+        count += 1
+        top = top.max(boxes[0].y)
+        bottom = bottom.min(boxes[0].y + boxes[0].h)
+    }
+    if count < 2 || top >= bottom || one_line(shown_text(p, n, 0)).len() > MAX_NAME { return false }
+    let cells = r.cells(p, n, level).filter({ c => !c.is_empty() })
+    if cells.len() < 2 || cells.any({ c => c.any({ x => x.starts_with(" ") }) }) { return false }
+    r.flush()
+    r.line("row: ${std.text.join([std.text.join(c, " ") for c in cells], " | ")}")
+    true
+}
+
+/// Whether there is something of the same class beside `n`. Some have more classes than others: `row`, `row head`.
+priv fn is_one_of_many(d: dom.Dom, n: dom.NodeId) -> bool {
+    let class = d.attr_or_empty(n, "class")
+    class != "" && [d.prev_element(n), d.next_element(n)].any({ x => x.is_some() && d.tag_name(x) == d.tag_name(n) && ("$class ".starts_with("${d.attr_or_empty(x, "class")} ") || "${d.attr_or_empty(x, "class")} ".starts_with("$class ")) })
+}
+
+/// How much text, and how many parts, an item has at most that is told on one line.
+const MAX_ITEM: u64 = 300
+const MAX_PARTS: u64 = 10
+
+/// Tells an item of a list, or one of several boxes of the same class, on one line. So a price stays with what it is for, also when only
+/// that is new. Answers whether it is short enough.
+priv fn Reader.item_like(mut r: Reader, p: Page, n: dom.NodeId, level: u64) -> bool {
+    let d: view dom.Dom = p.dom
+    let is_item = d.is_tag(n, .Li) || d.is_tag(n, .Div) && d.is_tag(d.nodes[n.i].parent, .Dl) || is_one_of_many(d, n) && !p.css.style(n).display.is_inline()
+    is_item && inside_that(p, n, .Item).is_empty() && r.on_one_line(p, inside(p, n), level)
+}
+
+/// The same for things that belong together.
+priv fn Reader.on_one_line(mut r: Reader, p: Page, all: Vec<dom.NodeId>, level: u64) -> bool {
+    let length: u64 = 0
+    for n in all { length += one_line(shown_text(p, n, 0)).len() }
+    if length > MAX_ITEM { return false }
+    let inner = Reader { lines: [], text: "", depth: 0, origin: r.origin.clone(), here: r.here.clone(), in_row: true }
+    for n in all { inner.read(p, n, level + 1) }
+    inner.flush()
+    if inner.lines.len() < 2 || inner.lines.len() > MAX_PARTS || inner.lines.any({ x => x.starts_with(" ") }) { return false }
+    r.flush()
+    r.line("item: ${std.text.join(inner.lines, " | ")}")
+    true
+}
+
+/// What is in a `<dl>`: each name with its values.
+priv fn Reader.pairs(mut r: Reader, p: Page, list: dom.NodeId, level: u64) {
+    let all = [c for c in inside(p, list) if p.dom.is_element(c) || one_line(p.dom.text_content(c)) != ""]
+    let i: u64 = 0
+    while i < all.len() {
+        let end = i + 1
+        if p.dom.is_tag(all[i], .Dt) { while end < all.len() && p.dom.is_tag(all[end], .Dd) { end += 1 } }
+        if end == i + 1 || !r.on_one_line(p, all[i..end].to_vec(), level) { for c in all[i..end] { r.read(p, c, level + 1) } }
+        i = end
+    }
+}
+
+/// A hidden caption or legend doesn't name its parent. In an optgroup the legend must come first.
+priv fn caption_of(p: Page, n: dom.NodeId) -> dom.NodeId {
+    let tag = match p.dom.nodes[n.i].tag {
+        .Table => dom.Tag.Caption
+        .Fieldset | .Optgroup => dom.Tag.Legend
+        _ => { return dom.NONE }
+    }
+    for c in p.dom.children(n) {
+        if !p.dom.is_element(c) { continue }
+        if p.dom.is_tag(c, tag) && p.css.style(c).display != .None && p.css.style(c).visibility == .Visible && !p.dom.attr_or_empty(c, "aria-hidden").eq_ignore_ascii_case("true") { return c }
+        if p.dom.is_tag(n, .Optgroup) { break }
+    }
+    dom.NONE
+}
+
+/// Only an image on its own in a figure can take its name from the figcaption (HTML-AAM 4.1.10).
+priv fn image_caption(p: Page, n: dom.NodeId) -> str {
+    let d: view dom.Dom = p.dom
+    let figure = d.nodes[n.i].parent
+    if !d.is_tag(figure, .Figure) { return "" }
+    let caption = dom.NONE
+    for c in d.children(figure) {
+        if c == n { continue }
+        if d.is_tag(c, .Figcaption) && caption.is_none() { caption = c }
+        else if d.is_element(c) || d.kind(c) == .Text && d.nodes[c.i].text.trim() != "" { return "" }
+    }
+    if caption.is_none() { "" } else { one_line(shown_without(p, caption, 0, [], true)) }
+}
+
+/// A row of a table on one line, with what can be used in it. Rows with more in them, as in pages that are made of tables, take
+/// more lines.
+priv fn Reader.row(mut r: Reader, p: Page, n: dom.NodeId, level: u64) {
+    r.flush()
+    let cells = r.cells(p, n, level)
+    let all = std.text.join([std.text.join(c, " ") for c in cells], " | ")
+    if cells.all({ c => c.is_empty() }) { return }
+    if all.len() <= MAX_NAME * 10 && !cells.any({ c => c.any({ x => x.starts_with(" ") }) }) { return r.line("row: $all") }
+    r.line("row:")
+    r.depth += 1
+    for c in cells { for x in c { r.line(x) } }
+    r.depth -= 1
+}
+
+/// What is in each cell of a row. Cells that take clicks themselves, such as the days of a calendar, get their names there.
+priv fn Reader.cells(r: Reader, p: Page, n: dom.NodeId, level: u64) -> Vec<Vec<str>> {
+    let cells: Vec<Vec<str>> = []
+    for c in inside(p, n) {
+        if !p.dom.is_element(c) || p.css.style(c).display == .None { continue }
+        let cell = Reader { lines: [], text: "", depth: 0, origin: r.origin.clone(), here: r.here.clone(), in_row: true }
+        let role = role_of(p, c)
+        if role != "clickable" && role != "gridcell" { cell.read(p, c, level + 1) } else {
+            for x in inside(p, c) { if p.css.style(c).visibility == .Visible || p.dom.kind(x) != .Text { cell.read(p, x, level + 1) } }
+            cell.flush()
+            // Without anything else in it, it can be told by the text alone.
+            let is_pressed = used_inside(p, c).is_empty() && p.css.style(c).visibility == .Visible && (role == "clickable" || role == "gridcell" && (has_hand(p, c) || web.hears_clicks(p, c)))
+            if is_pressed { cell.lines = ["${std.text.join(cell.lines, " ")} ${web.reference(p, c)}${ending(p, c, role)}".trim()] }
+        }
+        cell.flush()
+        let (sort, last) = (p.dom.attr_or_empty(c, "aria-sort"), cell.lines.len())
+        if sort is "ascending" | "descending" && last > 0 { cell.lines[last - 1] = "${cell.lines[last - 1]} (sorted, $sort)" }
+        cells.push(cell.lines)
+    }
+    cells
+}
+
+/// Things to use inside of `n`, the outermost ones.
+priv fn used_inside(p: Page, n: dom.NodeId) -> Vec<dom.NodeId> { inside_that(p, n, .Used) }
+
+/// What `inside_that` looks for. A closure would take a copy of the page along, all 60 KB.
+@derive(Copy)
+priv enum Sought {
+    Frame
+    Item
+    Branch
+    Field
+    Used
+    /// `Used`, or it listens for clicks itself.
+    Busy
+}
+
+priv fn is_sought(p: Page, n: dom.NodeId, what: Sought) -> bool {
+    match what {
+        .Frame => p.dom.is_frame(n)
+        .Item => p.dom.is_tag(n, .Li)
+        .Branch => explicit_role(p, n) is "group" | "treeitem"
+        .Field => said_role(p, n) is "textbox" | "searchbox" | "combobox"
+        .Used => is_used(role_of(p, n))
+        .Busy => {
+            let role = said_role(p, n)
+            is_used(role) || role == MAYBE && (hears_clicks(p, n) || has_hand(p, n) || p.dom.attr_or_empty(n, "draggable") == "true")
+        }
+    }
+}
+
+/// The outermost elements inside of `n` that are what somebody looks for, of those that show.
+priv fn inside_that(p: Page, n: dom.NodeId, what: Sought) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let work = inside(p, n)
+    work.reverse()
+    while work.try_pop() is .Some(x) {
+        if !p.dom.is_element(x) || p.css.style(x).display == .None { continue }
+        if p.css.style(x).visibility == .Visible && is_sought(p, x, what) {
+            out.push(x)
+            continue
+        }
+        let more = inside(p, x)
+        more.reverse()
+        work.append_move(move more)
+    }
+    out
+}
+
+// --- Roles --------------------------------------------------------------------------------------
+
+/// What an element is to its reader; empty for something that is only there for its content.
+priv fn role_of(p: Page, n: dom.NodeId) -> str {
+    let role = said_role(p, n)
+    if role == MAYBE { clickable(p, n) } else { role }
+}
+
+/// The page doesn't say what it is, but people may be able to use it.
+const MAYBE: str = "?"
+
+/// A role is a list of alternatives. The first one that applies wins (ARIA 1.3, 9.1 and 9.3).
+pub fn explicit_role(p: Page, n: dom.NodeId) -> str {
+    let d: view dom.Dom = p.dom
+    let words = d.attr_or_empty(n, "role")
+    if words == "" { return "" }
+    for word in words.ascii_lower_str().split_whitespace() {
+        match word {
+            "none" | "presentation" => {
+                if web.can_focus(p, n) || d.nodes[n.i].attrs.any({ a => global_aria(a.name) }) { return "" }
+                return "none"
+            }
+            "form" | "region" if given_name(p, n) == "" && d.attr_or_empty(n, "title").trim() == "" => { continue }
+            "img" => { return "image" }
+            "directory" => { return "list" }
+            _ => { if web.has_word(ROLES, word) { return word.clone() } }
+        }
+    }
+    ""
+}
+
+/// Global states and properties, not role-specific ones like aria-checked (ARIA 1.3, 6.5).
+priv fn global_aria(key: str) -> bool {
+    key is "aria-atomic" | "aria-braillelabel" | "aria-brailleroledescription" | "aria-busy" | "aria-controls" | "aria-current"
+        | "aria-describedby" | "aria-description" | "aria-details" | "aria-disabled" | "aria-dropeffect" | "aria-errormessage"
+        | "aria-flowto" | "aria-grabbed" | "aria-haspopup" | "aria-hidden" | "aria-invalid" | "aria-keyshortcuts" | "aria-label"
+        | "aria-labelledby" | "aria-live" | "aria-owns" | "aria-relevant" | "aria-roledescription"
+}
+
+/// Non-abstract roles that we know, besides the synonyms above.
+const ROLES: str = "alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox comment complementary contentinfo definition deletion dialog doc-backlink doc-biblioref doc-glossref doc-noteref document emphasis feed figure form generic graphics-document graphics-object graphics-symbol grid gridcell group heading image insertion link list listbox listitem log main mark marquee math menu menubar menuitem menuitemcheckbox menuitemradio meter navigation note option paragraph progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox sectionfooter sectionheader separator slider spinbutton status strong subscript suggestion superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem"
+
+priv fn said_role(p: Page, n: dom.NodeId) -> str {
+    if !p.dom.is_element(n) { return "" }
+    let role = explicit_role(p, n)
+    // An editor is one thing then, whatever it says that it is.
+    if web.is_withheld(p, n) && web.is_editable(p, n) && !(role is "combobox" | "searchbox" || p.dom.nodes[n.i].tag is .Input | .Textarea) { return "textbox" }
+    match role {
+        "none" => { return "" }
+        "region" => { return "region" }
+        "group" if given_name(p, n) != "" => { return "group" }
+        "" | "generic" | "group" | "list" | "listitem" | "paragraph" | "rowgroup" | "document" | "application" => {}
+        "separator" if !p.dom.has_attr(n, "tabindex") => { return "" }
+        "image" | "graphics-document" => { return if given_name(p, n) == "" { "" } else { "image" } }
+        "doc-backlink" | "doc-biblioref" | "doc-glossref" | "doc-noteref" => { return "link" }
+        "heading" => {
+            let level = std.num.parse_u64(p.dom.attr_or_empty(n, "aria-level").trim()) ?? 0
+            return if level > 0 && level < 100 { "heading $level" } else { "heading" }
+        }
+        _ => { return role }
+    }
+    let html = p.dom.nodes[n.i].space == .Html
+    if !html { return if p.dom.tag_name(n) == "svg" && given_name(p, n) != "" { "image" } else { "" } }
+    match p.dom.nodes[n.i].tag {
+        .A | .Area => if p.dom.has_attr(n, "href") { "link" } else { MAYBE }
+        .Button => "button"
+        .Summary => if web.is_summary(p.dom, n) { "summary" } else { "" }
+        .Input => match p.dom.input_type(n) {
+            .Hidden => ""
+            .Checkbox => "checkbox"
+            .Radio => "radio"
+            .Submit | .Reset | .Button | .Image => "button"
+            .Range => "slider"
+            .Number => "spinbutton"
+            .File => "file"
+            .Color => "color"
+            .Text | .Search | .Tel | .Url | .Email => web.text_field_role(p.dom, n)
+            .Date => "date"
+            .Time => "time"
+            _ => "textbox"
+        }
+        .Textarea => "textbox"
+        .Select => if p.dom.has_attr(n, "multiple") || p.dom.list_size(n) > 1 { "listbox" } else { "combobox" }
+        .Option => "option"
+        .H1 => "heading 1"
+        .H2 => "heading 2"
+        .H3 => "heading 3"
+        .H4 => "heading 4"
+        .H5 => "heading 5"
+        .H6 => "heading 6"
+        .Img => if p.dom.attr_or_empty(n, "alt") == "" { "" } else { "image" }
+        .Nav => "navigation"
+        .Main => "main"
+        .Aside => if is_of_page(p, n) || given_name(p, n) != "" { "complementary" } else { "" }
+        .Section if given_name(p, n) != "" => "region"
+        .Header => if is_of_page(p, n) { "banner" } else { "" }
+        .Footer => if is_of_page(p, n) { "contentinfo" } else { "" }
+        .Form => "form"
+        .Fieldset if given_name(p, n) != "" => "group"
+        .Dialog => "dialog"
+        .Table => "table"
+        .Tr => "row"
+        .Progress => "progressbar"
+        .Meter => "meter"
+        .Iframe | .Frame => "frame"
+        .Embed | .Object if p.dom.is_frame(n) => "frame"
+        .Embed | .Object if p.dom.embedded(n) == .Picture => "image"
+        .Video => "video"
+        .Audio => "audio"
+        .Hr => ""
+        _ => if web.is_editable(p, n) && !web.is_editable(p, css.flat_parent(p.dom, n)) { "textbox" } else { MAYBE }
+    }
+}
+
+/// Things without a role that people can use all the same: the mouse turns into a hand over them and not around
+/// them, scripts listen to clicks right there, or they can be dragged.
+priv fn clickable(p: Page, n: dom.NodeId) -> str {
+    if p.dom.nodes[n.i].tag is .Label | .Option | .Html | .Body { return "" }
+    let hand = has_hand(p, n)
+    let drags = p.dom.attr_or_empty(n, "draggable") == "true"
+    if !hand && !drags && !hears_clicks(p, n) { return "" }
+    if drags { return "draggable" }
+    // Around a frame it only gives that the focus, and what there is to use is in there.
+    if !inside_that(p, n, .Frame).is_empty() { return "" }
+    let text = one_line(shown_text(p, n, 0))
+    if hand {
+        // Around a link with the same text it says nothing new.
+        let is_double = text.len() <= MAX_NAME && busy_inside(p, n).any({ x => one_line(shown_text(p, x, 0)) == text })
+        return if is_double { "" } else { "clickable" }
+    }
+    // Whatever holds much more listens for what is inside.
+    if text.len() > MAX_NAME || !busy_inside(p, n).is_empty() { return "" }
+    if text == "" && !p.tree.rects(p.dom, p.css, n).any({ r => r.w > 1.0 && r.h > 1.0 }) { return "" }
+    "clickable"
+}
+
+/// Whether scripts listen to clicks on `n`: right there, or on the list that it is in.
+priv fn hears_clicks(p: Page, n: dom.NodeId) -> bool {
+    let up = p.dom.parent_element(n)
+    web.hears_clicks(p, n) || p.dom.is_tag(n, .Li) && up.is_some() && web.hears_clicks(p, up)
+}
+
+/// Whether the mouse turns into a hand over `n`, and not around it.
+priv fn has_hand(p: Page, n: dom.NodeId) -> bool {
+    let up = css.flat_parent(p.dom, n)
+    up.is_some() && p.css.style(n).cursor.look == .Pointer && p.css.style(up).cursor.look != .Pointer
+}
+
+/// What is inside of `n` that can be used, or that listens for clicks itself; the outermost ones.
+priv fn busy_inside(p: Page, n: dom.NodeId) -> Vec<dom.NodeId> { inside_that(p, n, .Busy) }
+
+/// What lines that begin like `said` are about, as an answer has it: `button "Send"`, `heading 1 "Tea"`, `row "Tea"`, or only `banner`. If there are none, then
+/// those with this as a part of their name, and that it is so.
+pub fn Page.said_so(p: Page, said: str) -> (Vec<dom.NodeId>, bool) {
+    let end = said.find(" \"") ?? said.len()
+    let wanted = said[..end].trim().clone()
+    let name: Option<str> = if end == said.len() { .None } else { .Some(said[end + 2..].clone()) }
+    if name is .Some(x) { name = .Some(if x.ends_with("\"") { x[..x.len() - 1].clone() } else { x.clone() }) }
+    let (out, some): (Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [])
+    let work = inside(p, dom.DOCUMENT)
+    work.reverse()
+    while work.try_pop() is .Some(n) {
+        if p.dom.is_element(n) {
+            if p.css.style(n).display == .None { continue }
+            let role = role_of(p, n)
+            // What has several things in it answers call a row or an item. The innermost with these words is meant.
+            let has_several = wanted is "row" | "item" && (role == "row" || p.dom.is_tag(n, .Li) || is_one_of_many(p.dom, n) && !p.css.style(n).display.is_inline())
+            if has_several && name is .Some(x) && x != "" && web.has_words(one_line(shown_text(p, n, 0)).lower(), x.lower()) {
+                if !out.is_empty() && p.dom.is_inside(n, out[out.len() - 1]) { let _ = out.try_pop() }
+                out.push(n)
+            } else if role != "" && (role == wanted || role.starts_with("$wanted ")) {
+                let own = said_name(p, n, role)
+                if name is .None || name == .Some(own.clone()) { out.push(n) } else if name is .Some(x) && x != "" && own.lower().contains(x.lower()) { some.push(n) }
+            }
+        }
+        let more = inside(p, n)
+        more.reverse()
+        work.append_move(move more)
+    }
+    if out.is_empty() { (some, !some.is_empty()) } else { (out, false) }
+}
+
+/// Whether a word says what something is, as in `button "Send"`.
+pub fn is_role(word: str) -> bool { is_group(word) || is_used(word) || word == "heading" }
+
+/// Whether something without words moves for ever, and so says that something is on its way: a spinner, or a grey bar where a text will be.
+priv fn is_sign(p: Page, n: dom.NodeId) -> bool {
+    p.css.animations[p.css.style(n).animation].rounds.any({ x => !x.is_finite() }) && p.css.style(n).visibility == .Visible && role_of(p, n) == ""
+        && one_line(seen("${p.dom.text_content(n)}${shown_text(p, n, 0)}")) == "" && used_inside(p, n).is_empty() && p.tree.rects(p.dom, p.css, n).any({ r => r.w >= 1.0 && r.h >= 1.0 })
+}
+
+/// A header or footer under main isn't the page's. An aside there still is.
+pub fn is_of_page(p: Page, n: dom.NodeId) -> bool {
+    let aside = p.dom.is_tag(n, .Aside)
+    let at = p.dom.parent_element(n)
+    while at.is_some() {
+        let tag = p.dom.nodes[at.i].tag
+        let role = explicit_role(p, at)
+        if tag is .Article | .Section | .Aside | .Nav || role is "article" | "region" | "complementary" | "navigation" { return false }
+        if !aside && (tag is .Main | .Dialog || role == "main") { return false }
+        at = p.dom.parent_element(at)
+    }
+    true
+}
+
+priv fn is_group(role: str) -> bool {
+    role is "navigation" | "main" | "complementary" | "banner" | "contentinfo" | "form" | "region" | "dialog" | "alertdialog" | "table" | "grid"
+        | "search" | "menu" | "menubar" | "tablist" | "tabpanel" | "toolbar" | "tree" | "radiogroup" | "group" | "alert" | "status" | "log" | "feed" | "article"
+}
+
+priv fn is_used(role: str) -> bool {
+    role is "link" | "button" | "checkbox" | "radio" | "switch" | "slider" | "spinbutton" | "file" | "color" | "searchbox" | "date"
+        | "time" | "combobox" | "textbox" | "listbox" | "option" | "summary" | "tab" | "menuitem" | "menuitemcheckbox" | "menuitemradio"
+        | "treeitem" | "clickable" | "draggable" | "gridcell"
+}
+
+// --- Names and states ---------------------------------------------------------------------------
+
+/// A referenced label can itself be hidden. A visible one contributes only its visible contents.
+priv fn texts_by(p: Page, n: dom.NodeId, attr: str) -> str {
+    let out = ""
+    for id in p.dom.attr_or_empty(n, attr).split_whitespace() {
+        let x = p.dom.by_id(id, p.dom.root(n))
+        if x.is_none() { continue }
+        let style: view css.Style = p.css.style(x)
+        let hidden = style.display == .None || style.visibility != .Visible || p.dom.attr_or_empty(x, "aria-hidden").eq_ignore_ascii_case("true")
+        out.push(" ${if hidden { web.told_text(p, x) } else { shown_without(p, x, 0, [], true) }}")
+    }
+    one_line(out)
+}
+
+/// Don't follow another aria-labelledby while reading a label, even when it points back to itself.
+priv fn direct_name(p: Page, n: dom.NodeId) -> str {
+    let label = one_line(p.dom.attr_or_empty(n, "aria-label"))
+    if label != "" { return label }
+    // On an image button a label takes precedence over alt.
+    if p.dom.nodes[n.i].tag is .Img | .Area { return one_line(p.dom.attr_or_empty(n, "alt")) }
+    if p.dom.nodes[n.i].space == .Svg {
+        for c in p.dom.children(n) { if p.dom.tag_name(c) == "title" { return one_line(p.dom.text_content(c)) } }
+    }
+    ""
+}
+
+/// The name that the author gave besides the text.
+priv fn given_name(p: Page, n: dom.NodeId) -> str {
+    let by = texts_by(p, n, "aria-labelledby")
+    if by != "" { return by }
+    let own = direct_name(p, n)
+    if own != "" { return own }
+    if p.dom.nodes[n.i].tag is .Aside | .Section { return one_line(p.dom.attr_or_empty(n, "title")) }
+    let caption = caption_of(p, n)
+    if caption.is_some() { return one_line(shown_without(p, caption, 0, [], true)) }
+    if p.dom.is_tag(n, .Optgroup) { one_line(p.dom.attr_or_empty(n, "label")) } else { "" }
+}
+
+/// A control in a label doesn't contribute its own value to that label.
+priv fn native_labels(p: Page, n: dom.NodeId) -> str {
+    let names = ""
+    for x in web.labels_of(p.dom, n) { names.push(" ${shown_without(p, x, 0, [n], true)}") }
+    one_line(names)
+}
+
+/// The text of `n` as it is shown, with the names of pictures in it.
+priv fn shown_text(p: Page, n: dom.NodeId, level: u64) -> str { shown_without(p, n, level, [], false) }
+
+/// The same without the text of some things in it. A word can begin in the text before an inline element.
+priv fn shown_without(p: Page, n: dom.NodeId, level: u64, without: Vec<dom.NodeId>, in_label: bool, before: str = "") -> str {
+    if p.dom.kind(n) == .Text {
+        // Only words on the page change case, not an aria-label or a title.
+        let how = p.css.style(css.flat_parent(p.dom, n)).text_transform
+        let text: view str = p.dom.nodes[n.i].text
+        if how == .None { return text.to_owned() }
+        let in_word = how == .Capitalize && before != "" && std.text.is_alphabetic(before.decode_char(std.text.prev_grapheme(before, before.len())).c)
+        return layout.cased(text, how, layout.tongue_of(p.dom, n), in_word)
+    }
+    if without.contains(n) || (level > 0 || in_label) && web.is_withheld(p, n) { return " " }
+    if level > MAX_LEVELS || !p.dom.is_element(n) || p.css.style(n).display == .None { return "" }
+    if p.dom.attr_or_empty(n, "aria-hidden").eq_ignore_ascii_case("true") { return "" }
+    if p.dom.nodes[n.i].tag is .Script | .Style | .Template | .Br { return " " }
+    let hidden = p.css.style(n).visibility != .Visible
+    if (level > 0 || in_label) && !hidden {
+        // A field embedded in a label stands for its value, never for a password or a file name.
+        let role = p.dom.attr_or_empty(n, "role").trim().ascii_lower_str()
+        if p.dom.is_tag(n, .Img) && role is "none" | "presentation" && !web.can_focus(p, n) { return "" }
+        if role is "slider" | "spinbutton" || p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Number | .Range {
+            for attr in ["aria-valuetext", "aria-valuenow"] {
+                let value = p.dom.attr_or_empty(n, attr)
+                if value != "" { return " $value " }
+            }
+        }
+        if p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Text | .Search | .Email | .Url | .Tel | .Number | .Range || p.dom.is_tag(n, .Textarea) { return " ${p.dom.typed_value(n)} " }
+        if p.dom.is_tag(n, .Select) { return " ${std.text.join([p.dom.option_label(x) for x in p.dom.selected_options(n)], " ")} " }
+        if role == "listbox" {
+            let selected = ""
+            for c in inside(p, n) {
+                if p.dom.is_element(c) && p.dom.attr_or_empty(c, "aria-selected") == "true" { selected.push(" ${shown_without(p, c, level + 1, without, true)} ") }
+            }
+            return selected
+        }
+        // A custom text field or combo box shows its value in its contents, not in its own label.
+        let name = if role is "combobox" | "textbox" | "searchbox" { "" } else if in_label { direct_name(p, n) } else { given_name(p, n) }
+        if name != "" { return " $name " }
+        // A referenced checkbox or radio contributes its native label, not its submitted value.
+        if level == 0 && p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Checkbox | .Radio { return native_labels(p, n) }
+        if p.dom.is_tag(n, .Img) && !p.dom.has_attr(n, "alt") { return " ${p.dom.attr_or_empty(n, "title")} " }
+    }
+    let out = if hidden { "" } else { written_around(p, n, .Before) }
+    for c in inside(p, n) {
+        if hidden && p.dom.kind(c) == .Text { continue }
+        let previous: view str = if out == "" && p.css.style(n).display is .Inline | .Ruby { before } else { out }
+        let part = shown_without(p, c, level + 1, without, in_label, previous)
+        out.push(part)
+    }
+    if !hidden { out.push(written_around(p, n, .After)) }
+    match p.css.style(n).display { .Inline | .Ruby => out, .RubyText => "($out)", _ => " $out " }
+}
+
+/// What styles write in front of or behind `n`. In an editor that is a hint, and nobody wrote it there.
+priv fn written_around(p: Page, n: dom.NodeId, which: css.Pseudo) -> str {
+    let text = web.made_text(p, n, which)
+    if text != "" && web.is_editable(p, n) { "" } else { text }
+}
+
+/// The first hint in an editor.
+priv fn hint_in(p: Page, n: dom.NodeId) -> str {
+    let at = if web.is_editable(p, n) && !(p.dom.nodes[n.i].tag is .Input | .Textarea) { n } else { dom.NONE }
+    while at.is_some() {
+        if p.dom.is_element(at) {
+            for which in [css.Pseudo.Before, .After] {
+                let text = one_line(web.made_text(p, at, which))
+                if text != "" { return text }
+            }
+        }
+        at = p.dom.following(at, n)
+    }
+    ""
+}
+
+/// What people call a thing.
+priv fn name_of(p: Page, n: dom.NodeId, role: str) -> str {
+    let name = given_name(p, n)
+    if name != "" { return name }
+    if p.dom.is_labelable(n) {
+        name = native_labels(p, n)
+        if name != "" { return name }
+    }
+    if p.dom.is_tag(n, .Area) && p.dom.has_attr(n, "alt") { return "" }
+    if p.dom.is_tag(n, .Input) && role == "button" {
+        let kind = p.dom.input_type(n)
+        if kind == .Image {
+            if p.dom.has_attr(n, "alt") { return one_line(p.dom.attr_or_empty(n, "alt")) }
+            let title = one_line(p.dom.attr_or_empty(n, "title"))
+            return if title == "" { "Submit" } else { title }
+        }
+        if kind is .Button | .Submit | .Reset {
+            let v = one_line(p.dom.value(n))
+            if v != "" { return v }
+            if kind is .Submit | .Reset { return if kind == .Reset { "Reset" } else { "Submit" } }
+        }
+    }
+    if p.dom.is_tag(n, .Option) { return one_line(p.dom.option_label(n)) }
+    if !(role is "textbox" | "searchbox" | "combobox" | "listbox" | "slider" | "spinbutton" | "video" | "audio") {
+        // A folder isn't named after all the files in it.
+        name = one_line(match role {
+            "treeitem" => shown_without(p, n, 0, inside_that(p, n, .Branch), false)
+            "draggable" => shown_without(p, n, 0, used_inside(p, n), false)
+            _ => shown_text(p, n, 0)
+        })
+        if name != "" { return name }
+    }
+    for hint in ["title", "placeholder", "aria-placeholder"] {
+        let text = one_line(p.dom.attr_or_empty(n, hint))
+        if text != "" { return text }
+    }
+    hint_in(p, n)
+}
+
+/// The name of an element for assistive technology. Styles must be up to date.
+pub fn Page.label_of(p: Page, n: dom.NodeId) -> str {
+    let role = role_of(p, n)
+    // Only for some the text in them is their name: https://w3c.github.io/aria/#namefromcontent
+    let by_text = p.dom.is_labelable(n) || role.starts_with("heading") || role is "button" | "cell" | "checkbox" | "columnheader" | "gridcell" | "link" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "option" | "radio" | "row" | "rowheader" | "summary" | "switch" | "tab" | "tooltip" | "treeitem"
+    if by_text && !p.dom.is_tag(n, .Tr) { return name_of(p, n, role) }
+    let name = given_name(p, n)
+    if name != "" || p.dom.nodes[n.i].tag is .Img | .Area && p.dom.has_attr(n, "alt") { return name }
+    let title = one_line(p.dom.attr_or_empty(n, "title"))
+    if title == "" && p.dom.is_tag(n, .Img) { image_caption(p, n) } else { title }
+}
+
+/// What tells of something without a name, as a selector: often it is a button with a picture.
+priv fn mark_of(p: Page, n: dom.NodeId) -> str {
+    for x in [n, p.dom.first_element(n)] {
+        if x.is_none() { continue }
+        for (name, before, after) in [("id", "#", ""), ("data-testid", "[data-testid=", "]"), ("name", "[name=", "]"), ("class", ".", "")] {
+            let words = p.dom.attr_or_empty(x, name).split_whitespace()
+            if !words.is_empty() { return " $before${web.escaped(cut(std.text.join(words, "."), 40))}$after" }
+        }
+    }
+    ""
+}
+
+/// How links say that their query is that of the page. All those in a list that somebody filtered repeat it.
+const SAME_QUERY: str = "?(same query)"
+
+/// An address of this website without what it has in common with that of the page.
+priv fn Reader.from_here(r: Reader, to: str) -> str {
+    let end = to.find("#") ?? to.len()
+    if end < to.len() && to[..end] == r.here { return to[end..].clone() }
+    let (from, own) = (to.find("?") ?? end, r.here.find("?") ?? r.here.len())
+    if end - std.num.min(from, end) <= SAME_QUERY.len() || end - from != r.here.len() - own { return to.clone() }
+    let (there, here) = (to[from + 1..end].clone(), r.here[own + 1..].clone())
+    if query_parts(there) != query_parts(here) { return to.clone() }
+    "${to[..from]}$SAME_QUERY${to[end..]}"
+}
+
+/// What a query says, whatever the order.
+priv fn query_parts(query: str) -> Vec<str> {
+    let out = [x.clone() for x in query.split("&")]
+    out.sort()
+    out
+}
+
+/// The name in the line of something. That of a link around a whole card is all that anybody hears of the card.
+priv fn said_name(p: Page, n: dom.NodeId, role: str) -> str {
+    let name = if is_group(role) { given_name(p, n) } else { name_of(p, n, role) }
+    web.escaped(cut(one_line(seen(name)), if role is "link" | "clickable" || role.starts_with("heading") { MAX_ITEM } else { MAX_NAME }))
+}
+
+/// The line for one thing.
+fn Reader.describe(r: Reader, p: Page, n: dom.NodeId, role: str) -> str {
+    let out = role.clone()
+    let name = said_name(p, n, role)
+    if name != "" { out.push(" \"$name\"") }
+    // What Tab stops at can be used, whatever it is.
+    let used = is_used(role) || web.is_editable(p, n) || (std.num.parse_u64(p.dom.attr_or_empty(n, "tabindex").trim()) ?? std.u64.MAX) < 32768
+    if used { out.push(" ${web.reference(p, n)}") }
+    if used && name == "" && role != "link" { out.push(mark_of(p, n)) }
+    if role == "link" {
+        let to = if web.resolve(p, p.dom.attr_or_empty(n, "href")) is .Some(u) { u.text() } else { p.dom.attr_or_empty(n, "href") }
+        if to.starts_with(r.origin) && to.len() > r.origin.len() { to = r.from_here(to[r.origin.len()..].clone()) }
+        out.push(" -> ${cut(one_line(to), MAX_NAME)}")
+    }
+    let is_field = role is "textbox" | "searchbox" | "spinbutton" | "slider" | "color" | "date" | "time" | "combobox"
+    let size: u64 = 0
+    if is_field {
+        let v = if p.dom.has_attr(n, "aria-valuetext") { p.dom.attr_or_empty(n, "aria-valuetext") } else if p.dom.is_tag(n, .Select) {
+            let o = p.dom.selected_option(n)
+            if o.is_some() { one_line(p.dom.option_label(o)) } else { "" }
+        } else if p.dom.nodes[n.i].tag is .Input | .Textarea {
+            if p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Password { "*".repeat(p.dom.value(n).char_count()) } else { p.dom.value(n) }
+        } else {
+            one_line(shown_text(p, n, 0))
+        }
+        let is_withheld = web.holds_withheld(p, n)
+        if is_withheld { out.push(" $WITHHELD") } else if v != "" { out.push(" = \"${web.escaped(ends_of(v))}\"") }
+        if v.len() > MAX_NAME && !is_withheld { size = v.char_count() }
+        // How it wants that, unless this is all that it is called by.
+        let hint = if v != "" { "" } else if p.dom.has_attr(n, "placeholder") { one_line(p.dom.attr_or_empty(n, "placeholder")) } else { hint_in(p, n) }
+        if hint != "" && hint != name_of(p, n, role) { out.push(" placeholder \"${web.escaped(cut(hint, MAX_NAME))}\"") }
+    }
+    if role is "progressbar" | "meter" {
+        let v = progress_of(p, n)
+        if v != "" { out.push(" = \"${web.escaped(cut(v, MAX_NAME))}\"") }
+    }
+    if role == "file" {
+        let names = [cut(f.name.clone(), MAX_NAME) for f in p.dom.controls[p.dom.nodes[n.i].control].files]
+        if !names.is_empty() { out.push(" = \"${web.escaped(std.text.join(names, ", "))}\"") }
+    }
+    // The browser puts the lines of the frame itself here.
+    if role == "frame" && p.frame_in(n) is .Some(id) { out.push("\u{1}$id") }
+    if role is "link" | "button" | "clickable" | "tab" | "menuitem" || role.starts_with("heading") { out.push(also_shown(p, n)) }
+    out.push(ending(p, n, role, size))
+    out
+}
+
+/// What people see on something whose author gave it a name for others, if that says more: the date on a card, or how many there are.
+priv fn also_shown(p: Page, n: dom.NodeId) -> str {
+    let name = given_name(p, n)
+    let shown = if name == "" { "" } else { one_line(seen(shown_text(p, n, 0))) }
+    if web.says_more(shown, name) { " (shows \"${web.escaped(cut(shown, MAX_ITEM))}\")" } else { "" }
+}
+
+/// What is in a field. Of a long text both ends, as people write on at the end.
+priv fn ends_of(text: str) -> str {
+    if text.len() <= MAX_NAME { return text.clone() }
+    "${text[..text.floor_char_boundary(MAX_NAME * 2 / 3)]}...${text[text.floor_char_boundary(text.len() - MAX_NAME / 3)..]}"
+}
+
+/// How far something is, as `3 of 10`, or nothing if nobody says.
+priv fn progress_of(p: Page, n: dom.NodeId) -> str {
+    let said = p.dom.attr_or_empty(n, "aria-valuetext").trim()
+    if said != "" { return one_line(said) }
+    let is_native = p.dom.nodes[n.i].tag is .Progress | .Meter
+    let now = std.num.parse_f64(p.dom.attr_or_empty(n, if is_native { "value" } else { "aria-valuenow" }).trim()) ?? return ""
+    let most = std.num.parse_f64(p.dom.attr_or_empty(n, if is_native { "max" } else { "aria-valuemax" }).trim()) ?? if is_native { 1.0 } else { 100.0 }
+    if most == 1.0 { "${js.number_text((now * 100.0).round())} %" } else { "${js.number_text(now)} of ${js.number_text(most)}" }
+}
+
+/// What closes the line of something: its states, and that it has the focus. `size`: how many characters are in it, if they aren't all told.
+priv fn ending(p: Page, n: dom.NodeId, role: str, size: u64 = 0) -> str {
+    let states = states_of(p, n, role)
+    if size > 0 { states.insert(0, "$size characters") ?? () }
+    "${if states.is_empty() { "" } else { " (${std.text.join(states, ", ")})" }}${if p.dom.focus == n { FOCUS } else { "" }}"
+}
+
+priv fn states_of(p: Page, n: dom.NodeId, role: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // Whatever its role is, such as a switch.
+    if p.dom.is_tag(n, .Input) && p.dom.input_type(n) is .Checkbox | .Radio {
+        if p.dom.controls[p.dom.nodes[n.i].control].indeterminate { out.push("partly checked") } else if p.dom.is_checked(n) { out.push("checked") }
+    }
+    if role == "option" && p.dom.is_tag(n, .Option) && p.dom.is_selected(n) { out.push("selected") }
+    for (name, on, off) in [
+        ("aria-checked", "checked", ""), ("aria-selected", "selected", ""), ("aria-pressed", "pressed", ""),
+        ("aria-expanded", "expanded", "collapsed"), ("aria-invalid", "invalid", ""), ("aria-busy", "busy", ""),
+    ] {
+        match p.dom.attr_or_empty(n, name).ascii_lower_str() {
+            "true" => { if !out.contains(on) { out.push(on.clone()) } }
+            "false" => { if off != "" { out.push(off.clone()) } }
+            "mixed" if name == "aria-pressed" && role == "button" || name == "aria-checked" && role is "checkbox" | "menuitemcheckbox" => out.push("partly $on")
+            "spelling" | "grammar" if name == "aria-invalid" => out.push("invalid")
+            _ => {}
+        }
+    }
+    if is_current(p, n) { out.push("current") }
+    if role == "summary" { out.push(if p.dom.has_attr(p.dom.nodes[n.i].parent, "open") { "expanded" } else { "collapsed" }) }
+    // Of these only the first is out of reach of the mouse and the keyboard.
+    if p.dom.is_tag(n, .Option) {
+        let owner = p.dom.select_of(n)
+        if p.dom.is_disabled(n) || owner.is_some() && p.dom.is_disabled(owner) { out.push("disabled") }
+    }
+    if p.dom.nodes[n.i].tag is .Input | .Select | .Textarea | .Button && p.dom.is_disabled(n) { out.push("disabled") } else if p.dom.attr_or_empty(n, "aria-disabled").eq_ignore_ascii_case("true") { out.push("aria-disabled") }
+    // Behind a dialog everything is, and that says so.
+    if p.dom.modal().is_none() && css.is_inert(p.css, p.dom, n) { out.push("inert") }
+    if is_used(role) && web.is_beyond_edge(p, n) { out.push(BEYOND.clone()) }
+    if p.dom.nodes[n.i].tag is .Input | .Textarea && p.dom.has_attr(n, "readonly") { out.push("read-only") }
+    if p.dom.nodes[n.i].tag is .Input | .Select | .Textarea && p.dom.has_attr(n, "required") || p.dom.attr_or_empty(n, "aria-required").eq_ignore_ascii_case("true") { out.push("required") }
+    if p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Password { out.push(SECRET.clone()) }
+    if p.films.of(n) is .Some(i) { out.append_move(p.films.players[i].states()) }
+    let words = subtitles(p.dom, n)
+    if words != "" { out.push("subtitles \"${web.escaped(cut(words, MAX_NAME))}\"") }
+    out
+}
+
+const BEYOND: str = "beyond the edge of the view"
+/// What stands behind a field for a password.
+pub const SECRET: str = "password"
+
+priv fn is_current(p: Page, n: dom.NodeId) -> bool {
+    let now = p.dom.attr_or_empty(n, "aria-current")
+    now != "" && !now.eq_ignore_ascii_case("false")
+}
+
+/// What the subtitles over a film say at the moment.
+priv fn subtitles(d: dom.Dom, n: dom.NodeId) -> str {
+    let root = d.nodes[n.i].shadow
+    if !d.is_tag(n, .Video) || root.is_none() { return "" }
+    let cue = d.words.find(" cue") ?? return ""
+    let out: Vec<str> = []
+    let at = d.following(root, root)
+    while at.is_some() {
+        if d.nodes[at.i].name == cue { out.push(d.text_content(at)) }
+        at = d.following(at, root)
+    }
+    std.text.join(std.text.join(out, " ").split_whitespace(), " ")
+}
+
+/// `Did.focus` when a frame has it.
+pub const IN_FRAME: str = "\u{1}"
+
+/// What has the focus, for someone who hasn't seen the line of it. A frame knows better.
+fn Page.focus_said(p: Page) -> str { if p.frame_in(p.dom.focus).is_some() { IN_FRAME } else { p.called(p.dom.focus) } }
+
+/// What the line of something says, in short if it holds more.
+pub fn Page.called(p: Page, n: dom.NodeId) -> str {
+    let n = p.open_part(n)
+    let role = role_of(p, n)
+    if is_used(role) || role.starts_with("heading") { return Reader.new(p).describe(p, n, role).replace(FOCUS, "") }
+    let name = if is_group(role) { cut(given_name(p, n), MAX_NAME) } else { "" }
+    if name == "" { web.describe(p, n) } else { "$role \"${web.escaped(name)}\"" }
+}
+
+/// What can be used that `n` is or is in: the button, and not the picture on it.
+pub fn Page.used_around(p: Page, n: dom.NodeId) -> dom.NodeId {
+    let thing = n
+    while thing.is_some() && !is_used(role_of(p, thing)) { thing = css.flat_parent(p.dom, thing) }
+    thing
+}
+
+/// Of so many things with one name an agent hears.
+pub const MOST_FITS: u64 = 5
+
+/// The lines of the first of these things, each with what it is in.
+pub fn Page.told_apart(mut p: Page, all: Vec<dom.NodeId>) -> Vec<str> {
+    let lines = p.sight(dom.DOCUMENT).lines.replace(FOCUS, "").replace(" (in front of everything):", ":").split("\n")
+    let things = [p.used_around(n) for n in all[..std.num.min(all.len(), MOST_FITS)]]
+    [("${p.called(x)}${surroundings(lines, web.reference(p, x))}") for x in things]
+}
+
+/// What the thing with this mark is in, as its page is told: the row, or the heading above it or the part with a name around it, whichever is nearest.
+priv fn surroundings(lines: Vec<str>, mark: str) -> str {
+    let i = lines.find_index({ l => l.contains(mark) }) ?? return ""
+    let own = lines[i].trim_start()
+    let from = own.find(": ") ?? 0
+    if own[..from] is "row" | "item" {
+        let cells = own[from + 2..].clone().split(" | ")
+        let others = [x.clone() for x in cells if x != "" && !x.contains(mark) && !x.contains("\u{1}")]
+        if !others.is_empty() { return ", in ${own[..from]}: ${std.text.join(others, " | ")}" }
+    }
+    let depth = lines[i].len() - own.len()
+    for back in 1..i + 1 {
+        let line = lines[i - back].trim_start()
+        let at = lines[i - back].len() - line.len()
+        if at > depth { continue }
+        if line.starts_with("heading ") { return ", under $line" }
+        if at < depth && line.ends_with(":") && (line.contains("\"") || line is "navigation:" | "banner:" | "contentinfo:" | "complementary:" | "search:" | "dialog:") { return ", in ${line[..line.len() - 1]}" }
+        depth = at
+    }
+    ""
+}
+
+/// What people mean by "this here": `Sight.meant`.
+fn Page.meant(mut p: Page, mouse: Option<(f32, f32)>) -> Vec<str> {
+    let (text, holder) = web.selected_here(mut p)
+    let out: Vec<str> = [p.quoted_in(text, holder), "", if p.dom.focus.is_none() || p.dom.focus == p.agent.led { "" } else { p.called(p.dom.focus) }]
+    if mouse is .Some((x, y)) {
+        let (n, words) = web.element_at(mut p, x, y)
+        let thing = p.used_around(n)
+        if thing.is_some() || p.dom.is_picture(n) || p.frame_in(n).is_some() { out[1] = p.called(if thing.is_some() { thing } else { n }) }
+        else if words.is_some() { out[1] = p.quoted_in(p.dom.nodes[words.i].text, n) }
+    }
+    // The tools pick `<body>` by themselves.
+    let picked = p.picked_element()
+    if picked.is_some() && !(p.dom.nodes[picked.i].tag is .Html | .Body) { out.push(p.called(picked)) }
+    out
+}
+
+/// `"12.50 €" in e7 <td>`, or nothing without any words.
+priv fn Page.quoted_in(p: Page, text: str, n: dom.NodeId) -> str {
+    let words = cut(one_line(text), MAX_NAME * 4)
+    if words == "" { return "" }
+    "${if web.holds_withheld(p, n) { WITHHELD.clone() } else { "\"${web.escaped(words)}\"" }}${if n.is_none() || p.dom.nodes[n.i].tag is .Html | .Body { "" } else { " in ${p.called(n)}" }}"
+}
+
+/// Tells what has the focus from anything else, and from itself with other words in it, unless somebody writes there: the heading of a page
+/// that is made of the last one.
+fn Page.focus_mark(p: Page) -> str {
+    let n = p.dom.focus
+    "${web.reference(p, n)}${if n.is_none() || is_used(role_of(p, n)) { "" } else { one_line(shown_text(p, n, 0)) }}"
+}
+
+/// How wide the page is, if that is more than the view, and the innermost element that reaches that far. `by_user`: only if people
+/// can scroll there.
+fn Page.too_wide(mut p: Page, by_user: bool) -> str {
+    let scrolls = web.page_scrolls_across(p)
+    // What `<body>` cuts off doesn't make the page wider.
+    let body = p.dom.body()
+    let width = if by_user || body.is_none() || web.overflow_of(p, body).0 < 1.0 { p.tree.width } else { p.view.width + web.overflow_of(p, body).0 }
+    if width < p.view.width + 1.0 || p.tree.is_leftwards() || by_user && !scrolls { return "" }
+    let found = dom.NONE
+    let at = p.dom.html()
+    while at.is_some() {
+        if p.dom.is_element(at) {
+            // Menus wait beside the page until somebody opens them.
+            if !scrolls && (p.css.style(at).position is .Absolute | .Fixed || p.css.style(at).transform != 0) {
+                at = p.dom.after(at, p.dom.html())
+                continue
+            }
+            if web.rects(mut p, at).any({ r => r.x + r.w > width - 2.0 && r.w > 0.0 }) { found = at }
+        }
+        at = p.dom.following(at, p.dom.html())
+    }
+    if found.is_none() { "" } else { "${width.round().to_u32()} ${web.describe(p, found)}" }
+}

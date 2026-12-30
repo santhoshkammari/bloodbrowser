@@ -1,0 +1,396 @@
+namespace web
+
+/// `Sanitizer`: what may stay of HTML that somebody else wrote: https://html.spec.whatwg.org/#html-sanitization. The parser leaves out the rest,
+/// see `html/cleaner.blood`.
+///
+/// `$.use('sanitizer')` has `reading(options, isSafe, sink, isNeeded, isOwn, canRun)` for others: how a method with these options reads HTML. And `streamOf(id)`:
+/// the stream that one like `streamHTML` gives.
+pub const SOURCE_SANITIZER: str = r##"
+const { List, Map, Set, TypeError, Symbol, isObject, options, need } = $.use('base')
+const { addEventListener } = $.use('events').EventTarget.prototype
+
+const HTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg', MATH = 'http://www.w3.org/1998/Math/MathML'
+// How the rules for the parser call names that aren't in HTML, or that have a namespace as attributes.
+const SPACES = { __proto__: null, [HTML]: '', [SVG]: 'svg ', [MATH]: 'math ' }
+const ATTRIBUTE_SPACES = { __proto__: null, '': '', 'http://www.w3.org/1999/xlink': 'xlink ', 'http://www.w3.org/XML/1998/namespace': 'xml ', 'http://www.w3.org/2000/xmlns/': 'xmlns ' }
+
+// Elements that stay unless somebody says otherwise, with the attributes that only they keep, and the attributes that all of them keep.
+const STANDARD = {
+  [HTML]: 'a:href,hreflang,type abbr address article aside b bdi bdo blockquote:cite body br caption cite code col:span colgroup:span data:value dd del:cite,datetime dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 head header hgroup hr html i ins:cite,datetime kbd li:value main mark menu nav ol:reversed,start,type p pre q rp rt ruby s samp search section small span strong sub sup table tbody td:colspan,headers,rowspan tfoot th:abbr,colspan,headers,rowspan,scope thead time:datetime title tr u ul var wbr',
+  [SVG]: 'a:href,hreflang,type circle:cx,cy,pathLength,r defs desc ellipse:cx,cy,pathLength,rx,ry foreignObject:height,width,x,y g line:pathLength,x1,x2,y1,y2 marker:markerHeight,markerUnits,markerWidth,orient,preserveAspectRatio,refX,refY,viewBox metadata path:d,pathLength polygon:pathLength,points polyline:pathLength,points rect:height,pathLength,rx,ry,width,x,y svg:height,preserveAspectRatio,viewBox,width,x,y text:dx,dy,lengthAdjust,rotate,textLength,x,y textPath:lengthAdjust,method,path,side,spacing,startOffset,textLength title tspan:dx,dy,lengthAdjust,rotate,textLength,x,y',
+  [MATH]: 'a:href,hreflang,type math merror mfrac mi mmultiscripts mn mo:fence,form,largeop,lspace,maxsize,minsize,movablelimits,rspace,separator,stretchy,symmetric mover:accent mpadded:depth,height,lspace,voffset,width mphantom mprescripts mroot mrow ms mspace:depth,height,width msqrt mstyle msub msubsup msup mtable mtd:columnspan,rowspan mtext mtr munder:accentunder munderover:accent,accentunder semantics',
+}
+const STANDARD_ATTRIBUTES = 'alignment-baseline baseline-shift clip-path clip-rule color color-interpolation cursor dir direction display displaystyle dominant-baseline fill fill-opacity fill-rule font-family font-size font-size-adjust font-stretch font-style font-variant font-weight lang letter-spacing marker-end marker-mid marker-start mathbackground mathcolor mathsize opacity paint-order pointer-events scriptlevel shape-rendering stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width text-anchor text-decoration text-overflow text-rendering title transform transform-origin unicode-bidi vector-effect visibility white-space word-spacing writing-mode'
+
+// A name is `namespace\0name` here, with nothing before the \0 if it has no namespace.
+const inHtml = name => `${HTML}\0${name}`
+const plain = name => `\0${name}`
+const UNSAFE = ['base', 'embed', 'frame', 'iframe', 'object', 'script'].map(inHtml).concat(`${SVG}\0script`, `${SVG}\0use`)
+const SOLID = [inHtml('html'), `${SVG}\0svg`, `${MATH}\0math`]
+const isData = name => name.startsWith('\0data-')
+let handlers
+const handlerNames = () => handlers ??= $.handlerNames().map(plain)
+
+// A configuration has sets of names, of which `attributes` or `removeAttributes` is missing, and so on. `elements` is a Map from the
+// name to `{ attributes, removeAttributes }`, both of which can be missing.
+const standard = () => {
+  const elements = new Map
+  for (const space of [HTML, SVG, MATH]) for (const one of STANDARD[space].split(' ')) {
+    const [name, attributes] = one.split(':')
+    elements.set(`${space}\0${name}`, { attributes: new Set(attributes ? attributes.split(',').map(plain) : []), removeAttributes: undefined })
+  }
+  return {
+    elements, removeElements: undefined, replaceWithChildrenElements: undefined, processingInstructions: new Set, removeProcessingInstructions: undefined,
+    attributes: new Set(STANDARD_ATTRIBUTES.split(' ').map(plain)), removeAttributes: undefined, comments: false, dataAttributes: false, javascriptURLs: false,
+  }
+}
+
+const wrong = why => { throw new TypeError(`The configuration of a Sanitizer is not valid: ${why}`) }
+
+const cleanName = x => `${x}`.split('\n').join('').split('\t').join('')
+const nameOf = (x, space) => {
+  if (x !== undefined && x !== null && !isObject(x)) return `${space}\0${cleanName(x)}`
+  const { name, namespace } = options(x)
+  if (name === undefined) throw new TypeError('required member name is undefined.')
+  return `${namespace === undefined ? space : namespace ?? ''}\0${cleanName(name)}`
+}
+const elementName = x => nameOf(x, HTML)
+const attributeName = x => nameOf(x, '')
+const targetOf = x => {
+  if (x !== undefined && x !== null && !isObject(x)) return cleanName(x)
+  const { target } = options(x)
+  if (target === undefined) throw new TypeError('required member target is undefined.')
+  return cleanName(target)
+}
+
+const listOf = x => {
+  if (!isObject(x) || typeof x[Symbol.iterator] !== 'function') throw new TypeError('The provided value cannot be converted to a sequence.')
+  const list = new List
+  for (const one of x) list.push(one)
+  return list
+}
+// The names in a list of the page, none of them twice. In a `loose` one that doesn't matter.
+const setOf = (list, read, loose = false) => {
+  if (list === undefined) return undefined
+  const set = new Set
+  for (const x of listOf(list)) {
+    const name = read(x)
+    if (!loose && set.has(name)) wrong(`"${shown(name)}" is there twice.`)
+    set.add(name)
+  }
+  return set
+}
+const shown = name => name.slice(name.indexOf('\0') + 1)
+
+const elementOf = (x, loose) => {
+  const { attributes, removeAttributes } = isObject(x) ? x : {}
+  const name = elementName(x), own = { attributes: setOf(attributes, attributeName, loose), removeAttributes: setOf(removeAttributes, attributeName, loose) }
+  if (!own.attributes && !own.removeAttributes) own.removeAttributes = new Set
+  return [name, own]
+}
+
+const meet = (a, b) => {
+  if (a && b) for (const name of a.keys()) if (b.has(name)) wrong(`"${shown(name)}" is in two lists that exclude each other.`)
+}
+const flag = (value, otherwise) => value === undefined ? otherwise : !!value
+
+// What a page asks for. What it says nothing about stays if `isOpen`.
+const read = (config, isOpen) => {
+  const x = options(config)
+  const c = {
+    attributes: setOf(x.attributes, attributeName), comments: flag(x.comments, isOpen), dataAttributes: x.dataAttributes, elements: undefined,
+    javascriptURLs: flag(x.javascriptURLs, isOpen), processingInstructions: setOf(x.processingInstructions, targetOf),
+    removeAttributes: setOf(x.removeAttributes, attributeName), removeElements: setOf(x.removeElements, elementName),
+    removeProcessingInstructions: setOf(x.removeProcessingInstructions, targetOf), replaceWithChildrenElements: setOf(x.replaceWithChildrenElements, elementName),
+  }
+  if (x.elements !== undefined) {
+    c.elements = new Map
+    for (const one of listOf(x.elements)) {
+      const [name, own] = elementOf(one)
+      if (c.elements.has(name)) wrong(`"${shown(name)}" is there twice.`)
+      c.elements.set(name, own)
+    }
+  }
+  for (const [stay, go] of [['elements', 'removeElements'], ['attributes', 'removeAttributes'], ['processingInstructions', 'removeProcessingInstructions']]) {
+    if (c[stay] && c[go]) wrong(`it has both ${stay} and ${go}.`)
+    if (!c[stay] && !c[go]) c[stay === 'processingInstructions' && !isOpen ? stay : go] = new Set
+  }
+  for (const name of SOLID) if (c.replaceWithChildrenElements?.has(name)) wrong(`"${shown(name)}" can't be replaced with its children.`)
+  meet(c.elements ?? c.removeElements, c.replaceWithChildrenElements)
+  if (c.attributes) c.dataAttributes = flag(c.dataAttributes, isOpen)
+  else if (c.dataAttributes !== undefined) wrong('dataAttributes only goes with attributes.')
+  for (const { attributes, removeAttributes } of c.elements ? c.elements.values() : []) {
+    meet(attributes, c.attributes ?? c.removeAttributes)
+    if (!c.attributes) {
+      if (attributes && removeAttributes) wrong('an element has both attributes and removeAttributes, next to removeAttributes for all.')
+      meet(removeAttributes, c.removeAttributes)
+    } else if (removeAttributes) for (const name of removeAttributes) if (!c.attributes.has(name)) wrong(`"${shown(name)}" is removed from an element, but not in attributes.`)
+    if (c.dataAttributes && attributes) refuseData(attributes)
+  }
+  if (c.dataAttributes) refuseData(c.attributes)
+  return c
+}
+const refuseData = names => { for (const name of names) if (isData(name)) wrong(`"${shown(name)}" is there twice: dataAttributes has it, too.`) }
+
+// Both answer whether that changed anything.
+const removeElement = (c, name) => {
+  const opened = !!c.replaceWithChildrenElements?.delete(name)
+  if (c.elements) return c.elements.delete(name) || opened
+  if (c.removeElements.has(name)) return opened
+  c.removeElements.add(name)
+  return true
+}
+const removeAttribute = (c, name) => {
+  let changed = !!c.attributes?.delete(name)
+  if (!c.attributes && c.removeAttributes.has(name)) return false
+  for (const own of c.elements ? c.elements.values() : []) {
+    if (own.attributes?.delete(name)) changed = true
+    own.removeAttributes?.delete(name)
+  }
+  if (c.attributes) return changed
+  c.removeAttributes.add(name)
+  return true
+}
+const removeUnsafe = c => {
+  let changed = c.javascriptURLs
+  for (const name of UNSAFE) if (removeElement(c, name)) changed = true
+  for (const name of handlerNames()) if (removeAttribute(c, name)) changed = true
+  c.javascriptURLs = false
+  return changed
+}
+
+// What the parser goes by, as lines that `html/cleaner.blood` explains. If it `isSafe`, what `removeUnsafe` would remove goes.
+const rulesOf = (c, isSafe) => {
+  const lines = new List, unsafe = new Set(isSafe ? UNSAFE : []), code = new Set(isSafe ? handlerNames() : [])
+  lines.push('on')
+  for (const [is, name] of [[c.elements, 'elements'], [c.attributes, 'attributes'], [c.processingInstructions, 'targets'], [c.comments, 'comments'], [c.dataAttributes, 'data'], [c.javascriptURLs && !isSafe, 'code']]) if (is) lines.push(name)
+  const add = (sign, names, spaces, without) => {
+    for (const name of names ? names.keys() : []) {
+      const end = name.indexOf('\0'), space = spaces[name.slice(0, end)]
+      if (space !== undefined && !without?.has(name)) lines.push(`${sign}${space}${name.slice(end + 1)}`)
+    }
+  }
+  add('+', c.elements ?? c.removeElements, SPACES, unsafe)
+  if (!c.elements) add('+', unsafe, SPACES)
+  add('*', c.replaceWithChildrenElements, SPACES, unsafe)
+  add('@', c.attributes ?? c.removeAttributes, ATTRIBUTE_SPACES, code)
+  if (!c.attributes) add('@', code, ATTRIBUTE_SPACES)
+  for (const [name, { attributes, removeAttributes }] of c.elements ?? []) {
+    const end = name.indexOf('\0'), space = SPACES[name.slice(0, end)], element = `${space}${name.slice(end + 1)}`
+    if (space === undefined) continue
+    if (attributes) lines.push(`=${element}`)
+    add(`=${element}\t`, attributes, ATTRIBUTE_SPACES, code)
+    add(`!${element}\t`, removeAttributes, ATTRIBUTE_SPACES)
+  }
+  for (const target of c.processingInstructions ?? c.removeProcessingInstructions) lines.push(`?${target}`)
+  return lines.join('\n')
+}
+
+let rulesIn, configIn
+class Sanitizer {
+  #c
+  // The rules for the parser, safe and not, for as long as nothing changes.
+  #rules = {}
+
+  constructor(configuration = 'default') {
+    this.#c = configuration === null || isObject(configuration) ? read(configuration, true) : preset(configuration)
+  }
+
+  get() { return listed(this.#c) }
+
+  allowElement(element) {
+    need(arguments, 1, 'execute \'allowElement\' on \'Sanitizer\'')
+    const c = this.#c, [name, own] = elementOf(element, true)
+    if (!c.elements) {
+      if (own.attributes || own.removeAttributes.size) return false
+      const opened = !!c.replaceWithChildrenElements?.delete(name)
+      return this.#changed(c.removeElements.delete(name) || opened)
+    }
+    const opened = !!c.replaceWithChildrenElements?.delete(name)
+    if (c.attributes) {
+      for (const x of listIn(own.attributes)) if (c.attributes.has(x) || c.dataAttributes && isData(x)) own.attributes.delete(x)
+      for (const x of listIn(own.removeAttributes)) if (!c.attributes.has(x)) own.removeAttributes.delete(x)
+    } else {
+      if (own.attributes) {
+        for (const x of listIn(own.attributes)) if (own.removeAttributes?.has(x) || c.removeAttributes.has(x)) own.attributes.delete(x)
+        own.removeAttributes = undefined
+      }
+      for (const x of listIn(own.removeAttributes)) if (c.removeAttributes.has(x)) own.removeAttributes.delete(x)
+    }
+    const known = c.elements.get(name), alike = (a, b) => a ? !!b && sorted(a).join('\n') === sorted(b).join('\n') : !b
+    if (known && alike(known.attributes, own.attributes) && alike(known.removeAttributes, own.removeAttributes)) return this.#changed(opened)
+    c.elements.set(name, own)
+    return this.#changed(true)
+  }
+
+  removeElement(element) {
+    need(arguments, 1, 'execute \'removeElement\' on \'Sanitizer\'')
+    return this.#changed(removeElement(this.#c, elementName(element)))
+  }
+
+  replaceElementWithChildren(element) {
+    need(arguments, 1, 'execute \'replaceElementWithChildren\' on \'Sanitizer\'')
+    const c = this.#c, name = elementName(element)
+    if (SOLID.includes(name)) return false
+    const listed = (c.elements ?? c.removeElements).delete(name)
+    c.replaceWithChildrenElements ??= new Set
+    if (c.replaceWithChildrenElements.has(name)) return this.#changed(listed)
+    c.replaceWithChildrenElements.add(name)
+    return this.#changed(true)
+  }
+
+  allowAttribute(attribute) {
+    need(arguments, 1, 'execute \'allowAttribute\' on \'Sanitizer\'')
+    const c = this.#c, name = attributeName(attribute)
+    if (!c.attributes) return this.#changed(c.removeAttributes.delete(name))
+    if (c.dataAttributes && isData(name) || c.attributes.has(name)) return false
+    for (const own of c.elements ? c.elements.values() : []) own.attributes?.delete(name)
+    c.attributes.add(name)
+    return this.#changed(true)
+  }
+
+  removeAttribute(attribute) {
+    need(arguments, 1, 'execute \'removeAttribute\' on \'Sanitizer\'')
+    return this.#changed(removeAttribute(this.#c, attributeName(attribute)))
+  }
+
+  allowProcessingInstruction(pi) {
+    need(arguments, 1, 'execute \'allowProcessingInstruction\' on \'Sanitizer\'')
+    const c = this.#c, target = targetOf(pi)
+    if (!c.processingInstructions) return this.#changed(c.removeProcessingInstructions.delete(target))
+    if (c.processingInstructions.has(target)) return false
+    c.processingInstructions.add(target)
+    return this.#changed(true)
+  }
+
+  removeProcessingInstruction(pi) {
+    need(arguments, 1, 'execute \'removeProcessingInstruction\' on \'Sanitizer\'')
+    const c = this.#c, target = targetOf(pi)
+    if (c.processingInstructions) return this.#changed(c.processingInstructions.delete(target))
+    if (c.removeProcessingInstructions.has(target)) return false
+    c.removeProcessingInstructions.add(target)
+    return this.#changed(true)
+  }
+
+  setComments(allow) {
+    need(arguments, 1, 'execute \'setComments\' on \'Sanitizer\'')
+    return this.#set('comments', !!allow)
+  }
+
+  setDataAttributes(allow) {
+    need(arguments, 1, 'execute \'setDataAttributes\' on \'Sanitizer\'')
+    const c = this.#c
+    if (!c.attributes || c.dataAttributes === !!allow) return false
+    if (allow) for (const { attributes } of [c, ...c.elements ? c.elements.values() : []]) for (const name of listIn(attributes)) if (isData(name)) attributes.delete(name)
+    return this.#set('dataAttributes', !!allow)
+  }
+
+  setJavascriptURLs(allow) {
+    need(arguments, 1, 'execute \'setJavascriptURLs\' on \'Sanitizer\'')
+    return this.#set('javascriptURLs', !!allow)
+  }
+
+  removeUnsafe() { return this.#changed(removeUnsafe(this.#c)) }
+
+  #set(key, value) {
+    const changed = this.#c[key] !== value
+    this.#c[key] = value
+    return this.#changed(changed)
+  }
+  #changed(changed) {
+    if (changed) this.#rules = {}
+    return changed
+  }
+
+  static {
+    configIn = x => #c in x ? listed(x.#c) : x
+    rulesIn = (x, isSafe) => #c in x ? x.#rules[isSafe] ??= rulesOf(x.#c, isSafe) : rulesOf(read(x, !isSafe), isSafe)
+  }
+}
+const KEYS = ['attributes', 'comments', 'dataAttributes', 'elements', 'javascriptURLs', 'processingInstructions', 'removeAttributes', 'removeElements', 'removeProcessingInstructions', 'replaceWithChildrenElements']
+// A configuration as pages see it.
+const listed = c => {
+  const out = {}, attributes = names => sorted(names).map(partsOf)
+  for (const key of KEYS) {
+    const value = c[key]
+    if (value === undefined) continue
+    out[key] = typeof value === 'boolean' ? value : key === 'elements' ? sorted(value).map(name => {
+      const own = value.get(name), one = partsOf(name)
+      for (const key of ['attributes', 'removeAttributes']) if (own[key]) one[key] = attributes(own[key])
+      return one
+    }) : key.endsWith('Instructions') ? sorted(value).map(target => ({ target })) : attributes(value)
+  }
+  return out
+}
+const partsOf = name => {
+  const end = name.indexOf('\0')
+  return { name: name.slice(end + 1), namespace: name.slice(0, end) || null }
+}
+// The names of a set or a Map, in the order of their namespaces and then their own.
+const sorted = names => listIn(names).sort()
+const listIn = names => {
+  const list = []
+  if (names) for (const name of names.keys()) $.put(list, list.length, name)
+  return list
+}
+const preset = name => {
+  if (`${name}` !== 'default') throw new TypeError(`The provided value '${name}' is not a valid enum value of type SanitizerPresets.`)
+  return standard()
+}
+
+const usual = new Sanitizer
+// For a method that reads HTML: the rules or null, whether its scripts run, and whether somebody vouched for these options. `isOwn`: the method has
+// none, and its scripts run. `canRun`: the method has `runScripts` among its options.
+const reading = (init, isSafe, sink, isNeeded, isOwn, canRun = true) => {
+  if (isOwn) init = { runScripts: true }
+  if (!isSafe) {
+    if (sink) init = $.use('trust').parserOptions(init, sink, isNeeded, isOwn)
+    const vouched = $.loaded('trust')?.readingIn(init)
+    if (vouched) return vouched
+  }
+  init = options(init)
+  const runs = canRun && !!init.runScripts, { sanitizer } = init
+  const rules = isObject(sanitizer) || sanitizer === null ? rulesIn(options(sanitizer), isSafe) : sanitizer !== undefined ? (preset(sanitizer), rulesIn(usual, isSafe)) : isSafe ? rulesIn(usual, true) : null
+  return [rules, runs, false]
+}
+
+// Chunks go to the parser that `id` stands for. That gives a script that has to run before the rest is read, or `true` at the end.
+const streamOf = id => {
+  const { innerWritable, wrapWritable } = $.use('streams'), over = $.promise()
+  let isLast = false
+  const read = (text, goesOn = false) => {
+    try {
+      const held = $.feedStream(id, text, isLast, goesOn)
+      if (held === true) $.resolve(over)
+      else if (held) for (const type of ['load', 'error']) $.call(addEventListener, held, type, () => { try { read('', true) } catch {} }, { once: true })
+    } catch (e) {
+      s.failIfOpen(e)
+      $.reject(over, e)
+      throw e
+    }
+  }
+  const s = innerWritable({
+    write(chunk) {
+      try { chunk = `${chunk}` } catch (e) {
+        $.dropStream(id)
+        throw e
+      }
+      read(chunk)
+    },
+    close() {
+      isLast = true
+      read('')
+      return over
+    },
+    abort() { $.dropStream(id) },
+  })
+  $.handled(over)
+  return wrapWritable(s)
+}
+
+$.part({
+  Sanitizer, reading, streamOf, copyOf: x => new Sanitizer(configIn(x)),
+  // Whether options say nothing.
+  isEmpty: x => configIn(x) === x && KEYS.every(key => x[key] === undefined),
+})
+"##

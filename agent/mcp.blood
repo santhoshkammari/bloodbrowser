@@ -1,0 +1,341 @@
+/// `hemo mcp`: the commands as tools of the Model Context Protocol, with one JSON message per line on
+/// standard input and output. Few tools and few words: every word of theirs costs the agent room.
+namespace hemo
+
+priv struct Call {
+    /// What the client calls it, as JSON.
+    id: str
+    /// It came in the newest revision of the protocol.
+    is_new: bool = false
+    script: Script
+    room: Room = .Own
+    /// The content of the answer so far, as JSON, and what the steps said.
+    parts: Vec<str> = []
+    said: Vec<(str, str)> = []
+    /// Consecutive steps that did just what somebody asked for in a form.
+    filled: u64 = 0
+}
+
+/// Where a call works: in the browser of this process, in the tab in front of the user, or in tabs of ours behind their window.
+@derive(Copy, Eq)
+priv enum Room { Own, Front, Behind }
+
+/// What a message is: nothing for us, one with an answer that is there already, a call, or the end of one, by what the client calls it.
+priv enum Meant { Nothing, Reply(str), Call(Call), Cancel(str) }
+
+/// The revisions of the protocol that we speak, the newest first. Since that one each message says for itself which it is in, and who sends it. Before that
+/// a client did so once, with `initialize`.
+const REVISIONS: [str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// How its names in `_meta` begin.
+const OWN_META: str = "io.modelcontextprotocol/"
+
+const TOOLS: str = r##"
+[{"name":"open","description":"Loads an address and answers with what is on the page, or with what is different there if you saw it before. The first line is the title, with the address if it is another one than yours. References in it such as e12 are targets for the other tools, and never mean another thing later.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"window":{"type":"string","enum":["front","behind"]},"as_user":{"type":"boolean","description":"behind: with the sign-in of the user at that website, if they agree"}},"required":["url"]}},
+{"name":"do","description":"Runs commands in order until one fails, waits after each until the page is at rest, and answers with what is new on it: + came, - went, ~ is different now, = is a word of the browser, such as sent:, or meanwhile: for what showed only until now, ! went wrong or needs a look (not always the command itself), or is still to come, such as a timer or a request: without that there is no need to wait or to look again. Lines without a sign are on the page. An empty page gets up to 5 s more if something is still on its way. A command is a list of words, such as [\"fill\",\"e5\",\"Ada\"] or [\"resize\",\"390x844\",\"--touch\"]. A TARGET is a reference from an answer (e12), a name or a text as answers have it, such as Sign in or button \"Send\", a CSS selector, or a point of a screenshot such as 120,300. [\"help\",\"wait\"] explains a command. Commands: COMMANDS","inputSchema":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"array","items":{"type":"string"}}},"window":{"type":"string","enum":["front","behind"],"description":"In all tools: not in your browser but in the user's own. front: the tab in front of them, as when they say \"this page here\"; they are asked first. behind: tabs of yours there that they don't see. What you did in one is only there, and no address leads them to it. So when they have to go on, with a signature, a code, a payment or a decision, or want to do so themselves, don't end with that but run [\"show\",\"Please sign here\"]: it brings the tab before them and waits until they are through. These tabs have cookies of their own. Where it takes the account of the user, [\"open\",URL,\"--as-user\"] asks them for a tab with their sign-in at that website"}},"required":["steps"]}},
+{"name":"look","description":"Shows the page or a part of it. audit: faults that the text doesn't show, such as what is covered, out of reach, cut off, hard to read or without a name, at this size of the view. styles: why a target looks as it does, with its box and the CSS rules that apply to it. network: the requests of scripts, and all that failed, or with a part of an address as target, that request with the body of its answer.","inputSchema":{"type":"object","properties":{"what":{"type":"string","enum":["snapshot","audit","text","html","styles","screenshot","console","network"]},"target":{"type":"string"},"full":{"type":"boolean","description":"screenshot of the whole page, not only the view"},"window":{"type":"string","enum":["front","behind"]}},"required":["what"]}},
+{"name":"eval","description":"Runs JavaScript in the page and answers with the result. await works.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"frame":{"type":"string","description":"runs it in this frame, such as f5"},"window":{"type":"string","enum":["front","behind"]}},"required":["script"]}}]
+"##
+
+/// Who speaks to us.
+priv struct Client {
+    way: Way
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// They wait for each other: they are about the same page.
+    calls: Vec<Call> = []
+    /// As long as this is open, our tabs behind the window of the user are there.
+    behind: i32 = -1
+}
+
+/// Serves one client until it closes our standard input. The answer is the exit status.
+fn serve_mcp(mut way: Way) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
+    let options = Options { may_show: true, ..way.options() }
+    let (c, input) = (Client { way: way.clone() }, if std.os.target() is .Windows { pipes_as_socket(0, 0) ?? return 1 } else { 0 })
+    let r = try with_browser(move options, { mut b =>
+        b.look_at(input)
+        while !b.host.is_over {
+            for n in b.wait([], .None) {
+                if c.hear(mut b, n) { continue }
+                if n is .Opens(id) { ui.show(mut b, id, { mut b, move n => if c.hear(mut b, n) { .None } else { .Some(n) } }) catch { window.NoDisplay { why } => b.stay_in(why) } }
+            }
+        }
+        b.ends_all = true
+    })
+    if r is .Err(e) { return complain(if e.kind == .Exists { has_another(way.profile) } else { "The browser could not start: ${e.kind.message()}" }) }
+    0
+}
+
+/// Takes what is for the client. When it is gone and has all its answers the browser is over.
+priv fn Client.hear(mut c: Client, mut b: Browser, n: News) -> bool needs { Machine, std.sys.Unix, std.sys.Stdio } {
+    match n {
+        .Ready(fd) if fd == b.host.input => {
+            if (read_more(fd, mut c.inbox) ?? 0) == 0 { b.look_at(-1) }
+            while take_line(mut c.inbox) is .Some(line) {
+                match hear_client(line, mut c.way) {
+                    .Nothing => {}
+                    .Reply(text) => say(text)
+                    .Call(call) => {
+                        c.calls.push(call)
+                        if c.calls.len() == 1 { c.begin_call(mut b) }
+                    }
+                    .Cancel(id) => c.cancel(mut b, id)
+                }
+            }
+        }
+        .Answer(a) => {
+            if c.calls.is_empty() || c.calls[0].script.run != a.id { return false }
+            let call = c.calls.try_remove(0) ?? return false
+            call.take(mut b, a)
+            if !a.failed && call.script.begin(mut b) {
+                c.calls.insert(0, move call) ?? ()
+                return true
+            }
+            say(call.answer(a.failed))
+            c.begin_call(mut b)
+        }
+        _ => return false
+    }
+    b.host.is_over = b.host.input < 0 && c.calls.is_empty()
+    true
+}
+
+/// Starts the first call in the line that has something to do in our own browser. Those before it are for that of the user.
+// shortcut: meanwhile nothing goes on in ours, watch the socket of the window in `wait` once somebody needs both at a time
+priv fn Client.begin_call(mut c: Client, mut b: Browser) needs { Machine, std.sys.Unix, std.sys.Stdio } {
+    while c.calls.try_remove(0) is .Some(call) {
+        if call.room != .Own {
+            let there = Way { window: true, behind: call.room == .Behind, session: "", ..c.way.clone() }
+            let fd = if there.behind { c.behind } else { -1 }
+            let (all, failed): (Vec<Answer>, bool) = ([], false)
+            let r = try {
+                if fd < 0 { fd = go_to_session(there, false)? ?? -1 }
+                order_there(fd, there, call.script.steps.clone(), false, { _, t => all.push(Answer { id: 0, text: t.text.clone(), data: t.data.clone(), failed: t.failed }) })?
+            }
+            if there.behind { c.behind = if r.is_ok() { fd } else { -1 } }
+            if fd >= 0 && !(there.behind && r.is_ok()) { std.sys.close_raw(fd) }
+            for a in all {
+                call.take(mut b, a)
+                failed = a.failed
+            }
+            if r is .Err(e) { call.parts.push("{\"type\":\"text\",\"text\":${quoted(e.why)}}") }
+            say(call.answer(failed || r.is_err()))
+            continue
+        }
+        if call.script.begin(mut b) { return c.calls.insert(0, move call) ?? () }
+        say(call.answer(false))
+    }
+}
+
+/// The client gave up on a call: nobody answers it, and no other step of it begins. What the page does already goes on there.
+priv fn Client.cancel(mut c: Client, mut b: Browser, id: str) needs { Machine, std.sys.Unix, std.sys.Stdio } {
+    let i = c.calls.find_index({ x => x.id == id }) ?? return
+    let call = c.calls.try_remove(i) ?? return
+    if i > 0 { return }
+    b.runs.retain({ r => r.id != call.script.run })
+    c.begin_call(mut b)
+}
+
+priv fn Call.answer(c: Call, failed: bool) -> str { answer(c.id, c.is_new, "\"content\":[${std.text.join(c.parts, ",")}],\"isError\":$failed") }
+
+/// Takes what the step at hand gave. Nobody could do much with a PDF in the answer, so it is saved, and so is a picture that has a name.
+priv fn Call.take(mut c: Call, mut b: Browser, a: Answer) needs { Machine } {
+    let (is_pdf, name) = (a.data.view_of().starts_with(b"%PDF"), std.path.file_name_in(std.path.host_flavor(), c.script.steps[c.script.at].file) ?? "")
+    let saved = if is_pdf || name != "" && !a.data.is_empty() { "= ${b.keep_file(b.active(), if name == "" { "page.pdf" } else { name }, a.data)}" } else { "" }
+    c.add(if saved == "" { a.clone() } else { Answer { text: if a.text == "" { saved } else { "$saved\n${a.text}" }, data: if is_pdf { [] } else { a.data.clone() }, ..a } })
+    c.script.at += 1
+}
+
+/// Adds what a step gave to the answer.
+priv fn Call.add(mut c: Call, a: Answer) {
+    let (step, count) = (c.script.steps[c.script.at].clone(), c.script.steps.len())
+    let filled = !a.failed && a.text == AS_ASKED && a.data.is_empty() && is_form_step(step.name)
+    if !filled { c.filled = 0 }
+    if !a.data.is_empty() { c.parts.push("{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":${quoted(std.enc.base64_str(a.data, .Standard))}}") }
+    if a.text == "" { return }
+    let head = if count > 1 && !filled { "> ${step.title()}\n" } else { "" }
+    let said = step.answer(a.text, a.failed, count - c.script.at - 1, mut c.said)
+    if filled {
+        c.filled += 1
+        if c.filled > 1 { let _ = c.parts.try_pop(); said = "= ${c.filled} steps as asked." }
+    }
+    let text = if said.len() > MAX_TEXT { "${cut(said, MAX_TEXT)}\n(cut after $MAX_TEXT of ${said.len()} bytes: ask for a part of the page, with a selector)" } else { said }
+    c.parts.push("{\"type\":\"text\",\"text\":${quoted("$head$text")}}")
+}
+
+/// Clients refuse answers that are much longer, such as the HTML of a large page.
+const MAX_TEXT: u64 = 50_000
+
+priv fn hear_client(line: str, mut way: Way) -> Meant {
+    // Programs in .NET Framework, such as Windows PowerShell, may begin with the mark of UTF-8.
+    let m = std.json.Value.parse(line[if line.starts_with("\u{FEFF}") { 3 } else { 0 }..]) catch { std.json.Bad { .. } => return .Reply(refuse("null", -32700, "This is no JSON")) }
+    let p = Params { all: move m }
+    let (method, given) = (p.text("method") ?? "", Params { all: p.all.get("params") ?? std.json.Value.Null })
+    // What has no number wants no answer.
+    let .Some(id) = p.all.get_view("id") else { return if method == "notifications/cancelled" && given.all.get_view("requestId") is .Some(x) { .Cancel(x.encode()) } else { .Nothing } }
+    let id = id.encode()
+    let meta = Params { all: given.all.get("_meta") ?? std.json.Value.Null }
+    let revision = meta.text("${OWN_META}protocolVersion")
+    if revision is .Some(x) && !REVISIONS.any({ r => r == x }) {
+        return .Reply(refuse(id, -32022, "We don't speak this revision", ",\"data\":{\"supported\":[${std.text.join([quoted(r) for r in REVISIONS], ",")}],\"requested\":${quoted(x)}}"))
+    }
+    let is_new = revision == .Some(REVISIONS[0])
+    let (can, who) = (meta.all.get("${OWN_META}clientCapabilities") ?? std.json.Value.Null, meta.all.get("${OWN_META}clientInfo") ?? std.json.Value.Null)
+    // No client had these before that one, so it isn't an older one that forgot to say which it speaks.
+    if revision.is_none() && !(can.is_null() && who.is_null()) { return .Reply(refuse(id, -32602, "\"${OWN_META}protocolVersion\" is missing")) }
+    if is_new && !can.is_object() { return .Reply(refuse(id, -32602, "\"${OWN_META}clientCapabilities\" is missing, or no object")) }
+    let client = Params { all: if is_new { move who } else { given.all.get("clientInfo") ?? std.json.Value.Null } }
+    let title = client.text("title") ?? client.text("name") ?? ""
+    if title != "" { way.title = title }
+    // So long a client may keep what is the same until the next version of us.
+    let stays = if is_new { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }
+    match method {
+        "server/discover" if is_new => .Reply(answer(id, true, "\"supportedVersions\":[${std.text.join([quoted(r) for r in REVISIONS], ",")}],\"capabilities\":{\"tools\":{}}$stays"))
+        "initialize" => {
+            let wanted = given.text("protocolVersion") ?? ""
+            let version = if wanted != REVISIONS[0] && REVISIONS.any({ r => r == wanted }) { wanted } else { REVISIONS[1] }
+            .Reply(answer(id, false, "\"protocolVersion\":${quoted(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":${server_info()}"))
+        }
+        "ping" if !is_new => .Reply(answer(id, false, ""))
+        "tools/list" => {
+            let commands = std.text.join([usage(i) for i in 0..COMMANDS.len()], "; ")
+            .Reply(answer(id, is_new, "\"tools\":${TOOLS.replace("\n", "").replace("COMMANDS", commands)}$stays"))
+        }
+        "tools/call" => {
+            let (name, input) = (given.text("name") ?? "", Params { all: given.all.get("arguments") ?? std.json.Value.Null })
+            if !(name is "open" | "do" | "look" | "eval") { return .Reply(refuse(id, -32602, if name == "" { "The name of the tool is missing" } else { "There is no tool \"$name\"" })) }
+            if !(input.all.is_object() || input.all.is_null()) { return .Reply(refuse(id, -32602, "\"arguments\" is no object")) }
+            match try { (steps_of(name, input)?, room_of(input)?) } {
+                .Ok((steps, room)) => .Call(Call { id, is_new, script: Script { steps }, room })
+                .Err(e) => .Reply(Call { id, is_new, script: Script { steps: [] }, parts: ["{\"type\":\"text\",\"text\":${quoted(e.why)}}"] }.answer(true))
+            }
+        }
+        x => .Reply(refuse(id, -32601, "There is no method $x"))
+    }
+}
+
+/// What a tool does, in commands.
+priv fn steps_of(tool: str, p: Params) -> Vec<Step> fails { Wrong } {
+    let params = p.all.encode()
+    match tool {
+        "look" => {
+            let what = p.text("what") ?? ""
+            // Other commands do something.
+            if !(what is "snapshot" | "audit" | "text" | "html" | "styles" | "screenshot" | "console" | "network") {
+                fail Wrong { why: "\"what\" has to be snapshot, audit, text, html, styles, screenshot, console or network" }
+            }
+            [Step { name: what, params }]
+        }
+        "do" => {
+            let list = p.all.get_view("steps") ?? fail Wrong { why: "\"steps\" is missing" }
+            if list.len() == 0 { fail Wrong { why: "\"steps\" has to be a list of commands, such as [[\"click\", \"e5\"]]" } }
+            let out: Vec<Step> = []
+            for i in 0..list.len() {
+                let one = Params { all: list.at(i) ?? std.json.Value.Null }
+                let words = one.words()
+                if words.is_empty() { fail Wrong { why: "A step is a list of words, such as [\"click\", \"e5\"]" } }
+                out.push(parse_step(words)?)
+            }
+            out
+        }
+        _ => [Step { name: tool.clone(), params }]
+    }
+}
+
+priv fn room_of(p: Params) -> Room fails { Wrong } {
+    match p.text("window") ?? "" {
+        "" | "false" => .Own
+        "behind" => .Behind
+        // Before there was more than one way, it was only true.
+        "front" | "true" => .Front
+        x => fail Wrong { why: "\"window\" has to be front or behind, not \"$x\"" }
+    }
+}
+
+/// The list itself, as texts.
+priv fn Params.words(p: Params) -> Vec<str> {
+    if !p.all.is_array() { return [] }
+    let out: Vec<str> = []
+    for i in 0..p.all.len() { if p.all.at_view(i) is .Some(x) { out.push(x.as_str() ?? x.encode()) } }
+    out
+}
+
+priv fn take_line(mut inbox: std.bytes.Bytes) -> Option<str> {
+    loop {
+        let end = std.bytes.find_byte_opt(inbox.view_of(), '\n') ?? return .None
+        let line = std.text.from_utf8_lossy(inbox.view_range(0, end)).trim().clone()
+        inbox.consume(end + 1)
+        if line != "" { return .Some(line) }
+    }
+}
+
+priv fn server_info() -> str { "{\"name\":\"hemo\",\"version\":\"$VERSION\"}" }
+
+/// An answer with these fields. In the newest revision each one says whether it is all of it, and who gives it.
+priv fn answer(id: str, is_new: bool, fields: str) -> str {
+    let more = if is_new { "\"resultType\":\"complete\",\"_meta\":{\"${OWN_META}serverInfo\":${server_info()}}," } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$more$fields}}"
+}
+
+priv fn refuse(id: str, code: i32, why: str, data: str = "") -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(why)}$data}}" }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// What we answer at once to a message with this method and these fields in `params`, or a word for what it is.
+priv fn replied(method: str, params: str) -> str {
+    match hear_client("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params}}", mut Way { session: "", view: DEFAULT_VIEW }) { .Reply(x) => x, .Call(c) => "call ${c.id} ${c.is_new}", .Cancel(x) => "cancel $x", .Nothing => "" }
+}
+
+priv fn meta_in(revision: str) -> str { "\"_meta\":{\"${OWN_META}protocolVersion\":\"$revision\",\"${OWN_META}clientInfo\":{\"name\":\"Ada\"},\"${OWN_META}clientCapabilities\":{}}" }
+
+test "clients that say hello first, and those that say in each message who they are" {
+    let now = meta_in("2026-07-28")
+    // Each answer is JSON, and says what it is and who gives it.
+    for (method, has) in [("server/discover", "supportedVersions"), ("tools/list", "tools")] {
+        let r = std.json.Value.parse(replied(method, now))?.get("result")?
+        assert r.get("resultType")?.as_str() == .Some("complete") && r.get_view("ttlMs").is_some() && r.get_view("cacheScope").is_some() && r.get("_meta")?.get("${OWN_META}serverInfo")?.get("name")?.as_str() == .Some("hemo") && r.get(has)?.len() > 3
+    }
+    assert replied("tools/call", "\"name\":\"open\",$now") == "call 7 true" && replied("tools/call", "\"name\":\"open\"") == "call 7 false"
+    assert replied("ping", now).contains("-32601")
+    // What is no call is an error of the protocol. With a tool that there is, whoever called it hears what is wrong.
+    for bad in ["\"arguments\":{}", "\"name\":\"x\"", "\"name\":\"look\",\"arguments\":[]"] { assert replied("tools/call", "$bad,$now").contains("\"code\":-32602") && replied("tools/call", bad).contains("\"code\":-32602") }
+    for (tool, bad) in [("do", "\"steps\":1"), ("do", "\"steps\":[]"), ("look", ""), ("look", "\"what\":\"quit\""), ("open", "\"url\":\"x\",\"window\":\"side\"")] { assert replied("tools/call", "\"name\":\"$tool\",\"arguments\":{$bad}").contains("\"isError\":true") }
+    let other = std.json.Value.parse(replied("tools/list", meta_in("1900-01-01")))?.get("error")?
+    assert other.get("code")?.as_i64() == .Some(-32022) && other.get("data")?.get("supported")?.at(0)?.as_str() == .Some("2026-07-28") && other.get("data")?.get("requested")?.as_str() == .Some("1900-01-01")
+    for some in ["protocolVersion\":\"2026-07-28\"", "protocolVersion\":\"2026-07-28\",\"${OWN_META}clientCapabilities\":\"none\"", "clientCapabilities\":{}", "clientInfo\":{\"name\":\"Ada\"}"] {
+        assert replied("tools/list", "\"_meta\":{\"$OWN_META$some}").contains("-32602")
+    }
+    // As before that: nothing in an answer that older clients don't know.
+    assert replied("ping", "").ends_with("\"result\":{}}") && !replied("tools/list", "").contains("ttlMs") && replied("server/discover", "").contains("-32601")
+    for (asked, given) in [("2025-06-18", "2025-06-18"), ("2026-07-28", "2025-11-25"), ("1", "2025-11-25")] { assert replied("initialize", "\"protocolVersion\":\"$asked\"").contains("\"protocolVersion\":\"$given\"") }
+    let way = Way { session: "", view: DEFAULT_VIEW }
+    assert hear_client("{\"id\":1,\"method\":\"tools/list\",\"params\":{$now}}", mut way) is .Reply(_) && way.title == "Ada"
+    assert hear_client("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"a1\"}}", mut way) is .Cancel(x) && x == "\"a1\""
+    assert hear_client("{\"method\":\"notifications/initialized\"}", mut way) is .Nothing && hear_client("[", mut way) is .Reply(_)
+    assert hear_client("\u{FEFF}{\"method\":\"notifications/initialized\"}", mut way) is .Nothing
+}
+
+test "the answers to consecutive fields do not repeat the form" {
+    let c = Call { id: "1", script: Script { steps: parse_steps(["fill", "e1", "Ada", "then", "choose", "e2", "Tea", "then", "click", "Send"])? } }
+    for i in 0..3u64 {
+        c.script.at = i
+        c.add(Answer { id: 1, text: if i < 2 { AS_ASKED.clone() } else { "Postal code missing" }, failed: i == 2 })
+    }
+    assert c.parts.len() == 2 && c.parts[0].contains("= 2 steps as asked.") && c.parts[1].contains("Postal code missing")
+}
+
+test "tools in commands" {
+    let tools = std.json.Value.parse(TOOLS)?
+    assert tools.len() == 4
+    for i in 0..4u64 { assert tools.at(i)?.get("inputSchema")?.get("properties")?.get_view("window").is_some() }
+    let looks = Params { all: tools.at(2)?.get("inputSchema")?.get("properties")?.get("what")? }.list("enum")
+    assert looks.len() == 8 && looks.all({ x => (try steps_of("look", Params { all: std.json.Value.parse("{\"what\":\"$x\"}") ?? std.json.Value.Null })).is_ok() })
+    let steps = steps_of("do", Params { all: std.json.Value.parse("{\"steps\":[[\"fill\",\"e5\",\"Ada \\\"A\\\"\"],[\"press\",\"Enter\"]]}")? })?
+    assert steps.map({ s => "${s.name} ${s.params}" }) == ["fill {\"target\":\"e5\",\"text\":\"Ada \\\"A\\\"\"}", "press {\"key\":[\"Enter\"]}"]
+    assert (try steps_of("do", Params { all: std.json.Value.parse("{\"steps\":[\"click e5\"]}")? })).is_err()
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_bytes(std.bytes.of_str("\n{}\n{"))
+    assert take_line(mut inbox) == .Some("{}") && take_line(mut inbox) is .None
+    let blank = std.bytes.Bytes.new()
+    blank.push_bytes(std.bytes.of_str("${" \n".repeat(40000)}{}\n"))
+    assert take_line(mut blank) == .Some("{}") && blank.is_empty()
+}

@@ -1,0 +1,584 @@
+namespace css
+
+// The units of a number: 12 bits for each kind, counting its power, so that multiplying two numbers
+// adds their units. Several together are the kinds that a property takes; `NUMBER` is only for that.
+pub const LENGTH: i64 = 1
+pub const PERCENT: i64 = 0x1000
+pub const ANGLE: i64 = 0x100_0000
+pub const TIME: i64 = 0x10_0000_0000
+pub const RESOLUTION: i64 = 0x1_0000_0000_0000
+pub const NUMBER: i64 = 0x1000_0000_0000_0000
+/// An angle may be a plain 0.
+pub const ZERO: i64 = 0x2000_0000_0000_0000
+
+/// For `least` where every number will do.
+pub const ANY: f64 = std.f64.NEG_INFINITY
+
+/// The largest length: far off any screen, and small enough to calculate with.
+const MAX_LENGTH: f64 = 33554400.0
+
+/// The largest number without a unit. Layout can add and multiply a few of them.
+pub const LARGEST: f64 = 1.0e15
+
+/// Expressions that one value may need.
+priv const MAX_STEPS: u32 = 200
+
+/// A number in pixels, degrees, seconds or dots per pixel, or just a number. It may still depend on
+/// what percentages refer to, as a `Length` does.
+@derive(Copy)
+pub struct Term {
+    pub x: f64 = 0.0
+    pub percent: f64 = 0.0
+    /// So many times the `size` in `calc-size()`.
+    pub size: f64 = 0.0
+    pub expr: u32 = 0
+    pub unit: i64 = 0
+}
+
+/// A step of a calculation that has to wait until the size that percentages refer to is known.
+@derive(Copy, Eq, Hash)
+pub struct Expr {
+    pub op: MathOp
+    pub a: Length
+    pub b: Length
+    /// For `.Anchor`.
+    pub ask: Option<Ask> = .None
+}
+
+/// The steps of a calculation. Most are named after the function that needs them, and the four ways
+/// of rounding after their keywords in `round()`.
+@derive(Copy, Eq, Hash, js.Builtins)
+pub enum MathOp {
+    Add, Multiply, Divide, Min, Max, Hypot, Nearest, Up, Down, ToZero, Mod, Rem, Sin, Cos, Tan, Asin, Acos, Atan, Atan2,
+    Pow, Sqrt, Log, Abs, Sign,
+    /// The place or the size of another box, which only the layout knows. Everywhere else it is `a`.
+    Anchor,
+    /// The `size` in `calc-size()`.
+    Size,
+}
+
+/// Angles are in degrees.
+priv fn compute(op: MathOp, a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return std.f64.NAN }
+    let degree = std.f64.PI / 180.0
+    match op {
+        .Add => a + b
+        .Multiply => a * b
+        .Divide => a / b
+        .Min => a.minimum(b)
+        .Max => a.maximum(b)
+        .Hypot => a.hypot(b)
+        .Nearest | .Up | .Down | .ToZero => round_to(op, a, b)
+        .Mod => {
+            let rest = a % b
+            // It has the sign of `b`, even as a 0. To the other side of an endless `b` is no way.
+            if rest.is_nan() || rest.to_bits() == rest.copysign(b).to_bits() { rest } else if b.is_infinite() { std.f64.NAN } else if rest == 0.0 { -rest } else { rest + b }
+        }
+        .Rem => a % b
+        .Sin => (a * degree).sin()
+        .Cos => (a * degree).cos()
+        .Tan => (a * degree).tan()
+        .Asin => a.asin() / degree
+        .Acos => a.acos() / degree
+        .Atan => a.atan() / degree
+        .Atan2 => a.atan2(b) / degree
+        .Pow => if a.abs() == 1.0 && b.is_infinite() { std.f64.NAN } else { a.pow(b) }
+        .Sqrt => a.sqrt()
+        // Of 1 it is 0 and never -0.
+        .Log => if b == 1.0 { std.f64.NAN } else { a.ln() / b.ln() + 0.0 }
+        .Abs => a.abs()
+        .Sign => if a == 0.0 { a } else { a.signum() }
+        .Anchor | .Size => a
+    }
+}
+
+/// `a` as a multiple of `b`.
+priv fn round_to(op: MathOp, a: f64, b: f64) -> f64 {
+    if b.is_infinite() && a.is_finite() {
+        return if op == .Up && a > 0.0 { std.f64.INFINITY } else if op == .Down && a < 0.0 { ANY } else { a * 0.0 }
+    }
+    let step = b.abs()
+    let n = a / step
+    if a.is_infinite() && b.is_finite() && b != 0.0 { return a }
+    step * match op {
+        .Up => n.ceil()
+        .Down => n.floor()
+        .ToZero => n.trunc()
+        _ => (n + 0.5).floor()
+    }
+}
+
+/// `0%`
+pub const ZERO_PERCENT: Length = Length { percent: -0.0 }
+
+/// Does a step with lengths in pixels.
+pub fn step_px(op: MathOp, a: f32, b: f32) -> f32 { fit(compute(op, a.to_f64(), b.to_f64()), MAX_LENGTH) }
+
+/// Works out an expression, with percentages of `basis`.
+pub fn Css.expr_px(c: Css, expr: u32, basis: f32, size: f32) -> f32 {
+    let e = c.exprs[expr]
+    if e.op == .Size { size } else { step_px(e.op, c.part_px(e.a, basis, size), c.part_px(e.b, basis, size)) }
+}
+
+priv fn Css.part_px(c: Css, l: Length, basis: f32, size: f32) -> f32 { if l.expr != 0 { c.expr_px(l.expr, basis, size) } else { l.sum(basis) } }
+
+/// A share in a calculation. It is divided first, and one that stands alone last: what Chrome shows, to the last bit (tools/shares.html).
+@inline(always)
+fn Length.sum(l: Length, basis: f32) -> f32 { l.px + basis * (l.percent / 100.0) }
+
+/// What is left of a result outside the calculation: never NaN, and no further from 0 than `most`.
+priv fn fit(x: f64, most: f64) -> f32 { if x.is_nan() { 0.0 } else { x.clamp(-most, most).to_f32() } }
+
+pub fn Term.length(t: Term) -> Length {
+    Length { px: fit(t.x, MAX_LENGTH), percent: fit(t.percent, MAX_LENGTH), expr: t.expr }
+}
+
+/// Whether the number is known already.
+priv fn Term.is_plain(t: Term) -> bool { !t.is_share() && t.size == 0.0 && t.expr == 0 }
+
+/// Whether it goes by a percentage, `0%` included, as in a `Length`.
+priv fn Term.is_share(t: Term) -> bool { t.percent.to_bits() != 0 }
+
+priv fn as_share(percent: f64) -> f64 { if percent == 0.0 { -0.0 } else { percent } }
+
+// --- Reading numbers -----------------------------------------------------------------------------
+
+/// Reads a number of one of the kinds in `want`, or a calculation that gives one. Less than `least`
+/// isn't valid when written out, and becomes `least` when calculated.
+pub fn Reader.term(mut r: Reader, mut c: Css, want: i64, least: f64) -> Term fails { Bad } {
+    r.whole = if want & PERCENT == 0 { 0 } else if want & LENGTH != 0 { LENGTH } else if want & ANGLE != 0 { ANGLE } else { PERCENT }
+    let t = r.peek()
+    let calculated = r.at_function()
+    let out = r.value(mut c, false)?
+    if calculated {
+        if out.x.is_nan() { out.x = 0.0 }
+        if out.is_plain() { out.x = out.x.max(least) }
+    } else {
+        if out.unit == 0 && want & NUMBER == 0 {
+            if want & LENGTH != 0 && (out.x == 0.0 || r.quirk) {
+                out.unit = LENGTH
+                out.x *= r.zoom
+            }
+            if want & ZERO != 0 && out.x == 0.0 { out.unit = ANGLE }
+        }
+        // As written: an `em` may be 0.
+        if t.num < least { fail Bad {} }
+    }
+    if out.unit == 0 {
+        if want & NUMBER == 0 { fail Bad {} }
+    } else if !is_single(out.unit) || want & out.unit == 0 { fail Bad {} }
+    out
+}
+
+/// Whether there is no more than one kind of unit, once.
+priv fn is_single(unit: i64) -> bool { unit is 0 | LENGTH | PERCENT | ANGLE | TIME | RESOLUTION }
+
+pub fn Reader.number(mut r: Reader, mut c: Css, least: f64) -> f32 fails { Bad } {
+    fit(r.term(mut c, NUMBER, least)?.x, LARGEST)
+}
+
+pub fn Reader.integer(mut r: Reader, mut c: Css, least: f64) -> i32 fails { Bad } {
+    let t = r.peek()
+    if t.kind == .Number && t.flags & INTEGER == 0 { fail Bad {} }
+    (r.term(mut c, NUMBER, least)?.x + 0.5).floor().to_i32()
+}
+
+/// A number, or a percentage of 1.
+pub fn Reader.fraction(mut r: Reader, mut c: Css, least: f64) -> f32 fails { Bad } {
+    let t = r.term(mut c, NUMBER | PERCENT, least)?
+    fit(if t.unit == PERCENT { t.x / 100.0 } else { t.x }, LARGEST)
+}
+
+/// A length without percentages, in pixels.
+pub fn Reader.px(mut r: Reader, mut c: Css, least: f64) -> f32 fails { Bad } {
+    fit(r.term(mut c, LENGTH, least)?.x, MAX_LENGTH)
+}
+
+/// A length or a percentage.
+pub fn Reader.length(mut r: Reader, mut c: Css, least: f64) -> Length fails { Bad } {
+    r.term(mut c, LENGTH | PERCENT, least)?.length()
+}
+
+/// An angle in radians.
+pub fn Reader.angle(mut r: Reader, mut c: Css, want: i64) -> f32 fails { Bad } {
+    let x = r.term(mut c, want, ANY)?.x
+    // One without an end is a number of whole turns.
+    if x.is_infinite() { 0.0 } else { fit(x * std.f64.PI / 180.0, LARGEST) }
+}
+
+/// A time in seconds.
+pub fn Reader.time(mut r: Reader, mut c: Css, least: f64) -> f32 fails { Bad } {
+    fit(r.term(mut c, TIME, least)?.x, LARGEST)
+}
+
+// --- Calculations --------------------------------------------------------------------------------
+
+/// Whether a function comes next, in a place for a number. Its result can't make the value invalid, only
+/// be moved into range, since it may depend on the element.
+pub fn Reader.at_function(r: Reader) -> bool { r.peek().kind == .Function }
+
+/// Whether a number or a calculation comes next.
+pub fn Reader.at_number(r: Reader, c: Css) -> bool { r.peek().kind is .Number | .Percent | .Dimension || is_math(r.function(c)) }
+
+/// Whether a function goes by which element it is for: where that stands among its siblings, or by chance.
+fn is_counting(name: str) -> bool { name.eq_ignore_ascii_case("sibling-index") || name.eq_ignore_ascii_case("sibling-count") || name.eq_ignore_ascii_case("random") }
+
+/// Whether a function gives a number.
+pub fn is_math(name: str) -> bool {
+    name is "calc" | "-webkit-calc" | "clamp" | "round" | "exp" | "progress" | "sibling-index" | "sibling-count" | "random" || !(name is "anchor" | "add" | "multiply" | "divide" | "nearest" | "up" | "down" | "size") && keyword<MathOp>(name).is_some()
+}
+
+/// A number or a function that gives one. `inside` a calculation also a constant or a sum in brackets.
+priv fn Reader.value(mut r: Reader, mut c: Css, inside: bool) -> Term fails { Bad } {
+    let t = r.peek()
+    let out = match t.kind {
+        .Number => Term { x: t.num }
+        .Percent => match r.whole {
+            LENGTH => Term { percent: as_share(t.num), unit: LENGTH }
+            ANGLE => Term { x: t.num * 3.6, unit: ANGLE }
+            PERCENT => Term { x: t.num, unit: PERCENT }
+            _ => { fail Bad {} }
+        }
+        .Dimension => {
+            let (unit, size) = r.unit(t.unit)?
+            Term { x: t.num * size, unit }
+        }
+        .Function => return r.math(mut c)?
+        .Name if r.sized && r.word(c) == "size" => Term { size: 1.0, unit: LENGTH }
+        .Name => Term { x: r.constant(c, inside)? }
+        .OpenRound if inside => {
+            let outer = r.enter()?
+            let sum = r.sum(mut c)?
+            r.leave(outer)?
+            return sum
+        }
+        _ => { fail Bad {} }
+    }
+    r.next()
+    out
+}
+
+/// The kind of a unit, and its size.
+fn Reader.unit(r: Reader, u: Unit) -> (i64, f64) fails { Bad } {
+    let width = r.view.width.to_f64() / 100.0 * r.zoom
+    let height = r.view.height.to_f64() / 100.0 * r.zoom
+    let u: Unit = match u {
+        .Vi | .Svi | .Lvi | .Dvi => if r.is_vertical { .Vh } else { .Vw }
+        .Vb | .Svb | .Lvb | .Dvb => if r.is_vertical { .Vw } else { .Vh }
+        .Cqi => if r.is_vertical { .Cqh } else { .Cqw }
+        .Cqb => if r.is_vertical { .Cqw } else { .Cqh }
+        same => same
+    }
+    let size = match u {
+        .Px => r.zoom
+        .Cm => 96.0 / 2.54 * r.zoom
+        .Mm => 96.0 / 25.4 * r.zoom
+        .Q => 96.0 / 101.6 * r.zoom
+        .In => 96.0 * r.zoom
+        .Pt => 96.0 / 72.0 * r.zoom
+        .Pc => 16.0 * r.zoom
+        .Em => r.em
+        .Ic => advance_of(r.metrics.water_width, r.em)
+        .Ex => measured(r.metrics.x_height, r.em * 0.5)
+        .Ch => advance_of(r.metrics.zero_width, r.em * 0.5)
+        .Cap => measured(r.metrics.cap_height, r.em * 0.7)
+        .Lh => r.lh
+        .Rem => r.rem
+        .Ric => advance_of(r.root_metrics.water_width, r.rem)
+        .Rex => measured(r.root_metrics.x_height, r.rem * 0.5)
+        .Rch => advance_of(r.root_metrics.zero_width, r.rem * 0.5)
+        .Rcap => measured(r.root_metrics.cap_height, r.rem * 0.7)
+        .Rlh => r.rlh
+        .Vw | .Svw | .Lvw | .Dvw => width
+        .Vh | .Svh | .Lvh | .Dvh => height
+        .Vmin | .Svmin | .Lvmin | .Dvmin => width.min(height)
+        .Vmax | .Svmax | .Lvmax | .Dvmax => width.max(height)
+        .Cqw => r.room.0.to_f64() / 100.0
+        .Cqh => r.room.1.to_f64() / 100.0
+        .Cqmin => r.room.0.min(r.room.1).to_f64() / 100.0
+        .Cqmax => r.room.0.max(r.room.1).to_f64() / 100.0
+        .Deg => return (ANGLE, 1.0)
+        .Grad => return (ANGLE, 0.9)
+        .Rad => return (ANGLE, 180.0 / std.f64.PI)
+        .Turn => return (ANGLE, 360.0)
+        .S => return (TIME, 1.0)
+        .Ms => return (TIME, 0.001)
+        .X | .Dppx => return (RESOLUTION, 1.0)
+        .Dpi => return (RESOLUTION, 1.0 / 96.0)
+        .Dpcm => return (RESOLUTION, 2.54 / 96.0)
+        _ => { fail Bad {} }
+    }
+    (LENGTH, size)
+}
+
+/// What the font says, or a guess while it isn't known.
+priv fn measured(x: f32, guess: f64) -> f64 { if x > 0.0 { x.to_f64() } else { guess } }
+
+/// The same for a width, which can be 0.
+priv fn advance_of(x: f32, guess: f64) -> f64 { if x >= 0.0 { x.to_f64() } else { guess } }
+
+/// The line height in pixels, which lengths in `lh` go by: in whole 64ths, as in Chrome.
+pub fn line_px(h: LineHeight, size: f32, m: font.Metrics) -> f32 {
+    match h {
+        .Px(px) => px
+        .Number(n) => (n * (size * 64.0).floor()).floor() / 64.0
+        .Normal => if m.ascent > 0.0 { m.ascent + m.descent + m.line_gap } else { size * 1.2 }
+    }
+}
+
+/// The channel of a colour, or `inside` a calculation also a name for a number.
+priv fn Reader.constant(r: Reader, c: Css, inside: bool) -> f64 fails { Bad } {
+    let word = r.word(c)
+    if r.channels is .Some(all) && all.get(word) is .Some(x) { return if inside && x.is_nan() { 0.0 } else { x } }
+    if !inside { fail Bad {} }
+    match word {
+        "e" => std.f64.E
+        "pi" => std.f64.PI
+        "infinity" => std.f64.INFINITY
+        "-infinity" => ANY
+        "nan" => std.f64.NAN
+        _ => { fail Bad {} }
+    }
+}
+
+/// The same for a length.
+fn Reader.length_sum(mut r: Reader, mut c: Css) -> Term fails { Bad } {
+    r.whole = LENGTH
+    let t = r.sum(mut c)?
+    if t.unit != LENGTH { fail Bad {} }
+    t
+}
+
+/// `a + b - c`, with spaces around the signs.
+priv fn Reader.sum(mut r: Reader, mut c: Css) -> Term fails { Bad } {
+    let out = r.product(mut c)?
+    while r.peek().is_delim('+') || r.peek().is_delim('-') {
+        if r.v[r.i - 1].kind != .Space || r.i + 1 >= r.end || r.v[r.i + 1].kind != .Space { fail Bad {} }
+        let minus = r.peek().is_delim('-')
+        r.next()
+        let b = r.product(mut c)?
+        if b.unit != out.unit { fail Bad {} }
+        if minus { b = r.step(mut c, .Multiply, b, Term { x: -1.0 }, b.unit)? }
+        out = r.step(mut c, .Add, out, b, out.unit)?
+    }
+    out
+}
+
+/// `a * b / c`
+priv fn Reader.product(mut r: Reader, mut c: Css) -> Term fails { Bad } {
+    let out = r.value(mut c, true)?
+    while r.peek().is_delim('*') || r.peek().is_delim('/') {
+        let divide = r.peek().is_delim('/')
+        r.next()
+        let b = r.value(mut c, true)?
+        out = if divide {
+            r.step(mut c, .Divide, out, b, out.unit.wrapping_sub(b.unit))?
+        } else {
+            r.step(mut c, .Multiply, out, b, out.unit.wrapping_add(b.unit))?
+        }
+    }
+    out
+}
+
+/// Does a step of a calculation, or leaves it to an expression when it depends on percentages.
+pub fn Reader.step(mut r: Reader, mut c: Css, op: MathOp, a: Term, b: Term, unit: i64) -> Term fails { Bad } {
+    if a.is_plain() && b.is_plain() { return Term { x: compute(op, a.x, b.x), unit } }
+    // Whatever the percentages are of.
+    if a.x.is_nan() || b.x.is_nan() { return Term { x: std.f64.NAN, unit } }
+    if op == .Add && a.expr == 0 && b.expr == 0 { return Term { x: a.x + b.x, percent: if a.is_share() || b.is_share() { as_share(a.percent + b.percent) } else { 0.0 }, size: a.size + b.size, unit } }
+    if op == .Multiply && a.is_plain() { return r.step(mut c, op, b, a, unit)? }
+    if op is .Multiply | .Divide && a.expr == 0 && b.is_plain() {
+        return Term {
+            x: if a.x == 0.0 { 0.0 } else { compute(op, a.x, b.x) }, percent: if a.is_share() { as_share(compute(op, a.percent, b.x)) } else { 0.0 },
+            size: if a.size == 0.0 { 0.0 } else { compute(op, a.size, b.x) }, unit,
+        }
+    }
+    r.steps += 1
+    if r.steps > MAX_STEPS { fail Bad {} }
+    let (a, b) = (c.with_size(a.size.to_f32(), a.length()), c.with_size(b.size.to_f32(), b.length()))
+    Term { expr: intern(mut c.exprs, mut c.known, 0, Expr { op, a, b }), unit }
+}
+
+/// `calc()`, `min()` and the other functions that give a number.
+priv fn Reader.math(mut r: Reader, mut c: Css) -> Term fails { Bad } {
+    let name = r.function(c)
+    let outer = r.enter()?
+    let radian = Term { x: 180.0 / std.f64.PI }
+    let one = Term { x: 1.0 }
+    let out = match name {
+        "calc" | "-webkit-calc" => r.sum(mut c)?
+        "clamp" => {
+            let least = r.limit(mut c)?
+            if !r.comma() { fail Bad {} }
+            let out = r.sum(mut c)?
+            if !r.comma() { fail Bad {} }
+            if r.limit(mut c)? is .Some(most) { out = r.step(mut c, .Min, out, most, same(out, most)?)? }
+            if least is .Some(least) { out = r.step(mut c, .Max, out, least, same(out, least)?)? }
+            out
+        }
+        "round" => {
+            let op: MathOp = match r.word(c) {
+                "nearest" => .Nearest
+                "up" => .Up
+                "down" => .Down
+                "to-zero" => .ToZero
+                _ => .Add
+            }
+            if op == .Add {
+                op = .Nearest
+            } else {
+                r.next()
+                if !r.comma() { fail Bad {} }
+            }
+            let a = r.sum(mut c)?
+            let b = if r.comma() { r.sum(mut c)? } else { one }
+            r.step(mut c, op, a, b, same(a, b)?)?
+        }
+        "exp" => {
+            let a = r.sum(mut c)?
+            r.step(mut c, .Pow, Term { x: std.f64.E }, a, same(a, one)?)?
+        }
+        "progress" => {
+            let is_limited = !r.eat(c, "no-clamp")
+            let a = r.sum(mut c)?
+            if !r.comma() { fail Bad {} }
+            let from = r.sum(mut c)?
+            if !r.comma() { fail Bad {} }
+            let to = r.sum(mut c)?
+            if a.unit != from.unit || a.unit != to.unit || !is_single(a.unit) { fail Bad {} }
+            if a.is_plain() && from.is_plain() && to.is_plain() { Term { x: progress(a.x, from.x, to.x, is_limited) } } else {
+                // shortcut: two that are equal give 0 only while no percentage is among them
+                let back = r.step(mut c, .Multiply, from, Term { x: -1.0 }, a.unit)?
+                let way = r.step(mut c, .Add, a, back, a.unit)?
+                let all = r.step(mut c, .Add, to, back, a.unit)?
+                let out = r.step(mut c, .Divide, way, all, 0)?
+                if is_limited {
+                    out = r.step(mut c, .Min, out, one, 0)?
+                    out = r.step(mut c, .Max, out, Term {}, 0)?
+                }
+                out
+            }
+        }
+        "sibling-index" => Term { x: r.place.0.to_f64() }
+        "sibling-count" => Term { x: r.place.1.to_f64() }
+        "random" => r.random(mut c)?
+        "anchor" | "anchor-size" => r.ask(mut c, name == "anchor-size")?
+        _ => {
+            let .Some(op) = keyword<MathOp>(name) else { fail Bad {} }
+            let a = r.sum(mut c)?
+            match op {
+                .Min | .Max | .Hypot => {
+                    // `hypot()` of one number is that number without its sign.
+                    if op == .Hypot { a = r.step(mut c, .Abs, a, Term {}, a.unit)? }
+                    while r.comma() {
+                        let b = r.sum(mut c)?
+                        a = r.step(mut c, op, a, b, same(a, b)?)?
+                    }
+                    a
+                }
+                .Mod | .Rem | .Atan2 | .Pow => {
+                    if !r.comma() { fail Bad {} }
+                    let b = r.sum(mut c)?
+                    let unit = same(a, b)?
+                    if op == .Pow && unit != 0 { fail Bad {} }
+                    r.step(mut c, op, a, b, if op == .Atan2 { ANGLE } else { unit })?
+                }
+                .Sin | .Cos | .Tan => {
+                    if a.unit == 0 {
+                        a = r.step(mut c, .Multiply, a, radian, 0)?
+                    } else if a.unit != ANGLE {
+                        fail Bad {}
+                    }
+                    r.step(mut c, op, a, Term {}, 0)?
+                }
+                .Asin | .Acos | .Atan => r.step(mut c, op, a, Term {}, same(a, one)? + ANGLE)?
+                .Sqrt => r.step(mut c, op, a, Term {}, same(a, one)?)?
+                .Log => {
+                    let b = if r.comma() { r.sum(mut c)? } else { Term { x: std.f64.E } }
+                    let _ = same(a, one)?
+                    r.step(mut c, op, a, b, same(a, b)?)?
+                }
+                .Abs => r.step(mut c, op, a, Term {}, a.unit)?
+                .Sign => r.step(mut c, op, a, Term {}, 0)?
+                .Add | .Multiply | .Divide | .Nearest | .Up | .Down | .ToZero | .Anchor | .Size => { fail Bad {} }
+            }
+        }
+    }
+    r.leave(outer)?
+    out
+}
+
+/// `random(--name element-scoped, 10px, 50px, 5px)`: something from the first to the second, maybe in steps. It is as far on that way wherever
+/// the words before are the same, on the same element and for the same property if they say so.
+// shortcut: with a percentage among them there are no steps, and two alike in a shorthand that a script sets become one, give them the names
+// of the standard (`ua-padding-2`) once a page does that
+priv fn Reader.random(mut r: Reader, mut c: Css) -> Term fails { Bad } {
+    let (nth, start) = (0u64, r.i)
+    for t in r.v[..start - 1] { if t.kind == .Function && std.text.eq_ignore_ascii_case(c.words.text(t.word), "random") { nth += 1 } }
+    let (key, own, at): (str, u32, Option<f64>) = ("", 0, .None)
+    if r.eat(c, "fixed") {
+        let x = r.number(mut c, 0.0)?.to_f64()
+        if x > 1.0 { fail Bad {} }
+        at = .Some(x)
+    } else if !r.eat(c, "auto") {
+        loop {
+            let bit = scope_of(r.word(c))
+            if bit == 0 { break }
+            if bit == 1 && own & 1 != 0 || bit == 8 && own & 8 != 0 || bit & 22 != 0 && own & 22 != 0 { fail Bad {} }
+            own |= bit
+            // Names are as they are written.
+            if bit >= 8 { key = "$key ${c.words.text(r.peek().word)}" }
+            r.next()
+        }
+    }
+    if r.i != start && !r.comma() { fail Bad {} }
+    if r.i == start || own == 0 && at.is_none() { own = 7 }
+    if own & 2 != 0 { key = "$key ${r.prop.index()}" }
+    if own & 4 != 0 { key = "$key $nth" }
+    let share = if at is .Some(x) { x.min(1.0 - 1.0e-9) } else { (std.hash.wyhash(key, c.chance ^ if own & 1 != 0 { r.who } else { 0 }) >> 11).to_f64() * 1.1102230246251565e-16 }
+    let a = r.sum(mut c)?
+    if !r.comma() { fail Bad {} }
+    let b = r.sum(mut c)?
+    let step: Option<Term> = if r.comma() { .Some(r.sum(mut c)?) } else { .None }
+    let unit = same(a, b)?
+    if !is_single(unit) { fail Bad {} }
+    if step is .Some(s) { let _ = same(a, s)? }
+    if !a.is_plain() || !b.is_plain() {
+        let (end, back) = (r.step(mut c, .Max, a, b, unit)?, r.step(mut c, .Multiply, a, Term { x: -1.0 }, unit)?)
+        let way = r.step(mut c, .Add, end, back, unit)?
+        let part = r.step(mut c, .Multiply, way, Term { x: share }, unit)?
+        return r.step(mut c, .Add, a, part, unit)?
+    }
+    if a.x.is_infinite() { return a }
+    let way = (b.x - a.x).max(0.0)
+    if way.is_infinite() || (b.x - a.x).is_nan() { return Term { x: std.f64.NAN, unit } }
+    let by = if step is .Some(s) && s.is_plain() { s.x } else { 0.0 }
+    if by.is_infinite() { return a }
+    if !(by > 0.0) || (way / by).is_infinite() { return Term { x: a.x + way * share, unit } }
+    // The end counts as a step if one all but gets there.
+    let most = (way / by + 0.001).floor()
+    let n = (share * (most + 1.0)).floor()
+    Term { x: if n == most && (most * by - way).abs() < by / 1000.0 { a.x + way } else { a.x + n * by }, unit }
+}
+
+/// What a word before the numbers of `random()` stands for: 1 for the element, 2 for the property, 4 for its place in the value, and 8 and 16
+/// for names. 0 if it is none of those.
+priv fn scope_of(word: str) -> u32 {
+    match word {
+        "element-scoped" => 1
+        "property-scoped" => 2
+        "property-index-scoped" => 6
+        _ => if word.starts_with("--") { 8 } else if word.starts_with("ua-") { 16 } else { 0 }
+    }
+}
+
+/// An end of `clamp()`, which may be `none`.
+priv fn Reader.limit(mut r: Reader, mut c: Css) -> Option<Term> fails { Bad } {
+    if r.eat(c, "none") { .None } else { .Some(r.sum(mut c)?) }
+}
+
+/// The unit of two numbers that must have the same.
+priv fn same(a: Term, b: Term) -> i64 fails { Bad } {
+    if a.unit != b.unit { fail Bad {} }
+    a.unit
+}

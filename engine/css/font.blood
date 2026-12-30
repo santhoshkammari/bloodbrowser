@@ -1,0 +1,249 @@
+namespace css
+
+/// The largest font size, which keeps glyphs drawable.
+priv const MAX_FONT_SIZE: f32 = 10000.0
+
+/// Whether the font size that comes next is one by itself, such as `14px` or `1rem`. `2em` and the like are when the
+/// parent's is.
+pub fn Reader.is_fixed_size(r: Reader, c: Css, parent: bool) -> bool {
+    let t = r.peek()
+    let relative = t.kind == .Percent || t.kind == .Dimension && t.unit != .Rem && Unit.index(t.unit) >= Unit.index(.Em) && Unit.index(t.unit) <= Unit.index(.Rlh)
+    if relative || r.word(c) is "smaller" | "larger" | "math" { parent } else { t.kind != .Name }
+}
+
+/// The names of font sizes with their pixels, and with those that all browsers give text that is just `monospace`.
+priv const SIZE_WORDS: [(str, f32, f32); 8] = [
+    ("xx-small", 9.0, 9.0), ("x-small", 10.0, 10.0), ("small", 13.0, 12.0), ("medium", 16.0, 13.0), ("large", 18.0, 16.0), ("x-large", 24.0, 20.0),
+    ("xx-large", 32.0, 26.0), ("xxx-large", 48.0, 39.0),
+]
+
+/// Which one of those names comes next, from 1 on. 0: none of them.
+pub fn Reader.size_word(r: Reader, c: Css) -> u8 {
+    let word = r.word(c)
+    if SIZE_WORDS.find_index({ x => x.0 == word }) is .Some(i) { i.to_u8() + 1 } else { 0 }
+}
+
+pub fn size_named(word: u8, is_monospace: bool) -> f32 {
+    let (_, usual, small) = SIZE_WORDS[word.to_u64() - 1]
+    if is_monospace { small } else { usual }
+}
+
+/// `parent` is the parent's font size.
+pub fn Reader.font_size(mut r: Reader, mut c: Css, parent: f32) -> f32 fails { Bad } {
+    let size = match r.word(c) {
+        "" => return c.px(r.length(mut c, 0.0)?, parent).clamp(0.0, MAX_FONT_SIZE)
+        "smaller" => (parent.to_f64() / 1.2).to_f32()
+        "larger" => (parent.to_f64() * 1.2).to_f32().min(MAX_FONT_SIZE)
+        "math" => parent
+        _ => {
+            let word = r.size_word(c)
+            if word == 0 { fail Bad {} }
+            size_named(word, false) * r.zoom.to_f32()
+        }
+    }
+    r.next()
+    size
+}
+
+/// How much larger letters are at a `math-depth` than those of the parent, which are smaller the deeper they are: scripts, and scripts
+/// of scripts, as its font has them, and from there on by the same step.
+fn depth_scale(mut fonts: font.Fonts, parent: Style, depth: i32) -> f32 {
+    let (a, b) = (std.num.min(parent.math_depth, depth).to_i64(), std.num.max(parent.math_depth, depth).to_i64())
+    let (steps, scale) = (b - a, 1.0f32)
+    if fonts.script_sizes(parent.font(), parent.font_size) is .Some((one, two)) {
+        if a <= 0 && b >= 2 {
+            scale = two
+            steps -= 2
+        } else if a == 1 {
+            scale = two / one
+            steps -= 1
+        } else if b == 1 {
+            scale = one
+            steps -= 1
+        }
+    }
+    scale *= 0.71f32.pow(steps.to_f32())
+    if depth > parent.math_depth { scale } else { (1.0 / scale).min(MAX_FONT_SIZE) }
+}
+
+/// `parent` is the parent's weight.
+pub fn Reader.font_weight(mut r: Reader, mut c: Css, parent: f32) -> f32 fails { Bad } {
+    let weight: f32 = match r.word(c) {
+        "" => {
+            let calculated = r.at_function()
+            let x = r.number(mut c, 1.0)?
+            if x > 1000.0 && !calculated { fail Bad {} }
+            return x.min(1000.0)
+        }
+        "normal" => 400.0
+        "bold" => 700.0
+        "bolder" => if parent < 350.0 { 400.0 } else if parent < 550.0 { 700.0 } else { parent.max(900.0) }
+        "lighter" => if parent < 550.0 { parent.min(100.0) } else if parent < 750.0 { 400.0 } else { 700.0 }
+        _ => { fail Bad {} }
+    }
+    r.next()
+    weight
+}
+
+pub fn Reader.font_style(mut r: Reader, mut c: Css) -> FontStyle fails { Bad } {
+    let word = r.word(c)
+    if word == "italic" || word == "normal" {
+        r.next()
+        return if word == "normal" { .Normal } else { .Italic }
+    }
+    if !r.eat(c, "oblique") { fail Bad {} }
+    r.lean(mut c)? ?? .Oblique
+}
+
+/// Reads an angle that letters lean by, if one comes next. In `font` it can be the size that does.
+pub fn Reader.lean(mut r: Reader, mut c: Css) -> Option<FontStyle> fails { Bad } {
+    let (i, end, depth, calculated) = (r.i, r.end, r.depth, r.at_function())
+    let lean = (try r.term(mut c, ANGLE, ANY)).ok()
+    let .Some(t) = lean else {
+        r.i = i
+        r.end = end
+        r.depth = depth
+        return .None
+    }
+    if t.x.abs() > 90.0 && !calculated { fail Bad {} }
+    .Some(leaning(t.x.clamp(-90.0, 90.0).to_f32()))
+}
+
+/// Whether a name stands for a kind of font.
+priv fn is_generic(name: view str) -> bool { name.to_owned().ascii_lower_str() is "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "math" }
+
+/// Reads `"Two Words"` or `Two Words`.
+fn Reader.font_name(mut r: Reader, c: Css) -> str fails { Bad } {
+    let t = r.peek()
+    let name = c.words.text(t.word).to_owned()
+    r.next()
+    if t.kind == .String { return name }
+    let is_kind = is_generic(name)
+    // Of several words any will do, but for these in front.
+    if t.kind != .Name || r.word(c) == "" && (keyword<Common>(name).is_some() || name.eq_ignore_ascii_case("default")) || r.word(c) != "" && is_kind { fail Bad {} }
+    if is_kind { name = name.ascii_lower_str() }
+    while r.word(c) != "" {
+        name.push(" ")
+        name.push(c.words.text(r.peek().word))
+        r.next()
+    }
+    name
+}
+
+/// Lists in `Css.families` keep names as written; generic ones stand among them.
+pub fn Reader.font_family(mut r: Reader, mut c: Css, mut x: Cx) fails { Bad } {
+    let names: Vec<str> = []
+    loop {
+        let is_text = r.peek().kind == .String
+        let name = r.font_name(c)?
+        names.push(if is_text && is_generic(name) { "${font.NAMED}$name" } else { move name })
+        if !r.comma() { break }
+    }
+    if !r.done() { fail Bad {} }
+    x.family = intern(mut c.families, mut c.known, 2, move names)
+}
+
+pub fn Reader.line_height(mut r: Reader, mut c: Css, mut x: Cx) fails { Bad } {
+    if r.eat(c, "normal") {
+        x.s.line_height = .Normal
+        return
+    }
+    let size = x.settled_size ?? x.s.font_size
+    r.em = size.to_f64()
+    let t = r.term(mut c, NUMBER | LENGTH | PERCENT, 0.0)?
+    x.s.line_height = if t.unit == 0 { .Number(fit(t.x, LARGEST)) } else { .Px(c.px(t.length(), size)) }
+}
+
+/// `italic small-caps bold 16px/1.5 Arial, sans-serif`, or a name for what the system uses.
+pub fn Reader.font(mut r: Reader, mut c: Css, mut x: Cx) fails { Bad } {
+    x.s.font_style = .Normal
+    x.s.caps = .Normal
+    x.s.font_stretch = 1000
+    x.s.font_weight = 400.0
+    x.s.line_height = .Normal
+    x.s.font_features = 0
+    x.s.font_variations = 0
+    x.s.font_numbers = 0
+    x.s.font_ligatures = 0
+    x.s.font_alternates = 0
+    x.s.font_forms = 0
+    x.s.kerning = .Auto
+    x.s.size_adjust = .None
+    x.s.emoji = .Normal
+    x.s.language_override = 0
+    x.s.plain_font &= ~font.NO_OPTICAL
+    if r.word(c) is "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar" | "-webkit-control" | "-webkit-small-control" | "-webkit-mini-control" {
+        x.s.font_size = (if r.word(c).starts_with("-") { 40.0 / 3.0 } else { 16.0 }) * x.s.zoom
+        r.next()
+        if !r.done() { fail Bad {} }
+        x.family = intern(mut c.families, mut c.known, 2, ["system-ui"])
+        return
+    }
+    let seen = [false; 4]
+    // Up to four words before the size, of which `normal` can be any.
+    for _ in 0..4 {
+        if r.eat(c, "normal") { continue }
+        if !seen[3] && stretch_of(r.word(c)) is .Some(stretch) {
+            x.s.font_stretch = stretch
+            r.next()
+            seen[3] = true
+            continue
+        }
+        if !seen[1] && r.eat(c, "small-caps") {
+            x.s.caps = .SmallCaps
+            seen[1] = true
+        } else if !seen[0] && r.try_put(mut c, mut x, .FontStyle) {
+            seen[0] = true
+        } else if !seen[2] && r.try_put(mut c, mut x, .FontWeight) {
+            seen[2] = true
+        } else {
+            break
+        }
+    }
+    r.put(mut c, mut x, .FontSize)?
+    if r.slash() { r.line_height(mut c, mut x)? }
+    r.font_family(mut c, mut x)?
+}
+
+/// `italic`, or `oblique 20deg`.
+pub fn style_text(x: FontStyle) -> str {
+    match x { .Normal => "normal", .Italic => "italic", .Oblique => "oblique", .Leaning(a) => "oblique ${number_text(a.to_f32() / 4.0)}deg" }
+}
+
+/// `font-size-adjust`
+pub fn adjust_text(x: SizeAdjust) -> str {
+    let v = number_text(x.value())
+    match x { .None => "none", .ExHeight(_) => v, .CapHeight(_) => "cap-height $v", .ChWidth(_) => "ch-width $v", .IcWidth(_) => "ic-width $v", .IcHeight(_) => "ic-height $v" }
+}
+
+pub fn Reader.size_adjust(mut r: Reader, mut c: Css) -> SizeAdjust fails { Bad } {
+    if r.eat(c, "none") { return .None }
+    let of: SizeAdjust = match r.word(c) { "cap-height" => .CapHeight(0.0), "ch-width" => .ChWidth(0.0), "ic-width" => .IcWidth(0.0), "ic-height" => .IcHeight(0.0), _ => .ExHeight(0.0) }
+    if !(of is .ExHeight(_)) || r.word(c) == "ex-height" { r.next() }
+    of.with(if r.eat(c, "from-font") { -1.0 } else { r.number(mut c, 0.0)? })
+}
+
+/// How wide `font-stretch` makes letters, in tenths of a percent, for one of its words.
+pub fn stretch_of(word: view str) -> Option<u16> { if STRETCHES.find_index({ x => x.0 == word }) is .Some(i) { .Some(STRETCHES[i].1) } else { .None } }
+
+/// The word for a width, if there is one: `condensed` for `75%`.
+pub fn stretch_name(text: str) -> Option<str> {
+    if stretch_of(text).is_some() { return .Some(text.clone()) }
+    if !text.ends_with("%") { return .None }
+    let share = (std.num.parse_f64(text[..text.len() - 1]) ?? return .None) * 10.0
+    let i = STRETCHES.find_index({ x => x.1.to_f64() == share }) ?? return .None
+    .Some(STRETCHES[i].0.clone())
+}
+
+const STRETCHES: [(str, u16); 9] = [
+    ("normal", 1000), ("ultra-condensed", 500), ("extra-condensed", 625), ("condensed", 750), ("semi-condensed", 875), ("semi-expanded", 1125),
+    ("expanded", 1250), ("extra-expanded", 1500), ("ultra-expanded", 2000),
+]
+
+pub fn Reader.font_stretch(mut r: Reader, mut c: Css) -> u16 fails { Bad } {
+    if stretch_of(r.word(c)) is .Some(x) {
+        r.next()
+        return x
+    }
+    ((r.term(mut c, PERCENT, 0.0)?.x * 10.0).min(60_000.0) + 0.5).to_u16()
+}

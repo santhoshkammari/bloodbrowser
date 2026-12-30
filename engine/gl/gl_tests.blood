@@ -1,0 +1,890 @@
+namespace gl
+
+const LIMITS: Limits = Limits { attributes: 16, vertex_uniforms: 256, fragment_uniforms: 256, varyings: 15, units: 16, colors: 4 }
+
+/// What a fragment shader makes of nothing: the colour in the first of the 64, or what is wrong with it.
+fn color_of(source: str) -> str {
+    let s = read_shader(source, true, 300, ["GL_OES_standard_derivatives"], LIMITS) catch { w => return "${w.line}: ${w.text}" }
+    let homes = Vec.filled<Home>(s.symbols.len(), .Nowhere)
+    for i in 0..s.symbols.len() { if s.symbols[i].role == .Color { homes[i] = .At(own_spot(0, NONE)) } }
+    let stage = make_stage(s, homes, 4) catch { w => return "${w.line}: ${w.text}" }
+    let regs = Vec.filled<Reg>(stage.regs.to_u64(), EMPTY)
+    for f in stage.fills { regs[f.r] = filled(f.value) }
+    let course = Course { killed: EMPTY, covered: filled(0xFFFFFFFF), fuel: 100000 }
+    if !run(stage.setup, mut regs, [], Seen.default(), [], mut course) || !run(stage.code, mut regs, [], Seen.default(), [], mut course) { return "tired" }
+    if course.killed.at(0) != 0 { return "killed" }
+    std.text.join([short(regs[i].float(0)) for i in 0..4u64], " ")
+}
+
+fn short(v: f32) -> str {
+    let n = (v * 1000.0).round() / 1000.0
+    if n == n.round() && n.abs() < 1000000.0 { "${n.to_i32()}" } else { "$n" }
+}
+
+/// The same for an expression with one number, in 3.00.
+fn number_of(body: str) -> str {
+    let all = color_of("#version 300 es\nprecision highp float; precision highp int; out vec4 color;\nvoid main() { $body }")
+    if all.contains(":") { all } else { all.split(" ")[0].clone() }
+}
+
+test "macros are replaced as in C" {
+    assert plain("#define A 1\n#define f(x, y) x + y * A\nf(2, (3, 4)) A f") == "2 + ( 3 , 4 ) * 1 1 f"
+    assert plain("#define g f\n#define f(x) [x g(x)]\nf(1)") == "[ 1 f ( 1 ) ]"
+    assert plain("#if defined(A) || 2 * 3 == 6 && !0\nyes\n#elif 1 / 0\nno\n#else\nno\n#endif") == "yes"
+    assert plain("a /* \n */ b // c\n__LINE__ \\\n d __LINE__") == "a b 3 d 4"
+    assert plain("#ifdef B\n#error no\n#else\n#line 10\n__LINE__\n#endif") == "10"
+    assert plain("#if X\n#endif") == "1: 'X' : unexpected word in a condition"
+    assert plain("#define A 1\n#define A 2") == "2: 'A' : macro redefined"
+    assert plain("#version 300 es\n__VERSION__ GL_ES") == "300 1"
+    assert plain("#line (3 + 4) 5\n__LINE__ __FILE__") == "7 5"
+    assert plain("#define A(x) x __LINE__\nA(__LINE__\n) __LINE__") == "2 3 3"
+    assert plain("#if 1\n#else x\n#endif") == "2: 'x' : unexpected word after #else"
+}
+
+fn plain(source: str) -> str {
+    let p = prepare(source, false, 300, []) catch { w => return "${w.line}: ${w.text}" }
+    std.text.join([t.text.clone() for t in p.tokens if t.kind != .End], " ")
+}
+
+test "shaders work out what they say" {
+    assert color_of("void main() { gl_FragColor = vec4(1, 2.5, -3.0, true); }") == "1 2.5 -3 1"
+    assert color_of("precision mediump float; void main() { vec3 v = vec3(1.0, 2.0, 3.0); v.xz *= 2.0; gl_FragColor = vec4(v.zyx, dot(v, v)); }") == "6 2 2 44"
+    assert color_of("precision mediump float; float f(float x, inout float y) { y += x; if (x > 1.0) return x * 2.0; return -x; } void main() { float a = 1.0; float b = f(2.0, a) + f(0.5, a); gl_FragColor = vec4(a, b, 0, 0); }") == "3.5 3.5 0 0"
+    assert color_of("precision mediump float; void main() { float s = 0.0; for (int i = 0; i < 10; i++) { if (i == 3) continue; if (i == 6) break; s += float(i); } gl_FragColor = vec4(s); }") == "12 12 12 12"
+    assert color_of("precision mediump float; void main() { mat2 m = mat2(1.0, 2.0, 3.0, 4.0); vec2 v = m * vec2(1.0, 2.0); vec2 w = vec2(1.0, 2.0) * m; gl_FragColor = vec4(v, w); }") == "7 10 5 11"
+    assert color_of("precision mediump float; struct S { float a; vec2 b[2]; }; void main() { S s; s.b[1] = vec2(4.0, 5.0); s.a = 1.0; S t = s; int i = 1; gl_FragColor = vec4(t.a, t.b[i], t.b[1] == s.b[1]); }") == "1 4 5 1"
+    assert color_of("precision mediump float; void main() { if (gl_FragColor.x == 0.0) discard; }") == "killed"
+    // Fields with the same constant don't share a register.
+    assert color_of("precision mediump float; struct S { float a; float b; }; void f(inout S c, const in S d) { c.a += d.a; c.b += d.b; } void main() { S c = S(3.0, 3.0); S d = S(4.0, 4.0); f(c, d); gl_FragColor = vec4(c.a, c.b, c == S(7.0, 7.0), d.b); }") == "7 7 1 4"
+    assert color_of("struct S { mediump float a; } a, b; void main() { mediump float, x = 2.0; a.a = x; gl_FragColor = vec4(a.a); }") == "2 2 2 2"
+}
+
+test "loops of a few rounds are written out, and come to the same" {
+    let first = "#version 300 es\nprecision highp float; precision highp int; out vec4 color; const int N = 5; float twice(float x) { return x * 2.0; } void main() { float x = 0.0; float w[6] = float[6](1.0, 2.0, 4.0, 8.0, 16.0, 32.0); vec3 v = vec3(1.0, 10.0, 100.0); int often = 0; "
+    for (body, want, goes_round) in [
+        ("for (int i = 0; i < N; i++) x += float(i);", "10", false), ("for (int i = 7; i >= 0; i -= 3) x = x * 10.0 + float(i);", "741", false), ("for (float f = 1.0; f > 0.0; f -= 0.25) x += f;", "2.5", false),
+        ("for (int i = 0; i != 6; ++i) { if (i == 2) continue; x += w[i]; }", "59", false), ("for (int i = 0; i < 3; i++) for (int j = i; j < 3; j++) x += v[j] * w[i];", "731", true), ("for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) x += v[j] * w[i * 3 + j];", "3789", false),
+        ("for (int i = 0; i < 4; i++) { float y = w[i + 1]; w[i] = y; x += twice(y); }", "60", false), ("for (int i = 0; i < 0; i++) x += 1.0;", "0", false), ("for (int i = 4; i < 9; i++) x += w[i];", "144", false),
+        // Too often, too much, out before the end, or nobody knows how often.
+        ("for (int i = 0; i < 65; i++) x += 1.0;", "65", true), ("for (int i = 0; i < N; i++) { if (i == 3) break; x += float(i); }", "3", true), ("for (int i = 0; i < 9 - often; i++) x += 1.0;", "9", true), ("for (int i = 0; i < N; i++) { x += 1.0; i++; }", "3", true),
+    ] {
+        let text = "$first $body color = vec4(x); }"
+        assert "$body ${color_of(text)} ${loops_in(text) > 0}" == "$body $want $want $want $want $goes_round"
+    }
+}
+
+/// How often the code of a fragment shader goes back.
+priv fn loops_in(source: str) -> u64 {
+    let s = read_shader(source, true, 300, [], LIMITS) catch { _ => return 99 }
+    let homes = [if x.role == .Color { Home.At(own_spot(0, NONE)) } else { Home.Nowhere } for x in s.symbols]
+    let stage = make_stage(s, homes, 4) catch { _ => return 99 }
+    stage.code.count({ x => x.op == .Again })
+}
+
+test "numbers and functions of 3.00" {
+    for (body, want) in [
+        ("color.x = float(7 / 2 * 100 + 7 % 4 * 10 + (6 & 3) + (1 << 3));", "340"),
+        ("uint a = 4000000000u; color.x = float(a >> 28u);", "14"),
+        ("color.x = float(-7 >> 1);", "-4"),
+        ("int s = 0; for (int i = 0; i < 5; ++i) { switch (i) { case 0: s += 1; case 1: s += 10; break; case 3: s += 100; break; default: s += 1000; } } color.x = float(s);", "2121"),
+        ("int i = 0; do { i++; if (i == 4) break; } while (i < 10); while (i < 8) i += 3; color.x = float(i);", "10"),
+        ("mat3 m = mat3(2, 0, 1, 1, 3, 0, 0, 1, 4); color.x = determinant(m) + (inverse(m) * m)[2][2] * 100.0;", "125"),
+        ("mat4 m = mat4(2, 0, 1, 5, 1, 3, 0, 0, 0, 1, 4, 2, 1, 1, 1, 3); mat4 i = inverse(m) * m; color.x = i[0][0] + i[1][1] * 10.0 + i[2][2] * 100.0 + i[3][3] * 1000.0 + abs(i[0][1]) + abs(i[3][2]);", "1111"),
+        ("float x[] = float[](1.0, 2.0, 3.0); int k = 2; color.x = x[k] + float(x.length()) + x[0];", "7"),
+        ("color.x = sin(0.5) + cos(2.5) + tan(1.0);", "1.236"),
+        // One of numbers that aren't in order is written where it is from.
+        ("vec3 v = vec3(1.0, 2.0, 3.0); for (int i = 0; i < 3; i++) { v.zyx[i] = v[i]; } color.x = v.x * 100.0 + v.y * 10.0 + v.z;", "121"),
+        ("vec4 v = vec4(1.0); int i = 2; v.wx[i - 1] = 5.0; v.wx[i - 2] += 5.0; modf(3.5, v.zy[i - 1]); color.x = dot(v, vec4(1000.0, 100.0, 10.0, 1.0));", "5316"),
+        ("int a[3] = int[3](1, 2, 3); int b[2] = int[2](4, 5); int n = (b = int[2](a[1], a[2])).length(); color.x = float(n * 100 + b[0] * 10 + b[1]);", "223"),
+        ("int c = 0; while (bool(c = int[2](c + 1, c + 2)[1])) { if (c > 5) break; } color.x = float(c);", "6"),
+        ("color.x = pow(2.0, 10.0) + exp2(-1.0) + log2(8.0) + sqrt(16.0) + inversesqrt(4.0);", "1032"),
+        ("color.x = atan(1.0, -1.0) + asin(0.3) * 10.0 + acos(-0.7) * 100.0;", "240.023"),
+        ("color.x = float(packHalf2x16(vec2(1.0, 0.0))) + unpackUnorm2x16(65535u).x;", "15361"),
+        ("vec3 v = refract(normalize(vec3(1, -1, 0)), vec3(0, 1, 0), 0.5); color.x = v.x * 10.0 + reflect(vec2(1, -1), vec2(0, 1)).y;", "4.536"),
+        ("color.x = float(floatBitsToInt(1.0)) - float(0x3f800000) + round(2.5) + roundEven(3.5) + trunc(-2.7);", "4"),
+        ("float w; float f = modf(3.75, w); color.x = f + w * 10.0;", "30.75"),
+        ("bvec3 b = lessThan(vec3(1, 2, 3), vec3(2)); color.x = float(any(b)) + float(all(b)) * 10.0 + float(b.x);", "2"),
+        ("ivec2 v = ivec2(3, 5); v[1] = v[0]++; color.x = float(v.x * 10 + v.y);", "43"),
+        ("vec4 v = vec4(1, 2, 3, 4); v = v.wzyx; v.yz = v.zy; v *= v.x; color.x = dot(v, vec4(1000, 100, 10, 1));", "16924"),
+        ("int a = 1; a += a++ + ++a; color.x = float(a);", "7"),
+        ("float inf = 1.0 / 0.0; color.x = float(isinf(inf)) + float(isnan(inf - inf)) * 10.0;", "11"),
+        ("int a = 3; int i = 0; while (bool a = (i < 2)) { i++; } color.x = float(a * 10 + i);", "32"),
+        ("int i = 5; while (true) { }", "tired"),
+        // With a number that is only known when it runs, what is tidied up must still be there where it is needed.
+        ("float o = 0.0; for (int i = 0; i < 1; i++) { o += 1.0; } mat3 a = mat3(o) + o; mat3 b = matrixCompMult(a, a); float s = 0.0; s += b[0][0]; s += b[0][1] * 10.0; s += b[1][1] * 100.0; s += b[2][0] * 1000.0; color.x = s;", "1414"),
+        ("float o = 0.0; for (int i = 0; i < 1; i++) { o += 1.0; } vec3 a = vec3(o, o + 1.0, o + 2.0), b = a; a = a.zxy; b.x = a.x * b.y + a.y; vec3 c = a * b + b.zyx; color.x = c.x * 100.0 + c.y * 10.0 + c.z;", "2453"),
+        ("float o = 0.0, p = 5.0; for (int i = 0; i < 3; i++) { float q = p; p = o; o = q + o * 2.0; } color.x = o * 10.0 + p;", "260"),
+        // The numbers of a vector change places.
+        ("float o = 0.0; for (int i = 0; i < 1; i++) { o += 1.0; } vec3 a = vec3(o, o + 1.0, o + 2.0) * 2.0; a = a.zyx; color.x = dot(a, vec3(100.0, 10.0, 1.0));", "642"),
+        ("float o = 0.0; for (int i = 0; i < 1; i++) { o += 1.0; } vec3 a = vec3(o, o + 1.0, o + 2.0) * 2.0, b = a.yzx; a = b + o; color.x = dot(a, vec3(100.0, 10.0, 1.0));", "573"),
+        ("float o = 0.0; for (int i = 0; i < 1; i++) { o += 1.0; } vec3 a[2]; a[0] = vec3(o, o + 1.0, o + 2.0) * 2.0; a[int(o) - 1] = a[0].zyx; color.x = dot(a[0], vec3(100.0, 10.0, 1.0));", "642"),
+        ("float x[3] = float[3](0.0, 0.0, 0.0); for (int i = 0; i < 6; i++) { float y = x[i % 3]; x[i % 3] = y * 2.0 + float(i); x[2] += y; } color.x = x[0] * 100.0 + x[1] * 10.0 + x[2];", "374"),
+    ] {
+        let got = number_of(body)
+        assert "$body $got" == "$body $want"
+    }
+}
+
+test "what doesn't fit is told" {
+    for (source, want) in [
+        ("void main() { gl_FragColor = vec4(x); }", "1: 'x' : undeclared identifier"),
+        ("void main() { float a; }", "1: 'float' : No precision specified"),
+        ("precision mediump float;\nvoid main() { float a = 1; }", "2: '=' : can't put a value of type int in 'a' of type float"),
+        ("precision mediump float; uniform float u; void main() { u = 1.0; }", "1: 'u' : l-value required (can't modify a uniform)"),
+        ("void f() { f(); } void main() {}", "1: 'f' : Recursive function call"),
+        ("void main() { for (int i = 0; i < 9; i++) { i = 2; } }", "1: 'i' : l-value required (Loop index cannot be statically assigned to within the body of the loop)"),
+        ("void main() { while (true) {} }", "1: 'while' : This type of loop is not allowed"),
+        ("precision mediump float; void main() { vec2 v = vec2(1.0, 2.0, 3.0); }", "1: 'constructor' : too many arguments"),
+        ("void main() { discard }", "1: '}' : syntax error"),
+        ("void main() { int asm; }", "1: 'asm' : Illegal use of reserved word"),
+        ("void main() { int a[3]; a[3] = 1; }", "1: '[]' : index out of range '3'"),
+        ("void f();", "1: '' : missing main()"),
+        ("void f(int a); void f(const int a) {} void main() {}", "1: 'f' : overloaded functions must have the same parameter qualifiers"),
+        ("precision mediump float; float sin(vec2 a, float b) { return 1.0; } float sin(float x) { return x; } void main() {}", "1: 'sin' : built-in functions can't be redefined"),
+    ] { assert "$source -> ${color_of(source)}" == "$source -> $want" }
+}
+
+/// A program with these shaders. It is the one in use from now on.
+fn Gl.add_program(mut g: Gl, vertex: str, fragment: str) -> u32 {
+    let p = g.create(.Program, 0)
+    for (kind, source) in [(0x8B31u32, vertex.clone()), (0x8B30, fragment.clone())] {
+        let s = g.create(.Shader, kind)
+        g.shader_source(s, source)
+        g.compile(s)
+        assert "${g.log(.Shader, s)}" == ""
+        g.attach_shader(p, s)
+    }
+    g.link(p)
+    assert "${g.log(.Program, p)}" == ""
+    g.use_program(p)
+    p
+}
+
+/// A context with a program that takes these shaders, and a square of two triangles over all of the canvas.
+fn drawing(is_old: bool, antialias: bool, size: u32, vertex: str, fragment: str) -> Gl {
+    let g = Gl.new(is_old, Wishes { alpha: true, depth: true, stencil: true, antialias }, size, size)
+    let p = g.add_program(vertex, fragment)
+    let b = g.create(.Buffer, 0)
+    g.bind_buffer(0x8892, b)
+    let data: Vec<u8> = []
+    for x in [-1.0f32, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0] { data.append_copy([(x.to_bits() >> (i * 8)).to_u8() for i in 0..4u32]) }
+    g.buffer_data(0x8892, data.len().to_i64(), .Some(data.clone()), 0x88E4)
+    let at = std.num.max(g.attribute_location(p, "at"), 0).to_u32()
+    g.attribute_pointer(at, 2, FLOAT_TYPE, false, 0, 0, false)
+    g.enable_attribute(at, true)
+    g
+}
+
+/// A pixel of the canvas as red, green, blue and alpha.
+fn Gl.pixel(mut g: Gl, x: i32, y: i32) -> str {
+    let out = Vec.filled<u8>(4, 0)
+    g.read_pixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, UNSIGNED_BYTE, mut out)
+    std.text.join(["$v" for v in out], " ")
+}
+
+test "only what main gets to is active" {
+    let deep = "float g() { return b; } float f() { return a + g(); }"
+    for (more, body, want) in [
+        (deep.clone(), "o.x = c;", "c"),
+        (deep.clone(), "f();", "a b"),
+        ("", "if (false) o.x = a; else o.x = b;", "b"),
+        ("", "if (true) return; o.x = a;", ""),
+        ("", "float x = a, y = x; float z = b; o.x = z;", "b"),
+        ("", "a; o.x = (b, c);", "c"),
+        ("float w = 1.0;", "for (int i = 0; i < 2; i++) { if (i == n) break; o.x = a; w = c; } switch (n) { case 0: o.x = b; break; case 1: { float x = b; x += w; } }", "a b c n"),
+    ] {
+        let g = Gl.new(false, Wishes { alpha: true, depth: false, stencil: false, antialias: false }, 4, 4)
+        let p = g.add_program("#version 300 es\nin vec4 at; void main() { gl_Position = at; }", "#version 300 es\nprecision highp float; uniform float a, b, c; uniform int n; out vec4 o; $more void main() { o = vec4(1.0); $body }")
+        let names: Vec<str> = []
+        while g.active(p, 1, names.len().to_u32()) is .Some((name, _, _)) { names.push(name) }
+        assert "$body ${std.text.join(names, " ")}" == "$body $want"
+    }
+    // A chain of variables may be as long as it likes.
+    let chain = std.text.join(["float x${i + 1} = x$i + 1.0;" for i in 0..3000u32], " ")
+    assert number_of("float x0 = 0.0; $chain color.x = x3000;") == "3000" && number_of("float x0 = 0.0; $chain color.x = 5.0;") == "5"
+}
+
+const SQUARE: Call = Call { mode: 4, first: 0, count: 6, times: 1, indices: .None }
+const PLACE: str = "attribute vec2 at; varying vec2 v; void main() { v = at; gl_Position = vec4(at, 0.0, 1.0); }"
+
+test "triangles cover what they should, once" {
+    let g = drawing(true, false, 20, PLACE, "precision mediump float; varying vec2 v; uniform vec4 color; void main() { gl_FragColor = color + vec4(v * 0.5, 0.0, 0.0); }")
+    let l = g.uniform_location(1, "color") ?? 9
+    g.set_uniform(1, g.round_of(1), l, FLOAT_TYPE, 4, [0x3F000000, 0x3F000000, 0, 0x3F800000], false)
+    g.draw(SQUARE)
+    assert g.error() == 0
+    assert g.pixel(0, 0) == "6 6 0 255" && g.pixel(19, 0) == "249 6 0 255" && g.pixel(10, 10) == "134 134 0 255" && g.pixel(3, 19) == "45 249 0 255"
+    // Adding up shows what is covered twice, or not at all.
+    g.clear_values(.Some([0.0; 4]), .None, .None)
+    g.clear(0x4000)
+    g.set_uniform(1, g.round_of(1), l, FLOAT_TYPE, 4, [0x3F000000, 0x3F000000, 0x3E800000, 0x3E800000], false)
+    g.switch(0x0BE2, true)
+    g.blend_function(1, 1, 1, 1)
+    g.draw(SQUARE)
+    for y in 0..20i32 { for x in 0..20i32 { assert "$x $y ${g.pixel(x, y).split(" ")[2]}" == "$x $y 64" } }
+    // Many side by side, small ones and larger ones, do so, too.
+    for cells in [7u32, 13, 40] {
+        let g = drawing(true, false, 100, PLACE, "precision mediump float; void main() { gl_FragColor = vec4(0.25); }")
+        let data = rolled_mesh(cells)
+        g.buffer_data(0x8892, data.len().to_i64(), .Some(data.clone()), 0x88E4)
+        g.switch(0x0BE2, true)
+        g.blend_function(1, 1, 1, 1)
+        g.draw(Call { count: (cells * cells * 6).to_i32(), ..SQUARE })
+        let picture = g.picture()
+        let wrong = [i for i in 0..picture.len() if picture[i] != 0x40404040].len()
+        assert "$cells: $wrong ${picture.len()} ${g.error()}" == "$cells: 0 10000 0"
+    }
+}
+
+test "what is painted in rows by several looks as if one did it" {
+    let (waiting, done): (std.sync.Channel<Share>, std.sync.Channel<Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
+    let key = new_easel(waiting, done)
+    let vertex = "attribute vec2 at; varying vec2 v; uniform vec4 box; void main() { v = at; gl_Position = vec4(at * box.zw + box.xy, box.x, 1.0); gl_PointSize = 90.0; }"
+    let fragment = "precision mediump float; varying vec2 v; uniform float cost; void main() { float n = 0.0; for (int i = 0; i < 2000; i++) { if (float(i) > cost) break; n += 0.001; } gl_FragColor = vec4(v * 0.5 + 0.5, gl_FragCoord.y / 200.0, 0.6 + n * 0.1); }"
+    for antialias in [false, true] {
+        let sums: Vec<Vec<u32>> = []
+        for easel in [0u64, key] {
+            let g = drawing(true, antialias, 200, vertex, fragment)
+            g.easel = easel
+            let (box, cost) = (g.uniform_location(1, "box") ?? 9, g.uniform_location(1, "cost") ?? 9)
+            g.set_uniform(1, g.round_of(1), cost, FLOAT_TYPE, 1, [900.0f32.to_bits()], false)
+            for x in [0x0B71u32, 0x0B90, 0x0BE2] { g.switch(x, true) }
+            g.blend_function(0x0302, 0x0303, 1, 0x0303)
+            g.stencil_operation(0x408, 0x1E00, 0x1E02, 0x1E01)
+            for picture in 0..2u32 {
+                g.wipe()
+                for i in 0..6u32 {
+                    let x = i.to_f32() * 0.25 - 0.6
+                    g.set_uniform(1, g.round_of(1), box, FLOAT_TYPE, 4, [x.to_bits(), (x * x + picture.to_f32() * 0.1).to_bits(), 0.5f32.to_bits(), 0.3f32.to_bits()], false)
+                    g.draw(Call { mode: if i == 4 { 3 } else if i == 5 { 0 } else { 4 }, ..SQUARE })
+                    // In the middle of a picture, and not everywhere.
+                    if i == 2 {
+                        g.switch(0x0C11, true)
+                        g.scissor(30, 50, 100, 90)
+                        g.clear(0x500)
+                        g.switch(0x0C11, false)
+                    }
+                }
+                sums.push(g.picture())
+            }
+            assert g.wants_help && g.error() == 0
+            // Whoever reads part of it finds the row where it is.
+            assert g.pixel(100, 130).split(" ").len() == 4 && g.pixel(100, 130) == g.pixel(100, 130)
+        }
+        assert sums[0] == sums[2] && sums[1] == sums[3] && sums[0] != sums[1]
+    }
+    drop_easel(key)
+    waiting.close_drain({ move s => s.release() })
+    done.close_drain({ move s => s.release() })
+}
+
+test "what is in front is found out first, and looks as if everything was painted" {
+    let fragment = "#version 300 es\nprecision highp float; in vec2 v; uniform vec4 color; out vec4 c; void main() { vec4 x = color; for (int i = 0; i < 90; i++) x += sin(x.yzwx + v.xyxy) * 0.001; c = vec4(x.rgb * (0.6 + 0.4 * fract(gl_FragCoord.x * 0.1)) + dFdx(v.x) + dFdy(v.y), 1.0); }"
+    for antialias in [false, true] {
+        let (sums, work): (Vec<Vec<u32>>, Vec<u64>) = ([], [])
+        for counts in [false, true] {
+            let g = drawing(false, antialias, 150, "#version 300 es\nin vec2 at; out vec2 v; uniform vec4 turn; void main() { v = at; gl_Position = vec4(at.x * turn.x - at.y * turn.y, at.x * turn.y + at.y * turn.x, at.x * turn.z + at.y * turn.w, 1.0); }", fragment)
+            let (turn, color) = (g.uniform_location(1, "turn") ?? 9, g.uniform_location(1, "color") ?? 9)
+            g.switch(0x0B71, true)
+            g.depth_function(0x0203)
+            // Somebody who counts wants to know of everything that came through.
+            let q = g.create(.Query, 0)
+            if counts { g.begin_query(0x8C2F, q) }
+            for i in 0..9u32 {
+                let a = i.to_f32() * 0.7
+                g.set_uniform(1, g.round_of(1), turn, FLOAT_TYPE, 4, [x.to_bits() for x in [a.cos() * 0.8, a.sin() * 0.8, a.sin() * 0.7, (a * 1.7).cos() * 0.6]], false)
+                g.set_uniform(1, g.round_of(1), color, FLOAT_TYPE, 4, [x.to_bits() for x in [i.to_f32() / 9.0, 1.0 - i.to_f32() / 9.0, a.sin().abs(), 1.0f32]], false)
+                g.draw(SQUARE)
+            }
+            // Something that lies right on the last.
+            g.set_uniform(1, g.round_of(1), color, FLOAT_TYPE, 4, [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()], false)
+            g.draw(Call { count: 3, ..SQUARE })
+            g.settle()
+            assert g.error() == 0
+            sums.push(g.picture())
+            work.push(g.spent)
+        }
+        assert sums[0] == sums[1] && work[0] * 5 < work[1] * 4
+    }
+}
+
+test "only what is gone through counts" {
+    let spent: Vec<u64> = []
+    for branches in ["", "if (gl_FragCoord.x < 0.0) { for (int k = 0; k < 9; k++) x = sin(x) * cos(x); } if (none) x = sin(x) * cos(x); else x += 0.1;", "if (gl_FragCoord.x > 0.0) { for (int k = 0; k < 9; k++) x = sin(x) * cos(x); }"] {
+        let g = drawing(true, false, 64, PLACE, "precision highp float; uniform bool none; void main() { vec4 x = vec4(0.3); for (int i = 0; i < 50; i++) { x += 0.1; x *= 0.9; $branches } gl_FragColor = x; }")
+        g.draw(SQUARE)
+        g.settle()
+        assert g.error() == 0
+        spent.push(g.spent)
+    }
+    assert spent[1] < spent[0] * 3 && spent[2] > spent[0] * 9
+}
+
+test "those who are still in a loop read the same of a texture as if all were" {
+    let start = "#version 300 es\nprecision highp float; uniform sampler2D t; out vec4 c; void main() { vec2 p = gl_FragCoord.xy / 40.0; vec4 x = vec4(0.0); for (int i = 0; i < 40; i++) { float k = float(i); "
+    let body = "x += texture(t, p * (k * 0.3 + 1.0)) + texelFetch(t, ivec2(i & 7, int(gl_FragCoord.y) & 7), 0) + textureLod(t, p, k * 0.1);"
+    let pictures: Vec<Vec<u32>> = []
+    for text in ["if (k * 1.3 > gl_FragCoord.x) break; if (mod(k + gl_FragCoord.y, 3.0) < 1.0) { $body }", "bool on = k * 1.3 <= gl_FragCoord.x && mod(k + gl_FragCoord.y, 3.0) < 1.0; vec4 old = x; $body x = on ? x : old;"] {
+        let g = drawing(false, false, 40, "#version 300 es\nin vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }", "$start $text } c = vec4(x.rgb / 30.0, 1.0); }")
+        let t = g.create(.Texture, 0)
+        g.bind_texture(TEXTURE_2D, t)
+        let pixels = [(i * 37 + i / 32 * 11).to_u8() for i in 0..256u64]
+        g.texture_image(TEXTURE_2D, 0, RGBA, Region { x: 0, y: 0, z: 0, width: 8, height: 8, depth: 1 }, 0, RGBA, UNSIGNED_BYTE, .Bytes(pixels, UNSIGNED_BYTE), .None)
+        g.make_levels(TEXTURE_2D)
+        g.draw(SQUARE)
+        assert g.error() == 0
+        pictures.push(g.picture())
+    }
+    assert pictures[0] == pictures[1] && pictures[0].any({ p => p != pictures[0][0] })
+}
+
+test "what has a corner that is nowhere isn't there" {
+    let g = drawing(true, false, 20, "attribute vec2 at; uniform vec4 last; varying float v; void main() { v = 1.0; gl_Position = vec4(at, 0.0, 1.0) + (at.x + at.y > 1.0 ? last : vec4(0.0)); gl_PointSize = 4.0; }", "precision mediump float; varying float v; void main() { gl_FragColor = vec4(v); }")
+    let place = g.uniform_location(1, "last") ?? 9
+    let (none, endless) = (std.f32.NAN, std.f32.INFINITY)
+    let left: Vec<u64> = []
+    for last in [[0.0f32; 4], [none, 0.0, 0.0, 0.0], [0.0, none, 0.0, 0.0], [0.0, 0.0, none, 0.0], [0.0, 0.0, 0.0, none], [none; 4], [endless, 0.0, 0.0, 0.0], [0.0, std.f32.NEG_INFINITY, 0.0, 0.0], [0.0, 0.0, endless, 0.0]] {
+        g.set_uniform(1, g.round_of(1), place, FLOAT_TYPE, 4, [x.to_bits() for x in last], false)
+        for (mode, first, count) in [(4u32, 3i32, 3i32), (1, 3, 2), (0, 4, 1)] {
+            g.clear(0x4000)
+            g.draw(Call { mode, first, count, ..SQUARE })
+            left.push([p for p in g.picture() if p != 0].len())
+        }
+    }
+    // The triangle at the upper right, its lower edge or the point in the corner, and then nothing any more.
+    assert left[0] > 180 && left[2] == 4 && [i for i in 3..left.len() if left[i] != 0].is_empty() && g.error() == 0
+}
+
+test "a picture that nobody saw isn't painted" {
+    let g = drawing(true, false, 64, PLACE, "precision mediump float; void main() { gl_FragColor = vec4(1.0); }")
+    g.draw(SQUARE)
+    let corners = g.spent
+    g.wipe()
+    g.settle()
+    assert g.spent == corners && g.pixel(9, 9) == "0 0 0 0"
+    g.draw(SQUARE)
+    g.settle()
+    assert g.spent > corners * 3 && g.pixel(9, 9) == "255 255 255 255"
+    // What goes elsewhere is another matter.
+    let (t, f) = (g.create(.Texture, 0), g.create(.Framebuffer, 0))
+    g.bind_texture(TEXTURE_2D, t)
+    g.texture_image(TEXTURE_2D, 0, RGBA, Region { x: 0, y: 0, z: 0, width: 8, height: 8, depth: 1 }, 0, RGBA, UNSIGNED_BYTE, .Nothing, .None)
+    g.bind_frame(0x8D40, f)
+    g.attach_texture(0x8D40, 0x8CE0, TEXTURE_2D, t, 0)
+    g.draw(SQUARE)
+    g.wipe()
+    assert g.pixel(3, 3) == "255 255 255 255" && g.error() == 0
+}
+
+test "corners can be moved by what was painted in rows" {
+    let (waiting, done): (std.sync.Channel<Share>, std.sync.Channel<Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
+    let key = new_easel(waiting, done)
+    let g = drawing(true, false, 200, "attribute vec2 at; uniform sampler2D t; uniform float by; void main() { gl_Position = vec4(at * (1.0 - by) + by * (texture2DLod(t, vec2(0.5, 0.9), 0.0).xy - 0.5) * at, 0.0, 1.0); }",
+        "precision mediump float; void main() { float n = 0.0; for (int i = 0; i < 900; i++) n += 0.001; gl_FragColor = vec4(gl_FragCoord.y / 200.0, n > 0.5 ? 1.0 : 0.0, 0.0, 1.0); }")
+    g.easel = key
+    let (t, f) = (g.create(.Texture, 0), g.create(.Framebuffer, 0))
+    g.bind_texture(TEXTURE_2D, t)
+    g.texture_image(TEXTURE_2D, 0, RGBA, Region { x: 0, y: 0, z: 0, width: 200, height: 200, depth: 1 }, 0, RGBA, UNSIGNED_BYTE, .Nothing, .None)
+    g.texture_parameter(TEXTURE_2D, 0x2801, NEAREST.to_i64(), 0.0)
+    for x in [0x2802u32, 0x2803] { g.texture_parameter(TEXTURE_2D, x, CLAMP_TO_EDGE.to_i64(), 0.0) }
+    g.bind_frame(0x8D40, f)
+    g.attach_texture(0x8D40, 0x8CE0, TEXTURE_2D, t, 0)
+    g.bind_texture(TEXTURE_2D, 0)
+    g.draw(SQUARE)
+    g.bind_texture(TEXTURE_2D, t)
+    g.bind_frame(0x8D40, 0)
+    g.set_uniform(1, g.round_of(1), g.uniform_location(1, "by") ?? 9, FLOAT_TYPE, 1, [1.0f32.to_bits()], false)
+    g.draw(SQUARE)
+    // Row 180 has 0.9 of red: the square goes to 0.4 across and 0.5 up.
+    assert g.error() == 0 && g.pixel(100, 100) == "128 255 0 255" && g.pixel(61, 51).starts_with("66") && g.pixel(58, 100) == "0 0 0 0" && g.pixel(100, 48) == "0 0 0 0"
+    // Whoever changes a texture that is painted right now waits for that.
+    g.bind_frame(0x8D40, f)
+    g.set_uniform(1, g.round_of(1), g.uniform_location(1, "by") ?? 9, FLOAT_TYPE, 1, [0], false)
+    g.bind_texture(TEXTURE_2D, 0)
+    g.draw(SQUARE)
+    g.bind_texture(TEXTURE_2D, t)
+    g.texture_part(TEXTURE_2D, 0, Region { x: 3, y: 100, z: 0, width: 1, height: 1, depth: 1 }, RGBA, UNSIGNED_BYTE, .Bytes([1, 2, 3, 4], UNSIGNED_BYTE), .None)
+    assert g.error() == 0 && g.pixel(3, 100) == "1 2 3 4" && g.pixel(4, 100) == "128 255 0 255" && g.pixel(3, 199) == "254 255 0 255"
+    g.lose()
+    drop_easel(key)
+    waiting.close_drain({ move s => s.release() })
+    done.close_drain({ move s => s.release() })
+}
+
+test "what a picture took says how long the next one takes" {
+    let (waiting, done): (std.sync.Channel<Share>, std.sync.Channel<Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
+    let g = drawing(true, false, 300, PLACE, "precision mediump float; varying vec2 v; void main() { float x = v.x; for (int i = 0; i < 250; i++) x += sin(x); gl_FragColor = vec4(x); }")
+    let key = new_easel(waiting, done)
+    g.easel = key
+    // Nobody knows yet how often that loop goes around.
+    for is_long in [false, true] {
+        g.wipe()
+        g.draw(SQUARE)
+        assert g.hand_on() == is_long
+        g.settle()
+    }
+    g.lose()
+    drop_easel(key)
+    waiting.close_drain({ move s => s.release() })
+    done.close_drain({ move s => s.release() })
+}
+
+test "pixels without a colour are clear" {
+    let g = drawing(true, false, 16, PLACE, "precision mediump float; varying vec2 v; void main() { if (v.x < 0.0) gl_FragColor = vec4(1.0); else if (v.y > 2.0) gl_FragColor = vec4(0.5); }")
+    g.draw(SQUARE)
+    assert g.error() == 0 && g.pixel(2, 5) == "255 255 255 255" && g.pixel(9, 5) == "0 0 0 0" && g.pixel(15, 15) == "0 0 0 0"
+}
+
+/// What it takes to draw 16 by 16 pixels with a shader that does this.
+priv fn cost_of(body: str) -> u64 {
+    let g = drawing(true, false, 16, PLACE, "precision mediump float; varying vec2 v; uniform sampler2D s; void main() { vec4 x = vec4(v, v); $body gl_FragColor = x; }")
+    g.draw(SQUARE)
+    g.settle()
+    g.spent
+}
+
+test "what a draw took goes by what its shader does, and it takes no more than it may" {
+    let (little, sums, waves, texels) = (cost_of(""), cost_of("for (int i = 0; i < 100; i++) x += v.x;"), cost_of("for (int i = 0; i < 100; i++) x += sin(x);"), cost_of("for (int i = 0; i < 100; i++) x += texture2D(s, x.xy);"))
+    // Four sines take as long as 36 sums, and a texel as long as 150.
+    assert sums > little * 3 && waves > sums * 3 && texels > waves * 2
+    let g = drawing(true, false, 16, PLACE, "void main() { gl_FragColor = vec4(1.0); }")
+    g.draw(SQUARE, 100)
+    assert g.is_lost && g.error() == CONTEXT_LOST
+    // Corners, instances and shapes that hardly ask anything of the shaders count, too.
+    for (place, call, room) in [
+        ("9.0", Call { mode: 0, count: 2_000_000_000, ..SQUARE }, 1_000_000u64), ("9.0", Call { count: 1, times: 2_000_000_000, ..SQUARE }, 1_000_000), ("0.0", Call { mode: 1, count: 2_000_000_000, ..SQUARE }, 300_000_000),
+        // In the middle of some corners.
+        ("0.0", Call { mode: 1, count: 90_000, ..SQUARE }, 12_000), ("0.0", Call { count: 90_000, ..SQUARE }, 25_000), ("0.0", Call { mode: 0, count: 90_000, ..SQUARE }, 40_000),
+    ] {
+        let g = drawing(false, false, 16, "#version 300 es\nvoid main() { gl_Position = vec4($place, 0.0, 0.0, 1.0); }", "#version 300 es\nprecision mediump float; out vec4 c; void main() { c = vec4(1.0); }")
+        g.draw(call, room)
+        assert g.is_lost
+    }
+}
+
+test "edges are smooth with four samples in each pixel" {
+    let g = drawing(false, true, 16, "#version 300 es\nin vec2 at; uniform mat2 m; uniform float z; void main() { gl_Position = vec4(m * at, z, 1.0); }", "#version 300 es\nprecision highp float; uniform vec4 color; out vec4 c; void main() { c = color; }")
+    let (m, z, c) = (g.uniform_location(1, "m") ?? 9, g.uniform_location(1, "z") ?? 9, g.uniform_location(1, "color") ?? 9)
+    // Turned a bit and smaller: each sample is covered once, on the seam in the middle, too.
+    let (a, b) = (0.7f32.to_bits(), 0.2f32.to_bits())
+    g.set_matrix(1, 1, m, 2, 2, [a, b, 0xBE4CCCCD, a], false)
+    g.set_uniform(1, 1, c, FLOAT_TYPE, 4, [0x3F000000, 0, 0, 0x3F800000], false)
+    g.switch(0x0BE2, true)
+    g.blend_function(1, 1, 1, 1)
+    g.draw(SQUARE)
+    let seen: Vec<str> = []
+    for y in 0..16i32 { for x in 0..16i32 {
+        let v = g.pixel(x, y).split(" ")[0].clone()
+        if !seen.contains(v) { seen.push(v) }
+    } }
+    seen.sort()
+    assert std.text.join(seen, " ") == "0 128 32 64 96"
+    // The page sees the same as scripts, from above.
+    let picture = g.picture()
+    for y in 0..16i32 { for x in 0..16i32 { assert "${picture[((15 - y) * 16 + x).to_u64()] >> 16 & 255}" == g.pixel(x, y).split(" ")[0] } }
+    // What is behind it only shows where samples are free.
+    g.switch(0x0BE2, false)
+    g.switch(0x0B71, true)
+    g.clear(0x4500)
+    g.draw(SQUARE)
+    let edge = g.pixel(3, 1)
+    g.set_uniform(1, 1, z, FLOAT_TYPE, 1, [0x3F000000], false)
+    g.set_matrix(1, 1, m, 2, 2, [0x3F800000, 0, 0, 0x3F800000], false)
+    g.set_uniform(1, 1, c, FLOAT_TYPE, 4, [0, 0x3F800000, 0, 0x3F800000], false)
+    g.draw(SQUARE)
+    assert "$edge, ${g.pixel(3, 1)}, ${g.pixel(8, 8)}, ${g.pixel(0, 0)}" == "32 0 0 64, 32 191 0 255, 128 0 0 255, 0 255 0 255"
+    // Half as much alpha covers half of the samples, and only half of them counts.
+    g.clear(0x4500)
+    g.switch(0x809E, true)
+    g.set_uniform(1, 1, c, FLOAT_TYPE, 4, [0, 0x3F800000, 0, 0x3F000000], false)
+    g.draw(SQUARE)
+    assert g.pixel(5, 5) == "0 128 0 64"
+    g.clear(0x4500)
+    g.switch(0x80A0, true)
+    g.sample_coverage(0.25, true)
+    g.draw(SQUARE)
+    assert g.pixel(5, 5) == "0 64 0 32" && g.error() == 0
+}
+
+test "depth and stencil hide what they should" {
+    let g = drawing(true, false, 8, "attribute vec2 at; uniform float z; void main() { gl_Position = vec4(at, z, 1.0); }", "precision mediump float; uniform vec4 color; void main() { gl_FragColor = color; }")
+    let (z, c) = (g.uniform_location(1, "z") ?? 9, g.uniform_location(1, "color") ?? 9)
+    g.clear(0x4500)
+    g.switch(0x0B71, true)
+    for (depth, red) in [(0.5f32, 1.0f32), (0.8, 0.5), (0.2, 0.2)] {
+        g.set_uniform(1, 1, z, FLOAT_TYPE, 1, [depth.to_bits()], false)
+        g.set_uniform(1, 1, c, FLOAT_TYPE, 4, [red.to_bits(), 0, 0, 0x3F800000], false)
+        g.draw(SQUARE)
+    }
+    assert g.pixel(4, 4) == "51 0 0 255"
+    // Only where the stencil says so.
+    g.clear(0x4500)
+    g.switch(0x0B90, true)
+    g.switch(0x0C11, true)
+    g.scissor(0, 0, 4, 8)
+    g.clear_values(.None, .None, .Some(7))
+    g.clear(0x400)
+    g.switch(0x0C11, false)
+    g.stencil_function(0x0408, 0x0202, 7, 255)
+    g.draw(SQUARE)
+    assert g.pixel(3, 4) == "51 0 0 255" && g.pixel(4, 4) == "0 0 0 0" && g.error() == 0
+}
+
+test "the next drawing can reuse the numbers of objects that have gone" {
+    let g = Gl.new(false, Wishes { alpha: true, depth: true, stencil: true, antialias: false }, 4, 4)
+    for what in [Thing.Texture, .Buffer, .Renderbuffer, .Framebuffer, .Sampler, .Shader, .Program, .Query, .Sync, .Feedback, .VertexArray] {
+        for _ in 0..10 {
+            let i = g.create(what, 0x8B30)
+            assert i == 1 && !g.is_deleted(what, i) && !g.keeps(what, i)
+            g.forget(what, i)
+        }
+    }
+}
+
+test "textures are read as they are asked to be" {
+    let g = drawing(true, false, 4, PLACE, "precision mediump float; varying vec2 v; uniform sampler2D s; void main() { gl_FragColor = texture2D(s, v * 0.5 + 0.5); }")
+    let t = g.create(.Texture, 0)
+    g.bind_texture(TEXTURE_2D, t)
+    let two = Region { x: 0, y: 0, z: 0, width: 2, height: 2, depth: 1 }
+    g.texture_image(TEXTURE_2D, 0, RGBA, two, 0, RGBA, UNSIGNED_BYTE, .Bytes([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255], UNSIGNED_BYTE), .None)
+    // Without its smaller levels it can't be read.
+    g.draw(SQUARE)
+    assert g.pixel(0, 0) == "0 0 0 255"
+    g.texture_parameter(TEXTURE_2D, 0x2801, NEAREST.to_i64(), 0.0)
+    g.texture_parameter(TEXTURE_2D, 0x2800, NEAREST.to_i64(), 0.0)
+    g.draw(SQUARE)
+    assert "${g.pixel(0, 0)}, ${g.pixel(3, 0)}, ${g.pixel(0, 3)}, ${g.pixel(2, 2)}" == "255 0 0 255, 0 255 0 255, 0 0 255 255, 255 255 255 255"
+    g.texture_parameter(TEXTURE_2D, 0x2801, LINEAR.to_i64(), 0.0)
+    g.texture_parameter(TEXTURE_2D, 0x2800, LINEAR.to_i64(), 0.0)
+    g.texture_parameter(TEXTURE_2D, 0x2802, CLAMP_TO_EDGE.to_i64(), 0.0)
+    g.draw(SQUARE)
+    // A quarter of the way from red to green, and as far around the lower edge to the row on top.
+    assert g.pixel(1, 0) == "159 64 64 255"
+    assert g.error() == 0
+}
+
+test "texels that lie side by side are read as each alone" {
+    let texels = [(i * 37 + i / 80 * 11).to_u8() for i in 0..1600u64]
+    for (wrap, there) in [(CLAMP_TO_EDGE, "clamp(i, ivec2(0), ivec2(19))"), (REPEAT, "(i + 40) % 20"), (MIRRORED_REPEAT, "(39 - abs((i + 80) % 40 * 2 - 39)) / 2")] {
+        for way in [NEAREST, LINEAR] {
+            for by in ["0.0, 0.0", "3.0, -2.0", "-7.0, 5.0", "13.0, 14.0"] {
+                let g = drawing(false, false, 20, "#version 300 es\nin vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }", "#version 300 es\nprecision highp float; uniform sampler2D t; out vec4 c; void main() { vec2 p = gl_FragCoord.xy + vec2($by); ivec2 i = ivec2(floor(p)); vec4 off = abs(texture(t, p / 20.0) - texelFetch(t, $there, 0)); c = vec4(lessThan(off, vec4(0.003))); }")
+                g.bind_texture(TEXTURE_2D, g.create(.Texture, 0))
+                g.texture_image(TEXTURE_2D, 0, RGBA, Region { x: 0, y: 0, z: 0, width: 20, height: 20, depth: 1 }, 0, RGBA, UNSIGNED_BYTE, .Bytes(texels.clone(), UNSIGNED_BYTE), .None)
+                for (name, v) in [(0x2800u32, way), (0x2801, way), (0x2802, wrap), (0x2803, wrap)] { g.texture_parameter(TEXTURE_2D, name, v.to_i64(), 0.0) }
+                g.draw(SQUARE)
+                assert g.error() == 0 && "$wrap $way $by ${g.picture().all({ x => x == 0xFFFF_FFFF })}" == "$wrap $way $by true"
+            }
+        }
+    }
+}
+
+test "a scene can be reflected in more than a hundred cubes" {
+    let g = Gl.new(false, Wishes { alpha: true, depth: true, stencil: true, antialias: false }, 4, 4)
+    for _ in 0..130u32 {
+        let t = g.create(.Texture, 0)
+        g.bind_texture(TEXTURE_CUBE_MAP, t)
+        g.texture_storage(TEXTURE_CUBE_MAP, 7, 0x8059, 256, 256, 1)
+    }
+    assert g.error() == 0
+}
+
+test "layers of one texture can be drawn on at once" {
+    let g = drawing(false, false, 4, "#version 300 es\nin vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }", "#version 300 es\nprecision highp float; layout(location = 0) out vec4 a; layout(location = 1) out vec4 b; layout(location = 2) out vec4 c; void main() { a = vec4(1, 0, 0, 1); b = vec4(0, 1, 0, 1); c = vec4(0.2, 0.4, 0.6, 1); }")
+    let (t, f) = (g.create(.Texture, 0), g.create(.Framebuffer, 0))
+    g.bind_texture(0x8C1A, t)
+    g.texture_storage(0x8C1A, 1, 0x8058, 4, 4, 3)
+    g.bind_frame(0x8D40, f)
+    for (place, layer) in [(0x8CE0u32, 0i32), (0x8CE1, 2), (0x8CE2, 1)] { g.attach_layer(0x8D40, place, t, 0, layer) }
+    g.draw_buffers([0x8CE0, 0x8CE1, 0x8CE2])
+    g.clear_values(.Some([0.0, 0.0, 1.0, 1.0]), .None, .None)
+    let seen: Vec<str> = []
+    for step in 0..3u32 {
+        if step == 0 { g.clear(0x4000) } else if step == 1 { g.clear_one(0x1800, 1, FLOAT_TYPE, [0x3F800000, 0x3F800000, 0, 0x3F800000]) } else { g.draw(SQUARE) }
+        for place in [0x8CE0u32, 0x8CE1, 0x8CE2] {
+            g.read_buffer_from(place)
+            seen.push(g.pixel(1, 1))
+        }
+    }
+    assert std.text.join(seen, ", ") == "0 0 255 255, 0 0 255 255, 0 0 255 255, 0 0 255 255, 255 255 0 255, 0 0 255 255, 255 0 0 255, 0 255 0 255, 51 102 153 255" && g.error() == 0
+}
+
+test "blocks of RGTC have numbers between two" {
+    let g = drawing(false, false, 4, "#version 300 es\nin vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }", "#version 300 es\nprecision highp float; uniform sampler2D s; out vec4 c; void main() { c = texelFetch(s, ivec2(gl_FragCoord.xy), 0) * 0.5 + 0.25; }")
+    let _ = g.extension("EXT_texture_compression_rgtc")
+    let t = g.create(.Texture, 0)
+    g.bind_texture(TEXTURE_2D, t)
+    g.texture_parameter(TEXTURE_2D, 0x2801, NEAREST.to_i64(), 0.0)
+    let four = Region { x: 0, y: 0, z: 0, width: 4, height: 4, depth: 1 }
+    // The first texel is the first number, the second the other, and the third is the first between them.
+    g.compressed_image(TEXTURE_2D, 0, 0x8DBB, four, [254, 0, 0b10001000, 0, 0, 0, 0, 0], false)
+    g.draw(SQUARE)
+    assert "${g.pixel(0, 0)}, ${g.pixel(1, 0)}, ${g.pixel(2, 0)}" == "191 64 64 191, 64 64 64 191, 172 64 64 191"
+    g.compressed_image(TEXTURE_2D, 0, 0x8DBE, four, [127, 129, 0b10001000, 0, 0, 0, 0, 0, 129, 127, 0b10001000, 0, 0, 0, 0, 0], false)
+    g.draw(SQUARE)
+    assert "${g.pixel(0, 0)}, ${g.pixel(1, 0)}, ${g.pixel(2, 0)}, ${g.error()}" == "191 0 64 191, 0 191 64 191, 155 0 64 191, 0"
+}
+
+/// Some texels: red, green and blue, and alpha where it isn't all there.
+priv fn texels(all: [u32]) -> str {
+    std.text.join(["${v & 255} ${v >> 8 & 255} ${v >> 16 & 255}${if v >> 24 == 255 { "" } else { " ${v >> 24}" }}" for v in all], ", ")
+}
+
+/// A column of a block of ETC2.
+priv fn etc_column(w: u64, has_holes: bool, x: u64) -> str {
+    let out: [u32; 16] = [0; 16]
+    unpack_etc(w, has_holes, mut out)
+    texels([out[x], out[4 + x], out[8 + x], out[12 + x]])
+}
+
+test "blocks of ETC2 are what the standard says in its examples" {
+    // Texels go down before they go right, and here each column has all four kinds.
+    assert etc_column(0x4EB39880CCCCAAAA, false, 0) == "86 205 171, 128 247 213, 50 169 135, 8 127 93"
+    assert etc_column(0x4EB39880CCCCAAAA, false, 3) == "240 53 138, 246 59 144, 236 49 134, 230 43 128"
+    assert etc_column(0xECD5434ECCCCAAAA, false, 1) == "248 223 75, 255 243 95, 230 205 57, 210 185 37"
+    assert etc_column(0xECD5434ECCCCAAAA, false, 2) == "219 202 103, 248 231 132, 193 176 77, 164 147 48"
+    assert etc_column(0xF9184CDBCCCCAAAA, false, 0) == "221 17 136, 100 236 253, 68 204 221, 36 172 189"
+    assert etc_column(0x681C266ECCCCAAAA, false, 0) == "253 49 168, 189 0 104, 100 236 253, 36 172 189"
+    assert etc_column(0x1901FB660B2D1C2D, false, 0) == "48 129 251, 77 153 234, 105 177 217, 134 201 199"
+    assert etc_column(0x1901FB660B2D1C2D, false, 3) == "164 40 175, 193 64 158, 221 88 141, 250 112 124"
+    // Where there may be holes, a bit less makes the third kind one.
+    assert etc_column(0xECD5434CCCCCAAAA, true, 1) == "239 214 66, 255 243 95, 0 0 0 0, 210 185 37"
+    let bytes: [u32; 16] = [0; 16]
+    unpack_eac_alpha(0x672D7FFFFFFFFFFF, mut bytes)
+    assert bytes[0] >> 24 == 83 && bytes[1] >> 24 == 121
+    for (w, is_signed, first, second) in [(0x672D7FFFFFFFFFFFu64, false, 668.0f32 / 2047.0, 972.0f32 / 2047.0), (0x670D7FFFFFFFFFFF, false, 818.0 / 2047.0, 837.0 / 2047.0), (0x3C2D7FFFFFFFFFFF, true, 320.0 / 1023.0, 624.0 / 1023.0), (0x3C0D7FFFFFFFFFFF, true, 470.0 / 1023.0, 489.0 / 1023.0)] {
+        let wholes: [[u32; 4]; 16] = [[0; 4]; 16]
+        unpack_eac(w, is_signed, 1, mut wholes)
+        assert wholes[0][1] == first.to_bits() && wholes[1][1] == second.to_bits()
+    }
+}
+
+/// Texels of a block of ASTC with 6 by 6.
+priv fn astc_texels(low: u64, high: u64, from: u64) -> str {
+    let (block, out): ([u8; 16], [u32; 36]) = ([0; 16], [0; 36])
+    std.bytes.store_u64_le_slice(mut block, 0, low)
+    std.bytes.store_u64_le_slice(mut block, 8, high)
+    unpack_astc(block, 6, 6, false, mut out)
+    texels(out[from..from + 6])
+}
+
+test "blocks of ASTC come out as in Chrome, give or take a shade" {
+    // A grid of 3 by 3, with steps of its own for one channel.
+    assert astc_texels(0x3EA0D5571BC127AD, 0xE17ADFE4A54ECD12, 0) == "240 78 50, 241 77 51, 243 77 51, 244 76 52, 244 76 52, 245 76 52"
+    // Two lines of colours, of which one is grey.
+    assert astc_texels(0x42070586A57F696F, 0xE0FA30A8F4450F7D, 0) == "177 177 177 2, 164 164 164 38, 150 150 150 74, 133 133 133 121, 21 79 19 61, 106 106 106 193"
+    // One colour for all, and a block that says nothing.
+    assert astc_texels(0xFFFFFFFFFFFFFDFC, 0x54919EECEC94AFDB, 30) == "175 236 158 84, 175 236 158 84, 175 236 158 84, 175 236 158 84, 175 236 158 84, 175 236 158 84"
+    assert astc_texels(0, 0, 0) == "255 0 255, 255 0 255, 255 0 255, 255 0 255, 255 0 255, 255 0 255"
+}
+
+test "packed textures come in blocks of their size, and only where the image is" {
+    let g = drawing(false, false, 4, "#version 300 es\nin vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }", "#version 300 es\nprecision highp float; out vec4 c; void main() { c = vec4(1.0); }")
+    let _ = g.extension("WEBGL_compressed_texture_astc")
+    let t = g.create(.Texture, 0)
+    g.bind_texture(0x8C1A, t)
+    let all = Region { x: 0, y: 0, z: 0, width: 13, height: 6, depth: 2 }
+    let said: Vec<u32> = []
+    // 13 by 6 texels are 3 by 1 blocks of 6 by 6, in each of two layers.
+    for (r, bytes, is_part) in [(all, 96u64, false), (all, 80, false), (Region { x: 6, z: 1, width: 7, depth: 1, ..all }, 32, true), (Region { x: 6, z: 2, width: 7, depth: 1, ..all }, 32, true), (Region { x: 2147483646, width: 6, depth: 1, ..all }, 16, true), (Region { x: 3, width: 6, depth: 1, ..all }, 16, true)] {
+        g.compressed_image(0x8C1A, 0, 0x93B4, r, Vec.filled<u8>(bytes, 0), is_part)
+        said.push(g.error())
+    }
+    assert said == [0, INVALID_VALUE, 0, INVALID_VALUE, INVALID_VALUE, INVALID_OPERATION]
+}
+
+test "corners behind the eye are cut off" {
+    let g = drawing(false, false, 16, "#version 300 es\nin vec2 at; void main() { gl_Position = vec4(at.x, at.y, 0.0, at.y); }", "#version 300 es\nprecision highp float; out vec4 color; void main() { color = vec4(gl_FragCoord.w, 1.0, 0.0, 1.0); }")
+    g.draw(SQUARE)
+    // Everything lies on the upper edge of the view.
+    assert g.error() == 0 && g.pixel(8, 3) == "0 0 0 0"
+}
+
+test "a picture is copied as it is, turned over or cut off" {
+    let x = Image { width: 3, height: 2, depth: 1, format: 0, data: Vec.filled<u8>(3 * 2 * 16 + SLACK, 0), ..Image.default() }
+    let size = format_at(0).kept.bytes()
+    for i in 0..6u64 { x.data[i * size] = (i + 1).to_u8() }
+    for (from, to, shows) in [
+        ([0i32, 0, 3, 2], [0i32, 0, 3, 2], "123456"), ([0, 0, 3, 2], [0, 2, 3, 0], "456123"), ([0, 0, 3, 2], [1, 0, 4, 2], "012045"), ([1, 1, 3, 2], [0, 0, 2, 1], "560000"),
+        ([-1, 0, 2, 2], [0, 0, 3, 2], "012045"), ([0, 0, 3, 2], [0, 0, -3, 2], "000000"), ([0, 0, 3, 2], [3, 0, 0, 2], "321654"),
+    ] {
+        let blank = Image { data: Vec.filled<u8>(x.data.len(), 0), ..x.clone() }
+        let s = Surface { image: blank, of: .Nobody, from: 0 }
+        stretch(x, 0, from, mut s, to, [0, 0, 3, 2], true, 0)
+        let got = std.text.join(["${s.image.data[i * size]}" for i in 0..6u64], "")
+        if got != shows { dbg("${from[0]} ${from[1]}, ${to[0]} ${to[1]}: $got") }
+        assert got == shows
+    }
+}
+
+/// An image of a format, 21 by 3 with any colours.
+priv fn rolled_image(mut seed: u32, format: u32) -> Image {
+    let x = Image.blank(21, 3, 1, format_place(format) ?? 0)
+    for i in 0..63u64 {
+        let v: [u32; 4] = [0; 4]
+        for k in 0..4u64 { v[k] = (roll(mut seed, 256).to_f32() / 255.0).to_bits() }
+        x.set_texel(i, v)
+    }
+    move x
+}
+
+test "rows go to a texture as single texels do" {
+    let seed: u32 = 3
+    // RGBA8 to itself, RGB8, R8, RG8, RGB565 and RGBA4, and RGBA16F to itself.
+    for (a, b) in [(0x8058u32, 0x8058u32), (0x8058, 0x8051), (0x8058, 0x8229), (0x8058, 0x822B), (0x8058, 0x8D62), (0x8058, 0x8056), (0x881A, 0x881A)] {
+        let (from, to) = (rolled_image(mut seed, a), rolled_image(mut seed, b))
+        let want = to.clone()
+        for y in 0..2u64 { for x in 2..20u64 { want.set_texel(y * 21 + x, from.texel((y + 1) * 21 + x - 2)) } }
+        copy_pixels(from, 0, -1, 1, mut to, Region { x: 1, y: 0, z: 0, width: 19, height: 3, depth: 1 })
+        assert "$a $b ${to.data == want.data}" == "$a $b true"
+    }
+}
+
+/// The next of numbers that look like chance, below `most`.
+@overflow(wrap)
+priv fn roll(mut seed: u32, most: u32) -> u32 {
+    seed = seed * 1664525 + 1013904223
+    (seed >> 8) % most
+}
+
+/// So many squares in a row and as many rows, of two triangles each, all over the picture. Their corners lie anywhere.
+priv fn rolled_mesh(cells: u32) -> Vec<u8> {
+    let (seed, step) = (cells, 2.0 / cells.to_f32())
+    let at: Vec<[f32; 2]> = []
+    for y in 0..cells + 1 { for x in 0..cells + 1 {
+        let by = [if k == 0 || k == cells { 0.0f32 } else { roll(mut seed, 40).to_f32() / 100.0 - 0.2 } for k in [x, y]]
+        at.push([(x.to_f32() + by[0]) * step - 1.0, (y.to_f32() + by[1]) * step - 1.0])
+    } }
+    let out: Vec<u8> = []
+    for y in 0..cells { for x in 0..cells {
+        let a = y * (cells + 1) + x
+        for i in [a, a + 1, a + cells + 1, a + 1, a + cells + 2, a + cells + 1] { for v in at[i] { for k in 0..4u32 { out.push((v.to_bits() >> (k * 8)).to_u8()) } } }
+    } }
+    out
+}
+
+/// Corners all over the picture, three close to each other: a place in space, and a colour in four bytes.
+priv fn rolled_corners(mut seed: u32, count: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (x, y) = (0.0f32, 0.0f32)
+    for i in 0..count {
+        if i % 3 == 0 {
+            x = roll(mut seed, 2200).to_f32() / 1000.0 - 1.1
+            y = roll(mut seed, 2200).to_f32() / 1000.0 - 1.1
+        }
+        for v in [x + roll(mut seed, 200).to_f32() / 1000.0, y + roll(mut seed, 200).to_f32() / 1000.0, roll(mut seed, 2200).to_f32() / 1000.0 - 1.1] { for k in 0..4u32 { out.push((v.to_bits() >> (k * 8)).to_u8()) } }
+        for _ in 0..4 { out.push(roll(mut seed, 256).to_u8()) }
+    }
+    out
+}
+
+/// A picture of calls by chance, large and small ones, while buffers and textures change between them. And what a query counted.
+priv fn rolled_scene(from: u32, easel: u64) -> (Vec<u32>, str) {
+    let seed = from
+    let is_old = roll(mut seed, 3) == 0
+    let fragment = "precision mediump float; varying vec4 v; varying vec2 w; void main() { gl_FragColor = vec4(v.rgb * (0.5 + 0.5 * fract(w.x * 3.0)), 0.3 + v.a * 0.7); }"
+    let g = Gl.new(is_old, Wishes { alpha: true, depth: true, stencil: true, antialias: roll(mut seed, 2) == 0 }, 64, 64 + roll(mut seed, 2) * 90)
+    g.easel = easel
+    let _ = g.extension("OES_element_index_uint")
+    let _ = g.extension("ANGLE_instanced_arrays")
+    let programs: Vec<u32> = []
+    for moves in ["vec4(0.0)", "texture2DLod(t, at.xy * 0.5 + 0.5, 0.0)"] {
+        let p = g.add_program("attribute vec3 at; attribute vec4 color; attribute vec2 by; uniform vec4 box; uniform sampler2D t; varying vec4 v; varying vec2 w; void main() { vec4 m = $moves; v = color; w = at.xy + m.xy; gl_Position = vec4((at.xy + by + m.zw * 0.2) * box.w + box.xy, at.z, 1.0 + at.z * box.z); gl_PointSize = 1.0 + color.a * 4.0; }", fragment)
+        programs.push(p)
+    }
+    let (corners, offsets, indices, other) = (g.create(.Buffer, 0), g.create(.Buffer, 0), g.create(.Buffer, 0), g.create(.Buffer, 0))
+    let bytes = rolled_corners(mut seed, 6000)
+    let numbers: Vec<u8> = []
+    let breaks = roll(mut seed, 2) == 0
+    for _ in 0..12000 {
+        let i = if breaks && roll(mut seed, 40) == 0 { 0xFFFF } else { roll(mut seed, 6000) }
+        numbers.push((i & 255).to_u8())
+        numbers.push((i >> 8).to_u8())
+    }
+    g.bind_buffer(0x8893, indices)
+    g.buffer_data(0x8893, numbers.len().to_i64(), .Some(numbers.clone()), 0x88E4)
+    for (b, data) in [(offsets, rolled_corners(mut seed, 16)), (other, bytes.clone()), (corners, move bytes)] {
+        g.bind_buffer(0x8892, b)
+        g.buffer_data(0x8892, data.len().to_i64(), .Some(data.clone()), 0x88E4)
+    }
+    // A picture that the second program reads for each corner, and that is drawn on, too.
+    let (t, f) = (g.create(.Texture, 0), g.create(.Framebuffer, 0))
+    g.bind_texture(TEXTURE_2D, t)
+    let all = Region { x: 0, y: 0, z: 0, width: 16, height: 16, depth: 1 }
+    let texels = [roll(mut seed, 256).to_u8() for _ in 0..1024]
+    g.texture_image(TEXTURE_2D, 0, RGBA, all, 0, RGBA, UNSIGNED_BYTE, .Bytes(texels.clone(), UNSIGNED_BYTE), .None)
+    g.texture_parameter(TEXTURE_2D, 0x2801, NEAREST.to_i64(), 0.0)
+    g.bind_frame(0x8D40, f)
+    g.attach_texture(0x8D40, 0x8CE0, TEXTURE_2D, t, 0)
+    g.bind_frame(0x8D40, 0)
+    let q = if is_old { 0 } else { g.create(.Query, 0) }
+    if q != 0 { g.begin_query(0x8C2F, q) }
+    g.clear(0x4500)
+    for _ in 0..18 {
+        let k = roll(mut seed, 2)
+        let p = programs[k]
+        g.use_program(p)
+        for (name, size, kind, offset, buffer) in [("at", 3i32, FLOAT_TYPE, 0i64, corners), ("color", 4, UNSIGNED_BYTE, 12, corners), ("by", 2, FLOAT_TYPE, 0, offsets)] {
+            let i = g.attribute_location(p, name).to_u32()
+            g.bind_buffer(0x8892, buffer)
+            g.attribute_pointer(i, size, kind, kind == UNSIGNED_BYTE, 16, offset, false)
+            g.enable_attribute(i, true)
+            g.attribute_divisor(i, if name == "by" { 1 } else { 0 })
+        }
+        g.bind_buffer(0x8892, corners)
+        let box = [roll(mut seed, 1000).to_f32() / 1000.0 - 0.5, roll(mut seed, 1000).to_f32() / 1000.0 - 0.5, if roll(mut seed, 3) == 0 { 0.9f32 } else { 0.0 }, 0.3 + roll(mut seed, 900).to_f32() / 1000.0]
+        g.set_uniform(p, g.round_of(p), g.uniform_location(p, "box") ?? 9, FLOAT_TYPE, 4, [x.to_bits() for x in box], false)
+        for x in [0x0BE2u32, 0x0B44, 0x0B71, 0x0B90, 0x0C11] { g.switch(x, roll(mut seed, 3) == 0) }
+        g.scissor(5, 9, 50, 40)
+        g.blend_function(if roll(mut seed, 2) == 0 { 1 } else { 0x0302 }, 0x0303, 1, 1)
+        g.stencil_operation(0x408, 0x1E00, 0x1E02, 0x150A)
+        // Large and small ones, of all kinds.
+        let (mode, times) = (roll(mut seed, 7), if roll(mut seed, 4) == 0 { 1 + roll(mut seed, 7) } else { 1 })
+        let count = if roll(mut seed, 3) == 0 { 1 + roll(mut seed, 40) } else { 1 + roll(mut seed, 5900) }
+        let first = roll(mut seed, 6000 - count)
+        let units: [(u32, u32); 3] = [(UNSIGNED_BYTE, 1), (UNSIGNED_SHORT, 2), (UNSIGNED_INT, 4)]
+        let (kind, unit) = units[roll(mut seed, 3)]
+        let goes_elsewhere = k == 0 && roll(mut seed, 6) == 0
+        if goes_elsewhere { g.bind_frame(0x8D40, f) }
+        g.draw(Call { mode, first: first.to_i32(), count: count.to_i32(), times: times.to_i32(), indices: if roll(mut seed, 2) == 0 { .None } else { .Some((kind, (first / 4 * 4 * std.num.min(unit, 1)).to_i64())) } })
+        if goes_elsewhere { g.bind_frame(0x8D40, 0) }
+        // What was read changes, all of it or a bit.
+        match roll(mut seed, 12) {
+            0 => g.buffer_data(0x8892, 96000, .Some(rolled_corners(mut seed, 6000)), 0x88E4)
+            1 => g.buffer_sub_data(0x8892, (roll(mut seed, 5000) * 16).to_i64(), rolled_corners(mut seed, 900))
+            2 => g.buffer_sub_data(0x8893, (roll(mut seed, 9000) * 2).to_i64(), numbers[..3000])
+            3 => if !is_old {
+                g.bind_buffer(0x8F36, other)
+                g.copy_buffer(0x8F36, 0x8892, 1600, 32000, 48000)
+            }
+            4 => g.texture_part(TEXTURE_2D, 0, Region { x: 3, y: 2, width: 9, height: 7, ..all }, RGBA, UNSIGNED_BYTE, .Bytes(texels.clone(), UNSIGNED_BYTE), .None)
+            5 => g.clear(0x100)
+            6 => { let _ = g.pixel(20, 20) }
+            7 => {
+                // Another one takes its place, and maybe its number.
+                g.delete(.Buffer, corners)
+                g.forget(.Buffer, corners)
+                corners = g.create(.Buffer, 0)
+                g.bind_buffer(0x8892, corners)
+                g.buffer_data(0x8892, 96000, .Some(rolled_corners(mut seed, 6000)), 0x88E4)
+            }
+            _ => {}
+        }
+    }
+    if q != 0 { g.end_query(0x8C2F) }
+    let picture = g.picture()
+    (move picture, "${g.error()} ${if q == 0 { 0 } else { g.queries.items[q].result }}")
+}
+
+test "corners that wait for others come out as those that go at once" {
+    let (waiting, done): (std.sync.Channel<Share>, std.sync.Channel<Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
+    let key = new_easel(waiting, done)
+    for seed in 1..14u32 {
+        let ((a, said), (b, other)) = (rolled_scene(seed, 0), rolled_scene(seed, key))
+        let differ = [i for i in 0..a.len() if a[i] != b[i]].len()
+        assert "$seed: $differ, $other" == "$seed: 0, $said" && said.starts_with("0 ")
+    }
+    drop_easel(key)
+    waiting.close_drain({ move s => s.release() })
+    done.close_drain({ move s => s.release() })
+}

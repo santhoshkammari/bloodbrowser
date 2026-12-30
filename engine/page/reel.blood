@@ -1,0 +1,429 @@
+/// Samples of sound and pictures that a player can use: those of a file, or what a script appended to a `SourceBuffer`.
+namespace page
+
+/// What came of one file or one buffer.
+pub struct Reel {
+    /// Reads the bytes, once there are enough to see what they are.
+    pub file: Option<media.File>
+    /// The first bytes, until then.
+    head: Vec<u8>
+    /// Where the next appended bytes would be in a file.
+    at: u64
+    /// The tracks, and which of them count: the first with pictures and the first with sound of each setup.
+    pub tracks: Vec<media.Track>
+    chosen: Vec<bool>
+    pub pictures: Strip
+    pub sound: Strip
+    /// What appended samples are moved by, in seconds, and where they have to lie.
+    pub offset: f64
+    pub from: f64
+    pub until: f64
+    /// Each batch follows the last one, whatever its times say. The next one begins at `begins`, if somebody said so.
+    in_sequence: bool
+    pub begins: Option<f64>
+    /// The end of what was appended last, moved and as the bytes had it.
+    end: f64
+    next: f64
+    /// How many of the tracks belong to files before this one, which was of another kind.
+    base: u32 = 0
+    /// A script brings the bytes, and hears if something is wrong with them.
+    by_script: bool = false
+    /// Pictures in HEVC count, too: `Page.hevc`.
+    hevc: bool = false
+    /// Why the pictures in it can't be unpacked, though they are packed as others are.
+    pub refused: str = ""
+}
+
+/// The samples of one kind, in the order in which they are unpacked.
+pub struct Strip {
+    pub samples: Vec<media.Sample>
+    pub size: u64
+    /// `media.Track.begins`: there is nothing before that, however long it takes.
+    begins: f64 = 0.0
+    /// When some of the samples are unpacked that begin something new, and when that begins: with whatever of it comes first, sound or pictures.
+    starts: Vec<(f64, f64)> = []
+}
+
+/// Samples this far apart still follow each other, in seconds.
+priv const GAP: f64 = 0.15
+
+pub fn Reel.new(hevc: bool) -> Reel {
+    Reel {
+        hevc, file: .None, head: [], at: 0, tracks: [], chosen: [], pictures: Strip { samples: [], size: 0 }, sound: Strip { samples: [], size: 0 }, offset: 0.0, from: 0.0,
+        until: std.f64.INFINITY, in_sequence: false, begins: .Some(0.0), end: 0.0, next: 0.0,
+    }
+}
+
+/// The highest time at which something begins.
+pub fn Reel.last(r: Reel) -> f64 {
+    let last: f64 = 0.0
+    for s in [r.pictures.samples.view_of(), r.sound.samples.view_of()] { for i in s.len.saturating_sub(16)..s.len { last = last.max(s[i].time) } }
+    last
+}
+
+/// The highest time at which something ends.
+pub fn Reel.end_of(r: Reel) -> f64 {
+    let last: f64 = 0.0
+    for s in [r.pictures.samples.view_of(), r.sound.samples.view_of()] { for i in s.len.saturating_sub(16)..s.len { last = last.max(s[i].time + s[i].lasts) } }
+    last
+}
+
+/// Whether the rest of something with samples is still missing.
+pub fn Reel.is_inside(r: Reel) -> bool { r.file is .Some(f) && f.is_inside() }
+
+/// Whether it only has tracks that nobody here can play, or a film of which one would only hear something. A page may have it in another kind, too.
+pub fn Reel.is_strange(r: Reel) -> bool { !r.tracks.is_empty() && !r.chosen.any({ x => x }) || r.refused != "" }
+
+pub fn Reel.size(r: Reel) -> u64 { r.pictures.size + r.sound.size + r.head.len() }
+
+/// In seconds, or 0 if the file doesn't say.
+pub fn Reel.duration(r: Reel) -> f64 { if r.file is .Some(f) { f.duration() } else { 0.0 } }
+
+/// Whether it has a track of the kind.
+pub fn Reel.has(r: Reel, is_video: bool) -> bool { r.track(is_video).is_some() }
+
+/// The first track of the kind that counts.
+pub fn Reel.track(r: Reel, is_video: bool) -> Option<view media.Track> from { r } {
+    for i in 0..r.tracks.len() { if r.chosen[i] && r.tracks[i].is_video == is_video { return .Some(r.tracks[i]) } }
+    .None
+}
+
+/// Takes the bytes that a script appends.
+pub fn Reel.append(mut r: Reel, bytes: [u8], in_sequence: bool) fails { media.Broken } {
+    let at = r.at
+    if in_sequence && !r.in_sequence && r.begins.is_none() { r.begins = .Some(r.end) }
+    r.in_sequence = in_sequence
+    r.by_script = true
+    r.feed(at, bytes, 0)?
+    r.at = at + bytes.len()
+}
+
+/// Takes bytes from the place `at` of a file of `size` bytes, or 0 if nobody knows its size.
+pub fn Reel.feed(mut r: Reel, at: u64, bytes: [u8], size: u64) fails { media.Broken } {
+    if r.file.is_none() {
+        r.head.push_bytes(bytes)
+        if r.head.len() < 12 { return }
+        let all = std.mem.take(mut r.head)
+        r.file = media.File.open(all, size)
+        if r.file.is_none() { fail media.Broken { why: "a file of an unknown kind" } }
+        return r.read(at + bytes.len() - all.len(), all)?
+    }
+    r.read(at, bytes)?
+}
+
+priv fn Reel.read(mut r: Reel, at: u64, bytes: [u8]) fails { media.Broken } {
+    let f = std.mem.replace(mut r.file, .None) ?? return
+    let result = try f.feed(at, bytes)
+    r.choose(f.tracks())
+    r.file = .Some(move f)
+    let all = result?
+    for s in mut all { s.track += r.base }
+    let (pictures, sound): (Vec<media.Sample>, Vec<media.Sample>) = ([], [])
+    all.retain { s => s.track < r.chosen.len() && r.chosen[s.track] }
+    if r.by_script && all.any({ s => !r.tracks[s.track].fits(s.data) }) { fail media.Broken { why: "a sample that isn't what its track says" } }
+    if r.in_sequence && !all.is_empty() {
+        let first = std.f64.INFINITY
+        for s in all { first = first.min(s.time) }
+        // What doesn't follow the last batch is put behind it.
+        if r.begins is .Some(_) || first < r.next - 0.1 || first > r.next + 0.1 {
+            r.end = r.begins ?? r.end
+            r.offset = r.end - first
+        }
+    }
+    if !all.is_empty() { r.begins = .None }
+    for s in move all {
+        r.next = s.time + s.lasts
+        s.time += r.offset
+        s.decode += r.offset
+        if s.time < r.from - 0.001 && r.from > 0.0 || s.time + s.lasts > r.until + 0.001 { continue }
+        r.end = r.end.max(s.time + s.lasts)
+        if r.tracks[s.track].is_video { pictures.push(move s) } else { sound.push(move s) }
+    }
+    let (p, s) = (first_of(pictures), first_of(sound))
+    r.pictures.add(move pictures)
+    r.sound.add(move sound)
+    if p is .Some(p) && s is .Some(s) {
+        r.pictures.start_with(p.0, s.1)
+        r.sound.start_with(s.0, p.1)
+    }
+}
+
+/// When the first of them is unpacked, and when it shows.
+priv fn first_of(all: Vec<media.Sample>) -> Option<(f64, f64)> { if all.is_empty() { .None } else { .Some((all[0].decode, all[0].time)) } }
+
+/// Takes in tracks that are new. All that come at once are one setup.
+priv fn Reel.choose(mut r: Reel, tracks: Vec<media.Track>) {
+    let (seen, heard) = (false, false)
+    for i in r.chosen.len() - r.base.to_u64()..tracks.len() {
+        let t: view media.Track = tracks[i]
+        let good = if t.is_video { !seen && (t.codec is .H264 | .Vp8 | .Vp9 | .Av1 || r.hevc && t.codec == .Hevc) } else { !heard && t.codec is .Aac | .Mp3 | .Pcm | .Opus | .Vorbis | .Flac }
+        if good && t.is_video {
+            seen = true
+            if t.codec != .Hevc { if (try media.FilmReader.new(t)) is .Err(e) { r.refused = e.why } }
+            r.pictures.begins = t.begins
+        } else if good {
+            heard = true
+            r.sound.begins = t.begins
+        }
+        r.chosen.push(good)
+        r.tracks.push(tracks[i].clone())
+    }
+}
+
+/// Forgets what is half there: `SourceBuffer.abort()`.
+pub fn Reel.restart(mut r: Reel) {
+    r.head = []
+    let f = std.mem.replace(mut r.file, .None)
+    if move f is .Some(x) {
+        x.restart(r.at)
+        r.file = .Some(move x)
+    }
+    r.begins = .Some(r.end)
+}
+
+/// The bytes that come next are another kind of file: `SourceBuffer.changeType()`.
+pub fn Reel.renew(mut r: Reel) {
+    r.restart()
+    r.file = .None
+    r.at = 0
+    r.base = r.tracks.len().to_u32()
+}
+
+/// Takes out what lies between two times.
+pub fn Reel.cut(mut r: Reel, from: f64, to: f64) {
+    r.pictures.cut(from, to)
+    r.sound.cut(from, to)
+}
+
+/// The times that all of its tracks have, as pairs of start and end.
+pub fn Reel.ranges(r: Reel) -> Vec<(f64, f64)> {
+    match (r.has(true), r.has(false)) {
+        (true, true) => common(r.pictures.ranges(), r.sound.ranges())
+        (true, false) => r.pictures.ranges()
+        _ => r.sound.ranges()
+    }
+}
+
+/// Where both have something.
+pub fn common(a: Vec<(f64, f64)>, b: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for x in a { for y in b {
+        let (from, to) = (x.0.max(y.0), x.1.min(y.1))
+        if to > from { out.push((from, to)) }
+    } }
+    out
+}
+
+// --- One kind of samples --------------------------------------------------------------------------
+
+/// The place of the first sample that is unpacked at `time` or later.
+pub fn Strip.place(s: Strip, time: f64) -> u64 { s.samples.view_of().partition_point({ x => x.decode < time }) }
+
+/// Puts samples in, in the place of those that were there for the same time.
+fn Strip.add(mut s: Strip, move all: Vec<media.Sample>) {
+    let batch: Vec<media.Sample> = []
+    for x in move all {
+        // How long the one before it shows is known now.
+        if x.after > 0.0 {
+            let (before, k) = (x.decode - x.after, batch.len())
+            let i = s.place(before + 0.0005)
+            if k > 0 { batch[k - 1].lasts = x.after } else if i > 0 && s.samples[i - 1].decode > before - 0.0005 { s.samples[i - 1].lasts = x.after }
+        }
+        // A step back or a jump begins another batch.
+        if !batch.is_empty() && (x.decode <= batch[batch.len() - 1].decode || x.decode > batch[batch.len() - 1].decode + 1.0) { s.put(std.mem.take(mut batch)) }
+        batch.push(move x)
+    }
+    s.put(move batch)
+}
+
+/// The sample that is unpacked at `decode` came together with something of the other kind that shows at `time`.
+priv fn Strip.start_with(mut s: Strip, decode: f64, time: f64) {
+    let i = s.place(decode)
+    if i < s.samples.len() && time < s.samples[i].time && s.is_first(i) && s.starts.len() < 1000 { s.starts.push((decode, time)) }
+}
+
+/// Whether nothing is right in front of a sample.
+priv fn Strip.is_first(s: Strip, i: u64) -> bool { i == 0 || s.samples[i].decode > s.samples[i - 1].decode + s.samples[i - 1].lasts + GAP }
+
+priv fn Strip.put(mut s: Strip, move batch: Vec<media.Sample>) {
+    if batch.is_empty() { return }
+    let last = batch.len() - 1
+    let from = s.place(batch[0].decode - 0.0005)
+    let to = s.place(batch[last].decode + batch[last].lasts * 0.5)
+    // What comes after them was made from those that go.
+    if to > from { while to < s.samples.len() && !s.samples[to].is_key { to += 1 } }
+    let rest = s.samples.slice(to, s.samples.len())
+    for i in from..to { s.size -= s.samples[i].data.len() }
+    for x in batch { s.size += x.data.len() }
+    s.samples.truncate(from)
+    s.samples.append_move(move batch)
+    s.samples.append_move(move rest)
+}
+
+/// Takes out what is shown between two times, and what can't be unpacked without it. Sound often has a packet before 0 that only gets its decoder
+/// going, and that goes with the start.
+priv fn Strip.cut(mut s: Strip, from: f64, to: f64) {
+    let lost = false
+    for x in move std.mem.take(mut s.samples) {
+        if x.is_key { lost = false }
+        if (x.time >= from || from <= 0.0) && x.time < to { lost = true }
+        if lost { s.size -= x.data.len() } else { s.samples.push(move x) }
+    }
+}
+
+/// Forgets what was over a while before `time`, up to a key frame.
+fn Strip.forget(mut s: Strip, time: f64) {
+    let key: u64 = 0
+    for i in 0..s.place(time) { if s.samples[i].is_key { key = i } }
+    if key == 0 { return }
+    for x in move std.mem.take(mut s.samples) { if key > 0 { key -= 1; s.size -= x.data.len() } else { s.samples.push(move x) } }
+}
+
+/// Forgets what was over a while before `now`, and what lies behind a gap, where the film jumped away. The other kind of samples may end elsewhere: some files have a lot of one after a lot of the other.
+fn Strip.keep_near(mut s: Strip, now: f64) {
+    s.forget(now - 5.0)
+    let end = s.reach(now, std.f64.INFINITY)
+    if end >= now { s.cut(end + 1.0, std.f64.INFINITY) }
+}
+
+pub fn Strip.ranges(s: Strip) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let (from, to, next) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..s.samples.len() {
+        let x: view media.Sample = s.samples[i]
+        if i == 0 || x.decode > next + GAP {
+            if i > 0 && to > 0.0 { out.push((from.max(0.0), to)) }
+            from = if i == 0 && x.time <= s.begins { 0.0 } else { x.time }
+            if s.starts.find_index({ y => y.0 == x.decode }) is .Some(k) { from = from.min(s.starts[k].1) }
+            to = x.time
+        }
+        from = from.min(x.time)
+        to = to.max(x.time + x.lasts)
+        next = x.decode + x.lasts
+    }
+    if to > 0.0 { out.push((from.max(0.0), to)) }
+    out
+}
+
+/// How far the samples go on without a gap from `time` on, but not much farther than `enough`. Less than `time` if there are none.
+pub fn Strip.reach(s: Strip, time: f64, enough: f64) -> f64 {
+    let i = s.start_for(time) ?? return -1.0
+    let (from, end, next, half) = (s.samples[i].time, -1.0f64, s.samples[i].decode, 0.0f64)
+    let delay = from - next
+    for k in i..s.samples.len() {
+        let x: view media.Sample = s.samples[k]
+        if x.decode > next + GAP { break }
+        next = x.decode + x.lasts
+        end = end.max(x.time + x.lasts)
+        half = x.lasts * 0.5
+        if end > enough + 1.0 { return end }
+    }
+    // A picture is unpacked before those that show earlier and are made from it. As long as they are missing it doesn't count.
+    if end - next > delay + half + 0.001 { next.max(from) } else { end }
+}
+
+/// The place where unpacking has to start for what is shown at `time`: a key frame. `None` if that isn't here.
+pub fn Strip.start_for(s: Strip, time: f64) -> Option<u64> {
+    // Nothing is unpacked after it is shown, but the next key frame can come before the last pictures that show earlier.
+    // After a jump the first complete frame can begin just after the time asked for. Don't go back across the gap.
+    let after = s.place(time + 0.0005)
+    if after < s.samples.len() && s.samples[after].is_key && s.samples[after].time <= time + GAP && s.is_first(after) { return .Some(after) }
+    let i = after.saturating_sub(1)
+    if i >= s.samples.len() { return .None }
+    while true {
+        let x: view media.Sample = s.samples[i]
+        if x.is_key && x.time <= time + 0.0005 { return .Some(i) }
+        // What there is often begins a little after 0, or after a gap.
+        if s.is_first(i) {
+            return if x.is_key && (x.decode <= time || x.time <= time + GAP || i == 0 && x.time <= s.begins.max(1.0)) { .Some(i) } else { .None }
+        }
+        i -= 1
+    }
+    .None
+}
+
+/// Where unpacking has to start for sample `i` of a track that nobody unpacked until now. Another quality may begin before that, in the middle of
+/// what was unpacked of the last one.
+fn Strip.opens(s: Strip, i: u64) -> u64 {
+    let k = i
+    while k > 0 && !s.samples[k].is_key && s.samples[k - 1].track == s.samples[i].track { k -= 1 }
+    if s.samples[k].is_key { k } else { i }
+}
+
+priv fn sample(at: f64, is_key: bool) -> media.Sample { media.Sample { track: 0, time: at, decode: at, lasts: 1.0, is_key, data: [1, 2] } }
+
+test "samples go to their place, and take that of others" {
+    let s = Strip { samples: [], size: 0 }
+    s.add([sample(0.0, true), sample(1.0, false), sample(2.0, true), sample(3.0, false), sample(4.0, true)])
+    assert s.ranges() == [(0.0, 5.0)] && s.size == 10
+    // A new second 2 takes that and what depended on it.
+    s.add([sample(2.0, true)])
+    assert [x.decode for x in s.samples] == [0.0, 1.0, 2.0, 4.0] && s.size == 8
+    assert s.ranges() == [(0.0, 3.0), (4.0, 5.0)] && s.reach(0.5, 100.0) == 3.0 && s.reach(4.2, 100.0) == 5.0
+    assert s.start_for(1.5) == .Some(0) && s.start_for(2.0) == .Some(2) && s.opens(1) == 0 && s.opens(2) == 2
+    s.cut(0.5, 1.5)
+    assert [x.decode for x in s.samples] == [0.0, 2.0, 4.0] && s.size == 6
+    s.forget(4.5)
+    assert s.samples.len() == 1 && s.size == 2 && s.start_for(3.0).is_none()
+    assert common([(0.0, 5.0), (6.0, 9.0)], [(1.0, 7.0)]) == [(1.0, 5.0), (6.0, 7.0)]
+}
+
+test "of a film with much in it only stays what is near" {
+    let s = Strip { samples: [], size: 0 }
+    for (from, to) in [(0u64, 20u64), (50, 60)] { s.add([sample(k.to_f64(), k % 2 == 0) for k in from..to]) }
+    s.keep_near(12.5)
+    assert s.ranges() == [(6.0, 20.0)] && s.size == 28
+    // Nothing is known of a place that isn't there yet.
+    s.keep_near(30.0)
+    assert s.ranges() == [(18.0, 20.0)]
+}
+
+test "resuming just before a new stretch of sound skips the gap after the start" {
+    let s = Strip { samples: [], size: 0 }
+    s.add([sample(0.0, true), sample(122.018, true), sample(123.018, true)])
+    assert s.start_for(122.0) == .Some(1) && s.reach(122.0, 130.0) > 124.0
+    assert s.reach(121.0, 130.0) < 121.0 && s.start_for(0.5) == .Some(0)
+}
+
+test "a track that begins later than the others is there from the start" {
+    let s = Strip { samples: [], size: 0, begins: 2.0 }
+    s.add([sample(2.0, true), sample(3.0, true)])
+    assert s.start_for(0.0) == .Some(0) && s.reach(0.0, 100.0) == 4.0 && s.ranges() == [(0.0, 4.0)]
+    // It isn't there yet.
+    s.cut(2.0, 3.0)
+    assert s.start_for(0.0).is_none() && s.ranges() == [(3.0, 4.0)]
+}
+
+test "a packet before the start is no part of a film, and goes with the start" {
+    let s = Strip { samples: [], size: 0 }
+    s.add([sample(at, true) for at in [-1.0f64, 0.0, 1.0, 2.0]])
+    assert s.ranges() == [(0.0, 3.0)]
+    s.cut(1.0, 2.0)
+    assert [x.decode for x in s.samples] == [-1.0, 0.0, 2.0]
+    s.cut(0.0, 1.0)
+    assert [x.decode for x in s.samples] == [2.0] && s.ranges() == [(2.0, 3.0)]
+    s.add([sample(-1.0, true)])
+    assert s.ranges() == [(2.0, 3.0)]
+}
+
+test "pictures that show later than others that are still missing don't count, and those before a key frame need the one before it" {
+    let s = Strip { samples: [], size: 0 }
+    let reached: Vec<u64> = []
+    // Two of them show before the one that they are made from. The last one stands alone again, and is unpacked before the one before it shows.
+    let shows: Vec<f64> = [0.0, 0.3, 0.1, 0.2, 0.5, 0.4, 0.6]
+    for k in 0..shows.len() {
+        s.add([media.Sample { track: 0, time: shows[k], decode: k.to_f64() * 0.1 - 0.1, lasts: 0.1, is_key: k == 0 || k == 6, data: [1] }])
+        reached.push((s.reach(0.0, 100.0) * 10.0).round().to_u64())
+    }
+    assert reached == [1, 1, 2, 4, 4, 6, 7]
+    assert s.start_for(0.55) == .Some(0) && s.start_for(0.6) == .Some(6)
+}
+
+test "a picture whose file can't say how long it shows does so until the next one" {
+    let s = Strip { samples: [], size: 0 }
+    let late: fn(f64, f64) -> media.Sample = { at, after => media.Sample { after, lasts: 0.04, ..sample(at, after == 0.0) } }
+    s.add([late(0.0, 0.0), late(0.5, 0.5)])
+    // The next piece of the file.
+    s.add([late(3.0, 2.5)])
+    assert s.ranges() == [(0.0, 3.04)] && s.reach(0.0, 100.0) == 3.04
+}

@@ -1,0 +1,858 @@
+namespace hemo.net
+
+/// What the network needs from the system.
+pub bundle Outside = {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.os.Libc, hemo.Win32, Names
+}
+
+/// The thread that does a job, and its way of waiting: for the server, a deadline, or the loop.
+struct Hand {
+    key: u64
+    /// The key of the page, and the number of its request or socket.
+    tab: u64
+    id: u32
+    poll: std.sys.Poller
+    poll_failed: bool = false
+    events: Vec<std.sys.PollEvent> = []
+    /// What went out last and what came back, as those hear who watch: `watch.blood`. When it began, and the number of a
+    /// question that came before the request.
+    wish: Option<Wish> = .None
+    told: Option<Told> = .None
+    wished: f64 = 0.0
+    other: u64 = 0
+    /// How the request gets on.
+    steps: page.Steps = page.Steps {}
+    /// One deadline for connecting and getting the first HTTPS answer when the user asked for HTTP.
+    trying_until: u64 = FOREVER
+    /// One more try before anything has gone out: `Quest.may_redial`.
+    spare_dial: bool = false
+    /// While a request waits for a connection of its own: `Net.request_line`.
+    dial: Option<Dial> = .None
+    proxy_asking: str = ""
+    /// Whoever signs in as Windows says wants what ties that to the certificate of the next connection: `binding_to`. Empty where there is none.
+    binding: Option<Vec<u8>> = .None
+    /// When the page heard last how much of its body has left.
+    said_sent: u64 = 0
+    /// `Quest.circle`
+    circle: str = ""
+}
+
+/// Which server and where it is, for a page in which space, and since when.
+struct Dial { to: str, u: url.Url, from: Space, since: u64 }
+
+@derive(Copy, Eq, Show)
+enum Wake {
+    Ready
+    /// The loop has something new for this job.
+    Called
+    Late
+}
+
+priv const SERVER: std.sys.Token = std.sys.Token { raw: 1 }
+const CALL: std.sys.Token = std.sys.Token { raw: 2 }
+/// Connections that are on their way count from here.
+priv const RACERS: u64 = 16
+
+const SECOND: u64 = 1_000_000_000
+/// For finding a server, connecting, and the TLS handshake.
+const CONNECT_TIME: u64 = 30 * SECOND
+/// So long a request waits for nothing but its own connection: `Hand.next_look`.
+const OWN_TIME: u64 = SECOND
+/// How long an address may take to answer before the next one is tried, too.
+const HEAD_START: u64 = SECOND / 4
+/// So many are made ahead or beside others at a time, each by a thread of its own, and so many of them to one server: `Net.dial_beside`.
+const MOST_BESIDE: u64 = 8
+const MOST_TO_ONE: u64 = 3
+/// Whoever was there so long ago is still there: enough for what must not arrive twice.
+const JUST_NOW: u64 = 2 * SECOND
+/// How long a server may stay silent.
+const SILENCE: u64 = 300 * SECOND
+const FOREVER: u64 = std.u64.MAX
+/// A page hears so often how much of its body has left.
+const SENT_TIME: u64 = SECOND / 20
+
+/// Nanoseconds since 1970. This clock goes on while the computer sleeps, unlike `Clock.now`: no connection survives that.
+fn wall_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() }
+
+/// The same in milliseconds.
+fn wall_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1.0e6 }
+
+/// The other side may take nothing of what goes out for so long, in milliseconds: on a connection that carried something before, where nobody says
+/// so if a router has forgotten it, and on that of a socket. The first is for what can go out again: two lost packets at 600 ms there and back took six seconds
+/// (`tools/slownet/quiet/timers.py`).
+const REPEAT_TIME: i32 = 6_000
+const OLD_CONN_TIME: i32 = 15_000
+priv const SOCKET_TIME: i32 = 60_000
+
+/// Has the system ask on a connection whether anybody is still there, once nothing came for 45 seconds. Otherwise routers forget it, and nobody
+/// tells us.
+priv fn watch_over(fd: std.os.Fd) needs { std.os.Libc } {
+    let (keeps_alive, idle, every, times) = if std.os.windows() { (8i32, 3i32, 17i32, 16i32) } else if std.os.macos() { (8i32, 0x10i32, 0x101i32, 0x102i32) } else { (9i32, 4i32, 5i32, 6i32) }
+    for (level, what, value) in [(std.os.SOL_SOCKET, keeps_alive, 1i32), (std.os.IPPROTO_TCP, idle, 45), (std.os.IPPROTO_TCP, every, 10), (std.os.IPPROTO_TCP, times, 3)] {
+        std.os.set_option(fd, level, what, value) ?? ()
+    }
+}
+
+/// Ends the connection once the other side has taken nothing of what goes out for so many milliseconds. With 0 the system decides, which waits a
+/// quarter of an hour. On Windows 0 would be no time at all, though a new socket says so. By itself Windows waits for 19 to 22 seconds.
+fn bound(fd: std.os.BorrowedFd, time: i32) needs { std.os.Libc } {
+    let (what, value) = if std.os.windows() { (5i32, if time == 0 { 21 } else { time / 1000 }) } else if std.os.macos() { (0x80i32, time / 1000) } else { (18i32, time) }
+    tcp_option(fd, what, value)
+}
+
+priv fn tcp_option(fd: std.os.BorrowedFd, what: i32, value: i32) needs { std.os.Libc } {
+    let end = std.os.from_raw(fd.raw_fd())
+    std.os.set_option(end, std.os.IPPROTO_TCP, what, value) ?? ()
+    let _ = std.os.into_raw(move end)
+}
+
+/// Waits until the server is ready, but not longer than `until`. Fails once the job is stopped.
+fn Hand.wait(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.Interest, until: u64) -> Wake
+    needs { Outside } fails { Error } {
+    std.sys.Poll.register_fd(mut h.poll, server, SERVER, want) catch { e => { h.poll_failed = true; fail io_error(e) } }
+    defer h.unwatch(server)
+    h.pause(n, until)?
+}
+
+/// A poller we couldn't empty must not go to another job, which may have the same descriptor number.
+priv fn Hand.unwatch(mut h: Hand, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    if (try std.sys.Poll.deregister_fd(mut h.poll, fd)).is_err() { h.poll_failed = true }
+}
+
+/// Fails once the job is stopped.
+fn Hand.check(h: Hand, n: Net) fails { Error } { if std.tasks.scope_cancelled() || n.is_stopped(h.key) { fail .Aborted } }
+
+/// Waits for the loop only.
+fn Hand.pause(mut h: Hand, n: Net, until: u64) -> Wake needs { Outside } fails { Error } {
+    let until = std.num.min(until, h.trying_until)
+    loop {
+        h.check(n)?
+        let now = std.sys.Clock.now()
+        if now >= until { return .Late }
+        let next = h.next_look(n, now, until)?
+        let time: Option<u64> = if next == FOREVER { .None } else { .Some(next - now) }
+        let count = std.sys.Poll.wait(mut h.poll, mut h.events, time) catch { e => { h.poll_failed = true; fail io_error(e) } }
+        for i in 0..count { if h.events[i].token == SERVER { return .Ready } }
+        if count > 0 {
+            h.check(n)?
+            return .Called
+        }
+    }
+}
+
+/// How long to wait before another look around, until `until` at the most. Some servers and routers take a new connection and never answer on it, while others to the same
+/// server are free. So a request that still has none after `OWN_TIME` takes one that is free by then, or gets free later: that is kept for it, and this ends the dial.
+priv fn Hand.next_look(h: Hand, n: Net, now: u64, until: u64) -> u64 needs { Outside } fails { Error } {
+    let Some(d) = h.dial else { return until }
+    if !n.is_current(d.to) { fail .Aborted }
+    if now < d.since + OWN_TIME { return std.num.min(until, d.since + OWN_TIME) }
+    let c = n.free_conn(d.to, d.from, JUST_NOW) ?? return until
+    c.saved_for = h.key
+    n.put_back(move c)
+    fail .Aborted
+}
+
+/// A connection to a server.
+struct Conn {
+    line: Line
+    /// Where it leads: `https://a.example:443`.
+    to: str
+    space: Space
+    awake: u64 = 0
+    /// The HTTP proxy that reads each request on this connection, not one that carries a tunnel.
+    forward: Option<Proxy> = .None
+    /// What has arrived and nobody has taken yet.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// It has carried a request before, and since when it waits for the next.
+    used: bool = false
+    since: u64 = 0
+    /// The job that closes it if nobody uses it.
+    warmer: u64 = 0
+    /// The job that gave up its own dial for it.
+    saved_for: u64 = 0
+}
+
+enum Line {
+    Plain(tls.io.Wire)
+    Secure(tls.io.Stream)
+    /// TLS 1.2
+    Older(Older)
+    /// TLS 1.3 as `newer.blood` does it
+    Newer(Newer)
+    /// One request on a trunk, by the key of that.
+    Stream(std.sync.Shared<std.sync.Mutex<Stream>>, u64)
+    /// Nothing more comes than what has arrived.
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+enum Got {
+    Bytes
+    Called
+    /// Nothing, for now.
+    Late
+    End
+}
+
+/// A connection from another network, via another proxy or for another `circle` is no good for a new request.
+priv fn State.destination(s: State, u: url.Url, by: Option<Proxy>, circle: str) -> str {
+    "${u.scheme}://${u.host ?? ""}:${u.port ?? 0}${if by is .Some(p) { " by ${p.kind}://${p.host}:${p.port}" } else { "" }}${s.network} for $circle"
+}
+fn Net.destination(n: Net, u: url.Url, circle: str) -> str { std.sync.Shared.with_mutex(n.state, { mut s => s.destination(u, s.proxies.find(u), circle) }) }
+
+/// A request still dialing can switch connections: nothing of it has gone out yet.
+fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs { Outside } fails { Error } {
+    let since = std.sys.Clock.now()
+    loop {
+        let to = n.destination(u, h.circle)
+        std.sync.Shared.with_mutex(n.state, { mut s =>
+            if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .Some((to.clone(), from)) }
+        })
+        let _ = n.orders.try_send(.Dials)
+        h.dial = .Some(Dial { to: to.clone(), u: u.clone(), from, since })
+        let made = try n.connect(mut h, u, from, true, (since + CONNECT_TIME).saturating_sub(std.sys.Clock.now()))
+        h.dial = .None
+        std.sync.Shared.with_mutex(n.state, { mut s => if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .None } })
+        match move made {
+            .Ok(c) => return c
+            .Err(.Aborted) => {
+                // A real cancellation still wins, even if a trunk has just arrived.
+                h.check(n)?
+                if n.is_current(to) {
+                    // One that is free can have gone away again before the dial came to a stop.
+                    if move n.join_trunk(to, from, false) is .Some(c) { return c }
+                    if move n.free_conn(to, from, JUST_NOW, h.key) is .Some(c) { return c }
+                }
+                // The computer is on another network by now, and what was begun on the old one leads nowhere.
+                else { since = std.sys.Clock.now() }
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+fn Net.wake_dials(n: Net, to: str) {
+    call(std.sync.Shared.with_mutex(n.state, { mut s =>
+        let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+        for j in s.jobs.view_linear() {
+            if j.dialing is .Some((there, _)) && there == to && j.waker is .Some(w) { wakers.push_linear(w.share()) }
+        }
+        wakers
+    }))
+}
+
+/// Connects to the server of `u`. A page in `from` gets no farther in than where it is itself. With `many` the
+/// connection may be one for many requests, and then this answers a line on that. A socket is nothing that an HTTP proxy can read.
+fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u64 = CONNECT_TIME, is_socket: bool = false) -> Conn needs { Outside } fails { Error } {
+    let until = std.num.min(std.sys.Clock.now() + time, h.trying_until)
+    let secure = u.scheme == "https" || u.scheme == "wss"
+    let port: u16 = u.port ?? if secure { 443 } else { 80 }
+    let host = bare_host(u.host ?? "")
+    let name = if u.port is .Some(_) { u.authority() } else { host.clone() }
+    n.ask_script(mut h, u)?
+    let proxy = n.proxy_for(u)?
+    let (to, awake) = std.sync.Shared.with_mutex(n.state, { mut s => (s.destination(u, proxy, h.circle), s.awake) })
+    let (goal, gate) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), port) }
+    h.steps.looked = wall_ms()
+    // Whoever has another way doesn't wait for this proxy as long.
+    let limit = if proxy is .Some(p) && p.has_more { std.num.min(until, std.sys.Clock.now() + PATIENCE) } else { until }
+    let (fd, address, space) = n.reach(mut h, goal, gate, if proxy.is_some() { .Some(host.clone()) } else { .None }, name, from, limit, false) catch {
+        Error.Aborted => fail .Aborted
+        e => return n.go_around(mut h, u, from, many, until, is_socket, proxy, e)?
+    }
+    h.steps.linking = h.steps.found
+    // What an HTTP proxy can read it passes on request by request: `head_of`.
+    let forward: Option<Proxy> = if !secure && !is_socket && proxy is .Some(p) && p.kind == "http" { std.mem.replace(mut proxy, Option<Proxy>.None) } else { .None }
+    let road = Road { address, host: host.clone(), port, proxy: move proxy }
+    if is_socket { bound(fd.borrow(), SOCKET_TIME) }
+    let fd = n.pass(mut h, move fd, road, until)?
+    if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to, space, awake, forward: move forward } }
+    h.steps.locking = wall_ms()
+    let shared = many && n.has_trunk_room(to)
+    // By the address that it really leads to, whatever the name is.
+    let any = space is .Local && std.sync.Shared.with_mutex(n.state, { mut s => s.trusts_here })
+    let is_device = road.proxy.is_none() && is_device(host, space) && !n.is_strict(host)
+    let let_in: Option<str> = if is_device { n.let_in_at(u) } else { .None }
+    let trust: Trust = if any { .Any } else if let_in is .Some(print) { .Only(print.clone()) } else { .Proven }
+    let made = try n.secure(mut h, move fd, road, until, shared, trust)
+    let line = match move made {
+        .Ok(line) => line
+        .Err(e) => {
+            let _ = n.forget_host(goal, true, 0)
+            if e is .Failed(why) && !why.contains("its certificate") || e is .Aborted { fail e }
+            if !(let_in.is_none() && e is .Failed(why) && why.ends_with(UNKNOWN_ISSUER) && n.complete(mut h, road, host, space, until)?) {
+                if is_device { n.note_device(mut h, road, u, until) }
+                fail e
+            }
+            let again = n.dial(mut h, road, until)?
+            n.secure(mut h, move again, road, until, shared, .Proven)?
+        }
+    }
+    let c = Conn { line: move line, to: to.clone(), space, awake }
+    let trunk = match c.line {
+        .Secure(s) if s.alpn() == .Some("h2") => s.borrow_fd()
+        .Older(o) if o.many => o.borrow()
+        .Newer(o) if o.many => o.borrow()
+        _ => return c
+    }
+    // TCP_NOTSENT_LOWAT: don't queue seconds of one upload ahead of the other streams.
+    if !std.os.windows() { tcp_option(trunk, if std.os.macos() { 0x201 } else { 25 }, 128 * 1024) }
+    n.lay_trunk(move c, server_for(u, h.circle), h.key)
+    if !n.wait_for_carrier(mut h, to, space)? { return n.connect(mut h, u, from, false, until.saturating_sub(std.sys.Clock.now()))? }
+    n.join_trunk(to, space, true) ?? fail .Failed("The connection to $name broke")
+}
+
+/// Connects to whichever address of a host answers first. `through`: what a proxy there shall go to. Only what a page in `from` may reach counts, whether the
+/// address came just now or is remembered. When none answers it looks once more, for all addresses that there are by then: `whole`.
+priv fn Net.reach(n: Net, mut h: Hand, goal: str, gate: u16, through: Option<str>, name: str, from: Space, until: u64, whole: bool) -> (std.os.Fd, std.sys.SocketAddr, Space) from {}
+    needs { Outside } fails { Error } {
+    let (begun, trouble) = (std.sys.Clock.now(), "")
+    let places: Vec<(std.sys.SocketAddr, Space)> = []
+    let (found, is_whole) = n.find_host(mut h, goal, until, whole)?
+    h.steps.found = wall_ms()
+    for text in take_turns(found) {
+        // A proxy looks up the names itself, so there only an address says how far away it is.
+        let space = space_of(if through is .Some(host) { host } else { text })
+        if space < from {
+            trouble = "it is ${if space is .Local { "on this computer" } else { "in a private network" }}, and pages from the ${if from is .Public { "internet" } else { "network" }} may not go there"
+            continue
+        }
+        places.push((std.sys.SocketAddr.parse_ip(text, gate) catch { std.Malformed { .. } => continue }, space))
+    }
+    let made: Result<(std.os.Fd, u64), Error> = if places.is_empty() { .Err(.Failed(trouble.clone())) } else { try n.race(mut h, [p.0 for p in places], until) }
+    match move made {
+        .Ok((fd, i)) => (fd, places[i].0, places[i].1)
+        .Err(.Aborted) => fail .Aborted
+        .Err(.Failed(why)) => {
+            let again = if places.is_empty() { !is_whole } else { n.forget_host(goal, is_whole, begun) }
+            if again && !whole { return n.reach(mut h, goal, gate, through, name, from, until, true)? }
+            fail .Failed("Could not connect to ${if through.is_some() && !places.is_empty() { "the proxy $goal:$gate" } else { name.clone() }}: $why")
+        }
+    }
+}
+
+/// Addresses of both kinds in turn, as often only one kind works. The first one stays first.
+priv fn take_turns(all: Vec<str>) -> Vec<str> {
+    let is_six = all.len() > 0 && all[0].contains(":")
+    let (one, two) = ([x.clone() for x in all if x.contains(":") == is_six], [x.clone() for x in all if x.contains(":") != is_six])
+    let out: Vec<str> = []
+    for i in 0..std.num.max(one.len(), two.len()) {
+        if i < one.len() { out.push(one[i].clone()) }
+        if i < two.len() { out.push(two[i].clone()) }
+    }
+    out
+}
+
+fn Hand.try_route_again(mut h: Hand, why: std.sys.IoKind) -> bool {
+    std.mem.replace(mut h.spare_dial, false) && why is .Other { code } && (code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH)
+}
+
+/// Connects to whichever of these addresses answers first, and says which one that was. Each has a head start over the
+/// next: some lead nowhere, and only their silence tells. This is what RFC 8305 asks for.
+fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64) -> (std.os.Fd, u64) from {}
+    needs { Outside } fails { Error } {
+    let open: Vec<(u64, std.os.Fd)> = []
+    let (next, start, end) = (0u64, 0u64, addresses.len())
+    let trouble = std.sys.IoKind.TimedOut
+    let done: Result<u64, Error> = try {
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { fail Error.Failed("it doesn't answer") }
+            if next < end && (open.is_empty() || now >= start) {
+                let i = next
+                next += 1
+                start = now + HEAD_START
+                match try std.sys.Net.connect_start(addresses[i]) {
+                    .Ok(.Connected { fd }) => {
+                        open.push((i, move fd))
+                        break i
+                    }
+                    .Ok(.InProgress { fd }) => {
+                        if (try std.sys.Poll.register_fd(mut h.poll, fd.borrow(), std.sys.Token { raw: RACERS + i }, std.sys.Interest.of(.Writable))).is_err() { h.poll_failed = true }
+                        open.push((i, move fd))
+                    }
+                    .Err(e) => trouble = e.kind
+                }
+                continue
+            }
+            if open.is_empty() {
+                if !h.try_route_again(trouble) { fail Error.Failed(lower_first(trouble.message())) }
+                h.check(n)?
+                // Only the first address again, and still within the original deadline.
+                end = 1
+                next = 0
+                continue
+            }
+            h.check(n)?
+            let late = h.next_look(n, now, if next < end { std.num.min(until, start) } else { until })?
+            let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => { h.poll_failed = true; fail io_error(e) } }
+            let first: Option<u64> = .None
+            for k in 0..count {
+                let at = open.find_index({ o => o.0 + RACERS == h.events[k].token.raw }) ?? continue
+                if (try std.sys.Net.connect_finish(open[at].1)) is .Err(e) {
+                    trouble = e.kind
+                    start = 0
+                    let (_, fd) = open.swap_remove(at) ?? continue
+                    h.let_go(move fd)
+                } else if first.is_none() {
+                    first = .Some(open[at].0)
+                }
+            }
+            if first is .Some(i) { break i }
+        }
+    }
+    let winner = if done is .Ok(i) { open.find_index({ o => o.0 == i }) ?? open.len() } else { open.len() }
+    let won: Option<(u64, std.os.Fd)> = match try open.swap_remove(winner) { .Ok(x) => .Some(move x), .Err(_) => .None }
+    for (_, fd) in move open { h.let_go(move fd) }
+    match move won {
+        .Some((i, fd)) => {
+            h.spare_dial = false
+            h.unwatch(fd.borrow())
+            watch_over(fd)
+            (fd, i)
+        }
+        .None => {
+            let _ = done?
+            fail .Failed(lower_first(trouble.message()))
+        }
+    }
+}
+
+priv fn Hand.let_go(mut h: Hand, move fd: std.os.Fd) needs { Outside } {
+    h.unwatch(fd.borrow())
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Waits for the server whatever the loop calls. Answers false when it's too late.
+fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.InterestFlag, until: u64) -> bool
+    needs { Outside } fails { Error } {
+    let (patience, beside) = (h.patience(), 0u64)
+    let quiet = if want == .Readable && h.dial.is_some() { std.num.min(until, std.sys.Clock.now() + patience) } else { until }
+    loop {
+        match h.wait(n, server, std.sys.Interest.of(want), quiet)? {
+            .Ready => return true
+            .Late => {
+                if quiet == until { return false }
+                // Where one hello of four gets no answer, one pair of sixteen gets none. So another follows after two seconds more, and a third after four.
+                beside = std.num.min(beside + 1, MOST_TO_ONE)
+                n.dial_beside(h, beside)
+                patience *= 2
+                quiet = std.num.min(until, std.sys.Clock.now() + patience)
+            }
+            .Called => {}
+        }
+    }
+}
+
+/// How long a server may take for its next word before it gets a connection. Of 2,593 real ones that were there on 30 December 2026 the slowest took 0.94 seconds, and none that was silent
+/// longer said anything at all. On a slow line it goes by the way there.
+priv fn Hand.patience(h: Hand) -> u64 { std.num.max(OWN_TIME, ((h.steps.locking - h.steps.linking).max(0.0) * 3.0e6).to_u64()) }
+
+/// Has one more connection made beside one on which the server says nothing, unless `most` are on their way there, or too many to others. It is for whoever still
+/// waits there when it comes: `Hand.next_look`.
+priv fn Net.dial_beside(n: Net, h: Hand, most: u64) {
+    let Some(d) = h.dial else { return }
+    let job = Job {
+        key: std.sync.next_unique_id(), tab: 0, id: 0, work: .Some(.Warm { to: d.u.clone(), from: d.from, circle: h.circle.clone() }), host: "", lasting: true, size: 0, warming: true,
+        dialing: .Some((d.to.clone(), d.from)),
+    }
+    let is_new = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let (all, same) = (0u64, 0u64)
+        for j in s.jobs.view_linear() {
+            if !j.warming { continue }
+            all += 1
+            if j.dialing is .Some((there, _)) && there == d.to { same += 1 }
+        }
+        if same >= most || all >= MOST_BESIDE {
+            job.release()
+            return false
+        }
+        s.add(move job)
+    })
+    if is_new { n.schedule() }
+}
+
+fn Net.hello_group(n: Net, circle: str, host: str, port: u16) -> Option<u16> {
+    std.sync.Shared.with_mutex(n.state, { mut s => s.whole.get_cloned_str("$circle $host:$port") })
+}
+
+fn Net.note_group(n: Net, circle: str, host: str, port: u16, group: Option<u16>) {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if group is .Some(g) { s.whole.insert("$circle $host:$port", g) } else { let _ = s.whole.remove("$circle $host:$port") }
+    })
+}
+
+/// Encrypts a connection. The first hello is the short one of the package `tls`, with only TLS 1.3 and the usual curves. A server that has nothing of that
+/// gets the whole one of `newer.blood` on another connection, and from then on at once. All should, by RFC 8446 §4.2.1, but Cloudflare's checks
+/// stop it more often: at 61 websites the short one got through 156 times of 732 in December 2026, the whole one 34 times. Lidl's stop the short one.
+/// Who turns that down as well hears of `RUSTY`, on a third one.
+priv fn Net.secure(n: Net, mut h: Hand, move fd: std.os.Fd, road: Road, until: u64, shared: bool, trust: Trust) -> Line from {}
+    needs { Outside } fails { Error } {
+    let host = road.host.clone()
+    let line = move fd
+    // The package shows its certificates to nobody.
+    let known: Option<u16> = if trust is .Proven { n.hello_group(h.circle, host, road.port) } else { .None }
+    // shortcut: a rule for one name, as its servers say no only once the handshake is over; it goes as soon as the whole hello gets through everywhere
+    if trust is .Proven && !host.starts_with("www.lidl") && known is .None && h.binding.is_none() {
+        if n.encrypt(mut h, move line, host, until, shared)? is .Some(s) { return .Secure(s) }
+        line = n.dial(mut h, road, until)?
+    }
+    let is_rusty = std.sync.Shared.with_mutex(n.state, { mut s => s.rusty.contains("${h.circle} $host") })
+    let group = known ?? X25519
+    let r: Result<Line, Error> = match move try n.encrypt_whole(mut h, move line, host, until, shared, trust, is_rusty, group) {
+        .Ok(x) => .Ok(x)
+        .Err(e) => if is_rusty || !turns_down(e) { .Err(e) } else {
+            let again = n.dial(mut h, road, until)?
+            // A large first hello may no longer fit. Try the ordinary one before changing anything else.
+            try n.encrypt_whole(mut h, move again, host, until, shared, trust, group == X25519, X25519)
+        }
+    }
+    if r is .Ok(.Older(o)) && o.sealed { std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.rusty.insert("${h.circle} $host") }) }
+    // Others only broke off the first try, or are usual servers by now, and get the short one again.
+    if trust is .Proven {
+        let next: Option<u16> = if r is .Ok(.Older(_)) { .Some(X25519) } else if r is .Ok(.Newer(o)) { o.whole_group } else { .None }
+        n.note_group(h.circle, host, road.port, next)
+    }
+    r?
+}
+
+/// The handshake of TLS 1.3. Nothing when the server doesn't have that.
+priv fn Net.encrypt(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u64, shared: bool) -> Option<tls.io.Stream> from {}
+    needs { Outside } fails { Error } {
+    let prepared: Result<tls.Client, Error> = try {
+        let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail Error.Failed("$host is not a name a server can have") }
+        tls.Client.from_shared(move name, n.roots_for(host)?, if shared { ["h2", "http/1.1"] } else { ["http/1.1"] }, [])
+    }
+    let client = match move prepared {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        }
+    }
+    let random = std.sys.Random.bytes(32) ?? []
+    let seed: [u8; 32] = [0; 32]
+    if random.len() != 32 {
+        client.close()
+        std.sys.Net.close(move fd) ?? ()
+        fail .Failed("The system gives no random numbers")
+    }
+    for i in 0..32 { seed[i] = random[i] }
+    let begun = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    client.close()
+    loop (shake: tls.io.Handshake = begun) {
+        match shake.advance() catch { e => if is_older(e) { return .None } else { fail .Failed("Could not connect to $host: ${tls_error(e)}") } } {
+            .Open { stream } => break .Some(stream)
+            .Waiting { hs } => {
+                let want: std.sys.InterestFlag = if hs.wants_write() { .Writable } else { .Readable }
+                match try h.wait_ready(n, hs.borrow_fd(), want, until) {
+                    .Ok(true) => continue(hs)
+                    .Ok(false) => {
+                        hs.close()
+                        fail .Failed("Could not connect to $host: it doesn't finish the TLS handshake")
+                    }
+                    .Err(e) => {
+                        hs.close()
+                        fail e.clone()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `bound` for a connection of its own.
+fn Conn.bound(c: Conn, time: i32) needs { std.os.Libc } {
+    match c.line {
+        .Plain(w) => bound(w.borrow(), time)
+        .Secure(s) => bound(s.borrow_fd(), time)
+        .Older(o) => bound(o.borrow(), time)
+        .Newer(o) => bound(o.borrow(), time)
+        .Stream(_, _) | .Closed => {}
+    }
+}
+
+/// A failed lookup or an address of another family is not evidence that the line is gone.
+priv fn local_ip(fd: std.os.BorrowedFd) -> Option<u32> needs { std.os.Libc, hemo.Win32 } {
+    let (who, bytes) = (std.os.sockaddr_in(0, 0), std.os.SockLen { len: 128 })
+    if std.os.target() is .Windows {
+        if (std.os.with_win32_socket(fd, { s => hemo.Win32.getsockname(s, mut who, mut bytes) }) ?? -1) != 0 { return .None }
+    } else {
+        let _ = std.os.Libc.getsockname(fd.raw_fd(), mut who, mut bytes) ?? return .None
+    }
+    let .V4 { ip, .. } = std.os.sockaddr_decode(who, bytes.len) ?? return .None else { return .None }
+    .Some(ip.addr)
+}
+
+/// Whether a destination is one of the network on which the computer is now.
+fn Net.is_current(n: Net, to: str) -> bool { std.sync.Shared.with_mutex(n.state, { mut s => to.contains("${s.network} for ") }) }
+fn Conn.is_current(c: Conn, n: Net) -> bool { n.is_current(c.to) }
+
+fn Conn.wait(c: Conn, n: Net, mut h: Hand, want: std.sys.Interest, until: u64) -> Wake needs { Outside } fails { Error } {
+    // Let the trunk tell its streams which requests never went out and may go again.
+    let fd = match c.line {
+        .Plain(w) => w.borrow()
+        .Secure(s) => s.borrow_fd()
+        .Older(o) => o.borrow()
+        .Newer(o) => o.borrow()
+        .Stream(_, _) | .Closed => return h.pause(n, until)?
+    }
+    if !c.is_current(n) {
+        let ip = local_ip(fd)
+        if std.sync.Shared.with_mutex(n.state, { mut s => s.awake != c.awake || ip is .Some(a) && s.addresses is .Some(all) && !all.contains(a) }) {
+            fail .Failed("The network changed")
+        }
+    }
+    h.wait(n, fd, want, until)?
+}
+
+/// Sends all of `bytes`.
+fn Conn.send(mut c: Conn, n: Net, mut h: Hand, bytes: [u8]) needs { Outside } fails { Error } {
+    let at: u64 = 0
+    loop {
+        // One round accepts a part, or finds that the line is full.
+        let end = std.num.min(bytes.len(), at + 256 * 1024)
+        let (took, clear) = c.offer(bytes[at..end])?
+        at += took
+        if clear && at == bytes.len() { return }
+        if !clear && c.wait(n, mut h, std.sys.Interest.of(.Writable), std.sys.Clock.now() + SILENCE)? is .Late {
+            fail .Failed("The server doesn't take the request")
+        }
+    }
+}
+
+/// Gives the line some bytes. Answers how many it took, and whether nothing waits to leave.
+fn Conn.offer(mut c: Conn, bytes: [u8]) -> (u64, bool) needs { Outside } fails { Error } {
+    let line = move c.line
+    match move line {
+        .Plain(w) => {
+            let took: u64 = if w.wants_write() { 0 } else {
+                w.queue_write(bytes)
+                bytes.len()
+            }
+            let sent = w.drain()
+            c.line = .Plain(move w)
+            match sent {
+                .Ok(clear) => (took, clear)
+                .Err(e) => fail .Failed("The connection broke: ${tls_error(e)}")
+            }
+        }
+        .Secure(s) => {
+            let took: u64 = 0
+            let trouble: Option<tls.Error> = .None
+            let current = move s
+            if !bytes.is_empty() {
+                let (next, flow) = current.write(bytes)
+                current = next
+                match flow {
+                    .Moved { n } => took = n
+                    .Blocked => {}
+                    .Ended => trouble = .Some(tls.Error.Truncated { at: .Connected })
+                    .Failed { error } => trouble = .Some(error)
+                }
+            }
+            if trouble.is_none() && current.flush() is .Failed { error } { trouble = .Some(error) }
+            let clear = !current.wants_write()
+            c.line = .Secure(move current)
+            if trouble is .Some(e) { fail .Failed("The connection broke: ${tls_error(e)}") }
+            (took, clear)
+        }
+        .Older(o) => {
+            let (is_over, took) = (o.over, o.write(bytes))
+            let sent = o.wire.drain()
+            c.line = .Older(move o)
+            if is_over && !bytes.is_empty() { fail .Failed("The connection is closed") }
+            match sent {
+                .Ok(clear) => (took, clear)
+                .Err(e) => fail .Failed("The connection broke: ${tls_error(e)}")
+            }
+        }
+        .Newer(o) => {
+            let (is_over, took) = (o.over, o.write(bytes))
+            let sent = o.wire.drain()
+            c.line = .Newer(move o)
+            if is_over && !bytes.is_empty() { fail .Failed("The connection is closed") }
+            match sent {
+                .Ok(clear) => (took, clear)
+                .Err(e) => fail .Failed("The connection broke: ${tls_error(e)}")
+            }
+        }
+        .Stream(s, key) => {
+            c.line = .Stream(s, key)
+            fail .Failed("This connection takes only requests")
+        }
+        .Closed => {
+            c.line = .Closed
+            fail .Failed("The connection is closed")
+        }
+    }
+}
+
+/// Adds what the server sent to `c.rx`, waiting for it when nothing is there yet.
+fn Conn.receive(mut c: Conn, n: Net, mut h: Hand, until: u64) -> Got needs { Outside } fails { Error } {
+    loop {
+        // A server can send for ever without anything coming of it.
+        h.check(n)?
+        match c.collect(n)? {
+            .Bytes => return .Bytes
+            .End => return .End
+            _ => {}
+        }
+        match c.wait(n, mut h, std.sys.Interest.of(.Readable), until)? {
+            .Ready => {}
+            .Called => return .Called
+            .Late => return .Late
+        }
+    }
+}
+
+/// Takes what is there without waiting: `Late` when it is nothing.
+fn Conn.collect(mut c: Conn, n: Net) -> Got needs { Outside } fails { Error } {
+    if c.line is .Stream(s, key) { return n.read_stream(s, key, mut c.rx)? }
+    let before = c.rx.len()
+    let got: Got = .Late
+    while c.rx.len() < before + 64 * 1024 {
+        let line = move c.line
+        let flow = match move line {
+            .Plain(w) => {
+                let f = w.receive()
+                w.take_read(mut c.rx)
+                c.line = .Plain(move w)
+                f
+            }
+            .Secure(s) => {
+                let (next, f) = s.read(mut c.rx)
+                c.line = .Secure(move next)
+                f
+            }
+            .Older(o) => {
+                let r = try o.read(mut c.rx)
+                c.line = .Older(move o)
+                r?
+            }
+            .Newer(o) => {
+                let r = try o.read(mut c.rx)
+                c.line = .Newer(move o)
+                r?
+            }
+            .Stream(s, key) => {
+                c.line = .Stream(s, key)
+                tls.io.Flow.Ended
+            }
+            .Closed => {
+                c.line = .Closed
+                tls.io.Flow.Ended
+            }
+        }
+        match flow {
+            .Moved { .. } => got = .Bytes
+            .Blocked => break
+            // What came before the end counts first; the next call finds the end again.
+            .Ended => return if got is .Bytes { .Bytes } else { .End }
+            // Many servers hang up without the last word that TLS wants. Whether something is missing shows in the length
+            // of the answer, if it has one.
+            .Failed { error } if error is .Truncated { .. } => {
+                let line = move c.line
+                c.line = .Closed
+                line.close()
+                return if got is .Bytes { .Bytes } else { .End }
+            }
+            .Failed { error } => if got is .Bytes { break } else { fail .Failed("The connection broke: ${tls_error(error)}") }
+        }
+    }
+    got
+}
+
+fn Conn.close(move c: Conn) needs { Outside } {
+    let Conn { line, .. } = move c
+    line.close()
+}
+
+fn Line.close(move line: Line) needs { Outside } {
+    match move line {
+        .Plain(w) => w.close()
+        // Say goodbye, but never flush the rest of a cancelled upload to do it.
+        .Secure(s) => if s.wants_write() { s.close() } else { let _ = s.shutdown_write().close() }
+        .Older(o) => o.close()
+        .Newer(o) => o.close()
+        .Stream(s, _) => s.release_mutex()
+        .Closed => {}
+    }
+}
+
+/// Whether nothing has arrived, not even the end, so that the next request can go out.
+fn Conn.is_quiet(mut c: Conn, n: Net) -> bool needs { Outside } {
+    c.rx.is_empty() && (try c.collect(n)) is .Ok(.Late)
+}
+
+/// Whether a handshake ended as it does with a server that has no TLS 1.3. Some of them just hang up, or say goodbye (0). And some that do have it say that they
+/// don't know the name (112) to whoever offers nothing else: verify.hn.
+priv fn is_older(e: tls.Error) -> bool {
+    match e {
+        .Protocol { rule: .VersionDowngrade, .. } | .Alert { code: 0 | 40 | 70 | 71 | 112, .. } | .Truncated { at: .ServerHello } => true
+        .Io { fault } => fault.kind is .Other { code } && code == std.os.ECONNRESET
+        _ => false
+    }
+}
+
+/// The same for one that takes nothing of the whole hello.
+priv fn turns_down(e: Error) -> bool { e is .Failed(why) && [NO_MATCH, "it closed the connection", "reset by peer"].any({ x => why.ends_with(x) }) }
+
+/// What went wrong, as the end of a sentence.
+priv fn io_error(e: std.sys.IoError) -> Error { .Failed(lower_first(e.kind.message())) }
+
+priv fn lower_first(text: str) -> str {
+    if text.is_empty() { "" } else { "${std.text.lower(text[..1])}${text[1..]}" }
+}
+
+fn tls_alert(code: u8) -> str {
+    if code == tls.Alert.CertificateRequired.code() { "the server needs a client certificate, but Hemoglobin can't send one" }
+    else { "it refuses the TLS connection (alert $code)" }
+}
+
+fn tls_error(e: tls.Error) -> str {
+    match e {
+        // The connection and the error page recognise these by "its certificate".
+        .Cert { fault, .. } => match fault {
+            .Expired => "its certificate has expired"
+            .NotYetValid => "its certificate isn't valid yet"
+            .UnknownIssuer => UNKNOWN_ISSUER
+            .CaAsLeaf => "its certificate is for signing other certificates, not for a server"
+            .NameMismatch => "its certificate is for another name"
+            .BadEncoding | .NotVersion3 => "Hemoglobin can't read its certificate"
+            .UnsupportedKey => "its certificate uses a key that Hemoglobin doesn't support"
+            .UnsupportedSignature => "its certificate uses a signature that Hemoglobin doesn't support"
+            .BadSignature => "a signature in its certificate chain is wrong"
+            .KeyUsage | .ExtendedKeyUsage => "its certificate isn't valid for this use"
+            .NotCa | .NameConstraints => "the signer of its certificate isn't allowed to vouch for it"
+            .UnknownCriticalExtension => "its certificate requires a check that Hemoglobin doesn't support"
+            .PathLenExceeded | .ChainTooDeep => "its certificate chain is too long"
+            .ConstraintBudget | .SignatureBudget => "its certificate chain is too complex to check"
+        }
+        .Protocol { rule: .BadRecord, at: .ServerHello } | .Protocol { rule: .RecordOverflow, at: .ServerHello } => NO_TLS
+        .Protocol { rule, .. } => "it breaks the rules of TLS ($rule)"
+        .Alert { code, .. } => tls_alert(code)
+        .Truncated { .. } => "it closed the connection"
+        .Io { fault } => lower_first(fault.kind.message())
+    }
+}
+
+/// The host that failed (possibly after a redirect) and a short reason for the page and the agent.
+pub fn certificate_problem(message: str) -> Option<(str, str)> {
+    let start = "Could not connect to "
+    if !message.starts_with(start) || !message.contains("its certificate") { return .None }
+    let at = message.find(": ") ?? return .None
+    let why = message[at + 2..]
+    if why == CHANGED { return .Some((message[start.len()..at].clone(), "changed")) }
+    if why == SHORT_KEY { return .Some((message[start.len()..at].clone(), "weak")) }
+    // Match the connection's own words exactly, not fragments of a name or an address.
+    for (fault, word) in [
+        (tls.CertError.Expired, "expired"), (.NotYetValid, "future"), (.NameMismatch, "name"), (.UnknownIssuer, "unknown"),
+        (.BadEncoding, "unreadable"), (.BadSignature, "signature"), (.KeyUsage, "usage"), (.CaAsLeaf, "usage"), (.NotCa, "restricted"),
+        (.UnsupportedKey, "unsupported"), (.UnsupportedSignature, "unsupported"), (.UnknownCriticalExtension, "unsupported"),
+        (.PathLenExceeded, "complex"), (.ConstraintBudget, "complex"),
+    ] {
+        if why == tls_error(.Cert { fault, depth: 0 }) { return .Some((message[start.len()..at].clone(), word.clone())) }
+    }
+    .None
+}

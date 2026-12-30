@@ -1,0 +1,853 @@
+/// Flex containers: section 9 of CSS Flexible Box Layout. "Main" is the direction the items run in,
+/// "cross" the other one. Positions count from the start of each until the very end.
+namespace layout
+
+/// Factors of flexible items and tracks up to this still add up.
+priv const MAX_FACTOR: f32 = 1.0e6
+
+/// The container, as its items see it.
+@derive(Copy)
+priv struct FlexBox {
+    priv row: bool
+    priv wraps: bool
+    /// How many lines there are at least when the items are shared out among them, or 0. Then each measures itself in the share that
+    /// its line has of the container: how wide that is for columns, and how high for rows.
+    priv shared: u64
+    priv part: Option<f32>
+    /// It only asks how wide it would like to be, so what is in percent of that isn't known.
+    priv asks: bool
+    /// `row-reverse` or `column-reverse`, and `wrap-reverse`.
+    priv reverse: bool
+    priv wrap_reverse: bool
+    /// Main and cross run from right to left, or from the bottom to the top.
+    priv main_back: bool
+    priv cross_back: bool
+    priv rtl: bool
+    priv align: css.Align
+    priv inner: Inner
+    /// It is a `-webkit-box`.
+    priv old: bool
+}
+
+@derive(Copy)
+priv struct FlexItem {
+    priv b: BoxId
+    priv wish: Wish
+    priv autos: css.Edges<bool>
+    /// In the main direction: the flex base size, what holds it, the margins, and the size it gets.
+    priv base: f32
+    priv bounds: Bounds
+    priv margins: f32
+    priv size: f32
+    priv grow: f32
+    priv shrink: f32
+    /// The part of `base` that can shrink: its content box.
+    priv soft: f32
+    priv frozen: bool
+    /// How far its bounds moved it in the last round.
+    priv moved: f32
+    /// The cross size, and whether it was known from the start.
+    priv cross: f32
+    priv known: bool
+    priv align: css.Align
+    /// Takes the cross size of its line.
+    priv stretch: bool
+    /// The flex basis doesn't depend on the content.
+    priv definite: bool
+    /// It goes by a baseline, with others at the end of the line if it is `far`, or else at its start.
+    priv based: bool
+    priv far: bool
+    /// From that end of the line to the baseline when the item stands there.
+    priv ascent: f32
+}
+
+@derive(Copy)
+priv struct FlexLine {
+    priv from: u64
+    priv to: u64
+    priv cross: f32
+    /// The largest `ascent` among those with a baseline at the start, and at the end.
+    priv first: f32
+    priv last: f32
+}
+
+/// Places the items of the flex container `b` in its content box, and answers the height they need, or
+/// how far down they reach in the height that is settled.
+pub fn Work.place_flex(mut w: Work, b: BoxId, inner: Inner) -> f32 {
+    let at = settled_inner(mut w, b, w.style(b), inner)
+    let (_, need) = flex_run(mut w, b, at, false)
+    if inner.height is .None { at.full() ?? need } else { need }
+}
+
+/// Answers the width and the height that the items need. With `trial`, they don't get their places.
+priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32) {
+    let s = w.style(b)
+    let f = flex_box(s, inner)
+    let (_, down) = w.around(b)
+    let row_gap = gap_size(w.c, s.row_gap, inner.height ?? 0.0)
+    let column_gap = gap_size(w.c, s.column_gap, inner.width)
+    let (gap, line_gap) = if f.row { (column_gap, row_gap) } else { (row_gap, column_gap) }
+    let all: Option<f32> = if f.row { inner.height } else { .Some(inner.width) }
+    if f.shared > 1 && all is .Some(room) { f.part = .Some(((room + line_gap) / f.shared.to_f32() - line_gap).max(0.0)) }
+    let items: Vec<FlexItem> = []
+    for i in ordered_items(w, b) { items.push(flex_item(mut w, i, f)) }
+
+    // 9.3: the lines, and the size they fill.
+    let room = if f.row { inner.width } else { inner.full() ?? inner.held ?? held_height(w, s, inner, NO_LIMIT, down) }
+    let lines = flex_lines(items, f, gap, room)
+    let longest = 0.0f32
+    for l in lines {
+        let used = gap * (l.to - l.from - 1).to_f32()
+        for i in l.from..l.to { used += hold(items[i].bounds, items[i].base) + items[i].margins }
+        longest = longest.max(used)
+    }
+    let main = if f.row { inner.width } else { inner.full() ?? inner.held ?? held_height(w, s, inner, longest, down) }
+    for l in lines { flex_lengths(mut items, l.from, l.to, main - gap * (l.to - l.from - 1).to_f32()) }
+
+    // 9.4: the cross size of the items and the lines.
+    let crosses = if lines.len() > 1 { line_gap * (lines.len() - 1).to_f32() } else { 0.0 }
+    for l in mut lines {
+        for i in l.from..l.to { flex_cross(mut w, mut items[i], s, f) }
+        flex_line_cross(mut l, items, f.row)
+        crosses += l.cross
+    }
+    // What the content has no say in is the line's height, too.
+    let content = if hides_height(s) { w.own_size(b, s).1 ?? 0.0 } else { crosses }
+    let height = if f.row { inner.full() ?? inner.held ?? filled_height(w, b, inner, held_height(w, s, inner, content, down)) } else { main }
+    if trial { return if !f.row { (crosses, longest) } else if f.wraps || inner.height is .Some(_) { (longest, crosses) } else { (longest, height) } }
+    let cross = if f.row { height } else { inner.width }
+    let left_over = cross - crosses
+    let (at, parts) = (0.0f32, 0u64)
+    if !f.wraps {
+        for l in mut lines { l.cross = cross }
+    } else if s.align_content is .Normal | .Stretch {
+        if left_over > 0.0 { for k in 0..lines.len() { lines[k].cross += step_of(left_over, k, lines.len()) } }
+    } else {
+        let (start, shares) = share_out(s.align_content, left_over, lines.len(), f.wrap_reverse)
+        at = start
+        parts = shares
+    }
+
+    // 9.5 and 9.6: where everything goes.
+    let (left, top) = w.corner(b)
+    let (need, reach) = (0.0f32, 0.0f32)
+    // Where the lines and the gaps between their items are, for what is painted there.
+    let (ruled, spans, seams): (bool, Vec<(f32, f32)>, Vec<Vec<(f32, f32)>>) = (s.gap_rules != 0, [], [])
+    let mode = w.info[b.i].mode
+    let justify: css.Align = if f.row { by_side(s.justify_content, f.rtl) } else if mode.is_vertical() { by_side(s.justify_content, axes_of(mode).back_y) }
+        else if s.justify_content.plain() is .Left | .Right { .Start } else { s.justify_content }
+    for k in 0..lines.len() {
+        let l = lines[k]
+        let free = main - gap * (l.to - l.from - 1).to_f32()
+        let autos: u64 = 0
+        for i in l.from..l.to {
+            let (before, after) = ends(items[i].autos, f.row, false)
+            free -= items[i].size + items[i].margins
+            autos += (if before { 1u64 } else { 0 }) + if after { 1 } else { 0 }
+        }
+        need = need.max(main - free)
+        if free <= 0.0 { autos = 0 }
+        let (x, shares) = share_out(justify, if autos > 0 { 0.0 } else { free }, l.to - l.from, f.reverse)
+        // How many `auto` margins had their part of it.
+        let had: u64 = 0
+        if ruled {
+            spans.push((at, at + l.cross))
+            seams.push([])
+        }
+        for i in l.from..l.to {
+            let item = items[i]
+            let (before, after) = ends(item.wish.margin, f.row, f.main_back)
+            let (auto_before, auto_after) = ends(item.autos, f.row, f.main_back)
+            x += before
+            if auto_before {
+                x += step_of(free, had, autos)
+                had += 1
+            }
+            let y = at + flex_place(mut w, item, f, l)
+            let main_at = if f.main_back { main - x - item.size } else { x }
+            let placed = w.t.boxes[item.b.i]
+            let cross_at = if f.cross_back { cross - y - if f.row { placed.height } else { placed.width } } else { y }
+            w.t.boxes[item.b.i].x = left + if f.row { main_at } else { cross_at }
+            w.t.boxes[item.b.i].y = top + if f.row { cross_at } else { main_at }
+            w.info[item.b.i].row = (if f.row { if f.cross_back { lines.len() - 1 - k } else { k } } else if f.main_back { l.to - 1 - i } else { i - l.from }).to_u32()
+            reach = reach.max(w.t.boxes[item.b.i].y - top + placed.height + item.wish.margin.bottom)
+            shift_relative(mut w, item.b, inner, f.rtl)
+            let end = x + item.size + after
+            x = end + gap + step_of(free, i - l.from, shares)
+            if auto_after {
+                x += step_of(free, had, autos)
+                had += 1
+            }
+            if ruled && i + 1 < l.to { seams[seams.len() - 1].push((end, x)) }
+        }
+        at += l.cross + line_gap + step_of(left_over, k, parts)
+    }
+
+    if ruled { rule_flex(mut w, b, s, f, spans, seams, main, cross) }
+
+    // 4.1: an absolutely positioned child sits where it would as the only item.
+    if justify is .SpaceAround | .SpaceEvenly { justify = .Center }
+    let a = w.info[b.i].found
+    while a.is_some() {
+        let x = w.style(a)
+        // Its size may depend on a box that isn't done yet. So this tries none, and one pixel.
+        let at = [(0.0f32, 0.0f32); 2]
+        for k in 0..2u64 {
+            let size = k.to_f32()
+            let (main_at, _) = share_out(justify, main - size, 1, f.reverse)
+            let cross_at = flex_align(f, align_of(x, f), w.starts_back(a, w.info[b.i].mode), cross - size)
+            let main_from = if f.main_back { main - main_at - size } else { main_at }
+            let cross_from = if f.cross_back { cross - cross_at - size } else { cross_at }
+            at[k] = if f.row { (left + main_from, top + cross_from) } else { (left + cross_from, top + main_from) }
+        }
+        w.stand(a, at[0], at[1])
+        a = w.info[a.i].after
+    }
+    (inner.width, if inner.height is .Some(_) { reach } else if f.row { crosses } else { need })
+}
+
+/// The lines in the gaps of a flex box. `spans` are its lines from start to end, and `seams` the gaps between the items of each.
+priv fn rule_flex(mut w: Work, b: BoxId, s: css.Style, f: FlexBox, spans: Vec<(f32, f32)>, seams: Vec<Vec<(f32, f32)>>, main: f32, cross: f32) {
+    let _ = w.t.gaps.remove(w.lines_key(b))
+    let (rules, corner) = (w.c.gap_rules[s.gap_rules].clone(), w.corner(b))
+    let (main_back, cross_back): (Option<f32>, Option<f32>) = (if f.main_back { .Some(main) } else { .None }, if f.cross_back { .Some(cross) } else { .None })
+    let (inside, between): (view css.GapRule, view css.GapRule) = if f.row { (rules.columns, rules.rows) } else { (rules.rows, rules.columns) }
+    let (first, second): (Vec<Cut>, Vec<Cut>) = ([], [])
+    // The gaps in the lines get their values one after the other, whichever line they are in.
+    let (count, n) = (seams.fold(0u64, { sum, x => sum + x.len() }), 0u64)
+    for k in 0..spans.len() {
+        let (from, to) = spans[k]
+        let (above, below) = (if k > 0 { from - spans[k - 1].1 } else { 0.0 }, if k + 1 < spans.len() { spans[k + 1].0 - to } else { 0.0 })
+        let part = GapPart { from, to, ends: (above, below), meets: (k > 0 && !between.is_empty(), k + 1 < spans.len() && !between.is_empty()) }
+        for x in seams[k] {
+            w.rule_gap(s, n, count, (x.0 + x.1) * 0.5, [part], GapWay { lies: !f.row, back: (main_back, cross_back) }, corner, mut first)
+            n += 1
+        }
+        if k + 1 == spans.len() || between.is_empty() { continue }
+        // The gap after this line meets those in it and in the next.
+        let met = seams[k].clone()
+        for x in seams[k + 1] { met.push(x) }
+        js.sort_by(mut met, { a, b => a.0.cmp(b.0) })
+        let (parts, start, before) = (Vec.new<GapPart>(), 0.0f32, 0.0f32)
+        let i: u64 = 0
+        while i < met.len() {
+            let (x, y) = met[i]
+            i += 1
+            while i < met.len() && met[i].0 <= y {
+                y = y.max(met[i].1)
+                i += 1
+            }
+            parts.push(GapPart { from: start, to: x, ends: (before, y - x), meets: (before > 0.0 && !inside.is_empty(), !inside.is_empty()) })
+            start = y
+            before = y - x
+        }
+        parts.push(GapPart { from: start, to: main, ends: (before, 0.0), meets: (before > 0.0 && !inside.is_empty(), false) })
+        // Without a word about it these lines go all the way.
+        w.rule_gap(s, k, spans.len() - 1, (to + spans[k + 1].0) * 0.5, parts, GapWay { lies: f.row, back: (cross_back, main_back) }, corner, mut second)
+    }
+    let (columns, rows) = if f.row { (move first, move second) } else { (move second, move first) }
+    w.keep_lines(b, s, move columns, move rows)
+}
+
+/// Breaks the items into lines that fit into `room`.
+priv fn flex_lines(items: Vec<FlexItem>, f: FlexBox, gap: f32, room: f32) -> Vec<FlexLine> {
+    let out: Vec<FlexLine> = []
+    let line = FlexLine { from: 0, to: 0, cross: 0.0, first: -NO_LIMIT, last: -NO_LIMIT }
+    if f.shared > 0 {
+        for (from, to) in balanced([(hold(x.bounds, x.base) + x.margins).max(0.0) for x in items], gap, room, f.shared) { out.push(FlexLine { from, to, ..line }) }
+        return out
+    }
+    let used = 0.0f32
+    for x in items {
+        let size = hold(x.bounds, x.base) + x.margins
+        used += size + if line.to > line.from { gap } else { 0.0 }
+        // A sixty-fourth of a pixel forgives rounding: three thirds fit.
+        if f.wraps && line.to > line.from && used > room + 0.0156 {
+            out.push(line)
+            line.from = line.to
+            used = size
+        }
+        line.to += 1
+    }
+    if line.to > line.from { out.push(line) }
+    out
+}
+
+/// How many lines sizes need that are filled up to `room`, and how long the longest gets.
+priv fn count_lines(sizes: Vec<f32>, gap: f32, room: f32) -> (u64, f32) {
+    let (count, used, longest) = (0u64, NO_LIMIT, 0.0f32)
+    for x in sizes {
+        if used + gap + x > room + 0.0156 {
+            count += 1
+            used = x
+        } else { used += gap + x }
+        longest = longest.max(used)
+    }
+    (count, longest)
+}
+
+/// The least room in which sizes fit into so many lines.
+priv fn least_room(sizes: Vec<f32>, gap: f32, count: u64) -> f32 {
+    let (lo, hi) = (0.0f32, sizes.fold(0.0f32, { sum, x => sum + gap + x }))
+    for x in sizes { lo = lo.max(x) }
+    for _ in 0..40 {
+        let middle = (lo + hi) / 2.0
+        if count_lines(sizes, gap, middle).0 > count { lo = middle } else { hi = middle }
+    }
+    count_lines(sizes, gap, hi).1
+}
+
+/// Shares sizes out among as few lines as they need, but at least `least` of them: so that the squares of what the lines leave
+/// free have the smallest sum, and else as many as possible stand on the first ones.
+priv fn balanced(sizes: Vec<f32>, gap: f32, room: f32, least: u64) -> Vec<(u64, u64)> {
+    let n = sizes.len()
+    if n == 0 { return [] }
+    let wide = if room >= NO_LIMIT { least_room(sizes, gap, std.num.min(least, n)) } else { room }
+    let count = std.num.max(count_lines(sizes, gap, wide).0, std.num.min(least, n))
+    let out: Vec<(u64, u64)> = []
+    // shortcut: so many items are shared out alike, until a page balances thousands
+    if n * n * count > 100_000_000 {
+        for k in 0..count { out.push((n * k / count, n * (k + 1) / count)) }
+        return out
+    }
+    // For each number of lines what the sizes from each one on cost, and where the first line ends then.
+    let costs = Vec.filled<f32>(n + 1, std.f32.INFINITY)
+    costs[n] = 0.0
+    let ends: Vec<Vec<u32>> = []
+    for k in 1..=count {
+        let (next, end) = (Vec.filled<f32>(n + 1, std.f32.INFINITY), Vec.filled<u32>(n, 0))
+        for i in 0..n {
+            // The other lines need one each, and so do those before this one.
+            let used = -gap
+            for j in i..n {
+                used += gap + sizes[j]
+                if j > i && used > wide + 0.0156 { break }
+                let cost = (wide - used) * (wide - used) + costs[j + 1]
+                if cost <= next[i] * 1.00001 {
+                    next[i] = cost.min(next[i])
+                    end[i] = (j + 1).to_u32()
+                }
+            }
+        }
+        costs = move next
+        ends.push(move end)
+    }
+    let from: u64 = 0
+    for k in 0..count {
+        let to = ends[count - 1 - k][from].to_u64()
+        if to <= from { break }
+        out.push((from, to))
+        from = to
+    }
+    if from < n { out.push((from, n)) }
+    out
+}
+
+test "items are shared out among lines" {
+    let four: Vec<f32> = [25.0, 25.0, 25.0, 25.0]
+    assert balanced(four, 10.0, 100.0, 1) == [(0u64, 2u64), (2u64, 4u64)] && balanced(four, 0.0, 100.0, 1) == [(0u64, 4u64)]
+    assert balanced([50.0f32, 300.0, 20.0, 20.0], 10.0, 100.0, 1) == [(0u64, 1u64), (1u64, 2u64), (2u64, 4u64)]
+    // At least so many lines, but none without an item, and in no more room than that takes.
+    assert balanced([20.0f32, 20.0, 20.0], 20.0, 20.0, 9).len() == 3 && balanced([40.0f32, 90.0, 30.0], 20.0, NO_LIMIT, 2) == [(0u64, 1u64), (1u64, 3u64)]
+    // The first lines get more, and what has no size stays with what is before it unless that is too large itself.
+    assert balanced([25.0f32, 25.0, 25.0], 0.0, 60.0, 1) == [(0u64, 2u64), (2u64, 3u64)] && balanced([150.0f32, 0.0], 0.0, 100.0, 1).len() == 2
+}
+
+priv fn flex_box(s: css.Style, inner: Inner) -> FlexBox {
+    let row = s.flex_direction is .Row | .RowReverse
+    let reverse = s.flex_direction is .RowReverse | .ColumnReverse
+    let wrap_reverse = s.flex_wrap.goes_back()
+    let rtl = s.direction == .Rtl
+    FlexBox {
+        row, wraps: s.flex_wrap != .Nowrap, shared: if s.flex_wrap.balances() { s.flex_line_count.to_u64() } else { 0 }, part: .None, asks: false, reverse, wrap_reverse, main_back: reverse != (row && rtl),
+        cross_back: wrap_reverse != (!row && rtl), rtl, align: s.align_items, inner, old: s.old_box,
+    }
+}
+
+/// The two ends of a row or a column. `back` tells that it runs from right to left or upwards.
+priv fn ends<T: std.Copy>(e: css.Edges<T>, row: bool, back: bool) -> (T, T) {
+    let (a, b) = if row { (e.left, e.right) } else { (e.top, e.bottom) }
+    if back { (b, a) } else { (a, b) }
+}
+
+/// 9.2: the flex base size of an item and what limits its main size.
+priv fn flex_item(mut w: Work, b: BoxId, f: FlexBox) -> FlexItem {
+    let s = w.style(b)
+    if w.is_crossed(b) { w.hold_height(b, if f.row && f.part.is_some() { f.part } else { f.inner.height }) }
+    let stretch = is_stretched(s, f)
+    let (x, basis_of) = (item_wish(mut w, b, s, if f.asks { Option<f32>.None } else { .Some(f.inner.width) }, f.inner.height, stretch && !f.asks && !f.row && !f.wraps), if f.asks { 0.0f32 } else { f.inner.width })
+    let height = known_height(w, b, x, f, stretch)
+    settle_height(mut w, b, s, mut x, height, .Some(f.inner.width))
+    let autos = css.Edges<bool> {
+        top: s.margin.top is .Auto, right: s.margin.right is .Auto, bottom: s.margin.bottom is .Auto, left: s.margin.left is .Auto,
+    }
+    let (auto_before, auto_after) = ends(autos, !f.row, false)
+    let align: css.Align = if auto_before || auto_after { .Start } else { align_of(s, f) }
+    let replaced = w.t.boxes[b.i].kind == .Replaced
+    let out = FlexItem {
+        b, wish: x, autos, base: 0.0, bounds: Bounds { least: 0.0, most: 0.0 }, margins: 0.0, size: 0.0, grow: s.flex_grow.max(0.0).min(MAX_FACTOR),
+        shrink: if f.old && w.t.boxes[b.i].node.is_none() { 0.0 } else { s.flex_shrink.max(0.0).min(MAX_FACTOR) }, soft: 0.0, frozen: false, moved: 0.0, cross: 0.0, known: false, align, stretch, definite: true, based: false, far: false, ascent: 0.0,
+    }
+    if f.row {
+        out.margins = x.margin.left + x.margin.right
+        if height is .Some(h) {
+            out.known = true
+            out.cross = h
+        }
+        let basis: Option<f32> = match s.flex_basis {
+            .Auto => x.width
+            .MaxContent => .None
+            .MinContent | .FitContent if x.ratio > 0.0 && out.known => .None
+            _ => item_width(mut w, b, s, .FlexBasis, .Some(f.inner.width), x)
+        }
+        let shaped = if out.known { Option<f32>.None } else { shape_width(mut w, b, Wish { width: .None, ..x }, f.inner.width - out.margins) }
+        out.base = if basis is .Some(size) { size } else if x.ratio > 0.0 && out.known { ratio_width(x, out.cross) } else if shaped is .Some(all) { all } else {
+            let own = asked_widths(mut w, b, s, x)
+            // In the flex box of old each has all the room there is, and what doesn't fit beside the others sticks out.
+            if f.old { own.max.min((f.inner.width - out.margins).max(own.min)) } else { own.max }
+        }
+        out.base = flex_calced(w, b, s, out.base, basis, .Width, .Some(f.inner.width), x.across)
+        out.bounds = x.wide
+        if s.min_width is .Auto && !gives_all(s, clips(s)) {
+            // A picture that only has a shape doesn't make room for the others.
+            out.bounds.least = if shaped is .Some(all) { hold(x.wide, all.min(x.width ?? all)) } else { flex_least(mut w, b, s, x, height) }
+        }
+        // Tables are never narrower than their columns.
+        if is_table(w.info[b.i].role) { out.bounds.least = out.bounds.least.max(inside_widths(mut w, b, s, .None).min + x.across) }
+        out.soft = (out.base - x.across).max(0.0)
+    } else {
+        out.margins = x.margin.top + x.margin.bottom
+        let room = (f.part ?? f.inner.width) - x.margin.left - x.margin.right
+        out.known = x.width is .Some(_) || (stretch && !f.wraps)
+        let basis: Option<f32> = match s.flex_basis {
+            .Auto => x.height
+            .MinContent | .MaxContent if w.is_crossed(b) => {
+                let all = w.heights_crossed(b)
+                .Some(if s.flex_basis is .MinContent { all.min } else { all.max })
+            }
+            .MaxContent => .None
+            _ => item_height(w, b, s, .FlexBasis, f.inner.height, x.down, x.margin)
+        }
+        out.definite = basis is .Some(_) || x.ratio > 0.0 && out.known
+        let shaped = shape_width(mut w, b, x, room)
+        let width = if x.width is .Some(own) && !is_fit_table(w, b, s) {
+            own
+        } else if out.known {
+            room
+        } else if shaped is .Some(all) {
+            all
+        } else {
+            // Sized by its content, an item is as wide as if it had no height of its own.
+            let own = asked_widths(mut w, b, s, if basis is .None { Wish { height: .None, ..x } } else { x })
+            widest_fit(w, b, own, x.across, room)
+        }
+        if x.width is .None { width = w.calced(b, .Width, width, .Some(f.inner.width), x.across) }
+        out.cross = hold(x.wide, width)
+        out.base = if basis is .Some(size) { size } else if x.ratio > 0.0 {
+            // By itself a picture is as wide as it is, whatever its height and the limits of that would make of it.
+            let free = if replaced && !out.known && shaped is .None { hold(x.wide, inside_widths(mut w, b, css.Style { height: .Auto, min_height: .Auto, max_height: .Auto, ..s }, .None).max + x.across) } else { out.cross }
+            ratio_height(x, free)
+        } else { auto_height(mut w, b, s, out.cross, basis_of) }
+        out.base = flex_calced(w, b, s, out.base, basis, .Height, f.inner.height, x.down)
+        bound_by_content(mut w, mut x, b, s, out.cross, basis_of)
+        out.wish.high = x.high
+        out.bounds = x.high
+        if s.min_height is .Auto && !gives_all(s, clips_down(s)) {
+            // How much room the content needs isn't up to the ratio, or items that fill it would hide it.
+            let least = if w.is_crossed(b) && w.follows(b, s.height) { w.least_length(b, s, s.height, x.down) } else if kind_of(w.d, w.t.boxes[b.i].node) is .Meter | .Progress || x.ratio > 0.0 && (replaced || x.height is .None && !w.outgrows_ratio(b, s)) { 0.0 } else if w.is_crossed(b) { w.heights_crossed(b).min } else { auto_height(mut w, b, if x.ratio > 0.0 { css.Style { aspect_ratio: .None, ..s } } else { s }, out.cross, basis_of) }
+            if x.ratio > 0.0 {
+                // An item with a height of its own only follows its ratio when the width is settled. A picture can get as small as it is by itself.
+                let width = if out.known || x.height is .None { out.cross } else if replaced { hold(x.wide, framed_widths(mut w, b, css.Style { height: .Auto, ..s }, Wish { height: .None, ..x }).min) } else { hold(x.wide, framed_widths(mut w, b, s, x).min) }
+                least = least.min(ratio_height(x, x.wide.most)).max(ratio_height(x, width))
+            }
+            out.bounds.least = w.calced(b, .MinHeight, least.min(x.height ?? least).min(x.high.most), f.inner.height, x.down).max(x.high.least)
+        }
+        out.soft = (out.base - x.down).max(0.0)
+    }
+    out
+}
+
+/// What an item wants to be before it grows or shrinks, once each `calc-size()` had its say. `basis` is there if its style alone
+/// decides it, and `room` is what percentages are of.
+priv fn flex_calced(w: Work, b: BoxId, s: css.Style, base: f32, basis: Option<f32>, p: css.Prop, room: Option<f32>, around: f32) -> f32 {
+    if !s.calculated || basis.is_some() && !(s.flex_basis is .Auto) { return base }
+    w.calced(b, .FlexBasis, if s.flex_basis is .Auto && basis is .None { w.calced(b, p, base, room, around) } else { base }, room, around)
+}
+
+/// How an item with this style stands in its line.
+priv fn align_of(s: css.Style, f: FlexBox) -> css.Align { if s.align_self == .Auto { f.align } else { s.align_self } }
+
+/// Whether an item takes the cross size of its line.
+priv fn is_stretched(s: css.Style, f: FlexBox) -> bool {
+    if f.row && s.height is .Stretch && f.inner.height is .None { return true }
+    let (before, after) = ends(s.margin, !f.row, false)
+    align_of(s, f) is .Normal | .Stretch
+        && (if f.row { s.height } else { s.width }) is .Auto && !(before is .Auto || after is .Auto)
+}
+
+/// The height of an item in a row, where it is settled before the width.
+priv fn known_height(w: Work, b: BoxId, x: Wish, f: FlexBox, stretch: bool) -> Option<f32> {
+    if !f.row { return .None }
+    if x.height is .Some(h) { return .Some(hold(x.high, h)) }
+    let .Some(h) = f.inner.full() else { return .None }
+    if stretch && !f.wraps { .Some(hold(x.high, w.calced(b, .Height, h - x.margin.top - x.margin.bottom, .Some(h), x.down))) } else { .None }
+}
+
+/// Notes the height of an item that is settled before its width, which may go by that: columns of a flex box wrap then.
+priv fn settle_height(mut w: Work, b: BoxId, s: css.Style, mut x: Wish, height: Option<f32>, basis: Option<f32>) {
+    let .Some(h) = height else { return }
+    x.inside = .Some(h - x.down)
+    if is_by_content(s.width) && x.ratio == 0.0 && (basis.is_some() || !(s.width is .FitContent)) { x.width = item_width(mut w, b, s, .Width, basis, x) }
+}
+
+/// Whether an item is a field whose length goes by that of the container, and which gets as short as that wants: only what isn't in percent stays.
+priv fn Work.follows(w: Work, b: BoxId, length: css.Size) -> bool {
+    let n = w.t.boxes[b.i].node
+    w.t.boxes[b.i].kind == .Replaced && !w.is_picture(b) && (has_percent(length) && !(kind_of(w.d, n) is .Moment | .Check | .Radio) || w.d.nodes[n.i].tag is .Progress | .Meter)
+}
+
+/// Whether an item without a limit may shrink to nothing, whatever is in it: where that is cut off, or has no say.
+priv fn gives_all(s: css.Style, is_cut: bool) -> bool { is_cut || hides_height(s) }
+
+/// 4.5: `min-width: auto` for an item in a row.
+priv fn flex_least(mut w: Work, b: BoxId, s: css.Style, x: Wish, height: Option<f32>) -> f32 {
+    if !w.is_crossed(b) && w.follows(b, s.width) { return w.least_length(b, s, s.width, x.across).max(x.wide.least) }
+    let asked = std.mem.replace(mut w.least, true)
+    let least = framed_widths(mut w, b, s, x).min
+    if x.ratio > 0.0 && height is .Some(h) {
+        let by_ratio = ratio_width(x, h)
+        least = if w.t.boxes[b.i].kind == .Replaced { by_ratio } else { (inside_widths(mut w, b, s, x.inside).min + x.across).max(by_ratio) }
+    }
+    w.least = asked
+    w.calced(b, .MinWidth, least.min(x.width ?? least).min(x.wide.most), .None, x.across).max(x.wide.least)
+}
+
+/// 9.7: grows or shrinks the items of a line until they fill `room`, which is without the gaps.
+priv fn flex_lengths(mut items: Vec<FlexItem>, from: u64, to: u64, room: f32) {
+    let wanted = 0.0f32
+    for i in from..to { wanted += hold(items[i].bounds, items[i].base) + items[i].margins }
+    let grows = wanted < room
+    for i in from..to {
+        let x = items[i]
+        let size = hold(x.bounds, x.base)
+        x.frozen = if grows { x.grow == 0.0 || x.base > size } else { x.shrink == 0.0 || x.base < size }
+        x.size = if x.frozen { size } else { x.base }
+        items[i] = x
+    }
+    let start: Option<f32> = .None
+    // Each round freezes an item or is the last. The limit is for lines that a hostile page made up.
+    for _ in 0..1000u32 {
+        let left = room
+        let factors = 0.0f32
+        let weights = 0.0f32
+        for i in from..to {
+            let x = items[i]
+            left -= x.margins + if x.frozen { x.size } else { x.base }
+            if x.frozen { continue }
+            factors += if grows { x.grow } else { x.shrink }
+            weights += if grows { x.grow } else { x.shrink * x.soft }
+        }
+        let first = start ?? left
+        start = .Some(first)
+        if factors < 1.0 && (first * factors).abs() < left.abs() { left = in_64ths(first * factors) }
+        let total = 0.0f32
+        // From the last one on, each gets its part of what is still there, as in Chrome.
+        for k in from..to {
+            let i = from + to - 1 - k
+            let x = items[i]
+            if x.frozen { continue }
+            let weight = if grows { x.grow } else { x.shrink * x.soft }
+            let part = if weights > 0.0 { near_share(left, weight, weights) } else { 0.0 }
+            left -= part
+            weights -= weight
+            let aim = x.base + part
+            x.size = hold(x.bounds, aim)
+            x.moved = x.size - aim
+            total += x.moved
+            items[i] = x
+        }
+        let frozen: u32 = 0
+        for i in from..to {
+            let x = items[i]
+            if !x.frozen && ((total > 0.0 && x.moved > 0.0) || (total < 0.0 && x.moved < 0.0)) {
+                items[i].frozen = true
+                frozen += 1
+            }
+        }
+        if frozen == 0 { return }
+    }
+}
+
+/// Part `k` of `parts` like it that make up `free`, so that each ends at the closest 64th. Nothing without any.
+priv fn step_of(free: f32, k: u64, parts: u64) -> f32 {
+    if parts == 0 { 0.0 } else { near_share(free, (k + 1).to_f32(), parts.to_f32()) - near_share(free, k.to_f32(), parts.to_f32()) }
+}
+
+/// 9.4: the cross size of a line whose items have theirs, and where the baselines are that they go by.
+priv fn flex_line_cross(mut l: FlexLine, items: Vec<FlexItem>, row: bool) {
+    let (first_rest, last_rest) = (-NO_LIMIT, -NO_LIMIT)
+    for i in l.from..l.to {
+        let x = items[i]
+        let size = x.cross + if row { x.wish.margin.top + x.wish.margin.bottom } else { x.wish.margin.left + x.wish.margin.right }
+        if !x.based { l.cross = l.cross.max(size) } else if x.far {
+            l.last = l.last.max(x.ascent)
+            last_rest = last_rest.max(size - x.ascent)
+        } else {
+            l.first = l.first.max(x.ascent)
+            first_rest = first_rest.max(size - x.ascent)
+        }
+    }
+    l.cross = l.cross.max(l.first + first_rest).max(l.last + last_rest)
+}
+
+/// 9.4: the cross size of an item whose main size is settled, and its baseline.
+priv fn flex_cross(mut w: Work, mut x: FlexItem, s: css.Style, f: FlexBox) {
+    let ratio = x.wish.ratio > 0.0
+    if f.row {
+        // Its captions have other lines at another width.
+        let (was, now) = (w.captions(x.b), if is_table(w.info[x.b.i].role) { w.captions_at(x.b, x.size) } else { (0.0f32, 0.0f32) })
+        if now != was {
+            x.wish.margin.top += now.0 - was.0
+            x.wish.margin.bottom += now.1 - was.1
+            x.cross = known_height(w, x.b, x.wish, f, x.stretch) ?? x.cross
+        }
+        bound_by_content(mut w, mut x.wish, x.b, w.style(x.b), x.size, f.inner.width)
+        if x.known { x.cross = hold(x.wish.high, x.cross) }
+    }
+    if !f.row {
+        if ratio && !x.known {
+            x.cross = hold(x.wish.wide, if x.wish.height is .Some(_) { width_by_height(mut w, x.b, w.style(x.b), x.wish, x.size) } else { ratio_width(x.wish, x.size) })
+        } else if !x.known && w.info[x.b.i].fills && f.inner.height is .Some(_) {
+            // The pictures in it are as wide as the height makes them that it got.
+            let own = inside_widths(mut w, x.b, w.style(x.b), .Some((x.size - x.wish.down).max(0.0)))
+            let room = f.inner.width - x.wish.margin.left - x.wish.margin.right
+            x.cross = hold(x.wish.wide, (own.max + x.wish.across).min(room.max(own.min + x.wish.across)))
+        }
+    } else if !x.known {
+        let s = w.style(x.b)
+        let least = if ratio && (!w.outgrows_ratio(x.b, s) || w.t.boxes[x.b.i].kind == .Replaced) { 0.0 } else { auto_height(mut w, x.b, s, x.size, f.inner.width) }
+        x.cross = hold(x.wish.high, w.calced(x.b, .Height, if ratio { least.max(ratio_height(x.wish, x.size)) } else { least }, f.inner.height, x.wish.down))
+    }
+    flex_foot(mut w, mut x, s, f)
+}
+
+/// The baseline of an item that goes by one, once it has its cross size.
+priv fn flex_foot(mut w: Work, mut x: FlexItem, s: css.Style, f: FlexBox) {
+    if !(x.align is .Baseline | .LastBaseline) { return }
+    let (before, after) = ends(x.wish.margin, !f.row, f.cross_back)
+    if f.row || w.turns { w.place(x.b, flex_space(w, x, f, x.cross, hold(x.wish.high, x.base))) }
+    let base = foot(mut w, x.b, s, x.align == .LastBaseline, !f.row)
+    x.based = true
+    x.far = (x.align == .LastBaseline) != base.other
+    x.ascent = if x.far != f.cross_back { x.cross - base.at } else { base.at } + if x.far { after } else { before }
+}
+
+/// The room an item gets. Its height is fixed only where the box wouldn't come to it by itself, or
+/// where percentages inside have to know it. `natural` is what it comes to in a column.
+priv fn flex_space(w: Work, x: FlexItem, f: FlexBox, cross: f32, natural: f32) -> Space {
+    let height = if f.row { cross } else { x.size }
+    let own = if f.row {
+        !(x.known || x.stretch || x.wish.ratio > 0.0)
+    } else if x.wish.height is .Some(h) {
+        x.definite && hold(x.wish.high, h) == height
+    } else {
+        !x.definite && f.inner.height is .None && x.wish.ratio == 0.0 && (natural - height).abs() < 0.01
+    }
+    // A box doesn't know what its `flex-basis` makes of its height.
+    if own && !f.row && w.c.styles[w.t.boxes[x.b.i].style].calculated { own = false }
+    let set = w.heights_set(x.b)
+    let relative = needs_room(set.0) || needs_room(set.1) || needs_room(set.2)
+    Space {
+        width: f.inner.width, height: if relative { f.inner.height } else { .None },
+        fixed_width: .Some(if f.row { x.size } else { cross }), fixed_height: if own { .None } else { .Some(height) },
+        // One that is as high as its ratio and its content make it is no more than its ratio for percentages in it.
+        loose: if f.row { x.wish.ratio > 0.0 && !x.known && cross == x.cross } else { !own && f.inner.height is .None && !x.definite },
+    }
+}
+
+/// Lays out an item for good, and answers where in its line it goes.
+priv fn flex_place(mut w: Work, item: FlexItem, f: FlexBox, l: FlexLine) -> f32 {
+    let x = item
+    let (before, after) = ends(x.wish.margin, !f.row, f.cross_back)
+    fill_line(mut w, mut x, f, l.cross - before - after)
+    let cross = if !x.stretch { if f.row || x.known || x.wish.ratio > 0.0 || l.cross <= f.inner.width { x.cross } else { fit_line(mut w, x, l.cross - before - after) } } else if f.row {
+        hold(x.wish.high, w.calced(x.b, .Height, l.cross - before - after, f.inner.height, x.wish.down))
+    } else { hold(x.wish.wide, w.calced(x.b, .Width, l.cross - before - after, .Some(f.inner.width), x.wish.across)) }
+    let natural = if f.row || cross == x.cross || x.definite { x.base } else { auto_height(mut w, x.b, w.style(x.b), cross, f.inner.width) }
+    w.place(x.b, flex_space(w, x, f, cross, hold(x.wish.high, natural)))
+    let room = l.cross - cross - before - after
+    let (auto_before, auto_after) = ends(x.autos, !f.row, f.cross_back)
+    before + if auto_before || auto_after {
+        if room < 0.0 {
+            if f.wrap_reverse { room } else { 0.0 }
+        } else if auto_before {
+            if auto_after { in_64ths(room / 2.0) } else { room }
+        } else {
+            0.0
+        }
+    } else if x.based {
+        if x.far { room - l.last + x.ascent } else { l.first - x.ascent }
+    } else {
+        flex_align(f, x.align, w.starts_back(x.b, w.info[x.b.i].now), room)
+    }
+}
+
+/// In the end `stretch` as the cross size of an item, or as a limit of that, means the `room` in its line, however much the container has.
+priv fn fill_line(mut w: Work, mut x: FlexItem, f: FlexBox, room: f32) {
+    let s = w.style(x.b)
+    let (size, least, most) = if f.row { (s.height, s.min_height, s.max_height) } else { (s.width, s.min_width, s.max_width) }
+    if size is .Stretch { x.stretch = true }
+    if !(least is .Stretch || most is .Stretch) { return }
+    let (bounds, basis, around) = if f.row { (x.wish.high, f.inner.height, x.wish.down) } else { (x.wish.wide, Option<f32>.Some(f.inner.width), x.wish.across) }
+    let was_held = x.cross >= bounds.most
+    if least is .Stretch { bounds.least = w.calced(x.b, if f.row { .MinHeight } else { .MinWidth }, room, basis, around).max(around) }
+    if most is .Stretch { bounds.most = w.calced(x.b, if f.row { .MaxHeight } else { .MaxWidth }, room, basis, around) }
+    if f.row { x.wish.high = bounds } else { x.wish.wide = bounds }
+    if x.stretch { return }
+    // What the container held is as large again as it wanted to be.
+    let own = (if f.row { x.wish.height } else { x.wish.width }) ?? if !was_held { x.cross } else if f.row { auto_height(mut w, x.b, s, x.size, f.inner.width) } else { fit_line(mut w, x, room) }
+    x.cross = hold(bounds, own)
+    x.known = true
+}
+
+/// The width of an item in a column that goes by its content, where something else made its line wider than the container.
+priv fn fit_line(mut w: Work, x: FlexItem, room: f32) -> f32 {
+    let own = content_widths(mut w, x.b, w.style(x.b), x.wish)
+    hold(x.wish.wide, widest_fit(w, x.b, own, x.wish.across, room))
+}
+
+/// Where in `room` a box goes by its `align-self`. `back` as in `Work.starts_back`.
+priv fn flex_align(f: FlexBox, align: css.Align, back: (bool, bool), room: f32) -> f32 {
+    let turned = if f.row { back.1 } else { back.0 != f.rtl }
+    match align.with(room) {
+        .Center | .AnchorCenter => in_64ths(room / 2.0)
+        .FlexEnd => room
+        .Start | .Baseline if f.wrap_reverse => room
+        .End | .LastBaseline if !f.wrap_reverse => room
+        .SelfStart if f.wrap_reverse != turned => room
+        .SelfEnd if f.wrap_reverse == turned => room
+        _ => 0.0
+    }
+}
+
+// --- What others ask ----------------------------------------------------------------------------
+
+/// Whether the columns of a flex box wrap where its height ends, so that this decides how wide it is.
+fn wraps_down(s: css.Style) -> bool { s.display is .Flex | .InlineFlex && s.flex_direction is .Column | .ColumnReverse && s.flex_wrap != .Nowrap }
+
+/// The min-content and max-content widths of the inside of `b`.
+pub fn Work.flex_widths(mut w: Work, b: BoxId) -> Widths { flex_widths_at(mut w, b, .None) }
+
+/// The same when the height of the content box is settled by something else than the style.
+priv fn flex_widths_at(mut w: Work, b: BoxId, settled: Option<f32>) -> Widths {
+    let s = w.style(b)
+    w.frame(b, s, 0.0)
+    let (_, down) = w.around(b)
+    let height = settled
+    if height is .None { height = w.own_height(b) }
+    let f = flex_box(s, Inner { width: 0.0, height })
+    let gap = gap_size(w.c, s.column_gap, 0.0)
+    let sum = Widths { min: 0.0, max: 0.0 }
+    let most = Widths { min: 0.0, max: 0.0 }
+    let before = 0.0f32
+    let ordered = ordered_items(w, b)
+    let each: Vec<f32> = []
+    for i in ordered {
+        let x = flex_widths_of(mut w, i, f)
+        each.push(x.max)
+        sum = Widths { min: sum.min + before + x.min, max: sum.max + before + x.max }
+        most = Widths { min: most.min.max(x.min), max: most.max.max(x.max) }
+        before = gap
+    }
+    if f.row {
+        if f.shared > 1 { return Widths { min: most.min, max: least_room(each, gap, f.shared).max(most.min) } }
+        return if f.wraps { Widths { min: most.min, max: sum.max.max(most.min) } } else { Widths { min: sum.min.max(0.0), max: sum.max.max(0.0) } }
+    }
+    let around = w.info[b.i].held
+    // Items that line up by their baselines can make a column wider than each of them.
+    let based = ordered.any({ i => align_of(w.c.styles[w.t.boxes[i.i].style], f) is .Baseline | .LastBaseline })
+    if !f.wraps || w.least || (height is .None && !is_fixed(s.max_height) && (around.is_none() || s.max_height is .Auto) && f.shared < 2 && !based) || each.len() == 0 { return most }
+    // 9.9.2: the columns that fit the height, side by side.
+    let at = FlexBox { asks: true, ..flex_box(s, Inner { width: most.max, height, around }) }
+    let items: Vec<FlexItem> = []
+    for i in ordered { items.push(flex_item(mut w, i, at)) }
+    let room = height ?? held_height(w, s, at.inner, NO_LIMIT, down)
+    let lines = flex_lines(items, at, gap_size(w.c, s.row_gap, height ?? 0.0), room)
+    let columns = gap * (lines.len() - 1).to_f32()
+    for l in mut lines {
+        for i in l.from..l.to {
+            items[i].size = hold(items[i].bounds, items[i].base)
+            items[i].cross = each[i] - items[i].wish.margin.left - items[i].wish.margin.right
+            flex_foot(mut w, mut items[i], s, at)
+        }
+        flex_line_cross(mut l, items, false)
+        columns += l.cross
+    }
+    Widths { min: most.min, max: columns.max(most.min) }
+}
+
+/// 9.9.3: what an item adds to the width of its container, with its margins. An item that can't grow
+/// adds no more than its flex basis, and one that can't shrink no less.
+priv fn flex_widths_of(mut w: Work, b: BoxId, f: FlexBox) -> Widths {
+    let s = w.style(b)
+    if w.is_crossed(b) { w.hold_height(b, f.inner.height) }
+    let x = item_wish(mut w, b, s, .None, f.inner.height)
+    let margins = x.margin.left + x.margin.right
+    let height = known_height(w, b, x, f, is_stretched(s, f))
+    settle_height(mut w, b, s, mut x, height, .None)
+    let own = wished_widths(mut w, b, s, x, height)
+    let out = bound_widths(mut w, b, s, x, own)
+    w.unsettle(b)
+    let (least, yields) = (x.wide.least, gives_way(w, b, s))
+    if f.row {
+        if s.min_width is .Auto && !gives_all(s, clips(s)) { x.wide.least = flex_least(mut w, b, s, x, height) }
+        let basis: Option<f32> = if s.flex_basis is .Auto { x.width } else { w.sized(s, s.flex_basis, .None, x.across) }
+        if basis is .Some(size) {
+            let held = Bounds { least: if s.flex_shrink == 0.0 { size } else { 0.0 }, most: if s.flex_grow == 0.0 { size } else { NO_LIMIT } }
+            // The least width of lines that may break is that of the widest item, no matter its basis.
+            out = Widths { min: if f.wraps { out.min } else { hold(held, out.min) }, max: hold(held, out.max) }
+            // A picture of a size that never shrinks doesn't, whatever part of the container is its limit.
+            yields = yields && (f.wraps || s.flex_shrink > 0.0)
+        }
+        out = bound_widths(mut w, b, s, x, out)
+    }
+    Widths { min: (if yields { least } else { out.min }) + margins, max: out.max + margins }
+}
+
+/// 8.5: the baseline of a placed container is that of the items with one on its first (or last) line,
+/// or else of the first (or last) item there. The first is the one at the top or where the text
+/// begins, also when the items run backwards.
+priv fn flex_baseline(mut w: Work, b: BoxId, s: css.Style, last: bool) -> Option<f32> {
+    let f = flex_box(s, Inner { width: 0.0, height: .None })
+    let items = ordered_items(w, b)
+    if items.len() == 0 { return .None }
+    let from: u64 = 0
+    let to = items.len()
+    if f.wraps {
+        for n in 1..items.len() {
+            // An item that isn't past the one before it starts a line.
+            let (one, two) = if f.main_back { (items[n].i, items[n - 1].i) } else { (items[n - 1].i, items[n].i) }
+            let past = if f.row { w.t.boxes[two].x - w.t.boxes[one].x - w.t.boxes[one].width } else { w.t.boxes[two].y - w.t.boxes[one].y - w.t.boxes[one].height }
+            if past > -0.01 { continue }
+            if last == f.wrap_reverse {
+                to = n
+                break
+            }
+            from = n
+        }
+    }
+    if f.row {
+        // Those at the start of the line come first for the first one, and those at its end for the last.
+        for far in [last, !last] {
+            for n in from..to {
+                let x = w.style(items[n])
+                let align = align_of(x, f)
+                if !(align is .Baseline | .LastBaseline) || x.margin.top is .Auto || x.margin.bottom is .Auto { continue }
+                let base = foot(mut w, items[n], s, align == .LastBaseline, false)
+                if ((align == .LastBaseline) != base.other) == far { return .Some(top_of(w, items[n]) + base.at) }
+            }
+        }
+    }
+    let found = items[if last != f.reverse { to - 1 } else { from }]
+    .Some(top_of(w, found) + item_baseline(mut w, found, goes_by_middle(s), last))
+}

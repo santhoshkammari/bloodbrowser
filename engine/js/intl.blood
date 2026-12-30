@@ -1,0 +1,609 @@
+/// `Intl`: its classes, the options and locales they take, and the text they make. Each formatter
+/// has a file of its own, and so has Date.
+namespace js
+
+@derive(Copy)
+pub enum IntlFn {
+    /// `Date(...)` and `new Date(...)`
+    NewDate
+    Date(DateStatic)
+    DateMethod(DateMethod)
+    /// `Date.prototype[Symbol.toPrimitive]`
+    DateToPrimitive
+    Static(IntlStatic)
+    New(IntlClass)
+    SupportedLocales(IntlClass)
+    LocaleGet(LocaleGetter)
+    LocaleMethod(LocaleMethod)
+    Number(NumberFormatFn)
+    DateFormat(DateFormatFn)
+    Plural(PluralFn)
+    List(ListFn)
+    Relative(RelativeFn)
+    Names(NamesFn)
+    Segmenter(SegmenterFn)
+    Collator(CollatorFn)
+    /// `String.prototype.toLocaleLowerCase` and `toLocaleUpperCase`
+    LowerText
+    UpperText
+}
+
+/// The classes of `Intl`, in the order of their prototypes in `Proto`.
+@derive(Copy, Eq, js.Builtins)
+pub enum IntlClass {
+    @js.Builtins(name: "Collator") Collator
+    @js.Builtins(name: "DateTimeFormat") DateTimeFormat
+    @js.Builtins(name: "NumberFormat") NumberFormat
+    @js.Builtins(name: "PluralRules") PluralRules
+    @js.Builtins(name: "RelativeTimeFormat") RelativeTimeFormat
+    @js.Builtins(name: "ListFormat") ListFormat
+    @js.Builtins(name: "Segmenter") Segmenter
+    @js.Builtins(name: "Locale", length: 1) Locale
+    @js.Builtins(name: "DisplayNames", length: 2) DisplayNames
+}
+
+@derive(Copy, js.Builtins)
+@js.Builtins(length: 1)
+pub enum IntlStatic { GetCanonicalLocales, SupportedValuesOf }
+
+/// What an object of `Intl` knows, in `Vm.intls`.
+@derive(Default)
+pub struct IntlCell {
+    pub data: IntlData = .None
+    /// The function its getter `format` or `compare` gives, once a script has asked for it. For segments,
+    /// the text they are of.
+    pub bound: Value = UNDEFINED
+    /// Where an iterator over segments has come to.
+    pub at: u64 = 0
+}
+
+pub enum IntlData {
+    None
+    Locale(LocaleTag)
+    Number(NumberFormat)
+    Date(DateFormat)
+    Plural(PluralRules)
+    List(ListFormat)
+    Relative(RelativeTimeFormat)
+    Names(DisplayNames)
+    Segmenter(Segmenter)
+    Segments(Segments)
+    Collator(Collator)
+}
+
+pub fn IntlClass.title(c: IntlClass) -> str { IntlClass.name(IntlClass.index(c)) }
+
+pub fn IntlClass.proto(c: IntlClass) -> Proto { Proto.at(Proto.index(.IntlCollator) + IntlClass.index(c)) }
+
+pub fn Vm.new_intl(mut vm: Vm, proto: Object, class: IntlClass, move data: IntlData) -> Value {
+    vm.debt += 512
+    let id = vm.intls.add(IntlCell { data: move data })
+    vm.add_obj(proto, .Intl { class, id }, EXTENSIBLE).value()
+}
+
+/// The function a getter such as `format` of formatter `id` gives: the same one every time.
+pub fn Vm.bound_method(mut vm: Vm, id: u32, this: Value, length: u64, call: Native) -> Value {
+    if vm.intls.cells[id].bound.is_undefined() {
+        vm.intls.cells[id].bound = vm.new_native_with("", length, call, this).value()
+    }
+    vm.intls.cells[id].bound
+}
+
+/// The number in `Vm.intls` of `this`, which has to be of `class`.
+priv fn intl_this(mut p: page.Page, this: Value, class: IntlClass, method: str) -> u32 fails { Throw } {
+    if this.is_obj() && p.vm.objs[this.index()].kind is .Intl { class: own, id } && own == class { return id }
+    fail wrong_receiver(mut p, "Intl.${class.title()}.prototype.$method", this)
+}
+
+priv fn intl_call(mut p: page.Page, f: IntlFn, this: Value, a: Args) -> Value fails { Throw } {
+    match f {
+        .NewDate => date_construct(mut p, a)?
+        .Date(x) => date_static(mut p, x, a)?
+        .DateMethod(x) => date_method(mut p, x, this, a)?
+        .DateToPrimitive => date_to_primitive(mut p, this, a)?
+        .Static(x) => intl_static(mut p, x, a)?
+        .New(x) => intl_construct(mut p, x, a)?
+        .SupportedLocales(x) => {
+            let asked = intl_locales(mut p, p.vm.arg(a, 0))?
+            let o = intl_options(mut p, p.vm.arg(a, 1), x)?
+            let _ = option_choice<LocaleMatcher>(mut p, o, "localeMatcher")?
+            p.vm.text_list([t.text() for t in asked if locale_is_known(t)])
+        }
+        .LocaleGet(x) => locale_get(mut p, x, this)?
+        .LocaleMethod(x) => locale_method(mut p, x, this)?
+        .Number(x) => number_format_call(mut p, x, this, a)?
+        .DateFormat(x) => date_format_call(mut p, x, this, a)?
+        .Plural(x) => plural_rules_call(mut p, x, this, a)?
+        .List(x) => list_format_call(mut p, x, this, a)?
+        .Relative(x) => relative_time_call(mut p, x, this, a)?
+        .Names(x) => display_names_call(mut p, x, this, a)?
+        .Segmenter(x) => segmenter_call(mut p, x, this, a)?
+        .Collator(x) => collator_call(mut p, x, this, a)?
+        .LowerText | .UpperText => intl_case(mut p, this, p.vm.arg(a, 0), f is .UpperText)?
+    }
+}
+
+priv fn init_intl(mut p: page.Page) {
+    init_date(mut p)
+    define_method(mut p, p.vm.proto(.Date), "toLocaleString", 0, .Intl(.DateFormat(.DateText)))
+    define_method(mut p, p.vm.proto(.Date), "toLocaleDateString", 0, .Intl(.DateFormat(.DayText)))
+    define_method(mut p, p.vm.proto(.Date), "toLocaleTimeString", 0, .Intl(.DateFormat(.TimeText)))
+    define_method(mut p, p.vm.proto(.Number), "toLocaleString", 0, .Intl(.Number(.NumberText)))
+    define_method(mut p, p.vm.proto(.BigInt), "toLocaleString", 0, .Intl(.Number(.BigIntText)))
+    define_method(mut p, p.vm.proto(.String), "toLocaleLowerCase", 0, .Intl(.LowerText))
+    define_method(mut p, p.vm.proto(.String), "toLocaleUpperCase", 0, .Intl(.UpperText))
+    run_builtin(mut p, "intl", INTL_SCRIPT, [("typedLength", .Data(.Typed(.Helper(.TypedLength))))])
+}
+
+priv fn intl_case(mut p: page.Page, this: Value, locales: Value, is_upper: bool) -> Value fails { Throw } {
+    let s = text_this(mut p, this, if is_upper { "toLocaleUpperCase" } else { "toLocaleLowerCase" })?
+    let asked = intl_locales(mut p, locales)?
+    let language = if asked.is_empty() { p.vm.locale.split("-")[0].clone() } else { asked[0].language.clone() }
+    if language is "tr" | "az" {
+        // İ and i are one letter there, I and ı another.
+        // shortcut: UTF-8 can't hold half a surrogate pair, go by units if Turkish pages have those
+        let text = p.vm.text(s)
+        text = if is_upper { text.replace("i", "İ") } else { text.replace("I\u{307}", "i").replace("İ", "i").replace("I", "ı") }
+        s = p.vm.new_str(move text)
+    } else if language == "el" && is_upper || language == "lt" {
+        s = p.vm.new_str(layout.cased(p.vm.text(s), if is_upper { .Uppercase } else { .Lowercase }, if is_upper && language == "el" { .Greek } else { .Lithuanian }))
+    }
+    if is_upper { p.vm.upper(s).value() } else { p.vm.lower(s).value() }
+}
+
+/// Makes `Intl`, when a script asks for it the first time.
+pub fn make_intl(mut p: page.Page) {
+    p.vm.has_intl = true
+    let intl = p.vm.new_object()
+    p.vm.define(p.vm.global, Name.Intl.key(), intl.value(), HIDDEN)
+    define_methods<IntlStatic>(mut p, intl, { f => .Intl(.Static(f)) })
+    define_tag(mut p, intl, "Intl")
+    for i in 0..IntlClass.count() {
+        let class = IntlClass.at(i)
+        let name = class.title()
+        let ctor = make_class(mut p, name, IntlClass.length(i), class.proto(), .Intl(.New(class)))
+        p.vm.define(intl, p.vm.key(name), ctor.value(), HIDDEN)
+        if class != .Locale { define_method(mut p, ctor, "supportedLocalesOf", 1, .Intl(.SupportedLocales(class))) }
+        define_tag(mut p, p.vm.proto(class.proto()), "Intl.$name")
+    }
+    define_methods<LocaleMethod>(mut p, p.vm.proto(.IntlLocale), { f => .Intl(.LocaleMethod(f)) })
+    define_getters<LocaleGetter>(mut p, p.vm.proto(.IntlLocale), { f => .Intl(.LocaleGet(f)) })
+    init_number_format(mut p)
+    init_date_format(mut p)
+    define_methods<PluralFn>(mut p, p.vm.proto(.IntlPluralRules), { f => .Intl(.Plural(f)) })
+    define_methods<ListFn>(mut p, p.vm.proto(.IntlListFormat), { f => .Intl(.List(f)) })
+    define_methods<RelativeFn>(mut p, p.vm.proto(.IntlRelativeTimeFormat), { f => .Intl(.Relative(f)) })
+    define_methods<NamesFn>(mut p, p.vm.proto(.IntlDisplayNames), { f => .Intl(.Names(f)) })
+    init_segmenter(mut p)
+    init_collator(mut p)
+    p.vm.make_host(intl, web.INTL, 0)
+    p.vm.objs[intl.id].flags |= EXOTIC
+}
+
+priv fn intl_construct(mut p: page.Page, class: IntlClass, a: Args) -> Value fails { Throw } {
+    let is_old = class is .Collator | .DateTimeFormat | .NumberFormat
+    if a.new_target.is_undefined() && !is_old {
+        fail type_error(mut p, "Constructor Intl.${class.title()} requires 'new'")
+    }
+    if class == .Locale { return locale_construct(mut p, a)? }
+    let proto = proto_from(mut p, a.new_target, class.proto())?
+    let locales = p.vm.arg(a, 0)
+    let options = p.vm.arg(a, 1)
+    let data: IntlData = match class {
+        .NumberFormat => .Number(number_format_new(mut p, locales, options)?)
+        .DateTimeFormat => .Date(date_format_new(mut p, locales, options, .Any, .Date, .None)?)
+        .PluralRules => .Plural(plural_rules_new(mut p, locales, options)?)
+        .ListFormat => .List(list_format_new(mut p, locales, options)?)
+        .RelativeTimeFormat => .Relative(relative_time_new(mut p, locales, options)?)
+        .DisplayNames => .Names(display_names_new(mut p, locales, options)?)
+        .Segmenter => .Segmenter(segmenter_new(mut p, locales, options)?)
+        .Collator => .Collator(collator_new(mut p, locales, options)?)
+        .Locale => .None
+    }
+    p.vm.new_intl(proto, class, move data)
+}
+
+priv fn intl_static(mut p: page.Page, f: IntlStatic, a: Args) -> Value fails { Throw } {
+    let v = p.vm.arg(a, 0)
+    match f {
+        .GetCanonicalLocales => {
+            let tags = intl_locales(mut p, v)?
+            p.vm.text_list([t.text() for t in tags])
+        }
+        .SupportedValuesOf => {
+            let key = to_text(mut p, v)?
+            let list: Vec<str> = match key {
+                "calendar" => [c.clone() for c in CALENDARS]
+                "collation" => ["emoji", "eor", "pinyin", "stroke"]
+                "currency" => currency_codes()
+                "timeZone" => zone_names()
+                "unit" => unit_names()
+                "numberingSystem" => numbering_names()
+                _ => { fail range_error(mut p, "Invalid key : $key") }
+            }
+            p.vm.text_list(list)
+        }
+    }
+}
+
+/// An object with these properties, for `resolvedOptions`.
+pub fn Vm.text_object(mut vm: Vm, list: [(str, str)]) -> Object {
+    let o = vm.new_object()
+    for (name, text) in list { vm.put_text(o, name, text) }
+    o
+}
+
+/// An array of strings.
+pub fn Vm.text_list(mut vm: Vm, list: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for s in list { out.push(vm.new_str(s.clone()).value()) }
+    vm.new_array(move out).value()
+}
+
+// --- Options ------------------------------------------------------------------------------------
+
+/// The options a script gave to a class of `Intl`; no object when it gave none.
+@derive(Copy)
+pub struct IntlOptions {
+    pub o: Object
+    pub class: IntlClass
+}
+
+priv fn intl_options(mut p: page.Page, v: Value, class: IntlClass) -> IntlOptions fails { Throw } {
+    if v.is_undefined() { return IntlOptions { o: NO_OBJECT, class } }
+    IntlOptions { o: to_object(mut p, v)?, class }
+}
+
+/// What constructors start with: the locales a script asks for, and its options.
+priv fn intl_start(mut p: page.Page, locales: Value, options: Value, class: IntlClass) -> (Vec<LocaleTag>, IntlOptions) fails { Throw } {
+    let asked = intl_locales(mut p, locales)?
+    // The newer classes take nothing but an object.
+    let is_strict = class is .ListFormat | .Segmenter | .DisplayNames
+    if is_strict && !options.is_undefined() && !options.is_obj() { fail type_error(mut p, "Incorrect options information provided") }
+    let o = intl_options(mut p, options, class)?
+    let _ = option_choice<LocaleMatcher>(mut p, o, "localeMatcher")?
+    (asked, o)
+}
+
+priv fn option_value(mut p: page.Page, o: IntlOptions, name: str) -> Value fails { Throw } {
+    if o.o.is_none() { return UNDEFINED }
+    let k = p.vm.key(name)
+    get(mut p, o.o, k)?
+}
+
+priv fn option_text(mut p: page.Page, o: IntlOptions, name: str) -> Option<str> fails { Throw } {
+    let v = option_value(mut p, o, name)?
+    if v.is_undefined() { .None } else { .Some(to_text(mut p, v)?) }
+}
+
+priv fn option_bool(mut p: page.Page, o: IntlOptions, name: str) -> Option<bool> fails { Throw } {
+    let v = option_value(mut p, o, name)?
+    if v.is_undefined() { .None } else { .Some(p.vm.to_bool(v)) }
+}
+
+/// An option that takes one of the names in `T`.
+priv fn option_choice<T: Builtins>(mut p: page.Page, o: IntlOptions, name: str) -> Option<T> fails { Throw } {
+    let v = option_value(mut p, o, name)?
+    if v.is_undefined() { .None } else { .Some(option_named<T>(mut p, v, o.class, name)?) }
+}
+
+/// The variant of `T` that `v` names.
+priv fn option_named<T: Builtins>(mut p: page.Page, v: Value, class: IntlClass, name: str) -> T fails { Throw } {
+    let text = to_text(mut p, v)?
+    for i in 0..T.count() { if T.name(i) == text { return T.at(i) } }
+    fail range_error(mut p, "Value $text out of range for Intl.${class.title()} options property $name")
+}
+
+/// `v` as a whole number between `low` and `high`, or nothing when it is `undefined`.
+priv fn option_whole(mut p: page.Page, v: Value, name: str, low: u64, high: u64) -> Option<u64> fails { Throw } {
+    if v.is_undefined() { return .None }
+    let x = to_number(mut p, v)?
+    if !(x >= low.to_f64() && x <= high.to_f64()) { fail range_error(mut p, "$name value is out of range.") }
+    .Some(x.to_u64())
+}
+
+/// An option that is a type of a keyword, such as `calendar`.
+priv fn option_type(mut p: page.Page, o: IntlOptions, name: str) -> Option<str> fails { Throw } {
+    let .Some(text) = option_text(mut p, o, name)? else { return .None }
+    if !locale_is_type(text) { fail range_error(mut p, "Invalid $name : $text") }
+    .Some(text.ascii_lower_str())
+}
+
+@derive(Copy, js.Builtins)
+pub enum LocaleMatcher {
+    Lookup
+    @js.Builtins(name: "best fit") BestFit
+}
+
+@derive(Copy, Eq, js.Builtins)
+pub enum HourCycle { H11, H12, H23, H24 }
+
+@derive(Copy, Eq, js.Builtins)
+pub enum CaseFirst { Upper, Lower, False }
+
+// --- Locales ------------------------------------------------------------------------------------
+
+/// The locales a script asks for: a tag, an `Intl.Locale`, or a list of them, each once.
+priv fn intl_locales(mut p: page.Page, v: Value) -> Vec<LocaleTag> fails { Throw } {
+    let out: Vec<LocaleTag> = []
+    if v.is_undefined() { return out }
+    if v.is_str() || p.vm.locale_of(v).is_some() {
+        out.push(intl_locale(mut p, v)?)
+        return out
+    }
+    let o = to_object(mut p, v)?
+    // Nobody has more locales, and a script must not get stuck in here.
+    for i in 0..std.num.min(length_of(mut p, o)?, 100_000) {
+        let k = p.vm.index_key(i)
+        if !has(mut p, o, k)? { continue }
+        let x = get(mut p, o, k)?
+        if !x.is_str() && !x.is_obj() { fail type_error(mut p, "Language ID should be string or object.") }
+        let t = intl_locale(mut p, x)?
+        let text = t.text()
+        if !out.any({ y => y.text() == text }) { out.push(move t) }
+    }
+    out
+}
+
+priv fn intl_locale(mut p: page.Page, v: Value) -> LocaleTag fails { Throw } {
+    if p.vm.locale_of(v) is .Some(t) { return t }
+    let text = to_text(mut p, v)?
+    let .Some(t) = locale_parse(text) else { fail range_error(mut p, "Incorrect locale information provided") }
+    t
+}
+
+/// Whether there is data for the language.
+priv fn locale_is_known(t: LocaleTag) -> bool { t.language == "en" || language_row(t.language).is_some() }
+
+/// The first of `asked` that there is data for, or the user's own locale. It keeps only the keywords
+/// in `keys`.
+pub fn Vm.pick_locale(vm: Vm, asked: Vec<LocaleTag>, keys: [str]) -> LocaleTag {
+    let at = asked.find_index({ t => locale_is_known(t) })
+    let found = match at {
+        .Some(i) => asked[i].clone()
+        .None => locale_parse(vm.locale) ?? locale_plain("en", "US")
+    }
+    if !locale_is_known(found) { found = locale_plain("en", "US") }
+    let t = locale_plain(found.language, found.territory)
+    // Only these have data for a script, and what isn't known ends the tag.
+    if found.language is "zh" | "sr" { t.script = found.script.clone() }
+    if t.script != found.script || t.script != "" && t.words().is_none() {
+        t.script = ""
+        t.territory = ""
+    }
+    if t.territory is "ZZ" | "XA" | "XB" || t.language == "en" && locale_row("en-${t.territory}").is_none() { t.territory = "" }
+    for k in found.keywords { if (keys.any { x => x == k.0 }) { t.keywords.push(k.clone()) } }
+    t
+}
+
+/// Settles a keyword such as `nu`: what `option` or else the tag says, if `is_known` knows it. The tag
+/// keeps the keyword only if that is what counts.
+pub fn LocaleTag.settle(mut t: LocaleTag, key: str, option: Option<str>, is_known: str -> bool) -> Option<str> {
+    let own = t.keyword(key)
+    if own is .Some(v) && !is_known(v) { own = .None }
+    let wins = option is .Some(v) && is_known(v) && own != option
+    if own.is_none() || wins { t.keywords.retain({ k => k.0 != key }) }
+    if wins { option.clone() } else { own }
+}
+
+/// How people write numbers and numeric dates somewhere.
+pub struct LocaleStyle {
+    /// Where the words are. English ones are in the code.
+    pub words: Option<Language>
+    pub decimal: str
+    pub group: str
+    /// Digits before the first group separator that it takes to write one: `1234,5` but `12.345,6`.
+    pub least_group: u64
+    /// Groups of two above the thousands: `12,34,567`.
+    pub is_indian: bool
+    pub minus: str
+    pub plus: str
+    pub percent_sign: str
+    pub nan: str
+    /// `E`, before a power of ten.
+    pub exponent: str
+    /// What `~` in `~3` is, and the dash in `3–5`.
+    pub about: str
+    pub dash: str
+    /// Decimal point and group separator of money.
+    pub money_signs: (str, str)
+    /// `-0%`, and `-¤0` with the currency in place of `¤`. `±` is a space unless there is a sign.
+    pub percent: str
+    pub money: str
+    /// How accountants write amounts below zero. Brackets are only for those.
+    pub accounting: str
+    /// Euros go as in Ireland, `€1,234.50`, whatever other money does.
+    pub euros_apart: bool = false
+    /// Year, month and day, in full and in short; year and month; month and day.
+    pub ymd: str
+    pub short: str
+    /// The `medium` date, if it isn't what the fields alone would give.
+    pub medium: str = ""
+    pub ym: str
+    pub md: str
+    /// `h:mm AM`, `H:mm` or `HH:mm`.
+    pub time: str
+    /// What stands between a date and a time.
+    pub join: str
+    /// `AM`, `am` or `a.m.`
+    pub noon: str
+    /// Whose English it is, such as `GB`. Empty where the words are those of the United States, and for other languages.
+    pub english: str
+    /// Dates go by the calendar `iso8601`, whose order is the same in all languages.
+    pub is_iso: bool = false
+    /// The calendar has eras that the patterns don't know: they go behind the year.
+    pub adds_era: bool = false
+}
+
+/// Whether clocks count to 12 twice a day.
+pub fn LocaleStyle.has_noon(s: LocaleStyle) -> bool { pattern_parts(s.time).any({ x => x.0 is 'h' | 'K' }) }
+
+/// The digits and the calendar of a locale, unless a script or the tag asks for others.
+pub fn LocaleTag.numbering(t: LocaleTag) -> str { if t.words() is .Some(l) { l.text("numbering") } else { "latn" } }
+
+pub fn LocaleTag.calendar(t: LocaleTag) -> str { if t.words() is .Some(l) { l.text("calendar") } else { "gregory" } }
+
+/// Where the row for a tag is in `LOCALES`, behind the tags.
+priv fn locale_row(tag: str) -> Option<(u64, u64)> {
+    let b: [u8] = LOCALES
+    let from: u64 = 0
+    while from < b.len() {
+        let end = std.bytes.find_byte(b, from, b.len(), '\n')
+        let bar = std.bytes.find_byte(b, from, end, '|')
+        let at = from
+        while at < bar {
+            let to = std.bytes.find_byte(b, at, bar, ' ')
+            if std.bytes.eq(b[at..to], tag) { return .Some((bar + 1, end)) }
+            at = to + 1
+        }
+        from = end + 1
+    }
+    .None
+}
+
+/// How the locale writes numbers with these digits, and dates.
+pub fn locale_style(t: LocaleTag, numbering: str) -> LocaleStyle {
+    if t.words() is .Some(l) { return l.style(numbering) }
+    let (from, to) = locale_row("${t.language}-${t.territory}") ?? locale_row("en") ?? (0, 0)
+    let f = LOCALES[from..to].replace("_", "\u{A0}").replace("~", "\u{202F}").split("|")
+    let signs = [std.text.from_scalar(c) for c in f[0].chars()]
+    let (decimal, group) = if numbering is "arab" | "arabext" { ("٫", "٬") } else { (signs[0].clone(), signs[1].clone()) }
+    let clock = f[5].split(" ")
+    let noon: str = if clock.len() > 1 { clock[1].clone() } else { "am" }
+    let way: str = if signs.len() > 2 { signs[2].clone() } else { "" }
+    let (money, accounting): (str, str) = match way {
+        "e" => ("-¤0", "-¤0")
+        "f" => ("-¤\u{A0}0", "-¤\u{A0}0")
+        "c" => ("¤±0", "¤±0")
+        "b" => ("-0\u{A0}¤", "-0\u{A0}¤")
+        "r" => ("-0\u{A0}¤", "(0\u{A0}¤)")
+        _ => ("-¤0", "(¤0)")
+    }
+    LocaleStyle {
+        words: .None, decimal: decimal.clone(), group: group.clone(), least_group: 1, is_indian: way == "i", minus: "-", plus: "+",
+        percent_sign: "%", nan: "NaN", exponent: "E", about: "~", dash: "–", money_signs: if way == "e" { (".", ",") } else { (decimal, group) },
+        percent: if f[0].ends_with("p") { "-0\u{A0}%" } else { "-0%" }, money, accounting, euros_apart: way is "b" | "c" | "r",
+        ymd: f[1].clone(), short: f[2].clone(), ym: f[3].clone(), md: f[4].clone(), medium: if f.len() > 6 { f[6].clone() } else { "" },
+        time: if f[5].starts_with("H") { clock[0].clone() } else { f[5].clone() }, join: ", ", english: if noon == "AM" { "" } else { t.territory.clone() }, noon,
+    }
+}
+
+// --- What formatters make -----------------------------------------------------------------------
+
+/// What a stretch of formatted text is, as `formatToParts` calls it.
+@derive(Copy, Eq, js.Builtins)
+pub enum PieceKind {
+    Literal, Integer, Group, Decimal, Fraction, MinusSign, PlusSign, PercentSign, Currency, Unit, Compact,
+    ExponentSeparator, ExponentMinusSign, ExponentInteger, Nan, Infinity, ApproximatelySign,
+    Era, Year, RelatedYear, YearName, Month, Weekday, Day, DayPeriod, Hour, Minute, Second, FractionalSecond, TimeZoneName,
+    Element,
+}
+
+@derive(Copy)
+pub struct Piece {
+    pub kind: PieceKind
+    /// Where it ends in the text.
+    pub end: u64
+    /// Of a range: 0 for both ends, 1 for the start, 2 for the end.
+    pub source: u8
+}
+
+/// Formatted text and the pieces it consists of.
+pub struct Pieces {
+    pub text: str
+    pub list: Vec<Piece>
+    /// The `source` of what comes next.
+    pub source: u8
+}
+
+pub fn Pieces.new() -> Pieces { Pieces { text: "", list: [], source: 0 } }
+
+/// Marks for the direction of text. They stand next to a part and aren't in it.
+priv const MARKS: [str; 3] = ["\u{200E}", "\u{200F}", "\u{61C}"]
+
+pub fn Pieces.add(mut x: Pieces, kind: PieceKind, text: str) {
+    if text.is_empty() { return }
+    if kind != .Literal {
+        for mark in MARKS {
+            let from: u64 = if text.starts_with(mark) { mark.len() } else { 0 }
+            if from == 0 && !text.ends_with(mark) { continue }
+            let to = if from == 0 { text.len() - mark.len() } else { text.len() }
+            x.add(.Literal, text[..from])
+            x.add(kind, text[from..to])
+            x.add(.Literal, text[to..])
+            return
+        }
+    }
+    x.text.push(text)
+    let n = x.list.len()
+    if kind == .Literal && n > 0 && x.list[n - 1].kind == .Literal && x.list[n - 1].source == x.source {
+        x.list[n - 1].end = x.text.len()
+    } else {
+        x.list.push(Piece { kind, end: x.text.len(), source: x.source })
+    }
+}
+
+/// `[{ type, value }, ...]`, with `source` for a range.
+pub fn Vm.pieces_value(mut vm: Vm, x: Pieces, is_range: bool) -> Value {
+    let out: Vec<Value> = []
+    let from: u64 = 0
+    for piece in x.list {
+        let o = vm.new_object()
+        let kind = vm.new_str(PieceKind.name(PieceKind.index(piece.kind))).value()
+        vm.define(o, Name.Type.key(), kind, OPEN)
+        let value = vm.new_str(x.text[from..piece.end].clone()).value()
+        vm.define(o, Name.Value.key(), value, OPEN)
+        if is_range {
+            let source = vm.new_str(match piece.source { 0 => "shared", 1 => "startRange", _ => "endRange" }).value()
+            vm.define(o, Name.Source.key(), source, OPEN)
+        }
+        from = piece.end
+        out.push(o.value())
+    }
+    vm.new_array(move out).value()
+}
+
+/// English, from CLDR 48, for all places that Chrome knows some for. Anywhere else it is that of the United States. Tags; decimal point and group
+/// separator, what goes for money, and `p` for a space before a percent sign; year, month and day, in full and in short; year and month; month and
+/// day; the time, and what follows it before noon unless that is `am`; and the `medium` date if it isn't the usual one. `_` is a space that keeps a
+/// line together, `~` a narrow one. Money: `i` in groups as in India, `e` always `€1,234.50`, `b` behind, `r` behind and in brackets, `f` with a space
+/// in between, `c` with the sign there. Other languages are in `languages.blood`.
+priv const LOCALES: str = """
+    en en-US en-AS en-GU en-MH en-MP en-PH en-PR en-UM en-VI|.,|M/d/y|M/d/yy|M/y|M/d|h:mm AM
+    en-001 en-AG en-BB en-BM en-BS en-CY en-DM en-ER en-FJ en-FM en-GD en-GH en-GM en-GY en-JM en-KI en-KN en-KY en-LC en-LR en-LS en-MO en-MW en-MY en-NA en-PG en-PW en-SB en-SD en-SL en-SS en-SZ en-TC en-TO en-TT en-VC en-VG en-VU en-WS en-ZM|.,|dd/MM/y|dd/MM/y|MM/y|dd/MM|h:mm am
+    en-AI en-CC en-CK en-CM en-CX en-DG en-FK en-GB en-GG en-GI en-GS en-IM en-IO en-JE en-KE en-MG en-MS en-MU en-NF en-NG en-NR en-NU en-PN en-RW en-SC en-SH en-SX en-TK en-TV en-TZ en-UG|.,|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-EE en-LT en-LV en-PT en-SK|,_e|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-ES en-IT en-NL en-SI|,.e|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-CZ en-HU en-UA|,_b|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-PL en-RO|,.r|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-150|.,b|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-AE|.,|dd/MM/y|dd/MM/y|MM/y|dd/MM|h:mm AM
+    en-AT|,.fp|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-AU|.,|dd/MM/y|d/M/yy|MM/y|d/M|h:mm am
+    en-BE|,.e|d/M/y|dd/MM/yy|MM/y|d/M|HH:mm|dd MMM y
+    en-BI|.,|M/d/y|M/d/yy|M/y|M/d|HH:mm AM
+    en-BW|.,|dd/MM/y|dd/MM/yy|MM/y|dd/MM|HH:mm
+    en-BZ|.,|dd/MM/y|dd/MM/yy|MM/y|dd/MM|HH:mm|dd-MMM-y
+    en-CA|.,|y-MM-dd|y-MM-dd|y-MM|MM-dd|h:mm a.m.
+    en-CH|.'c|dd.MM.y|dd.MM.y|MM.y|dd.MM|HH:mm
+    en-DE|,.ep|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-DK|,.bp|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH.mm
+    en-FI|,_ep|dd/MM/y|dd/MM/y|MM/y|dd/MM|H.mm
+    en-FR|,~e|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-GE|,~b|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-HK|.,|d/M/y|d/M/y|MM/y|dd/MM|h:mm am
+    en-ID|,.|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH.mm
+    en-IE|.,|d/M/y|dd/MM/y|MM/y|d/M|HH:mm a.m.
+    en-IL|.,|dd/MM/y|dd/MM/y|MM/y|dd/MM|H:mm
+    en-IN|.,i|d/M/y|dd/MM/yy|MM/y|dd/MM|h:mm am
+    en-JP|.,|y/MM/dd|y/MM/dd|MM/y|M/d|H:mm AM
+    en-MT|.,|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm|dd MMM y
+    en-MV|.,f|dd/MM/y|d-M-yy|MM/y|dd/MM|HH:mm|dd-MM-y
+    en-NO|,_bp|dd/MM/y|dd/MM/y|MM/y|dd/MM|HH:mm
+    en-NZ|.,|d/MM/y|dd/MM/y|MM/y|d/M|h:mm am
+    en-PK|.,|dd/MM/y|dd/MM/y|MM/y|dd/MM|h:mm am|dd-MMM-y
+    en-SE|,_bp|y-MM-dd|y-MM-dd|y-MM|dd/MM|HH:mm
+    en-SG|.,|dd/MM/y|d/M/yy|MM/y|dd/MM|h:mm am
+    en-ZA|,_|y/MM/dd|y/MM/dd|MM/y|MM/dd|HH:mm
+    en-ZW|.,|d/M/y|d/M/y|MM/y|d/M|HH:mm|dd MMM,y
+    """

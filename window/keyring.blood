@@ -1,0 +1,247 @@
+/// The key for saved passwords, in the keyring of the desktop, which opens with the user's own password: GNOME, KDE and KeePassXC have one.
+/// For the Keychain of macOS there is `Display.ask_secret`.
+/// https://specifications.freedesktop.org/secret-service/latest/
+namespace hemo.window
+
+/// A talk with it, one call after the other, that ends with the key.
+pub struct Keyring {
+    bus: Bus = Bus.new(-1)
+    /// What we wait for, and the number of the call that it answers.
+    step: KeyStep = .Session
+    call: u32 = 0
+    session: str = ""
+    /// What has the key, or the collection that gets a new one, and whether it is that, and has it by now.
+    place: str = ""
+    is_new: bool = false
+    is_made: bool = false
+    /// Nobody answered yet, so we started `COMPAT`.
+    is_woken: bool = false
+    /// The question that the keyring asks the user.
+    prompt: str = ""
+    /// What it gets if it has none.
+    fresh: str = ""
+}
+
+@derive(Copy, Eq)
+enum KeyStep { Wakes, Session, Search, Default, Collection, Unlock, Prompt, Secret, Create, Runs, Starts }
+
+priv const SECRETS: str = "org.freedesktop.secrets"
+priv const SECRET: str = "org.freedesktop.Secret"
+/// The same one in KDE since Plasma 6.4, which has its usual name only once somebody started it by this one.
+priv const COMPAT: str = "org.kde.secretservicecompat"
+
+priv fn bytes_in(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) catch { _ => [] } }
+
+/// Begins to ask. `read` has the key later, or this one if the keyring gets it now.
+pub fn Keyring.ask(mut k: Keyring, fresh: [u8]) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    k = Keyring { bus: Bus.open(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus"), fresh: hemo.hex(fresh) }
+    let v = Values.new()
+    v.text("type='signal',sender='$SECRETS',interface='$SECRET.Prompt'")
+    let _ = k.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", v.bytes)
+    k.open()
+}
+
+priv fn Keyring.open(mut k: Keyring) {
+    k.step = .Session
+    // What goes over the bus of the user nobody else can read.
+    let v = Values.new()
+    v.text("plain")
+    v.of("s")
+    v.text("")
+    k.call = k.bus.call(SECRETS, "/org/freedesktop/secrets", "$SECRET.Service", "OpenSession", "sv", v.bytes)
+}
+
+/// Only finds out whether there is a keyring, or one that starts when somebody needs it: then `read` has something. That opens nothing and asks nobody.
+pub fn Keyring.look(mut k: Keyring) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    k = Keyring { bus: Bus.open(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus") }
+    let v = Values.new()
+    v.text(SECRETS)
+    k.ask_bus(.Runs, "NameHasOwner", "s", v)
+}
+
+fn Keyring.ask_bus(mut k: Keyring, step: KeyStep, name: str, kinds: str, v: Values) {
+    k.step = step
+    k.call = k.bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", name, kinds, v.bytes)
+}
+
+/// What to watch for it.
+pub fn Keyring.fd(k: Keyring) -> i32 { k.bus.fd }
+
+pub fn Keyring.flush(mut k: Keyring) -> bool needs { std.os.Libc } { k.bus.flush() }
+
+/// The key once it is there: 32 bytes, or none if there is no keyring or the user keeps it closed. Then the talk is over.
+pub fn Keyring.read(mut k: Keyring) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let all = k.bus.read() ?? return .Some([])
+    for l in all { if k.hear(l) is .Some(key) { return .Some(key) } }
+    .None
+}
+
+pub fn Keyring.close(mut k: Keyring) needs { std.os.Libc } {
+    if k.bus.fd >= 0 { std.sys.close_raw(k.bus.fd) }
+    k = Keyring {}
+}
+
+fn Keyring.hear(mut k: Keyring, l: Letter) -> Option<Vec<u8>> {
+    let g = l.given()
+    if k.step == .Prompt && l.kind == SIGNAL {
+        if l.name != "Completed" || l.path != k.prompt { return .None }
+        // Whether the user said no, and otherwise where the new place is that they made.
+        if g.word() != 0 { return .Some([]) }
+        if k.is_nowhere() && g.type() == "o" { k.place = g.text() }
+        return if k.is_nowhere() { .Some([]) } else { k.go_on() }
+    }
+    if l.answers != k.call || k.call == 0 { return .None }
+    if l.kind == FAILED {
+        if k.step != .Session || std.mem.replace(mut k.is_woken, true) { return .Some([]) }
+        let v = Values.new()
+        v.text(COMPAT)
+        v.word(0)
+        k.ask_bus(.Wakes, "StartServiceByName", "su", v)
+        return .None
+    }
+    if l.kind != ANSWERED { return .None }
+    match k.step {
+        .Wakes => k.open()
+        .Session => {
+            // The answer to "plain" is an empty text, or nothing at all.
+            if g.type() == "s" { let _ = g.text() } else { let _ = g.word() }
+            k.session = g.text()
+            let v = Values.new()
+            put_name(mut v)
+            k.tell(.Search, "/org/freedesktop/secrets", "Service", "SearchItems", "a{ss}", v)
+        }
+        .Search => {
+            let (open, closed) = (first_in(mut g), first_in(mut g))
+            k.place = if open != "" { open.clone() } else { closed.clone() }
+            if open != "" { return k.go_on() }
+            if closed != "" { k.unlock() } else {
+                k.is_new = true
+                let v = Values.new()
+                v.text("default")
+                k.tell(.Default, "/org/freedesktop/secrets", "Service", "ReadAlias", "s", v)
+            }
+        }
+        .Default => {
+            k.place = g.text()
+            if k.is_nowhere() {
+                // Nobody has put anything in there yet, as in a new account of KDE: the keyring has the user choose a password for it.
+                let v = Values.new()
+                let all = v.begin(8)
+                v.group()
+                v.text("$SECRET.Collection.Label")
+                v.of("s")
+                v.text("Default keyring")
+                v.end(all, 8)
+                v.text("default")
+                k.tell(.Collection, "/org/freedesktop/secrets", "Service", "CreateCollection", "a{sv}s", v)
+            } else { k.unlock() }
+        }
+        .Collection => {
+            k.place = g.text()
+            return k.ask_user(g.text())
+        }
+        .Unlock => {
+            let _ = first_in(mut g)
+            return k.ask_user(g.text())
+        }
+        .Create => {
+            let _ = g.text()
+            k.is_made = true
+            return k.ask_user(g.text())
+        }
+        .Secret => {
+            // The session, parameters that "plain" has none of, and then what it is about.
+            g.group()
+            let _ = g.text()
+            g.at = g.list(1)
+            let end = g.list(1)
+            return .Some(bytes_in(std.text.from_utf8_lossy(g.body.view_of()[std.num.min(g.at, end)..end])))
+        }
+        .Runs => {
+            if g.word() != 0 { return .Some([1]) }
+            k.ask_bus(.Starts, "ListActivatableNames", "", Values.new())
+        }
+        .Starts => {
+            let end = g.list(4)
+            while g.at < end {
+                let name = g.text()
+                if name == SECRETS || name == COMPAT { return .Some([1]) }
+            }
+            return .Some([])
+        }
+        .Prompt => {}
+    }
+    .None
+}
+
+priv fn Keyring.is_nowhere(k: Keyring) -> bool { k.place is "" | "/" }
+
+/// Whether the keyring has to ask the user before it goes on.
+priv fn Keyring.ask_user(mut k: Keyring, prompt: str) -> Option<Vec<u8>> {
+    if prompt is "" | "/" { return k.go_on() }
+    k.prompt = prompt.clone()
+    let v = Values.new()
+    v.text("")
+    k.tell(.Prompt, prompt, "Prompt", "Prompt", "s", v)
+    .None
+}
+
+/// The place is open.
+priv fn Keyring.go_on(mut k: Keyring) -> Option<Vec<u8>> {
+    if k.is_made { return .Some(bytes_in(k.fresh)) }
+    let v = Values.new()
+    if !k.is_new {
+        v.text(k.session)
+        k.tell(.Secret, k.place, "Item", "GetSecret", "o", v)
+        return .None
+    }
+    let all = v.begin(8)
+    v.group()
+    v.text("$SECRET.Item.Label")
+    v.of("s")
+    v.text("Hemoglobin: the key for saved passwords")
+    v.group()
+    v.text("$SECRET.Item.Attributes")
+    v.of("a{ss}")
+    put_name(mut v)
+    v.end(all, 8)
+    v.group()
+    v.text(k.session)
+    v.word(0)
+    v.word(k.fresh.len().to_u32())
+    v.bytes.push_str(k.fresh)
+    v.text("text/plain")
+    v.yes(true)
+    k.tell(.Create, k.place, "Collection", "CreateItem", "a{sv}(oayays)b", v)
+    .None
+}
+
+priv fn Keyring.unlock(mut k: Keyring) {
+    let v = Values.new()
+    let all = v.begin(4)
+    v.text(k.place)
+    v.end(all, 4)
+    k.tell(.Unlock, "/org/freedesktop/secrets", "Service", "Unlock", "ao", v)
+}
+
+priv fn Keyring.tell(mut k: Keyring, step: KeyStep, path: str, interface: str, name: str, kinds: str, v: Values) {
+    k.step = step
+    k.call = k.bus.call(SECRETS, path, "$SECRET.$interface", name, kinds, v.bytes)
+}
+
+/// By this our key is found again.
+priv fn put_name(mut v: Values) {
+    let all = v.begin(8)
+    v.group()
+    v.text("application")
+    v.text("hemoglobin")
+    v.end(all, 8)
+}
+
+/// The first of a list of paths, or nothing. What follows it comes next.
+priv fn first_in(mut g: Given) -> str {
+    let end = g.list(4)
+    let first = if g.at < end { g.text() } else { "" }
+    g.at = end
+    first
+}

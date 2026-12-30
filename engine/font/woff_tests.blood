@@ -1,0 +1,224 @@
+namespace font
+
+/// Bytes as Brotli without compression: one block as it is, and the end.
+priv fn store(d: Vec<u8>) -> Vec<u8> {
+    let head = (d.len() - 1) << 4 | 1u64 << 20
+    let out: Vec<u8> = [head.to_u8(), (head >> 8).to_u8(), (head >> 16).to_u8()]
+    out.push_bytes(d)
+    out.push(3)
+    out
+}
+
+/// A WOFF2 file from tables that were changed already: the first byte of each entry, the size it had,
+/// and its bytes.
+priv fn make_woff2(tables: Vec<(u8, u64, Vec<u8>)>) -> Vec<u8> {
+    let out = Vec.filled<u8>(48, 0)
+    out.put_u32_be(0, 0x774F_4632)
+    out.put_u32_be(4, 0x0001_0000)
+    out.put_u16_be(12, tables.len().to_u16())
+    let all: Vec<u8> = []
+    for t in tables {
+        out.push(t.0)
+        let sizes: Vec<u64> = if t.0 == 10 || t.0 == 11 || t.0 >= 64 { [t.1, t.2.len()] } else { [t.1] }
+        for n in sizes {
+            if n >= 128 { out.push((n / 128).to_u8() | 128) }
+            out.push((n % 128).to_u8())
+        }
+        all.push_bytes(t.2)
+    }
+    let packed = store(all)
+    out.put_u32_be(20, packed.len().to_u32())
+    out.push_bytes(packed)
+    out.push_bytes(Vec.filled<u8>((4 - out.len() % 4) % 4, 0))
+    let size = out.len().to_u32()
+    out.put_u32_be(8, size)
+    out
+}
+
+/// The outlines of four glyphs in streams: a box; one with a way of every size, partly off the curve;
+/// the box twice, once moved; and nothing.
+priv fn packed_outlines() -> Vec<u8> {
+    let contours = words([1, 1, -1, 0])
+    let points: Vec<u8> = [4, 6]
+    let flags: Vec<u8> = [1, 11, 1, 10, 23, 128 + 46, 101, 122, 125, 1]
+    let ways: Vec<u8> = [0, 100, 200, 100, 0]
+    ways.push_bytes([0x46, 0x37, 43, 243, 0x3E, 0x83, 0xE8, 0x13, 0x88, 0x13, 0x88, 9, 0])
+    let parts = words([0x22, 0, 0, 0x102, 0, 0x0A05])
+    // A box is given for the third glyph only.
+    let boxes: Vec<u8> = [0x20, 0, 0, 0]
+    boxes.push_bytes(words([1, 2, 3, 4]))
+    let out = words([0, 0, 4, 0])
+    ways.push(0)
+    for s in [contours.len(), points.len(), flags.len(), ways.len(), parts.len(), boxes.len(), 0] { out.push_u32_be(s.to_u32()) }
+    for s in [contours, points, flags, ways, parts, boxes] { out.push_bytes(s) }
+    out
+}
+
+priv fn sample_woff2() -> Vec<u8> {
+    let tables: Vec<(u8, u64, Vec<u8>)> = []
+    for t in common_tables(letters()) {
+        let number: u8 = match t.0 { "cmap" => 0, "head" => 1, "hhea" => 2, "maxp" => 4, _ => 63 }
+        if number != 63 { tables.push((number, t.1.len(), t.1.clone())) }
+    }
+    tables.push((10, 500, packed_outlines()))
+    tables.push((11, 10, []))
+    // Three widths, and no left edges at all.
+    tables.push((64 + 3, 14, [3, 2, 88, 1, 244, 0, 250]))
+    make_woff2(tables)
+}
+
+test "WOFF2 with changed outlines and widths" {
+    let f = Font.read(unpack(sample_woff2())?, 0)?
+    assert drawn(f, 0) == "M 0 0 L 100 0 L 100 200 L 0 200 Z "
+    assert drawn(f, 1) == "M 5 7 Q -15 47 285 -453 L -715 547 L 4285 -4453 L 4285 -4444 Z "
+    assert drawn(f, 2) == "M 0 0 L 100 0 L 100 200 L 0 200 Z M 10 5 L 110 5 L 110 205 L 10 205 Z "
+    assert drawn(f, 3) == "" && f.glyph('B') == 2
+    // Left edges come from the outlines, and from the box where one is given.
+    assert f.advance(plain_face(0), 1) == 500.0 && f.left_side(0) == 0 && f.left_side(1) == -715 && f.left_side(2) == 1
+}
+
+test "WOFF2 that isn't as the standard says is no font" {
+    assert (try unpack(sample_woff2())).is_ok()
+    let more = sample_woff2()
+    more.push_bytes([0, 0, 0, 0])
+    let shorter = more.clone()
+    let size = more.len().to_u32()
+    more.put_u32_be(8, size)
+    // Private data right after the tables is fine.
+    let own = more.clone()
+    own.put_u32_be(40, size - 4)
+    own.put_u32_be(44, 4)
+    assert (try unpack(more)).is_err() && (try unpack(shorter)).is_err() && (try unpack(own.clone())).is_ok()
+    own.put_u32_be(40, size - 8)
+    assert (try unpack(own)).is_err()
+    for (d, fits) in [([0u8, 1], true), ([129, 0], true), ([128, 1], false)] {
+        let at: u64 = 0
+        assert (try read_long(d, mut at)).is_ok() == fits
+    }
+    let at: u64 = 0
+    assert (try read_long([143, 255, 255, 255, 127], mut at)) is .Ok(0xFFFF_FFFF)
+    at = 0
+    assert (try read_long([144, 128, 128, 128, 0], mut at)).is_err()
+}
+
+test "WOFF unpacks every table" {
+    let plain = sample(letters())
+    let out = Vec.filled<u8>(44, 0)
+    out.put_u32_be(0, 0x774F_4646)
+    out.put_u32_be(4, 0x0001_0000)
+    let count = u16_at(plain, 4)
+    out.put_u16_be(12, count.to_u16())
+    let bodies: Vec<u8> = []
+    for i in 0..count {
+        let table = part(plain, u32_at(plain, 20 + 16 * i), u32_at(plain, 24 + 16 * i))
+        let packed = std.compress.deflate.deflate_zlib(table)
+        // Small ones only grow, and stay as they are.
+        if packed.len() >= table.len() { packed = table.to_vec() }
+        out.push_bytes(part(plain, 12 + 16 * i, 4))
+        for n in [44 + 20 * count + bodies.len(), packed.len(), table.len(), 0] { out.push_u32_be(n.to_u32()) }
+        bodies.push_bytes(packed)
+    }
+    out.push_bytes(bodies)
+    assert unpack(out)? == plain
+}
+
+test "a WOFF table that is larger packed than plain makes the font bad" {
+    // 2000 tables without a size, each packed as the whole file.
+    let out = Vec.filled<u8>(44 + 20 * 2000, 0)
+    let size = out.len().to_u32()
+    out.put_u32_be(0, 0x774F_4646)
+    out.put_u16_be(12, 2000)
+    for i in 0..2000u64 { out.put_u32_be(52 + 20 * i, size) }
+    assert (try unpack(move out)).is_err()
+}
+
+test "a point farther out than 16 bits can say makes the font bad" {
+    // One contour of so many points, each this far to the right of the one before and above it.
+    for (count, way, fits) in [(1u64, 0x7FFFu32, true), (1, 0x8000, false), (32769, 0xFFFF, false)] {
+        let out = words([0, 0, 1, 0])
+        for size in [2u64, 3, count, 4 * count, 0, 4, 0] { out.push_u32_be(size.to_u32()) }
+        out.push_bytes([0, 1, 253, (count >> 8).to_u8(), count.to_u8()])
+        out.push_bytes(Vec.filled<u8>(count, 127))
+        for _ in 0..count { out.push_u32_be(way << 16 | way) }
+        out.push_bytes([0, 0, 0, 0])
+        assert (try rebuild_outlines(out)).is_ok() == fits
+    }
+}
+
+test "the list of where outlines are is there once, however often WOFF2 names it" {
+    // 6000 glyphs without an outline.
+    let outlines = words([0, 0, 6000, 0])
+    for size in [12000u32, 0, 0, 0, 0, 752, 0] { outlines.push_u32_be(size) }
+    outlines.push_bytes(Vec.filled<u8>(12752, 0))
+    let tables: Vec<(u8, u64, Vec<u8>)> = [(10, 0, outlines)]
+    for _ in 0..100u32 { tables.push((11, 12002, [])) }
+    assert unpack(make_woff2(tables))?.len() < 50_000
+}
+
+test "broken packed fonts never trap" {
+    let good = sample_woff2()
+    for i in 0..good.len() * 3 {
+        let data = good.clone()
+        if i < good.len() { data.truncate(i) } else { data[i % good.len()] = if i / good.len() == 1 { 0xFF } else { data[i % good.len()] ^ 0x21 } }
+        let f = Font.read(unpack(move data) catch { BadFont { .. } => continue }, 0) catch { BadFont { .. } => continue }
+        for g in 0..4u32 { assert drawn(f, g).len() < 100_000 }
+    }
+}
+
+/// A WOFF file with every table as it is, or packed when that is smaller.
+priv fn packed_woff(plain: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(44, 0)
+    out.put_u32_be(0, 0x774F_4646)
+    out.put_u32_be(4, 0x0001_0000)
+    let count = u16_at(plain, 4)
+    out.put_u16_be(12, count.to_u16())
+    let bodies: Vec<u8> = []
+    for i in 0..count {
+        let table = part(plain, u32_at(plain, 20 + 16 * i), u32_at(plain, 24 + 16 * i))
+        let packed = std.compress.deflate.deflate_zlib(table)
+        if packed.len() >= table.len() { packed = table.to_vec() }
+        out.push_bytes(part(plain, 12 + 16 * i, 4))
+        for n in [44 + 20 * count + bodies.len(), packed.len(), table.len(), 0] { out.push_u32_be(n.to_u32()) }
+        bodies.push_bytes(packed)
+    }
+    out.push_bytes(bodies)
+    out
+}
+
+/// A real font file with bytes that were changed, dropped or added.
+priv fn damaged_font(mut r: std.rand.Rng, base: [u8]) -> Vec<u8> {
+    let b = base.to_vec()
+    for _ in 0..r.below(10) + 1 {
+        match r.below(5) {
+            0 => if !b.is_empty() { b[r.below(b.len())] = r.below(256).to_u8() }
+            1 => if !b.is_empty() { b[r.below(b.len())] ^= 1u8 << r.below(8).to_u8() }
+            2 => if !b.is_empty() { b[r.below(b.len())] = [0u8, 1, 127, 128, 255][r.below(5)] }
+            3 => for _ in 0..r.below(12) + 1 { b.push(r.below(256).to_u8()) }
+            _ => if !b.is_empty() { b.truncate(r.below(b.len()) + 1) }
+        }
+    }
+    b
+}
+
+test "damaged fonts and packed fonts never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let plain = sample(letters())
+    let bases: [Vec<u8>; 3] = [plain.clone(), sample_woff2(), packed_woff(plain)]
+    for _ in 0..40 {
+        let data = damaged_font(mut r, bases[r.below(3)])
+        let _ = describe(data) catch { BadFont { .. } => [] }
+        let _ = full_names(data, 0)
+        let _ = covers(data, 0, 'A')
+        let plain = unpack(data.clone()) catch { BadFont { .. } => continue }
+        let f = Font.read(plain, 0) catch { BadFont { .. } => continue }
+        let face = plain_face(0)
+        for g in 0..4u32 {
+            let _ = f.glyph('A')
+            let _ = f.advance(face, g) + f.kerning(g, 1).to_f32()
+            let path = paint.Path.new()
+            f.draw(face, g, mut path)
+            let _ = f.left_side(g)
+        }
+        let _ = f.measure(face, 16.0)
+    }
+}

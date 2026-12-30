@@ -1,0 +1,1030 @@
+/// Columns of text: `column-count` and `column-width`. The content is laid out on a strip, which `breaks.blood` cuts into panes as
+/// high as the columns, and these move beside each other. A box that is in several of them spans all of these, and `Box.cuts`
+/// tells painting what to show of it where.
+namespace layout
+
+/// The columns there is room for.
+@derive(Copy)
+priv struct Columns {
+    priv count: u64
+    priv width: f32
+    priv gap: f32
+    /// How far each is from the one before it.
+    priv step: f32
+}
+
+/// How far a shadow reaches at most from a box that is cut.
+priv const FAR_OUT: f32 = 1000.0
+/// No page needs more columns.
+priv const MOST_COLUMNS: u64 = 1000
+/// How often to look for a height that all of it fits in. Columns in columns try less, for they are there each time.
+priv const MOST_ROUNDS: [u32; 4] = [128, 16, 4, 2]
+/// The pane of what nobody put into one.
+const NOWHERE_YET: u32 = 0xFFFF_FFFF
+
+/// Where everything in a box was before it was broken.
+struct Before {
+    boxes: Vec<(BoxId, f32, f32)>
+    lines: Vec<(u32, f32)>
+    out: Vec<(BoxId, f32)>
+    /// The lines in gaps.
+    gaps: Vec<(u32, Vec<Cut>)> = []
+}
+
+/// Whether a style makes columns of what is in its box.
+fn has_columns(s: css.Style) -> bool { s.column_count > 0 || s.column_width >= 0.0 || s.column_height.is_some() }
+
+/// The gap between two columns of text, which is 1em unless the style says something else: in whole pixels then, as in Chrome.
+// Only their places are whole 64ths.
+priv fn column_gap(w: Work, s: css.Style, room: f32) -> f32 { match s.column_gap { .Auto => s.font_size.round(), .Length(l) => w.c.px(l, room).max(0.0).min(HUGE), _ => 0.0 } }
+
+/// The columns of a style in this much room.
+priv fn Work.columns(w: Work, s: css.Style, room: f32) -> Columns {
+    let gap = column_gap(w, s, room)
+    let count = if s.column_count > 0 { s.column_count.to_u64() } else if s.column_width >= 0.0 { MOST_COLUMNS } else { 1 }
+    if s.column_width >= 0.0 {
+        let fitting = ((room + gap) / (bounded(s.column_width).max(1.0) + gap)).floor().max(1.0).min(MOST_COLUMNS.to_f32()).to_u64()
+        count = std.num.min(count, fitting)
+    }
+    count = std.num.clamp(count, 1, MOST_COLUMNS)
+    // As in Chrome all gaps together lose what is less than a 64th before the columns do.
+    let wide = (room - in_64ths(gap * (count - 1).to_f32())).max(0.0) / count.to_f32()
+    Columns { count, width: in_64ths(wide), gap, step: wide + gap }
+}
+
+/// The min-content and max-content widths of a box with columns.
+@cold
+fn Work.column_widths(mut w: Work, b: BoxId, s: css.Style) -> Widths {
+    let all: Vec<BoxId> = []
+    w.find_across(b, mut all)
+    let x = if hides_width(s) { Widths { min: 0.0, max: 0.0 } } else { w.flow_widths(b) }
+    let count = std.num.max(s.column_count, 1).to_f32()
+    let gaps = column_gap(w, s, 0.0) * (count - 1.0)
+    // There are fewer columns before they get narrower than they want to be, or than what is in them.
+    let out = Widths { min: if s.column_width >= 0.0 { x.min.min(bounded(s.column_width)) } else { x.min * count + gaps }, max: x.max.max(bounded(s.column_width)) * count + gaps }
+    if hides_width(s) { return out }
+    // What goes across the columns has all of them for itself.
+    for c in all {
+        let own = w.outer_widths(c)
+        out = Widths { min: out.min.max(own.min), max: out.max.max(own.max) }
+    }
+    out
+}
+
+/// Notes what in `b` goes across its columns, however deep it is in there.
+priv fn Work.find_across(mut w: Work, b: BoxId, mut out: Vec<BoxId>) {
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if w.is_in_flow(c, b) && w.style_float(c) == .None {
+            w.info[c.i].across = !w.is_plain(c) && w.style(c).column_span
+            if w.info[c.i].across { out.push(c) } else if !w.is_apart(c) { w.find_across(c, mut out) }
+        }
+        c = w.t.boxes[c.i].next
+    }
+}
+
+/// How rows of columns follow each other.
+@derive(Copy)
+priv struct RowRule {
+    /// As high as `column-height` wants them.
+    priv high: Option<f32>
+    /// There are as many as it takes. Otherwise there are only more of them where the first one goes on on another sheet, or in another column.
+    priv wraps: bool
+    priv gap: f32
+    /// Whether what is too high for the start of a column goes on where the box around has a higher one. In a float it doesn't, as in Chrome.
+    priv waits: bool
+}
+
+/// Rows that follow each other stand at fixed places from `top` on, whatever goes across the columns between them. Where something can go
+/// that comes after `y`, and how much room there is in that row.
+priv fn RowRule.rest(x: RowRule, y: f32, top: f32) -> (f32, f32) {
+    let own = x.high ?? LARGEST
+    let (high, step) = (own.max(1.0), (own + x.gap).max(1.0))
+    let row = top + ((y - top + SLACK) / step).floor() * step
+    if y < row + high - SLACK { (y, row + high - y) } else { (row + step, high) }
+}
+
+/// Where something `high` goes that is in one piece: in the row at `y` if it still fits there.
+priv fn RowRule.hold(x: RowRule, y: f32, top: f32, high: f32) -> f32 {
+    if !x.wraps { return y }
+    let (at, room) = x.rest(y, top)
+    if high <= room + SLACK || room >= (x.high ?? LARGEST) - SLACK { at } else { x.rest(at + room, top).0 }
+}
+
+/// Whether `b` has columns. They don't count in a flex box, a grid or a table.
+fn Work.in_columns(w: Work, b: BoxId) -> bool {
+    has_columns(w.block_style(b)) && w.t.boxes[b.i].kind == .Block && w.info[b.i].role is .Block | .InlineBlock | .FlowRoot | .ListItem | .TableCell | .TableCaption
+}
+
+/// Lays out the content of `b` in columns, and answers how high it is. `column-span` interrupts them.
+fn Work.place_columns(mut w: Work, b: BoxId, s: css.Style, inner: Inner) -> f32 {
+    // Where it is on the strip of something around it, if it goes on there.
+    let around: Option<At> = .None
+    if w.hung is .Some((box, at)) && box == b {
+        around = .Some(at)
+        w.hung = .None
+    }
+    let (outer, mine): (Map<u32, Pushed>, Vec<u32>) = (std.mem.replace(mut w.pushes, Map.new()), [])
+    for i in w.pushed.keys() {
+        let at = BoxId { i }
+        while at.is_some() && at != b { at = w.info[at.i].within }
+        if at == b { let _ = w.pushed.remove(i) }
+    }
+    let out = w.fill_columns(b, s, inner, around)
+    // Columns in columns in columns would be laid out over and over.
+    for _ in 0..if w.strips < 2 { 4u32 } else { 0 } {
+        if !w.push_floats(mut mine) { break }
+        out = w.fill_columns(b, s, inner, around)
+    }
+    w.pushes = move outer
+    out
+}
+
+priv fn Work.fill_columns(mut w: Work, b: BoxId, s: css.Style, inner: Inner, around: Option<At>) -> f32 {
+    let c = w.columns(s, inner.width)
+    let (left, top) = w.corner(b)
+    w.find_trims()
+    // How high it was the last time says nothing about where it ends now.
+    w.t.boxes[b.i].height = 0.0
+    // What is in there must be known, not only how high it is.
+    w.columned += 1
+    let f = Flow.new()
+    f.floats.near = w.near()
+    f.across = .Some(inner.width)
+    w.flow_content(b, mut f, 0.0, Inner { width: c.width, ..inner })
+    let long = f.here().max(f.floats.end(.Both)).max(0.0)
+    w.relate(b, -left, -top)
+    let n = Needs { rest: LARGEST, ..w.needs() }
+    w.info[b.i].asks = w.need_content(b, 0.0, mut n)
+    long = long.max(w.lowest(b) - top)
+    let hung = w.hanging(b)
+    for a in hung { long = long.max(w.hang(a, b) + w.t.boxes[a.i].height - top) }
+    w.columned -= 1
+
+    let most = inner.height ?? inner.held ?? LARGEST
+    // Without any height there are no pieces to make.
+    if most < 1.0 { most = LARGEST }
+    let (_, down) = w.around(b)
+    if w.sized(s, s.max_height, inner.around, down) is .Some(h) { most = most.min((h - down).max(0.0)) }
+    let least = inner.height ?? 0.0
+    if w.sized(s, s.min_height, inner.around, down) is .Some(h) {
+        least = least.max(h - down)
+        most = most.max(h - down)
+    }
+    let high = if s.column_height.is_none() && s.column_wrap == .Wrap { inner.height } else { s.column_height }
+    let rows = RowRule { high, wraps: high.is_some() && s.column_wrap != .Nowrap, gap: if s.row_gap is .Auto { s.font_size.round() } else { gap_size(w.c, s.row_gap, inner.height ?? 0.0) }, waits: w.style_float(b) == .None }
+    // More than a column has is nothing to wait for.
+    w.info[b.i].asks = w.info[b.i].asks.min(most)
+    let (before, moved) = (Before { boxes: [], lines: [], out: [] }, Before { boxes: [], lines: [], out: [] })
+    let outer = std.mem.replace(mut w.strip, Strip.new(false, 1, LARGEST, top, [[long + 1.0]]))
+    w.strip.looks = true
+    // What goes on in columns doesn't always do so on paper.
+    let _ = w.note_places(b, mut before)
+    let (floated, tall, repeats) = (std.mem.take(mut w.floated), std.mem.take(mut w.tall), w.repeats.len())
+
+    // First as if there were room for all of it in one column, to see how much there is. Then the columns grow until it fits.
+    let plan: Vec<Vec<f32>> = []
+    // Columns in others that find out how high they have to be share what they have, or they would seem higher than they get.
+    let fills = s.column_fill == .Auto && !(around.is_some() && outer.looks)
+    let most_rounds = MOST_ROUNDS[std.num.min(w.strips, 3)]
+    w.strips += 1
+    for round in 0..most_rounds {
+        let (_, end) = w.break_inside(b, At { pane: 0, y: 0.0 }, At { pane: 0, y: top }, top + long, Tail {})
+        w.strip.fill(end)
+        for x in w.floated { end = later(end, x.end) }
+        if w.strip.low is .Some(x) { end = later(end, x) }
+        if (!fills || around.is_none()) && w.strip.spill is .Some(x) { end = later(end, x) }
+        w.strip.note(end)
+        w.strip.fill(end)
+        let g = w.strip.part
+        w.strip.parts[g].flowed = w.strip.seen + 1
+        for a in hung { w.break_hung(a, b, !fills || around.is_none(), mut moved) }
+        w.strip.parts[g].to = w.strip.seen + 1
+        if !w.plan_rows(mut plan, mut outer, c, rows, around, top, most, fills, round) || round + 1 == most_rounds { break }
+        w.put_back(before)
+        w.put_back(std.mem.replace(mut moved, Before { boxes: [], lines: [], out: [] }))
+        w.floated.clear()
+        w.pushes.clear()
+        w.tall.clear()
+        w.repeats.truncate(repeats)
+        w.strip = Strip.new(false, c.count.to_u32(), most, top, plan)
+    }
+    w.strips -= 1
+    w.settle_pushes()
+    let right = if w.is_rtl(b) { inner.width } else { -1.0 }
+    let out = w.stand_panes(s, plan, mut outer, c, rows, around, (left, top), right, fills && inner.height.is_none() && rows.high.is_none(), least)
+    w.spread(b, (0.0, 0.0), (0.0, 0.0), out.ways, false)
+    if around is .Some(at) { for a in hung {
+        let x = w.corner_in(a, b).1 + w.t.boxes[a.i].height
+        let k = outer.pane_at(at.y + x - 2.0 * SLACK)
+        let to = At { pane: k, y: at.y + x }
+        outer.low = .Some(later(outer.low ?? to, to))
+    } }
+    w.keep_lines(b, s, std.mem.take(mut out.columns), std.mem.take(mut out.rows))
+    if w.c.has_columns() && w.lines_key(b) != 0 {
+        let all = w.t.gaps.remove(w.lines_key(b)) ?? []
+        all.append_move(std.mem.take(mut out.panes))
+        w.t.gaps.insert(w.lines_key(b), move all)
+    }
+    w.info[b.i].wide = out.wide
+    w.strip = move outer
+    w.floated = move floated
+    w.tall = move tall
+    out.height
+}
+
+/// The same for a box that is on the strip of something around it, at `top`: no row of columns goes over the end of a pane there. Answers where
+/// it ends.
+fn Work.break_columns(mut w: Work, b: BoxId, top: At) -> At {
+    let .Some(space) = w.info[b.i].last else { return w.strip.ends(top, w.t.boxes[b.i].height) }
+    w.hung = .Some((b, top))
+    // As high as what is beside it: that is known only when all of these are broken.
+    let free = if w.is_high(b) { space } else { Space { height: .None, ..space } }
+    w.info[b.i].last = .None
+    w.place(b, free)
+    w.hung = .None
+    // An item with a height from its flex box still ends where its columns do, if something in there had to go further down.
+    if space.fixed_height.is_some() && !w.is_high(b) { w.t.boxes[b.i].height = w.t.boxes[b.i].height.max(w.info[b.i].content + w.around(b).1) }
+    // Its lower edge isn't cut. Panes would have to be higher for it if it doesn't fit here.
+    let x: view Box = w.t.boxes[b.i]
+    let (high, edge) = (x.height, x.padding.bottom + x.border.bottom)
+    let end = w.strip.ends(top, high - edge)
+    if edge > 0.0 {
+        w.strip.want(end, edge)
+        end = w.strip.seat(end, 0.0, edge, edge)
+        end.y += edge
+        w.t.boxes[b.i].height = end.y - top.y
+    }
+    end
+}
+
+/// Where a row of columns can begin on the strip around, at `y` from the corner of the box that has them or further down, and how high it can be.
+priv fn row_at(mut outer: Strip, around: Option<At>, y: f32) -> (f32, f32) {
+    let .Some(from) = around else { return (y, LARGEST) }
+    let at = outer.at(from.y + y, from.pane)
+    if outer.left(at) < 1.0 { at = outer.next(at) }
+    (at.y - from.y, outer.left(at).max(1.0))
+}
+
+/// Finds out from what came of the last heights how high the rows of columns have to be. Answers whether they aren't what they were.
+priv fn Work.plan_rows(w: Work, mut plan: Vec<Vec<f32>>, mut outer: Strip, c: Columns, rows: RowRule, around: Option<At>, top: f32, most: f32, fills: bool, round: u32) -> bool {
+    let (y, changed, count) = (top, false, c.count.to_u32())
+    for g in 0..w.strip.parts.len() {
+        let p: view Section = w.strip.parts[g]
+        // Those before something that goes across are always about as high as each other.
+        let even = !(fills && g + 1 == w.strip.parts.len())
+        let (from, room) = row_at(mut outer, around, y)
+        room = room.min((most - from + top).max(0.0))
+        let high = (rows.high ?? LARGEST).max(1.0)
+        // shortcut: in columns or on paper each row has all of its height, until a page has some that begin in the middle of one
+        if rows.wraps && around.is_none() {
+            let (at, left) = rows.rest(from, top)
+            from = at
+            room = left
+        } else { room = if rows.wraps { high } else { room.min(high) } }
+        if g >= plan.len() {
+            plan.push([if even { shared_height(p.sizes, c.count).max(p.tallest).min(room) } else if room < LARGEST / 2.0 { room } else { p.sizes.fold(0.0f32, { sum, x => sum.max(x) }) }])
+            changed = true
+        } else if rows.wraps {
+            let k = plan[g].len() - 1
+            // The first row has what is left there, wherever that is now.
+            if k > 0 && (plan[g][0] - room).abs() > SLACK || k == 0 && plan[g][0] > room + SLACK {
+                plan[g] = [room]
+                return true
+            }
+            let (now, full, first) = (plan[g][k], if k == 0 { room } else { high }, p.from + k.to_u32() * count)
+            let over = p.to > first + count
+            if over && now < full - SLACK {
+                // What is shared needs more than its share. Once it is back at all of the row, that stays so.
+                plan[g][k] = (now + p.short.max(now * round.to_f32() * 0.0005)).min(full - SLACK * 0.5)
+                changed = true
+            } else if over {
+                // As many more as what is left fills, at least one.
+                plan[g][k] = full
+                let left = 0.0f32
+                for i in first + count..p.to { left += w.strip.filled[i] }
+                for _ in 0..(left / (count.to_f32() * high)).max(1.0).to_u32() { plan[g].push(high) }
+                changed = true
+            } else if even && now == full {
+                let rest = 0.0f32
+                for i in first..p.to { rest += w.strip.filled[i] }
+                if rest / count.to_f32() < full - SLACK {
+                    plan[g][k] = (rest / count.to_f32()).max(1.0)
+                    changed = true
+                }
+            }
+        } else {
+            let k = plan[g].len() - 1
+            let (high, first) = (plan[g][k], p.from + k.to_u32() * count)
+            if k > 0 { room = room_after(mut outer, around, from, k.to_u32(), top + most) }
+            // Where the pane around is too low, that would have to be higher by as much as these are.
+            if around.is_some() && high >= room - SLACK { outer.miss(p.short) }
+            // What didn't fit at the start of a column in the last row, and how much there is from there on.
+            let (asked, rest) = (0.0f32, 0.0f32)
+            for i in first..p.to {
+                asked = asked.max(w.strip.asked[i])
+                rest += w.strip.filled[i]
+            }
+            if even && high < room - SLACK && (p.to > first + count && p.short < LARGEST || asked > high + SLACK) {
+                plan[g][k] = room.min(if p.to > first + count { (high + p.short.max(high * round.to_f32() * 0.0005)).max(rest / count.to_f32()) } else { asked.min(high + p.short) })
+                changed = true
+            } else if (p.to > first + count || asked > high + SLACK) && around.is_some() && k < MOST_PANES.to_u64() {
+                // It goes on below, in the next pane there. What didn't fit at the start of a column does so only if there is more room.
+                let next = room_after(mut outer, around, from, k.to_u32() + 1, top + most)
+                if next < 1.0 { } else if p.to > first + count {
+                    rest = 0.0
+                    for i in first + count..p.to { rest += w.strip.filled[i] }
+                    plan[g].push(if even && p.flowed > first + count { (rest / count.to_f32()).max(1.0).min(next) } else { next })
+                    changed = true
+                } else if rows.waits && next > high + SLACK {
+                    plan[g].push(if even { asked.min(next) } else { next })
+                    changed = true
+                }
+            }
+        }
+        if !w.strip.is_empty(p) {
+            let tops = row_tops(mut outer, around, y, plan[g], rows, top)
+            y = tops[tops.len() - 1] + plan[g][plan[g].len() - 1]
+        }
+        if p.across.is_some() {
+            let x: view Box = w.t.boxes[p.across.i]
+            y = rows.hold(y + x.margin.top.max(0.0), top, x.height) + x.height + x.margin.bottom.max(0.0)
+        }
+    }
+    changed
+}
+
+/// The same as `row_at` for the row that is `k` panes further down.
+priv fn row_after(mut outer: Strip, around: Option<At>, y: f32, k: u32) -> (f32, f32) {
+    let .Some(from) = around else { return (y, LARGEST) }
+    let at = outer.at(from.y + y, from.pane)
+    for _ in 0..k { at = outer.next(at) }
+    (at.y - from.y, outer.left(at).max(1.0))
+}
+
+/// How high that row can be in a box that ends at `end`. What there is no more room for stands beside the last row.
+priv fn room_after(mut outer: Strip, around: Option<At>, y: f32, k: u32, end: f32) -> f32 {
+    let (at, room) = row_after(mut outer, around, y, k)
+    room.min((end - at).max(0.0))
+}
+
+/// Where the rows of columns of such heights stand if the first can be at `y`.
+priv fn row_tops(mut outer: Strip, around: Option<At>, y: f32, heights: Vec<f32>, rows: RowRule, top: f32) -> Vec<f32> {
+    let out = [if rows.wraps && around.is_none() { rows.rest(y, top).0 } else { row_at(mut outer, around, y).0 }]
+    for k in 1..heights.len() {
+        let at = out[0]
+        if rows.wraps {
+            // The gap ends with the pane around it.
+            let end = out[k - 1] + heights[k - 1].min(rows.high ?? LARGEST)
+            let (next, room) = if around.is_some() && row_at(mut outer, around, end).1 <= rows.gap + SLACK { row_after(mut outer, around, end, 1) } else { row_at(mut outer, around, end + rows.gap) }
+            at = if room >= heights[k] - SLACK { next } else { row_after(mut outer, around, next, 1).0 }
+        } else { at = row_after(mut outer, around, at, k.to_u32()).0 }
+        out.push(at)
+    }
+    out
+}
+
+/// How high columns have to be for things of these sizes, each of which begins a new one, if all of it could be cut anywhere: those that are the
+/// highest get another one.
+priv fn shared_height(sizes: Vec<f32>, count: u64) -> f32 {
+    if sizes.is_empty() { return 0.0 }
+    let shares = Vec.filled<f32>(sizes.len(), 1.0)
+    for _ in sizes.len()..std.num.max(count, sizes.len()) {
+        let high: u64 = 0
+        for i in 1..sizes.len() { if sizes[i] / shares[i] > sizes[high] / shares[high] { high = i } }
+        shares[high] += 1.0
+    }
+    let out = 0.0f32
+    for i in 0..sizes.len() { out = out.max(sizes[i] / shares[i]) }
+    out
+}
+
+/// Where the columns stand.
+priv struct Standing {
+    height: f32
+    /// How far what is in each pane moves.
+    ways: Vec<(f32, f32)>
+    /// The lines between them, and between their rows.
+    columns: Vec<Cut> = []
+    rows: Vec<Cut> = []
+    /// The columns themselves.
+    panes: Vec<Cut> = []
+    /// Where the last column ends.
+    wide: f32
+    /// Where the rows of each part stand.
+    tops: Vec<Vec<f32>> = []
+}
+
+/// Puts the panes beside each other, from the corner of the content on. `right`: how wide the box is if the first of them stands at the right.
+/// `loose`: the last row is only as high as what is in it. `least`: the box is at least that high.
+priv fn Work.stand_panes(mut w: Work, s: css.Style, plan: Vec<Vec<f32>>, mut outer: Strip, c: Columns, rows: RowRule, around: Option<At>, corner: (f32, f32), right: f32, loose: bool, least: f32) -> Standing {
+    let out = Standing { height: 0.0, ways: [], wide: 0.0 }
+    let (count, y) = (c.count.to_u32(), corner.1)
+    // The margin of what goes across the columns, as long as nothing came after it.
+    let below = 0.0f32
+    for g in 0..w.strip.parts.len() {
+        let p = w.strip.parts[g].clone()
+        let (used, empty) = (p.to - p.from, w.strip.is_empty(p))
+        let tops = if empty && (g + 1 < w.strip.parts.len() || used <= 1) { [y for _ in 0..plan[g].len()] } else { row_tops(mut outer, around, y, plan[g], rows, corner.1) }
+        let heights = plan[g].clone()
+        let last = heights.len() - 1
+        // What is out of the flow goes on in further rows, but they don't make the box higher.
+        let own = if g + 1 == w.strip.parts.len() { std.num.min(last, ((std.num.max(p.flowed, p.from + 1) - p.from - 1) / count).to_u64()) } else { last }
+        if loose && g + 1 == w.strip.parts.len() && p.flowed == p.from + own.to_u32() * count + 1 { heights[own] = p.sizes[p.sizes.len() - 1].min(heights[own]) }
+        for k in 0..used {
+            let to = way_in(heights, tops, c, right, k, w.strip.edges[p.from + k])
+            out.ways.push(to)
+            if !empty || w.strip.parts.len() == 1 { out.panes.push(Cut { x: corner.0 + to.0, y: w.strip.edges[p.from + k] + to.1, width: c.width, height: heights[std.num.min((k / count).to_u64(), last)], shown: NO_AREA }) }
+            if !empty { out.wide = out.wide.max((if right >= 0.0 { right - c.width - to.0 } else { to.0 }) + c.width) }
+        }
+        if !empty {
+            y = tops[own] + heights[own]
+            // The last lines go down to the end of the box, or as far as the pane around it does.
+            if !rows.wraps && p.across.is_none() { heights[last] = heights[last].max((corner.1 + least - tops[last]).min(row_after(mut outer, around, tops[0], last.to_u32()).1)) }
+            w.rule_columns(s, heights, tops, c, rows, if p.across.is_some() { p.flowed - p.from } else { used }, (corner.0, right), mut out)
+            // The box goes down to the end of the last row, however little is in that.
+            if rows.wraps && around.is_none() && g + 1 == w.strip.parts.len() { y = tops[own] + rows.rest(tops[own], corner.1).1.min(rows.high ?? LARGEST) }
+            below = 0.0
+        }
+        out.tops.push(move tops)
+        if p.across.is_some() {
+            let x = w.t.boxes[p.across.i]
+            let margin = if y == corner.1 && s.margin_trim & 1 != 0 { 0.0 } else { x.margin.top }
+            let gap = below.max(margin).max(0.0) + below.min(margin).min(0.0) - below
+            let at = rows.hold(y + gap, corner.1, x.height)
+            if around is .Some(from) {
+                // It is cut only where nothing in it has to move for that.
+                // shortcut: otherwise it goes on the next pane as a whole, until a page has one that is higher than that
+                let (floated, repeats) = (w.floated.len(), w.repeats.len())
+                let (before, inner) = (Before { boxes: [], lines: [], out: [] }, std.mem.replace(mut w.strip, outer.clone()))
+                let n = w.needs()
+                let spot = w.strip.seat(w.strip.at(from.y + y, from.pane), gap, w.need_inside(p.across, 0.0, mut n), x.height)
+                let _ = w.note_place(p.across, LARGEST, mut before)
+                let whole = !w.goes_on(p.across) || (w.break_up(p.across, spot, Tail {}).y - spot.y - x.height).abs() > SLACK
+                w.put_back(before)
+                w.floated.truncate(floated)
+                w.repeats.truncate(repeats)
+                // What sticks out of it goes on further than it does itself.
+                let far = std.mem.replace(mut w.strip, move inner).seen
+                while outer.edges.len() < far.to_u64() + 2 { outer.open() }
+                outer.seen = std.num.max(outer.seen, far)
+                if y > corner.1 && w.wish(p.across, false).0 { spot = outer.next(outer.at(from.y + y, from.pane)) }
+                else if whole { spot = outer.seat(outer.at(from.y + y, from.pane), gap, x.height, x.height) }
+                at = spot.y - from.y
+            }
+            out.ways.push((0.0, at + w.captions(p.across).0 - w.strip.edges[p.to]))
+            y = at + w.outer_height(p.across) + x.margin.bottom
+            below = x.margin.bottom
+        }
+    }
+    if s.margin_trim & 2 != 0 { y -= below }
+    out.height = y - corner.1
+    if w.c.gap_rules[s.gap_rules].columns.breaks == .None {
+        // Nothing breaks these lines, neither a gap between rows nor what goes across the columns.
+        let all: Vec<Cut> = []
+        for x in std.mem.take(mut out.columns) { if all.find_index({ y => y.x == x.x }) is .Some(i) { all[i].height = x.y + x.height - all[i].y } else { all.push(x) } }
+        out.columns = move all
+    }
+    out
+}
+
+/// Adds the lines in the gaps between columns of which `used` have something in them, and between their rows. Places count from the content box in
+/// width, and from the corner in height. `at`: where the content box begins, and how wide it is if the first column is at the right.
+priv fn Work.rule_columns(w: Work, s: css.Style, heights: Vec<f32>, tops: Vec<f32>, c: Columns, rows: RowRule, used: u32, at: (f32, f32), mut out: Standing) {
+    let ruled: view css.GapRules = w.c.gap_rules[s.gap_rules]
+    if ruled.columns.is_empty() && ruled.rows.is_empty() { return }
+    let (all, corner, back): (u64, (f32, f32), Option<f32>) = (used.to_u64(), (at.0, 0.0f32), if at.1 >= 0.0 { .Some(at.1) } else { .None })
+    // Rows that go on somewhere else have no gap between them. Beside empty columns there are only lines if the style asks for them.
+    let gap = if rows.wraps { rows.gap } else { 0.0 }
+    // There can be room for more rows than what is in there took in the end.
+    let many = std.num.clamp((all + c.count - 1) / c.count, 1, heights.len())
+    let widest = w.strip.parts.fold(if many > 1 { c.count } else { all }, { sum, p => std.num.max(sum, if rows.wraps { 0u64 } else { (p.to - p.from).to_u64() }) })
+    for row in 0..many {
+        let (first, last) = (row == 0, row + 1 == many)
+        let here = if last { all - row * c.count } else { c.count }
+        let next = if last { 0u64 } else { std.num.min(all - (row + 1) * c.count, c.count) }
+        let lined = std.num.max(here, if ruled.columns.shows == .All { std.num.max(c.count, widest) } else if ruled.columns.shows == .Around { std.num.min(c.count, here + 1) } else { 0u64 })
+        for k in 1..lined {
+            let part = GapPart {
+                from: tops[row], to: tops[row] + heights[row], ends: (if first { 0.0 } else { gap }, if last { 0.0 } else { gap }),
+                meets: (rows.wraps && !first && !ruled.rows.is_empty(), rows.wraps && !last && !ruled.rows.is_empty()),
+            }
+            w.rule_gap(s, k - 1, std.num.max(lined, widest) - 1, c.step * k.to_f32() - c.gap * 0.5, [part], GapWay { lies: false, back: (back, .None) }, corner, mut out.columns)
+        }
+        if last || !rows.wraps { continue }
+        // The gap below the row, which those between columns above and below it meet.
+        let parts: Vec<GapPart> = []
+        for k in 0..c.count {
+            let x = c.step * k.to_f32()
+            parts.push(GapPart {
+                from: x, to: x + c.width, beside: (k < here, k < next), ends: (if k == 0 { 0.0 } else { c.gap }, if k + 1 == c.count { 0.0 } else { c.gap }),
+                meets: (k > 0 && k < here && !ruled.columns.is_empty(), k + 1 < here && !ruled.columns.is_empty()),
+            })
+        }
+        w.rule_gap(s, row, many - 1, tops[row] + heights[row] + gap * 0.5, parts, GapWay { lies: true, back: (.None, back) }, corner, mut out.rows)
+    }
+}
+
+/// How far down something in the flow of `b` comes, even if it sticks out of the boxes around it.
+priv fn Work.lowest(w: Work, b: BoxId) -> f32 {
+    let (out, lines) = (0.0f32, w.info[b.i].lines)
+    if w.info[b.i].passage.is_some() { for i in lines.from..lines.from + lines.len { out = out.max(w.t.lines[i].y + w.t.lines[i].height) } }
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if w.is_in_flow(c, b) {
+            let x: view Box = w.t.boxes[c.i]
+            out = out.max(x.y + if !w.goes_on(c) || cuts(w.t, w.d, w.c, c).1 { x.height } else { x.height.max(w.lowest(c)) })
+        }
+        c = w.t.boxes[c.i].next
+    }
+    out
+}
+
+/// Notes where everything is that can move when the content of `b` is broken, and answers whether that is `Info.calm`.
+fn Work.note_places(mut w: Work, b: BoxId, mut out: Before) -> bool {
+    // One with a flow of its own may only be known from outside.
+    w.redo(b)
+    let a = w.info[b.i].found
+    while a.is_some() {
+        out.out.push((a, w.info[a.i].static_y))
+        a = w.info[a.i].after
+    }
+    let (calm, high) = (true, w.t.boxes[b.i].height + SLACK)
+    if w.info[b.i].passage is .Some(p) {
+        let lines = w.info[b.i].lines
+        for i in lines.from..lines.from + lines.len {
+            out.lines.push((i, w.t.lines[i].y))
+            w.broken[i].pane = NOWHERE_YET
+            calm = calm && w.t.lines[i].y + w.t.lines[i].height <= high
+        }
+        if w.passages[p].has_floats { for i in 0..w.passages[p].items.len() { if w.passages[p].items[i].kind == .Float { calm = w.note_place(w.passages[p].items[i].box, high, mut out) && calm } } }
+        return calm
+    }
+    let c = w.t.boxes[b.i].first
+    while c.is_some() {
+        if w.is_in_flow(c, b) { calm = w.note_place(c, high, mut out) && calm }
+        c = w.t.boxes[c.i].next
+    }
+    calm
+}
+
+priv fn Work.note_place(mut w: Work, c: BoxId, high: f32, mut out: Before) -> bool {
+    out.boxes.push((c, w.t.boxes[c.i].y, w.t.boxes[c.i].height))
+    if w.t.gaps.len() > 0 && w.t.gaps.get_cloned(w.lines_key(c)) is .Some(all) { out.gaps.push((w.lines_key(c), move all)) }
+    w.info[c.i].pane = NOWHERE_YET
+    w.info[c.i].last_pane = NOWHERE_YET
+    w.info[c.i].far_pane = 0
+    w.info[c.i].hung_pane = 0
+    w.t.boxes[c.i].cuts = NOTHING
+    // Captions stand beside the table, as far as the panes are concerned.
+    // With `text-box-trim` the first and the last line of each pane may lose something.
+    w.info[c.i].calm = if w.goes_on(c) && !w.in_columns(c) { w.note_places(c, mut out) && w.captions(c) == (0.0, 0.0) && w.trimming != .Some(true) } else { !w.in_columns(c) }
+    let s: view css.Style = w.c.styles[w.t.boxes[c.i].style]
+    w.info[c.i].calm && !w.info[c.i].across && s.page == 0 && w.t.boxes[c.i].y + w.t.boxes[c.i].height <= high && !asks_for_pane(s.break_before) && !asks_for_pane(s.break_after)
+}
+
+priv fn asks_for_pane(x: css.Break) -> bool { !(x is .Auto | .Avoid | .AvoidPage | .AvoidColumn | .AvoidRegion) }
+
+fn Work.put_back(mut w: Work, x: Before) {
+    for (b, y, height) in x.boxes {
+        w.t.boxes[b.i].y = y
+        w.t.boxes[b.i].height = height
+        w.t.boxes[b.i].cuts = NOTHING
+        w.info[b.i].pane = NOWHERE_YET
+        w.info[b.i].last_pane = NOWHERE_YET
+        w.info[b.i].far_pane = 0
+        w.info[b.i].hung_pane = 0
+    }
+    for (i, y) in x.lines {
+        w.t.lines[i].y = y
+        w.broken[i].pane = NOWHERE_YET
+    }
+    for (a, y) in x.out { w.info[a.i].static_y = y }
+    for i in 0..x.gaps.len() { w.t.gaps.insert(x.gaps[i].0, x.gaps[i].1.clone()) }
+}
+
+/// The boxes out of the flow whose containing block is in the columns of `b`. They go on in as many of them as it takes, beside those that
+/// are there.
+priv fn Work.hanging(mut w: Work, b: BoxId) -> Vec<BoxId> {
+    let out: Vec<BoxId> = []
+    for i in 0..w.out.len() {
+        let a = w.out[i]
+        let at = w.info[a.i].origin
+        while at.is_some() && at != b { at = w.t.boxes[at.i].parent }
+        if at != b { continue }
+        w.stand_early(a)
+        let up = w.t.boxes[a.i].parent
+        if up == b || up.is_none() { continue }
+        // The nearest box with columns around its containing block has to be this one.
+        let (near, inside) = (w.t.boxes[up.i].parent, up)
+        while near.is_some() && near != b && !w.in_columns(near) {
+            inside = near
+            near = w.t.boxes[near.i].parent
+        }
+        // What is placed from the edges of the box that has the columns isn't in any of them.
+        if near == b && !(w.block_style(inside).position is .Absolute | .Fixed) { out.push(a) }
+    }
+    out
+}
+
+/// Gives `a` its place as if the columns were one, and answers how far down that is.
+priv fn Work.hang(mut w: Work, a: BoxId, b: BoxId) -> f32 {
+    w.stand_early(a)
+    let (up, was) = (w.t.boxes[a.i].parent, w.info[a.i])
+    let (box, axes, (_, top)) = (w.t.boxes[up.i], axes_of(w.info[up.i].mode), w.corner_in(up, b))
+    let inset = turn_edges(w.c.styles[w.t.boxes[a.i].style].inset, UPRIGHT, axes)
+    // What moves the boxes around it comes only when they are finished.
+    let at = was.origin
+    while at != up && at != box.parent && at.is_some() {
+        let (x, y) = w.relative_offset(at)
+        w.info[a.i].static_x += x
+        w.info[a.i].static_y += y
+        at = w.t.boxes[at.i].parent
+    }
+    // What goes across the columns takes no room in its containing block, unless that is in there itself.
+    let holes: Vec<(f32, f32)> = if inset.top is .Auto && inset.bottom is .Auto || w.is_in_across(up, b) { [] } else { [h for h in w.strip.holes() if h.0 >= top - SLACK && h.1 <= top + box.height + SLACK] }
+    for h in holes { w.t.boxes[up.i].height -= h.1 - h.0 }
+    if axes == UPRIGHT { w.place_absolute(a) } else { w.place_turned_away(a, up, axes) }
+    w.t.boxes[up.i].height = box.height
+    w.info[a.i].static_x = was.static_x
+    w.info[a.i].static_y = was.static_y
+    w.info[a.i].pull = was.pull
+    w.info[a.i].set = true
+    let y = top + w.t.boxes[a.i].y
+    for h in holes { if y >= h.0 - SLACK { y += h.1 - h.0 } }
+    y
+}
+
+/// Whether `at` is in something that goes across the columns of `b`.
+priv fn Work.is_in_across(w: Work, at: BoxId, b: BoxId) -> bool {
+    let up = at
+    while up.is_some() && up != b {
+        if w.info[up.i].across { return true }
+        up = w.t.boxes[up.i].parent
+    }
+    false
+}
+
+/// `place_absolute` in a box whose lines run up or down, before that is finished: from its lines to the page, where such boxes get their place, and back.
+priv fn Work.place_turned_away(mut w: Work, a: BoxId, up: BoxId, x: Axes) {
+    let (now, wide, high) = (w.info[up.i].now, w.t.boxes[up.i].width, w.t.boxes[up.i].height)
+    let (origin, corner, pull) = (w.place_of(w.info[a.i].origin), w.place_of(up), w.info[a.i].pull)
+    let p = to_page(paint.Rect { x: origin.0 + w.info[a.i].static_x - corner.0, y: origin.1 + w.info[a.i].static_y - corner.1, w: 0.0, h: 0.0 }, x, wide, high)
+    let (before, above) = (if x.back_x { 1.0 - pull.0 } else { pull.0 }, if x.back_y { 1.0 - pull.1 } else { pull.1 })
+    w.info[a.i].static_x = p.x + corner.0 - origin.0
+    w.info[a.i].static_y = p.y + corner.1 - origin.1
+    w.info[a.i].pull = if x.swap { (above, before) } else { (before, above) }
+    w.face(up, .HorizontalTb)
+    w.place_absolute(a)
+    w.face(a, .HorizontalTb)
+    let own = w.t.boxes[a.i]
+    let r = from_page(paint.Rect { x: own.x, y: own.y, w: own.width, h: own.height }, x, w.t.boxes[up.i].width, w.t.boxes[up.i].height)
+    w.face(up, now)
+    w.face(a, w.info[up.i].mode)
+    w.t.boxes[a.i].x = r.x
+    w.t.boxes[a.i].y = r.y
+}
+
+/// Where on the strip nothing in the columns is, because something goes across them: from the end of what comes before it to its own.
+priv fn Strip.holes(s: Strip) -> Vec<(f32, f32)> {
+    [(s.edges[p.flowed - 1] + p.stop, s.edges[p.to + 1]) for p in s.parts if p.across.is_some()]
+}
+
+/// Breaks such a box, once all that is in the flow has its place on the strip. `counts`: the columns get as high as it needs them. `moved` gets where
+/// everything was before.
+priv fn Work.break_hung(mut w: Work, a: BoxId, b: BoxId, counts: bool, mut moved: Before) {
+    let y = w.hang(a, b)
+    let _ = w.note_place(a, LARGEST, mut moved)
+    let up = w.t.boxes[a.i].parent
+    let (_, top) = w.corner_in(up, b)
+    let at = up
+    while at != b {
+        w.info[at.i].calm = false
+        at = w.t.boxes[at.i].parent
+    }
+    let place = w.corner_in(w.info[a.i].origin, b).1 + w.info[a.i].static_y
+    let k = w.strip.pane_at(place - 2.0 * SLACK)
+    // Behind something without any height that goes across the columns it isn't in those before that.
+    while w.strip.is_across(k + 1) && w.strip.edges[k + 2] <= place + SLACK { k += 2 }
+    let (last, high) = (w.strip.part, w.t.boxes[a.i].height)
+    let g = (w.strip.parts.find_index({ p => k < p.to }) ?? last.to_u64()).to_u32()
+    w.strip.found_in = .Some(g)
+    let seen = w.strip.seen
+    let start = w.strip.at(y, 0)
+    if w.strip.is_across(start.pane) {
+        // What is in something that goes across the columns stays with that.
+        if w.info[up.i].pane == start.pane || w.info[up.i].pane == NOWHERE_YET {
+            w.t.boxes[a.i].y = y - top
+            w.info[a.i].pane = start.pane
+            w.info[a.i].last_pane = start.pane
+            w.info[a.i].calm = true
+            w.strip.found_in = .None
+            w.strip.seen = seen
+            return
+        }
+        start = w.strip.next(start)
+    }
+    // It would fit if the pane before were higher by that.
+    if start.y <= w.strip.edges[start.pane] + SLACK { w.strip.miss(high) }
+    if !w.goes_on(a) {
+        let _ = w.strip.fits(start, high)
+        w.strip.asked[start.pane] = w.strip.asked[start.pane].max(start.y - w.strip.edges[start.pane] + high)
+    }
+    // Nobody sees it further on than a box around it that cuts it off.
+    at = up
+    while at != b {
+        if cuts(w.t, w.d, w.c, at).1 && w.info[at.i].last_pane != NOWHERE_YET { w.strip.stop = std.num.min(w.strip.stop, std.num.max(w.info[at.i].last_pane, start.pane)) }
+        at = w.t.boxes[at.i].parent
+    }
+    let end = w.lay(a, start, top, Tail {})
+    w.strip.stop = std.u32.MAX
+    w.strip.found_in = .None
+    w.strip.start = .None
+    // Nobody sees it below a box that cuts it off.
+    at = up
+    while at != b {
+        let limit = At { pane: w.info[at.i].last_pane, y: w.corner_in(at, b).1 + w.t.boxes[at.i].height }
+        if limit.pane < end.pane && cuts(w.t, w.d, w.c, at).1 {
+            end = limit
+            w.strip.seen = std.num.max(seen, end.pane)
+        }
+        w.info[at.i].hung_pane = std.num.max(w.info[at.i].hung_pane, end.pane)
+        at = w.t.boxes[at.i].parent
+    }
+    w.strip.fill(end)
+    let p: view Section = w.strip.parts[g]
+    if end.pane < p.from || g != last && end.pane >= p.to || g == last && !counts || p.sizes.is_empty() { return }
+    let i = std.num.min((end.pane - p.from).to_u64(), p.sizes.len() - 1)
+    let far = end.y.min(w.strip.edges[end.pane + 1]) - w.strip.edges[end.pane]
+    w.strip.parts[g].sizes[i] = w.strip.parts[g].sizes[i].max(far)
+}
+
+/// Notes where `a` would be if it stood in the text around it, and gives the inline element in that text that it is placed in, if there is one, its
+/// place and its size: from its first piece to its last one. Usually both are known only when the lines are finished.
+priv fn Work.stand_early(mut w: Work, a: BoxId) {
+    let (b, up) = (w.info[a.i].origin, w.t.boxes[a.i].parent)
+    let .Some(n) = w.info[b.i].passage else { return }
+    if w.info[b.i].lines.len == 0 { return }
+    let p = std.mem.replace(mut w.passages[n], Passage.new(0, []))
+    if up.is_some() && w.t.boxes[up.i].kind == .Inline && (w.t.boxes[up.i].parent.is_none() || w.t.boxes[up.i].parent == b) && !w.info[b.i].mode.is_vertical() {
+        if p.items.find_index({ x => x.kind == .Open && x.box == up }) is .Some(i) {
+            let s = w.strut(w.info[up.i].text_style)
+            let ((first, x), (last, right)) = (w.pen_at(b, p, i), w.pen_at(b, p, p.items.find_index({ x => x.kind == .Close && x.box == up }) ?? p.items.len() - 1))
+            let (one, two, box) = (w.t.lines[first], w.t.lines[last], w.t.boxes[up.i])
+            let (top, bottom) = (if w.broken[first].ghost { one.y } else { one.y + one.baseline - s.ascent - box.border.top - box.padding.top }, if w.broken[last].ghost { two.y } else { two.y + two.baseline + s.descent + box.border.bottom + box.padding.bottom })
+            // Until it is finished, its first box is all of it.
+            w.t.boxes[up.i].parent = b
+            w.t.boxes[up.i].x = x + box.margin.left
+            w.t.boxes[up.i].y = top
+            w.t.boxes[up.i].width = (right + box.border.right + box.padding.right - x - box.margin.left).max(0.0)
+            w.t.boxes[up.i].height = (bottom - top).max(0.0)
+            w.info[up.i].pane = w.broken[first].pane
+        }
+    }
+    if p.items.find_index({ x => x.kind == .Absolute && x.box == a }) is .Some(i) {
+        let (k, pen) = w.pen_at(b, p, i)
+        let (at, in_line, rtl) = (w.t.lines[k], w.c.styles[w.t.boxes[a.i].style].was_inline, w.is_rtl(b))
+        // A block goes below a line that something is in before it.
+        let y = if in_line || pen == at.x || w.broken[k].ghost { at.y } else { at.y + at.height }
+        if in_line { w.stand_in(a, b, pen, 0.0, y, at.height, rtl) } else { w.stand_in(a, b, w.corner(b).0, w.t.boxes[b.i].width - w.around(b).0, y, 0.0, rtl) }
+    }
+    w.passages[n] = move p
+}
+
+/// The line of `b` that item `i` of its text is in, and how far right it begins there.
+// shortcut: text that runs both ways is measured as if all of it ran to the right, until a page has such a box in there
+priv fn Work.pen_at(mut w: Work, b: BoxId, p: Passage, i: u64) -> (u32, f32) {
+    let lines = w.info[b.i].lines
+    let k = lines.from
+    while k + 1 < lines.from + lines.len && w.broken[k].to.item <= i.to_u32() { k += 1 }
+    let (line, at) = (w.broken[k], w.t.lines[k])
+    let (pen, (gap, stretched), width, open_gap) = (at.x, w.stretch(p, line, at), w.t.boxes[b.i].width - w.around(b).0, true)
+    let piece_x = pen
+    for j in line.from.item.to_u64()..i {
+        let item = p.items[j]
+        if item.kind is .Text | .Tab {
+            let (from, to, _) = p.glyphs_on(line, j.to_u32())
+            if j == line.from.item.to_u64() || !p.is_same_piece(j.to_u32()) { piece_x = pen }
+            if to > from { pen += w.advance(from, to) }
+            if p.ends_piece(j.to_u32(), line.to.end()) { pen = piece_x + piece_width(pen - piece_x) }
+            let (gaps, last) = w.gaps_in(p.text, item, from, std.num.min(to, stretched), open_gap)
+            pen += gap * gaps.to_f32()
+            open_gap = last
+        }
+        if item.kind == .Atom {
+            pen += w.outer_width(item.box)
+            open_gap = false
+        }
+        if item.kind == .Open {
+            w.frame_inline(item.box, width)
+            pen += w.t.boxes[item.box.i].margin.left + w.corner(item.box).0
+        }
+        if item.kind == .Close {
+            let x = w.t.boxes[item.box.i]
+            pen += x.padding.right + x.border.right + x.margin.right
+        }
+    }
+    (k, pen)
+}
+
+/// The corner of `at` from that of `b`, which it is in.
+priv fn Work.corner_in(w: Work, at: BoxId, b: BoxId) -> (f32, f32) {
+    let (x, y, up) = (0.0f32, 0.0f32, at)
+    while up.is_some() && up != b {
+        x += w.t.boxes[up.i].x
+        y += w.t.boxes[up.i].y
+        up = w.t.boxes[up.i].parent
+    }
+    (x, y)
+}
+
+/// How far what is in pane `n` of a part moves, which begins at `edge`. `rows` and `tops`: how high its rows are and where they stand.
+priv fn way_in(rows: Vec<f32>, tops: Vec<f32>, c: Columns, right: f32, n: u32, edge: f32) -> (f32, f32) {
+    let count = c.count.to_u32()
+    let row = std.num.min(n / count, rows.len().to_u32() - 1)
+    let x = (c.step * (n - row * count).to_f32() * 64.0).round() / 64.0
+    (if right >= 0.0 { right - c.width - x } else { x }, tops[row] - edge)
+}
+
+// --- Moving ---------------------------------------------------------------------------------------
+
+/// Moves what is in `b` to its columns. The corner of `b` was at `old` on the strip, and is at `new` now. `deep`: it is in columns inside of
+/// these, so panes are found by height.
+priv fn Work.spread(mut w: Work, b: BoxId, old: (f32, f32), new: (f32, f32), ways: Vec<(f32, f32)>, deep: bool) {
+    let a = w.info[b.i].found
+    let begun: u32 = if deep || w.in_columns(b) || w.info[b.i].pane == NOWHERE_YET { 0 } else { w.info[b.i].pane }
+    while a.is_some() {
+        // What comes after the last thing in a column stands below that.
+        let (x, y) = way(ways, w.strip.ends(At { pane: begun, y: old.1 }, w.info[a.i].static_y).pane)
+        w.info[a.i].static_x += old.0 + x - new.0
+        w.info[a.i].static_y += old.1 + y - new.1
+        a = w.info[a.i].after
+    }
+    if w.info[b.i].passage is .Some(p) {
+        let lines = w.info[b.i].lines
+        for i in lines.from..lines.from + lines.len {
+            let (x, y) = way(ways, if deep || w.broken[i].pane == NOWHERE_YET { w.strip.at(old.1 + w.t.lines[i].y, 0).pane } else { w.broken[i].pane })
+            w.t.lines[i].x += old.0 + x - new.0
+            w.broken[i].aside = old.0 + x - new.0 + if deep { w.broken[i].aside } else { 0.0 }
+            w.t.lines[i].y += old.1 + y - new.1
+        }
+        if w.passages[p].has_floats { for i in 0..w.passages[p].items.len() {
+            if w.passages[p].items[i].kind == .Float { w.spread_box(b, w.passages[p].items[i].box, old, new, ways, deep) }
+        } }
+        // What is placed in an inline element goes along with the line that this begins in: which, and where it was and is now.
+        let around: Vec<(BoxId, (f32, f32), (f32, f32))> = []
+        a = w.info[b.i].found
+        while a.is_some() {
+            let up = w.t.boxes[a.i].parent
+            if w.info[a.i].set && w.t.boxes[up.i].parent == b && w.t.boxes[up.i].kind == .Inline {
+                if !around.any({ x => x.0 == up }) {
+                    let from = (old.0 + w.t.boxes[up.i].x, old.1 + w.t.boxes[up.i].y)
+                    let (x, y) = way(ways, if deep || w.info[up.i].pane == NOWHERE_YET { w.strip.at(from.1, 0).pane } else { w.info[up.i].pane })
+                    w.t.boxes[up.i].x = from.0 + x - new.0
+                    w.t.boxes[up.i].y = from.1 + y - new.1
+                    around.push((up, from, (from.0 + x, from.1 + y)))
+                }
+                let i = around.find_index({ x => x.0 == up }) ?? 0
+                w.spread_box(up, a, around[i].1, around[i].2, ways, deep)
+            }
+            a = w.info[a.i].after
+        }
+    }
+    // A legend stays with the upper border, and that of the box with the columns is in none of them.
+    let legend = w.info[b.i].legend
+    if legend.is_some() && (deep || !w.in_columns(b)) {
+        let (x, y) = way(ways, if deep || w.info[b.i].pane == NOWHERE_YET { w.strip.at(old.1 + w.t.boxes[legend.i].y, 0).pane } else { w.info[b.i].pane })
+        w.t.boxes[legend.i].x += old.0 + x - new.0
+        w.t.boxes[legend.i].y += old.1 + y - new.1
+    }
+    let head = w.t.boxes[b.i].first
+    let (above, below) = (w.strip.above, w.strip.below)
+    if is_table(w.info[b.i].role) { for c in w.items(b) { if w.info[c.i].again {
+        if w.info[c.i].role == .TableHeaderGroup { w.strip.above += w.t.boxes[c.i].height } else { w.strip.below += w.t.boxes[c.i].height }
+    } } }
+    let c = head
+    while c.is_some() {
+        // Those out of the flow that have the box with the columns itself around them aren't in any.
+        if w.is_in_flow(c, b) || w.is_out(c) && w.info[c.i].set && (deep || !w.in_columns(b)) { w.spread_box(b, c, old, new, ways, deep) }
+        c = w.t.boxes[c.i].next
+    }
+    w.strip.above = above
+    w.strip.below = below
+}
+
+/// How far what is in pane `k` moves.
+priv fn way(ways: Vec<(f32, f32)>, k: u32) -> (f32, f32) { ways.get_cloned(k.to_u64()) ?? ways[ways.len() - 1] }
+
+priv fn Work.spread_box(mut w: Work, b: BoxId, c: BoxId, old: (f32, f32), new: (f32, f32), ways: Vec<(f32, f32)>, deep: bool) {
+    let found = w.strip.found_in
+    if w.is_out(c) { w.strip.found_in = .Some(0) }
+    w.spread_pieces(b, c, old, new, ways, deep)
+    w.strip.found_in = found
+}
+
+priv fn Work.spread_pieces(mut w: Work, b: BoxId, c: BoxId, old: (f32, f32), new: (f32, f32), ways: Vec<(f32, f32)>, deep: bool) {
+    let x = w.t.boxes[c.i]
+    let (left, top) = (old.0 + x.x, old.1 + x.y)
+    let first = if deep || w.info[c.i].pane == NOWHERE_YET { w.strip.at(top, 0).pane } else { w.info[c.i].pane }
+    // What goes across the columns is in none of them.
+    let whole = !w.goes_on(c) || w.info[c.i].across && !deep
+    let clones = !w.is_plain(c) && w.style(c).clones_edges
+    let sticks = if deep { [] } else { w.sticks.remove(c.i) ?? [] }
+    // Its pieces, where they are now, and how far each of them reaches.
+    let (cuts, all): (Vec<Cut>, Area) = ([], NO_AREA)
+    let own: Vec<Cut> = if x.cuts.len > 0 { w.t.cuts.slice(x.cuts.from.to_u64(), (x.cuts.from + x.cuts.len).to_u64()) } else { [Cut { x: 0.0, y: 0.0, width: x.width, height: x.height, shown: Area { left: -FAR_OUT, top: -FAR_OUT, right: x.width + FAR_OUT, bottom: x.height + FAR_OUT } }] }
+    for cut in own {
+        let (from, to) = (top + cut.y.max(cut.shown.top), top + (cut.y + cut.height).min(cut.shown.bottom))
+        let k = if x.cuts.len > 0 { w.strip.at(from, 0).pane } else { first }
+        let begin = k
+        loop {
+            let ends = whole || k.to_u64() + 2 >= w.strip.edges.len() || w.strip.edges[k + 1] >= to - SLACK || !deep && w.info[c.i].pane != NOWHERE_YET && k >= w.info[c.i].last_pane
+            if !(k > begin && w.strip.is_past(k)) {
+                let (by_x, by_y) = way(ways, k)
+                // Before something that goes across the columns it is only as high as what is in it.
+                let full = w.strip.stop_in(k) ?? w.strip.edges[k + 1]
+                let by = if ends { 0.0 } else { stuck_out(sticks, k) }
+                let (upper, lower) = (if k == begin { from } else { w.strip.edges[k] + w.strip.upper(k) }, if ends { to } else { full - w.strip.lower(k) + by })
+                // Its lower border isn't in a piece that reaches further than its end.
+                let high = if by > 0.0 { cut.height.max(lower - top - cut.y + x.border.bottom) } else { cut.height }
+                let shown = Area { left: left + cut.shown.left + by_x, top: if k == begin { top + cut.shown.top } else { upper } + by_y, right: left + cut.shown.right + by_x, bottom: if ends { top + cut.shown.bottom } else { lower } + by_y }
+                cuts.push(if clones { Cut { x: left + cut.x + by_x, y: upper + by_y, width: cut.width, height: (lower - upper).max(0.0), shown: Area { top: upper + by_y - FAR_OUT, bottom: lower + by_y + FAR_OUT, ..shown } } }
+                    else { Cut { x: left + cut.x + by_x, y: top + cut.y + by_y, width: cut.width, height: high, shown } })
+                all = all.join(Area { left: left + cut.x + by_x, top: upper + by_y, right: left + cut.x + cut.width + by_x, bottom: lower.max(upper) + by_y })
+            }
+            if ends { break }
+            k += 1
+        }
+        // Where only what sticks out of it goes on there is one without any height.
+        while !whole && !deep && k < std.num.max(w.info[c.i].far_pane, w.info[c.i].hung_pane) && k.to_u64() + 2 < w.strip.edges.len() {
+            k += 1
+            if w.strip.is_past(k) { continue }
+            let ((by_x, by_y), upper, lower) = (way(ways, k), w.strip.edges[k] + w.strip.upper(k), (w.strip.stop_in(k) ?? w.strip.edges[k + 1]) - w.strip.lower(k))
+            cuts.push(Cut { x: left + cut.x + by_x, y: upper + by_y, width: cut.width, height: 0.0, shown: Area { left: left + cut.shown.left + by_x, top: upper + by_y, right: left + cut.shown.right + by_x, bottom: lower + by_y }, hung: k > w.info[c.i].far_pane })
+        }
+    }
+    w.t.boxes[c.i].x = all.left - new.0
+    w.t.boxes[c.i].y = all.top - new.1
+    w.t.boxes[c.i].cuts = NOTHING
+    if cuts.len() > 1 {
+        w.info[c.i].cut = true
+        w.t.boxes[c.i].width = all.right - all.left
+        w.t.boxes[c.i].height = all.bottom - all.top
+        // What a row shows is in its cells, also in those that nobody wrote.
+        if !w.is_plain(c) || w.info[c.i].role == .TableCell {
+            w.t.boxes[c.i].cuts = Range { from: w.t.cuts.len().to_u32(), len: cuts.len().to_u32() }
+            for x in cuts { w.t.cuts.push(Cut { x: x.x - all.left, y: x.y - all.top, shown: x.shown.moved(-all.left, -all.top), ..x }) }
+        }
+    }
+    if whole || cuts.len() == 1 && x.cuts.len == 0 && w.info[c.i].calm { return }
+    // It has to be placed anew before anything else can count on its size.
+    if w.is_apart(c) || w.is_out(c) || w.style_float(c) != .None || w.info[b.i].role != .Block { w.info[c.i].last = .None }
+    let (inner, key) = (w.in_columns(c), w.lines_key(c))
+    if key != 0 && w.t.gaps.contains(key) { w.spread_lines(key, (left, top), (all.left, all.top), ways) }
+    let (above, below, spent) = (w.strip.above, w.strip.below, w.strip.spent.len())
+    if clones && !w.strip.is_tight(x) {
+        let (upper, lower) = (x.border.top + x.padding.top, x.border.bottom + x.padding.bottom)
+        w.strip.above += upper
+        w.strip.below += lower
+        if !deep && w.is_high(c) { w.strip.spent.push((w.info[c.i].last_pane, upper, lower)) }
+    }
+    w.spread(c, (left, top), (all.left, all.top), ways, deep || inner)
+    w.strip.above = above
+    w.strip.below = below
+    w.strip.spent.truncate(spent)
+}
+
+/// Whether the edges of a box leave no room between them in a pane, so that they aren't repeated.
+fn Strip.is_tight(s: Strip, x: Box) -> bool { s.above + s.below + x.border.top + x.padding.top + x.border.bottom + x.padding.bottom > s.most - 1.0 }
+
+/// How far down things came in pane `k`, if something that goes across the columns comes after it. What is out of the flow goes on there.
+priv fn Strip.stop_in(s: Strip, k: u32) -> Option<f32> {
+    if s.found_in.is_some() { return .None }
+    let i = s.parts.find_index({ p => p.across.is_some() && p.flowed == k + 1 && k >= p.from }) ?? return .None
+    .Some(s.edges[k] + s.parts[i].stop)
+}
+
+/// Whether nothing is in pane `k` because something goes across the columns there, or comes next.
+priv fn Strip.is_past(s: Strip, k: u32) -> bool { if s.found_in.is_some() { s.is_across(k) } else { s.parts.any({ p => p.across.is_some() && k >= p.flowed && k <= p.to }) } }
+
+/// Whether pane `k` is that of something that goes across all columns.
+fn Strip.is_across(s: Strip, k: u32) -> bool { s.parts.any({ p => p.across.is_some() && p.to == k }) }
+
+/// The lines in the gaps of `c` go along with the panes that they are in.
+priv fn Work.spread_lines(mut w: Work, key: u32, old: (f32, f32), new: (f32, f32), ways: Vec<(f32, f32)>) {
+    let (all, out): (Vec<Cut>, Vec<Cut>) = (w.t.gaps.remove(key) ?? return, [])
+    for g in all {
+        let (from, to) = (old.1 + g.y, old.1 + g.y + g.height)
+        let k = w.strip.at(from, 0).pane
+        loop {
+            let ends = k.to_u64() + 2 >= w.strip.edges.len() || w.strip.edges[k + 1] >= to - SLACK
+            let end = if ends { to } else { w.strip.edges[k + 1] }
+            let (x, y) = way(ways, k)
+            if !w.strip.is_across(k) { out.push(Cut { x: old.0 + g.x + x - new.0, y: from + y - new.1, height: end - from, ..g }) }
+            if ends { break }
+            from = end
+            k += 1
+        }
+    }
+    w.t.gaps.insert(key, move out)
+}

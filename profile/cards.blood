@@ -1,0 +1,131 @@
+/// Names, addresses and the like that the user sent with forms, for the next form that asks for the same. They lie beside the history and go with it.
+/// A page gets something once the user picked it there, and the window shows all of that before. As with passwords, agents get nothing.
+namespace hemo
+
+/// What belongs to one person or place.
+@derive(bind.Pack)
+struct Card {
+    /// What `autocomplete` calls it, and the text.
+    fields: Vec<(str, str)>
+    /// When it was used last, in seconds since 1970.
+    used: i64
+}
+
+@derive(bind.Pack)
+struct Cards { list: Vec<Card> }
+
+priv const MOST_CARDS: u64 = 50
+priv const MOST_ROWS: u64 = 8
+/// Longer texts are no names and addresses.
+priv const LONGEST_FIELD: u64 = 200
+
+priv fn Card.own(c: Card, kind: str) -> str { if c.fields.find_index({ f => f.0 == kind }) is .Some(i) { c.fields[i].1.clone() } else { "" } }
+
+/// What it has for a field, also if that came in other pieces.
+priv fn Card.text(c: Card, kind: str) -> str {
+    let own = c.own(kind)
+    if own != "" { return own }
+    let (name, street) = (c.own("name"), c.own("street-address"))
+    let cut = name.rfind(" ") ?? 0
+    match kind {
+        "name" => "${c.own("given-name")} ${c.own("family-name")}".trim().clone()
+        "given-name" => name[..cut].clone()
+        "family-name" => if cut == 0 { "" } else { name[cut + 1..].clone() }
+        "street-address" => std.text.join([c.own(k) for k in ["address-line1", "address-line2", "address-line3"] if c.own(k) != ""], "\n")
+        "address-line1" => street[..street.find("\n") ?? street.len()].clone()
+        _ => ""
+    }
+}
+
+/// What a text is a piece of.
+priv fn whole_of(kind: str) -> str {
+    match kind {
+        "given-name" | "family-name" => "name"
+        "address-line1" | "address-line2" | "address-line3" => "street-address"
+        "country-name" => "country"
+        _ => kind.clone()
+    }
+}
+
+/// Whether something tells one person or place from others.
+priv fn is_own(kind: str) -> bool { whole_of(kind) is "name" | "street-address" | "email" | "tel" }
+
+/// Adds this to a card that it goes with, or keeps it as another one.
+priv fn Profile.keep_card(mut p: Profile, c: Card) {
+    if !c.fields.any({ f => is_own(f.0) }) { return }
+    p.places_changed = true
+    let i = p.cards.find_index({ x => c.fields.any({ f => is_own(f.0) && x.text(f.0) == f.1 }) && c.fields.all({ f => x.text(f.0) == "" || x.text(f.0) == f.1 }) }) ?? {
+        p.cards.push(c.clone())
+        if p.cards.len() > MOST_CARDS {
+            p.cards.sort_by_key({ x => -x.used })
+            p.cards.truncate(MOST_CARDS)
+        }
+        return
+    }
+    p.cards[i].used = c.used
+    for f in c.fields { if p.cards[i].own(f.0) == "" { p.cards[i].fields.push(f.clone()) } }
+}
+
+/// What the cards have for these fields, the last one that was used first. Each has something for the first of them.
+priv fn Profile.rows_for(p: Profile, kinds: [str]) -> Vec<Vec<(str, str)>> {
+    let (all, out) = (p.cards.clone(), Vec<Vec<(str, str)>>.new())
+    all.sort_by_key({ c => -c.used })
+    for c in all {
+        let row = [(k.clone(), c.text(k)) for k in kinds if c.text(k) != ""]
+        if c.text(kinds[0]) != "" && !out.contains(row) && out.len() < MOST_ROWS { out.push(row) }
+    }
+    out
+}
+
+/// Whether a list may open in a page now: the user just clicked into a field there, and got none for that yet.
+fn Browser.may_list(b: Browser, t: u64, i: u64) -> bool needs { std.sys.Clock } {
+    b.is_up(b.tabs[t].id) && b.may_sign_in(t, i) && std.sys.Clock.now() <= b.pages[i].touched + SECOND && (b.vault.offered, b.vault.offered_at) != (b.pages[i].number, b.pages[i].touched)
+}
+
+/// The user clicked into a field, and the page says what it and those beside it are for.
+fn Browser.hear_wants_card(mut b: Browser, id: u32, number: u32, place: paint.Rect, kinds: Vec<str>) needs { std.sys.Clock } {
+    let (t, i) = (b.tab(id) ?? return, b.page(number) ?? return)
+    // If they may sign in there, that goes first.
+    if kinds.is_empty() || kinds.len() > page.CARD_KINDS.len() || b.vault.wants.is_some() || !b.may_list(t, i) { return }
+    let rows = b.profile.rows_for(kinds)
+    if rows.is_empty() { return }
+    let lines: Vec<(str, str)> = []
+    for row in rows {
+        let more: Vec<str> = []
+        // The letters of a country tell nobody anything beside its name.
+        for (kind, text) in row { if kind != row[0].0 && !(kind == "country" && row.any({ f => f.0 == "country-name" })) { more.push(text.replace("\n", ", ")) } }
+        lines.push((row[0].1.replace("\n", ", "), std.text.join(more, ", ")))
+    }
+    b.vault.rows = rows
+    b.show_list(number, place, [], [], "", lines)
+}
+
+/// The user picked one of the rows for this page, or never wants to see it again.
+pub fn Browser.pick_card(mut b: Browser, number: u32, row: u64, forget: bool) needs { Machine } {
+    let (i, (_, id)) = (b.page(number) ?? return, b.top_of(number) ?? return)
+    if b.vault.offered != number || row >= b.vault.rows.len() || !b.may_sign_in(b.tab(id) ?? return, i) { return }
+    let fields = b.vault.rows[row].clone()
+    let is_it = [fields.all({ f => c.text(f.0) == f.1 }) for c in b.profile.cards]
+    for k in 0..is_it.len() {
+        if !is_it[k] { continue }
+        if forget { b.profile.cards[k].fields.retain({ f => !fields.any({ g => whole_of(g.0) == whole_of(f.0) }) }) } else { b.profile.cards[k].used = wall_seconds() }
+    }
+    b.profile.cards.retain({ c => c.fields.any({ f => is_own(f.0) }) })
+    b.profile.places_changed = true
+    b.save_soon()
+    if !forget { b.pages[i].send(.Card(fields)) }
+}
+
+/// A page says that this went out with a form.
+fn Browser.hear_sent_card(mut b: Browser, id: u32, number: u32, fields: Vec<(str, str)>) needs { Machine } {
+    let (t, i) = (b.tab(id) ?? return, b.page(number) ?? return)
+    let is_ours = b.pages[i].touched != 0 && std.sys.Clock.now() < b.pages[i].touched + SIGNING
+    if !is_ours || !b.may_sign_in(t, i) || b.profile.folder == "" || fields.len() > page.CARD_KINDS.len() { return }
+    let c = Card { fields: [], used: wall_seconds() }
+    for (kind, text) in fields {
+        let text = text.trim()
+        if text != "" && text.len() <= LONGEST_FIELD && page.CARD_KINDS.any({ k => k == kind }) && c.own(kind) == "" { c.fields.push((kind.clone(), text)) }
+    }
+    b.profile.keep_card(c)
+    b.save_soon()
+}

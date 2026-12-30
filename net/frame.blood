@@ -1,0 +1,267 @@
+/// Pages inside of pages: frames and Workers. What they get depends on the pages around them.
+namespace hemo.net
+
+/// What is around a frame.
+struct Around {
+    /// The origins of the pages it is in, the nearest first.
+    origins: Vec<str>
+    /// The site of the page of the tab.
+    top: str
+    /// Where the servers of all that are: a frame reaches no nearer than the farthest of them.
+    space: Space
+    /// What the nearest one takes.
+    embedder: Embedder
+}
+
+priv fn Around.of(d: Document) -> Around {
+    let origins: Vec<str> = [d.origin.clone()]
+    for o in d.above { origins.push(o.clone()) }
+    Around { origins, top: d.top.clone(), space: d.space, embedder: d.embedder }
+}
+
+/// Puts a document in its frame.
+fn Document.place(mut d: Document, f: Around) {
+    d.above = f.origins.clone()
+    d.top = f.top.clone()
+    d.space = std.num.max(d.space, f.space)
+}
+
+/// It belongs to no website, whatever its address says.
+priv fn Document.close(mut d: Document) {
+    d.origin = "null"
+    d.site = ""
+}
+
+/// The same for the document of a page in a sandbox. That has to happen before anybody asks for its origin.
+pub fn Net.close_origin(n: Net, tab: u32) needs { std.sys.Clock } {
+    let key = n.key(tab) ?? return
+    let d = n.document(key) ?? return
+    d.close()
+    n.set_document(key, d)
+}
+
+/// Whether it may have cookies.
+fn Document.has_cookies(d: Document) -> bool { d.origin != "null" && d.top != "" }
+
+/// The website whose tab it is in as somebody else, or nothing: `Kept.top` of its cookies.
+fn Document.guest_of(d: Document) -> str { if d.site == d.top { "" } else { d.top.clone() } }
+
+/// Whether all these origins are of one website. A page in a sandbox is of none.
+fn are_all_of(origins: [str], whose: str) -> bool { origins.all({ o => (try url.parse(o, .None)) is .Ok(u) && site(u) == whose }) }
+
+/// Which cookies its scripts see at most.
+fn Document.reach(d: Document) -> SameSite { if are_all_of(d.above, d.site) { .Strict } else { .None } }
+
+/// Whether a page only gets cookies that are for the pages of others, too: it is one of them, or one of them is around it.
+pub fn Net.is_among_others(n: Net, tab: u32) -> bool { n.document(n.key(tab) ?? 0) is .Some(d) && !(d.reach() is .Strict) }
+
+/// Where its cookies belong: always to its origin, also when its address is one such as `about:srcdoc`.
+fn Document.cookie_url(d: Document) -> url.Url { if d.url.origin() == d.origin { d.url.clone() } else { url.parse(d.origin, .None) ?? d.url.clone() } }
+
+/// Loads the document of a frame in page `around`. `from` leads there: that page, or the one that was in
+/// the frame before. `kept`: the initiator, kept when the page is gone.
+pub fn Net.navigate_frame(n: Net, tab: u32, around: u32, from: u32, move t: page.Navigation, kept: Option<Initiator> = .None) {
+    let outer = n.document(n.key(around) ?? 0)
+    let source: Option<Document> = if kept is .Some(i) { i.document() } else { n.document(n.key(from) ?? 0) }
+    let key = n.add_page(tab, n.who_of(around))
+    let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
+    let files = n.lent_parts(t.lent, t.body.len())
+    let made = if files.is_none() { Result<Quest, Error>.Err(.Failed(NOT_LENT)) }
+    else if outer is .Some(d) && source.is_some() { try { n.take_login(Quest.document(move t, move source, .Some(Around.of(d)), false, files ?? [])?, n.who_of(around).user) } }
+    else { Result<Quest, Error>.Err(.Failed("The page around this frame is gone")) }
+    n.begin(key, 0, method, address, size, move made)
+}
+
+/// Loads the script of a Worker of page `around`, as request 0. The Worker then has the rights of that page.
+pub fn Net.load_worker(n: Net, tab: u32, around: u32, address: str, credentials: page.Credentials) {
+    let outer = n.document(n.key(around) ?? 0)
+    let key = n.add_page(tab, Who { reload_all: false, ..n.who_of(around) })
+    let made: Result<Quest, Error> = try {
+        let d = outer ?? fail Error.Failed("The page of this Worker is gone")
+        let q = Quest.of(page.Request {
+            id: 0, url: address.clone(), method: "GET", headers: [], body: [], purpose: .Script, mode: .SameOrigin, credentials, redirect: .Follow,
+            cache: .Default, referrer: d.url.text(), referrer_policy: "", integrity: "",
+        }, d)?
+        q.is_worker = true
+        q
+    }
+    n.begin(key, 0, "GET", address, 4 * address.len(), move made)
+}
+
+/// Loads the script of a service worker that page `by` wants, or one that it imports, as request 0. Modules come without cookies.
+pub fn Net.load_service(n: Net, tab: u32, by: u32, address: str, is_import: bool, is_module: bool, cache: page.CacheMode) {
+    let outer = n.document(n.key(by) ?? 0)
+    let key = n.add_page(tab, Who { reload_all: false, ..n.who_of(by) })
+    let made: Result<Quest, Error> = try {
+        let d = outer ?? fail Error.Failed("The page of this service worker is gone")
+        let q = Quest.of(page.Request {
+            id: 0, url: address.clone(), method: "GET", headers: if is_import { [] } else { [("Service-Worker", "script")] }, body: [], purpose: .Script,
+            mode: if !is_import { .SameOrigin } else if is_module { .Cors } else { .NoCors }, credentials: if is_module { .Omit } else if is_import { .Include } else { .SameOrigin },
+            redirect: if is_import { .Follow } else { .Error },
+            cache, referrer: d.url.text(), referrer_policy: "", integrity: "",
+        }, d)?
+        q.is_service = !is_import
+        q
+    }
+    n.begin(key, 0, "GET", address, 4 * address.len(), move made)
+}
+
+// --- What a service worker gets but can't see ----------------------------------------------------
+
+/// Where the answer to a request of page `tab` leads, which only knows that it leads somewhere: the status, the address and the `Referrer-Policy`.
+pub fn Net.lead(n: Net, tab: u32, id: u32) -> Option<(u16, str, str)> {
+    let key = n.key(tab)?
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let t = s.tab(key)?
+        let i = s.pages[t].leads.find_index({ x => x.0 == id })?
+        .Some((s.pages[t].leads[i].1, s.pages[t].leads[i].2.clone(), s.pages[t].leads[i].3.clone()))
+    })
+}
+
+fn Net.note_lead(n: Net, h: Hand, a: Answer, address: str, from: url.Url) {
+    let to = url.parse(address, .Some(from)) catch { url.BadUrl { .. } => return }
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.tab(h.tab) is .Some(i) {
+            if s.pages[i].leads.len() >= 100 { let _ = s.pages[i].leads.try_remove(0) }
+            s.pages[i].leads.push((h.id, a.status, to.text(), policy_of(a)))
+        }
+    })
+}
+
+priv const MAX_UNSEEN: u64 = 8 * 1024 * 1024
+
+/// Keeps an answer of another website, if it isn't too large, until a page may get it.
+fn Net.keep_unseen(n: Net, mut h: Hand, mut r: Reply) needs { Outside } fails { Error } {
+    let answer = r.answer.clone()
+    if (std.num.parse_u64(header(answer.headers, "content-length") ?? "") ?? 0) > MAX_UNSEEN { return }
+    let body: Vec<u8> = []
+    loop {
+        let piece = r.next(n, mut h)?
+        if piece.is_empty() { break }
+        if body.len() + piece.len() > MAX_UNSEEN { return }
+        body.push_bytes(piece)
+    }
+    if r.keep is .Some(k) { n.store(Stored { body: body.clone(), ..k.clone() }) }
+    n.store(Stored { owner: "kept for ${h.tab}", url: "${h.id}", answer, body, space: r.space, came: 0, stale: 0, varied: [] })
+}
+
+/// Answers a request of page `tab` with what page `other`, a service worker, got for its request `id`. If that isn't kept,
+/// the network answers.
+pub fn Net.pass_on(n: Net, tab: u32, r: page.Request, other: u32, id: u32) {
+    let key = n.key(tab) ?? return
+    let owner = "kept for ${n.key(other) ?? 0}"
+    let given = n.remembered(owner, "$id", [])
+    std.sync.Shared.with_mutex(n.state, { mut s => s.cache.drop(owner, "$id") })
+    let made: Result<Quest, Error> = try {
+        let d = n.document(key) ?? fail Error.Failed("This page has no document yet")
+        // Wherever it is from, no script may see it.
+        Quest { given, seen_as: .Opaque, ..Quest.of(page.Request { mode: .NoCors, ..r.clone() }, d)? }
+    }
+    n.begin(key, r.id, r.method, r.url, 4 * r.url.len(), move made)
+}
+
+/// Where the server of a page is.
+pub fn Net.space(n: Net, tab: u32) -> Space { if n.document(n.key(tab) ?? 0) is .Some(d) { d.space } else { .Public } }
+
+/// A page that didn't come from the network: a service worker itself, what one has made, or what a page has. Whoever asks for that
+/// has seen that the address isn't of another website. `frame`: the page around it.
+pub fn Net.place(n: Net, tab: u32, address: str, space: Space, frame: Option<u32>, who: Who, top: str = "") -> bool needs { std.sys.Clock } {
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => return false }
+    // What a page made belongs to the website of that.
+    let d = Document { url: u.clone(), ..Document.of(if u.scheme == "blob" { url.parse(u.origin(), .None) ?? u.clone() } else { u.clone() }, space) }
+    if frame is .Some(around) { d.place(Around.of(n.document(n.key(around) ?? return false) ?? return false)) }
+    if top != "" { d.top = top.clone() }
+    n.set_document(n.add_page(tab, who), d)
+    true
+}
+
+/// A frame or a Worker whose text the page around it has: nothing is loaded, and it has the rights of that
+/// page, or none for `data:`. Answers false when that page is gone, or when `address` isn't its to give.
+pub fn Net.adopt(n: Net, tab: u32, around: u32, address: str, reload_all: bool = false) -> bool needs { std.sys.Clock } {
+    let d = n.document(n.key(around) ?? return false) ?? return false
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => return false }
+    // It can't pass for a page of a server, or for one of another origin.
+    if u.scheme != "about" && u.scheme != "data" && !(u.scheme == "blob" && u.origin() == d.origin) { return false }
+    d.place(Around.of(d))
+    if u.scheme == "data" { d.close() }
+    d.url = u
+    d.first = .None
+    let key = n.add_page(tab, Who { reload_all, ..n.who_of(around) })
+    n.set_document(key, d)
+    true
+}
+
+/// The origin that we know the document of a page to have: `null` when it is nobody's.
+pub fn Net.origin(n: Net, tab: u32) -> str { if n.document(n.key(tab) ?? 0) is .Some(d) { d.origin.clone() } else { "null" } }
+
+/// The site of the page of the tab around a page, if that is another website, or nothing.
+pub fn Net.partition(n: Net, tab: u32) -> str { if n.document(n.key(tab) ?? 0) is .Some(d) && d.site != d.top { d.top.clone() } else { "" } }
+
+/// The same for a document of this address in a frame of page `around`, before it is there.
+pub fn Net.partition_in(n: Net, around: u32, to: url.Url) -> Option<str> {
+    let d = n.document(n.key(around)?)?
+    .Some(if site(to) != d.top { d.top.clone() } else { "" })
+}
+
+/// Whether page `around` may show a document in a frame, as the headers of that say.
+pub fn Net.lets_show(n: Net, around: u32, address: str, headers: [(str, str)]) -> bool {
+    let (outer, to) = (n.document(n.key(around) ?? return false) ?? return false, url.parse(address, .None) catch { url.BadUrl { .. } => return false })
+    Around.of(outer).lets_show(to, headers)
+}
+
+fn Around.lets_show(f: Around, to: url.Url, headers: [(str, str)]) -> bool {
+    if f.embedder != .Anything && is_network(to) {
+        let outer = url.parse(f.origins[0], .None) catch { url.BadUrl { .. } => return false }
+        if Embedder.of(to.text(), headers) == .Anything || to.origin() != f.origins[0] && !lets_use(headers, "same-origin", site(to) == site(outer)) { return false }
+    }
+    let named = false
+    for policy in list(header(headers, "content-security-policy") ?? "") {
+        for rule in policy.split(";") {
+            let words = std.text.lower(rule).split_whitespace()
+            if words.is_empty() || words[0] != "frame-ancestors" { continue }
+            named = true
+            for o in f.origins { if !words.slice(1, words.len()).any({ w => allows(w, o, to) }) { return false } }
+            break
+        }
+    }
+    // Where there is a rule, the older header doesn't count.
+    if named { return true }
+    match std.text.lower(header(headers, "x-frame-options") ?? "").split(",")[0].trim() {
+        "deny" => false
+        "sameorigin" => f.origins.all({ o => o == to.origin() })
+        _ => true
+    }
+}
+
+/// Whether a source of a policy, such as `'self'`, `https:` or `*.example.com:8080`, means an origin.
+priv fn allows(source: str, origin: str, own: url.Url) -> bool {
+    if source == "'self'" { return origin == own.origin() }
+    let o = url.parse(origin, .None) catch { url.BadUrl { .. } => return false }
+    if source == "*" { return o.scheme == "http" || o.scheme == "https" }
+    if source.ends_with(":") { return source == "${o.scheme}:" }
+    let at = source.find("://") ?? 0
+    let scheme = if at == 0 { own.scheme.clone() } else { source[..at].clone() }
+    let rest = if at == 0 { source.clone() } else { source[at + 3..].clone() }
+    let host = rest.split("/")[0].clone()
+    let port = ""
+    let colon: Option<u64> = try host.rfind(":")
+    if !host.ends_with("]") && colon is .Some(i) {
+        port = host[i + 1..].clone()
+        host = host[..i].clone()
+    }
+    let same = if host.starts_with("*.") { (o.host ?? "").ends_with(host[1..]) } else { (o.host ?? "") == host }
+    let usual: u64 = if o.scheme == "https" { 443 } else { 80 }
+    let wanted = std.num.parse_u64(port) ?? usual
+    same && (o.scheme == scheme || scheme == "http" && o.scheme == "https") && (port == "*" || (o.port ?? 0).to_u64() == wanted || o.port.is_none() && usual == wanted)
+}
+
+test "who may show a page in a frame" {
+    let own = url.parse("https://a.example/x", .None)?
+    for (source, origin, want) in [
+        ("'self'", "https://a.example", true), ("'self'", "https://b.example", false), ("'none'", "https://a.example", false), ("*", "https://b.example", true),
+        ("*", "null", false), ("https:", "https://b.example", true), ("https:", "http://b.example", false), ("b.example", "https://b.example", true),
+        ("b.example", "http://b.example", false), ("*.b.example", "https://x.b.example", true), ("*.b.example", "https://b.example", false),
+        ("http://b.example", "https://b.example", true), ("https://b.example:8080", "https://b.example:8080", true), ("https://b.example:8080", "https://b.example", false),
+        ("https://b.example:*", "https://b.example:99", true), ("https://b.example/path", "https://b.example", true),
+    ] { assert allows(source, origin, own) == want }
+}

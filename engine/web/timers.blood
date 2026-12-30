@@ -1,0 +1,215 @@
+/// `setTimeout` and its kin, animation frames, and `queueMicrotask`. The page loop calls `next_due`,
+/// `take_due` and `take_frames`.
+namespace web
+
+@derive(Copy, js.Builtins)
+pub enum TimerFn {
+    @js.Builtins(length: 1) SetTimeout
+    @js.Builtins(length: 1) SetInterval
+    ClearTimeout
+    ClearInterval
+    @js.Builtins(length: 1) RequestAnimationFrame
+    @js.Builtins(length: 1) CancelAnimationFrame
+    @js.Builtins(length: 1) QueueMicrotask
+    @js.Builtins(length: 1) ReportError
+}
+
+/// A call that `requestAnimationFrame` asked for.
+@derive(Copy)
+pub struct Frame {
+    pub id: u32
+    pub call: js.Value
+}
+
+/// A call that waits until nothing else is left to do in any page of this process.
+@derive(Copy)
+pub struct Idle {
+    /// From when on it may run.
+    pub from: f64
+    pub call: js.Value
+    /// How many of them led to this one, each asked for during the turn of the one before.
+    pub depth: u32
+}
+
+/// Timers that start timers get slower after this many.
+const MAX_DEPTH: u32 = 5
+/// In a page that nobody sees, timers come together: once in so many milliseconds, and those that others started in turn even less often once
+/// it was behind another tab for as long as that. So do they in Chrome 159, whether a WebSocket is open or not.
+const APART: f64 = 1000.0
+const FAR_APART: f64 = 60_000.0
+/// After so many milliseconds behind another tab no idle moment is one.
+const IDLES: f64 = 10_000.0
+
+priv fn timer_call(mut p: page.Page, f: TimerFn, a: js.Args) -> js.Value fails { js.Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .SetTimeout | .SetInterval => {
+            let name = TimerFn.name(TimerFn.index(f))
+            if a.len == 0 { fail js.type_error(mut p, "Failed to execute '$name' on 'Window': 1 argument required, but only 0 present.") }
+            let call = if p.vm.is_callable(x) { x } else { text_value(mut p, sink_text(mut p, x, .Script, "${if p.opening.kind == .Worker { "WorkerGlobalScope" } else { "Window" }} $name")?) }
+            if call.is_str() && p.refuses_eval(p.vm.text(call.as_str())).is_some() { return js.ZERO }
+            let ms = js.to_int32(mut p, p.vm.arg(a, 1))?.to_f64().max(0.0)
+            let args = p.vm.args(a)
+            let more = if args.len() > 2 { args.slice(2, args.len()) } else { [] }
+            js.Value.int(add_timer(mut p, call, move more, ms, f is .SetInterval).to_u64())
+        }
+        .ClearTimeout | .ClearInterval => {
+            let id = js.to_uint32(mut p, x)?
+            drop_timer(mut p, id)
+            js.UNDEFINED
+        }
+        .RequestAnimationFrame => {
+            check_callback(mut p, x, "requestAnimationFrame")?
+            let id = p.take_id()
+            p.web.api.frames.push(Frame { id, call: x })
+            js.Value.int(id.to_u64())
+        }
+        .CancelAnimationFrame => {
+            let id = js.to_uint32(mut p, x)?
+            p.web.api.frames.retain { x => x.id != id }
+            p.screen.calls.retain { x => x.id != id }
+            js.UNDEFINED
+        }
+        .QueueMicrotask => {
+            check_callback(mut p, x, "queueMicrotask")?
+            js.queue_job(mut p.vm, x, [])
+            js.UNDEFINED
+        }
+        .ReportError => {
+            need(mut p, a, 1)?
+            let report = p.web.hooks[Hook.index(.Failed)]
+            js.call(mut p, report, js.UNDEFINED, [x])?
+        }
+    }
+}
+
+priv fn check_callback(mut p: page.Page, f: js.Value, name: str) fails { js.Throw } {
+    if p.vm.is_callable(f) { return }
+    fail js.type_error(mut p, "Failed to execute '$name' on 'Window': parameter 1 is not of type 'Function'.")
+}
+
+pub fn add_timer(mut p: page.Page, call: js.Value, move args: Vec<js.Value>, ms: f64, repeat: bool) -> u32 {
+    let id = p.take_id()
+    let depth = p.web.api.depth + 1
+    let wait = if depth > MAX_DEPTH { ms.max(4.0) } else { ms }
+    p.timers.push(page.Timer { id, due: p.vm.now + wait, every: if repeat { .Some(ms) } else { .None }, call, args: move args, depth, begun: p.vm.now })
+    id
+}
+
+priv fn drop_timer(mut p: page.Page, id: u32) { p.timers.retain { t => t.id != id } }
+
+/// When the next timer is due, in milliseconds since 1970.
+pub fn next_due(p: page.Page) -> Option<f64> { .Some(first_timer(p)?.1) }
+
+/// The timer that comes first, and when; of two for the same time, the older one.
+priv fn first_timer(p: page.Page) -> Option<(u64, f64)> {
+    let first: Option<(u64, f64)> = .None
+    if p.timers.is_empty() { return first }
+    let is_slow = p.is_slow()
+    let far = if p.behind_for() >= FAR_APART && !p.web.api.has_live_call { FAR_APART } else { APART }
+    for i in 0..p.timers.len() {
+        let (due, every) = (p.timers[i].due, if p.timers[i].depth >= MAX_DEPTH { far } else { APART })
+        // At the same moments in all pages, so that the computer wakes up once for all of them.
+        let at = if is_slow { (due / every).ceil() * every } else { due }
+        if first is .Some((j, best)) && (best, p.timers[j].due) <= (at, due) { continue }
+        first = .Some((i, at))
+    }
+    first
+}
+
+/// Takes the next timer whose time has come: a function for the page to call with `window` as
+/// `this`, and its arguments. An interval is set again. The page calls `timer_done` once it ran and all jobs that it left did.
+pub fn take_due(mut p: page.Page) -> Option<(js.Value, Vec<js.Value>)> {
+    let (i, at) = first_timer(p) ?? return .None
+    if at > p.vm.now { return .None }
+    p.web.api.turn = p.web.api.turn.wrapping_add(1)
+    let call = p.timers[i].call
+    let args = p.timers[i].args.clone()
+    let depth = p.timers[i].depth
+    p.web.api.depth = depth
+    if p.timers[i].every is .Some(ms) {
+        let wait = if depth >= MAX_DEPTH { ms.max(4.0) } else { ms }
+        // In step with when it was due and not with when it ran, some moments later: it would miss every other full second by those behind another tab.
+        p.timers[i].due = p.vm.now + if wait > 0.0 { wait - (p.vm.now - p.timers[i].due) % wait } else { 0.0 }
+        p.timers[i].depth = std.num.min(depth + 1, MAX_DEPTH + 1)
+        // Behind the others that are due then.
+        if p.timers.try_remove(i) is .Some(t) { p.timers.push(move t) }
+    } else {
+        let _ = p.timers.try_remove(i)
+    }
+    if call.is_str() {
+        let source = p.vm.text(call.as_str())
+        let made = try js.compile_script(mut p, source, page_address(p), 1)
+        match made {
+            .Ok(f) => { call = f }
+            .Err(e) => {
+                call = p.web.hooks[Hook.index(.Failed)]
+                args = [e.value]
+            }
+        }
+    }
+    .Some((call, move args))
+}
+
+/// From when on the next of the calls may run that wait until nothing is left to do.
+pub fn idle_from(p: page.Page) -> f64 { if p.web.api.idle.is_empty() || p.is_slow() && p.behind_for() >= IDLES { std.f64.INFINITY } else { p.web.api.idle[0].from } }
+
+/// Takes it, with what it wants to know: until when nothing else will be there.
+pub fn take_idle(mut p: page.Page) -> Option<(js.Value, f64)> {
+    if idle_from(p) > p.vm.now { return .None }
+    if p.web.api.idle_end <= p.vm.now { p.web.api.idle_end = p.busy_from().min(p.vm.now + 50.0) }
+    let x = p.web.api.idle.try_remove(0)?
+    p.web.api.idle_depth = x.depth
+    .Some((x.call, p.web.api.idle_end))
+}
+
+/// Timers set from here on don't count as set by a timer.
+pub fn timer_done(mut p: page.Page) { p.web.api.depth = 0 }
+
+/// The functions waiting for the next frame, but not those with a number below `from`.
+pub fn take_frames(mut p: page.Page, from: u32 = 0) -> Vec<Frame> {
+    let out = [f for f in p.web.api.frames if f.id >= from]
+    p.web.api.frames.retain { f => f.id < from }
+    out
+}
+
+test "timers fire in order, and intervals again" {
+    let p = page.Page.new()
+    let f = p.vm.new_native("a", 0, .Nothing).value()
+    let g = p.vm.new_native("b", 0, .Nothing).value()
+    let set = p.vm.key("setTimeout")
+    let every = p.vm.key("setInterval")
+    let window = p.vm.global.value()
+    let _ = js.invoke(mut p, window, set, [f, js.Value.int(20), js.TRUE])?
+    let id = js.invoke(mut p, window, every, [g, js.Value.int(10)])?
+    assert take_due(mut p).is_none() && next_due(p) == .Some(10.0)
+    p.vm.now = 20.0
+    let first = take_due(mut p) ?? (js.UNDEFINED, [])
+    let second = take_due(mut p) ?? (js.UNDEFINED, [])
+    assert first.0 == g && second.0 == f && second.1 == [js.TRUE]
+    assert next_due(p) == .Some(30.0)
+    let _ = js.invoke(mut p, window, p.vm.key("clearInterval"), [id])?
+    assert next_due(p).is_none()
+}
+
+test "an interval keeps its rhythm, however late it ran" {
+    let p = page.Page.new()
+    let f = p.vm.new_native("a", 0, .Nothing).value()
+    let _ = add_timer(mut p, f, [], 100.0, true)
+    for (now, next) in [(103.0f64, 200.0f64), (200.0, 300.0), (455.0, 500.0)] {
+        p.vm.now = now
+        assert take_due(mut p).is_some() && next_due(p) == .Some(next)
+    }
+}
+
+test "timers that set timers slow down" {
+    let p = page.Page.new()
+    let f = p.vm.new_native("a", 0, .Nothing).value()
+    for _ in 0..7 {
+        let _ = add_timer(mut p, f, [], 0.0, false)
+        let _ = take_due(mut p)
+    }
+    let _ = add_timer(mut p, f, [], 0.0, false)
+    assert next_due(p) == .Some(4.0)
+    timer_done(mut p)
+}

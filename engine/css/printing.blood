@@ -1,0 +1,194 @@
+/// Paper: what `@page` rules say about the sheets that a page is printed on.
+// shortcut: `:blank` never counts, because there are no blank sheets
+namespace css
+
+/// Which sheet it is: rules can be about the first one, and about those on the left and on the right, which all others are.
+@derive(Copy, Eq)
+pub enum Side { First, Left, Right }
+
+/// In CSS pixels. What no rule says is missing.
+pub struct Printing {
+    pub size: Option<(f32, f32)>
+    /// It lies on its long side, or doesn't.
+    pub wide: Option<bool>
+    /// Top, right, bottom and left.
+    pub margin: [Option<f32>; 4]
+    /// How far what is printed stays away from them, on the same sides.
+    pub padding: [f32; 4] = [0.0; 4]
+    /// What to put into the margins: the names of boxes such as `top-left`, and their declarations.
+    pub boxes: Vec<(str, str)> = []
+}
+
+/// How much room there is on sheets with a name, or on all others without one: width and height, for each `Side`.
+pub struct SheetRoom {
+    pub name: dom.Word
+    pub sizes: [(f32, f32); 3]
+}
+
+/// Sheets that have a name, in millimetres.
+priv const SHEETS: [(str, f32, f32); 11] = [
+    ("a3", 297.0, 420.0), ("a4", 210.0, 297.0), ("a5", 148.0, 210.0), ("a6", 105.0, 148.0), ("b4", 250.0, 353.0), ("b5", 176.0, 250.0),
+    ("jis-b4", 257.0, 364.0), ("jis-b5", 182.0, 257.0), ("letter", 215.9, 279.4), ("legal", 215.9, 355.6), ("ledger", 279.4, 431.8),
+]
+
+/// The boxes in the margins that can have something in them.
+const MARGINS: str = "top-left-corner top-left top-center top-right top-right-corner right-top right-middle right-bottom bottom-right-corner bottom-right bottom-center bottom-left bottom-left-corner left-bottom left-middle left-top"
+
+/// The size of `A4` and the like.
+pub fn sheet_named(name: str) -> Option<(f32, f32)> {
+    let i = SHEETS[..].find_index({ x => std.text.eq_ignore_ascii_case(x.0, name) }) ?? return .None
+    .Some((SHEETS[i].1 * 96.0 / 25.4, SHEETS[i].2 * 96.0 / 25.4))
+}
+
+/// What the rules of all style sheets say together about such a sheet with this name, or none (`NO_WORD`). `Css.update` must have run.
+pub fn Css.printing(mut c: Css, name: dom.Word, side: Side) -> Printing {
+    let out = Printing { size: .None, wide: .None, margin: [.None; 4] }
+    let k = std.mem.replace(mut c.cascade, Cascade.new())
+    // What is said more precisely comes later: a name counts most, then `:first`.
+    for level in 0..6u32 { for i in 0..k.owned.len() {
+        let o = k.owned[i].sheet
+        if k.owned[i].on && !k.sheets[o].off { k.read_paper(mut c, o, k.sheets[o].top, (name, side, level), mut out) }
+    } }
+    c.cascade = move k
+    out
+}
+
+/// The names that styles give to sheets.
+pub fn Css.sheet_names(c: Css) -> Vec<dom.Word> {
+    let out: Vec<dom.Word> = []
+    for s in c.styles { if s.page != 0 && !out.contains(dom.Word { id: s.page }) { out.push(dom.Word { id: s.page }) } }
+    out
+}
+
+priv fn Cascade.read_paper(k: Cascade, mut c: Css, sheet: u32, rules: Vec<u32>, which: (dom.Word, Side, u32), mut out: Printing) {
+    let s: view Sheet = k.sheets[sheet]
+    for r in rules {
+        let rule: view Rule = s.rules[r]
+        match rule.kind {
+            .Media | .Supports => if rule.on { k.read_paper(mut c, sheet, rule.rules, which, mut out) }
+            .Layer => k.read_paper(mut c, sheet, rule.rules, which, mut out)
+            .Import => {
+                let import: view Imported = k.imports[rule.import]
+                if rule.on && import.on && import.sheet != NOTHING { k.read_paper(mut c, import.sheet, k.sheets[import.sheet].top, which, mut out) }
+            }
+            .Page if s.sheet_level(c, rule.head, which.0, which.1) == .Some(which.2) => {
+                for (name, value) in s.descriptors(c, rule.block) {
+                    let v = s.tokens.view_of()[value.from..value.to]
+                    if name == "size" && c.sheet_text(name, v).is_some() { read_size(mut c, k, v, mut out) }
+                    let pads = name.starts_with("padding")
+                    if !pads && !name.starts_with("margin") { continue }
+                    let which = name[(if pads { 7u64 } else { 6 })..].clone()
+                    let side = ["-top", "-right", "-bottom", "-left"][..].find_index({ x => x == which })
+                    if which != "" && side.is_none() { continue }
+                    let all = lengths_in(mut c, k, v)
+                    if all.is_empty() { continue }
+                    for i in 0..4u64 {
+                        if side is .Some(only) && only != i { continue }
+                        let x = all[if side.is_some() { 0u64 } else { [[0u64, 0, 0, 0], [0, 1, 0, 1], [0, 1, 2, 1], [0, 1, 2, 3]][std.num.min(all.len(), 4) - 1][i] }]
+                        if pads { out.padding[i] = x.max(0.0) } else { out.margin[i] = .Some(x) }
+                    }
+                }
+                for i in rule.rules {
+                    let b: view Rule = s.rules[i]
+                    out.boxes.push((lower(c, s.tokens[b.head.from].word), s.text_of(b.text, b.block)))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// How precisely one of the selectors of an `@page` rule is about such a sheet, if one is.
+priv fn Sheet.sheet_level(s: Sheet, c: Css, head: Span, name: dom.Word, side: Side) -> Option<u32> {
+    if head.from == head.to { return .Some(0) }
+    let (best, level, fits): (Option<u32>, u32, bool) = (.None, 0, true)
+    for i in head.from..head.to + 1 {
+        if i == head.to || s.tokens[i].kind == .Comma {
+            if fits && (best is .None || best is .Some(x) && x < level) { best = .Some(level) }
+            level = 0
+            fits = true
+            continue
+        }
+        let t = s.tokens[i]
+        if t.kind != .Name { continue }
+        if i > head.from && s.tokens[i - 1].kind == .Colon {
+            match lower(c, t.word) {
+                "first" => {
+                    fits = fits && side == .First
+                    level += 2
+                }
+                // The first one is on the right.
+                "left" | "right" => {
+                    fits = fits && (side == .Left) == (lower(c, t.word) == "left")
+                    level += 1
+                }
+                _ => { fits = false }
+            }
+        } else {
+            fits = fits && t.word == name
+            level += 3
+        }
+    }
+    if best is .Some(x) { .Some(std.num.min(x, 5)) } else { .None }
+}
+
+/// Whether these are the selectors of an `@page` rule: nothing at all, or names with `:first` and the like right behind them.
+pub fn is_sheet_list(c: Css, v: [Token]) -> bool {
+    let from: u64 = 0
+    while !v.is_empty() && from <= v.len() {
+        let end = find_kind(v, from, v.len(), .Comma)
+        let (at, to) = trim(v, from, end)
+        from = end + 1
+        if at == to { return false }
+        if v[at].kind == .Name {
+            if c.words.text(v[at].word).starts_with("--") { return false }
+            at += 1
+        }
+        while at < to {
+            if v[at].kind != .Colon || at + 1 == to || v[at + 1].kind != .Name || !(lower(c, v[at + 1].word) is "first" | "left" | "right" | "blank") { return false }
+            at += 2
+        }
+    }
+    true
+}
+
+/// `size` or `page-orientation` as it reads back, if it is valid.
+pub fn Css.sheet_text(mut c: Css, name: str, v: [Token]) -> Option<str> {
+    let text = c.written(.BorderSpacing, v)
+    if name == "page-orientation" { return if text is "upright" | "rotate-left" | "rotate-right" { .Some(text) } else { .None } }
+    if text == "auto" { return .Some(text) }
+    let x = Cx.new(Style.initial(), NO_VIEW)
+    if apply(mut c, mut x, .BorderSpacing, v) { return if keyword<Common>(text).is_some() { .None } else { .Some(text) } }
+    // The name of a sheet, and whether it lies on its side.
+    let words = text.split(" ")
+    let (named, ways) = ([w.clone() for w in words if sheet_named(w).is_some()], [w.clone() for w in words if w is "portrait" | "landscape"])
+    if named.len() + ways.len() != words.len() || named.len() > 1 || ways.len() > 1 { return .None }
+    if named.is_empty() { .Some(text) } else { .Some(if ways == ["landscape"] { "${named[0]} landscape" } else { named[0].clone() }) }
+}
+
+priv fn read_size(mut c: Css, k: Cascade, v: [Token], mut out: Printing) {
+    // Both belong to one declaration: `size: landscape` alone turns the printer's paper, not the last rule's.
+    out.size = .None
+    out.wide = .None
+    for t in v {
+        if t.kind != .Name { continue }
+        match lower(c, t.word) {
+            "landscape" => { out.wide = .Some(true) }
+            "portrait" => { out.wide = .Some(false) }
+            x => if sheet_named(x) is .Some(size) { out.size = .Some(size) }
+        }
+    }
+    let all = lengths_in(mut c, k, v)
+    if !all.is_empty() { out.size = .Some((all[0], all[all.len() - 1])) }
+}
+
+/// The lengths in a value.
+priv fn lengths_in(mut c: Css, k: Cascade, v: [Token]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..v.len {
+        if !(v[i].kind is .Dimension | .Number) { continue }
+        let r = Reader.new(k.scratch, .MarginTop, v[i..i + 1])
+        if (try r.px(mut c, 0.0)) is .Ok(x) { out.push(x) }
+    }
+    out
+}

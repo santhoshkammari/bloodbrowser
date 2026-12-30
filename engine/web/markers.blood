@@ -1,0 +1,505 @@
+/// Markers and buttons for scrolling: which marker is the one for where a box is, which buttons lead nowhere, and what people do with
+/// them. `css.Pseudo` says what there is, and `layout/markers.blood` where it stands. Links in a box with `scroll-target-group` are markers, too.
+namespace web
+
+/// A marker or a button: the element that it belongs to, and which one it is. Without a part it is none.
+@derive(Copy, Eq)
+priv struct Lead {
+    node: dom.NodeId = dom.NONE
+    part: css.Pseudo = .None
+}
+
+pub struct Leads {
+    /// What the mouse is over, and what it holds down.
+    priv under: Lead = Lead {}
+    priv held: Lead = Lead {}
+    /// What has the focus where `Dom.focus` is the box that it scrolls, and what gets it when that box does.
+    priv focus: Lead = Lead {}
+    priv wish: Lead = Lead {}
+    /// The click that comes now is for `held`, and nothing around that acts on it.
+    priv clicks: bool = false
+    /// What follows from where everything is, as `Dom.part_states` has it.
+    priv places: Map<(u32, u32), u16> = Map.new()
+}
+
+/// Somewhere for Tab to stop at: an element, or a marker or a button of it. `at` is its place in the page, eight for each element, and `turn`
+/// its place among those that share it.
+@derive(Copy)
+priv struct TabStop {
+    node: dom.NodeId
+    lead: Lead = Lead {}
+    at: u64 = 0
+    turn: u64 = 0
+}
+
+priv fn Lead.key(x: Lead) -> (u32, u32) { (x.node.i, x.part.index().to_u32()) }
+
+// --- What there is ------------------------------------------------------------------------------
+
+/// The elements whose markers are in the group of `s`.
+priv fn markers_of(p: page.Page, s: dom.NodeId) -> Vec<dom.NodeId> {
+    let shows = p.css.pseudo(s, .ScrollMarkerGroup) is .Some(i) && p.css.styles[i].display != .None
+    if !shows { return [] }
+    (p.tree.groups.get_cloned(s.i) ?? []).filter { n => p.css.pseudo(n, .ScrollMarker) is .Some(i) && p.css.styles[i].display != .None }
+}
+
+/// Whether an element has a marker that some group shows, or a part of another kind. The page asks, so it hears how things are now.
+priv fn has_part(mut p: page.Page, n: dom.NodeId, part: css.Pseudo) -> bool {
+    if part != .ScrollMarker { return true }
+    p.update_layout()
+    let _ = see_leads(mut p)
+    markers_of(p, scrolled_by(p, Lead { node: n, part })).contains(n)
+}
+
+/// The box that a marker or a button scrolls: the root for the page.
+priv fn scrolled_by(p: page.Page, x: Lead) -> dom.NodeId {
+    if x.part != .ScrollMarker { return x.node }
+    for s in p.tree.groups.keys() { if p.tree.groups.get_view(s) is .Some(all) && all.contains(x.node) { return dom.NodeId { i: s } } }
+    dom.NONE
+}
+
+/// The same as those who scroll have it.
+priv fn as_scroller(p: page.Page, s: dom.NodeId) -> dom.NodeId { if s == p.dom.html() { page_scroller(p.dom) } else { s } }
+
+/// Whether it can have the focus, and does something.
+priv fn is_usable(p: page.Page, x: Lead) -> bool {
+    let .Some(i) = p.css.pseudo(x.node, x.part) else { return false }
+    let s: view css.Style = p.css.styles[i]
+    // For a marker its group says whether people get at it, and not its element.
+    let box = scrolled_by(p, x)
+    let own = if x.part == .ScrollMarker { p.css.pseudo(box, .ScrollMarkerGroup) ?? return false } else { i }
+    s.display != .None && s.visibility == .Visible && (p.web.leads.places.get_cloned(x.key()) ?? 0) & css.PartState.Disabled.bit() == 0
+        && !css.is_inert(p.css, p.dom, box) && !p.css.says(p.css.styles[own], .Interactivity, "inert")
+}
+
+/// What has the focus, or gets it, when `n` does.
+priv fn lead_of(p: page.Page, n: dom.NodeId) -> Lead {
+    let x = if p.web.leads.wish.part != .None { p.web.leads.wish } else if n == p.dom.focus { p.web.leads.focus } else { Lead {} }
+    if x.part != .None && scrolled_by(p, x) == n { x } else { Lead {} }
+}
+
+// --- Where everything is ------------------------------------------------------------------------
+
+/// More columns than this have nothing that stands for them.
+priv const MOST_COLUMNS: u64 = 1000
+
+/// After a layout: has an element stand for each column of the boxes that rules with `::column` can be about. Answers whether that is news.
+pub fn see_columns(mut p: page.Page) -> bool {
+    if !p.css.has_columns() && p.dom.columns.is_empty() { return false }
+    let (all, news) = (p.dom.columns.keys(), false)
+    for n in p.tree.gaps.keys() { if !p.dom.columns.contains(n) { all.push(n) } }
+    for i in all {
+        let count = p.tree.columns_in(p.css, dom.NodeId { i }).len()
+        // Scripts may have asked how one would look.
+        if count == 0 && p.css.has_columns() && p.dom.columns.contains(i) && p.dom.is_connected(dom.NodeId { i }) { count = 1 }
+        if p.dom.count_columns(dom.NodeId { i }, std.num.min(count, MOST_COLUMNS)) { news = true }
+    }
+    news
+}
+
+/// The column of the box around it that something begins in, by its number, or `None` outside of all.
+priv fn column_with(p: page.Page, box: dom.NodeId, n: dom.NodeId) -> Option<u64> {
+    let (all, columns) = (p.tree.rects(p.dom, p.css, n), p.dom.columns_of(box))
+    if all.is_empty() { return .None }
+    let (x, y) = (all[0].x + all[0].w / 2.0, all[0].y + all[0].h.min(1.0) / 2.0)
+    columns.find_index({ c => p.tree.rects(p.dom, p.css, c).any({ r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }) })
+}
+
+/// After a layout: finds the current marker of each group, and the buttons that lead nowhere. Answers whether that is news for the styles.
+pub fn see_leads(mut p: page.Page) -> bool {
+    if !p.css.has_leads() { return false }
+    let places: Map<(u32, u32), u16> = Map.new()
+    for s in p.tree.groups.keys() {
+        let all = markers_of(p, dom.NodeId { i: s })
+        if !all.is_empty() { stand(mut places, all, .ScrollMarker, current_of(mut p, all)) } else if !p.dom.is_connected(dom.NodeId { i: s }) || p.css.pseudo(dom.NodeId { i: s }, .ScrollMarkerGroup).is_none() {
+            let _ = p.tree.groups.remove(s)
+        }
+    }
+    if p.css.scrollings.any({ x => x.has_links }) {
+        let around = [b.node for b in p.tree.boxes if b.node.is_some() && b.pseudo == .None && p.css.scrollings[p.css.styles[b.style].scrolling].has_links]
+        for n in around {
+            let (links, targets): (Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [])
+            for x in shown_elements(p.dom, n) {
+                let to = link_goal(p, x)
+                if to.is_some() && box_of(p, to).is_some() && nearest_group(p, x) == n {
+                    links.push(x)
+                    targets.push(to)
+                }
+            }
+            if !links.is_empty() { stand(mut places, links, .None, current_of(mut p, targets)) }
+        }
+    }
+    let first = css.Pseudo.ScrollUp.index().to_u32()
+    for k in p.css.of_pseudo.keys() {
+        if k.1 < first || k.1 > css.Pseudo.ScrollDown.index().to_u32() { continue }
+        let (n, side) = (dom.NodeId { i: k.0 }, css.Pseudo.at(k.1.to_u64()))
+        if button_step(mut p, n, side) is .Some(_) { continue }
+        for x in [side, side.by_lines(p.css.style(n))] { places.insert(Lead { node: n, part: x }.key(), css.PartState.Disabled.bit()) }
+    }
+    let (x, old) = (p.web.leads.focus, std.mem.replace(mut p.web.leads.places, move places))
+    // Of tabs, the focus goes along with the current one.
+    let (was, is) = (old.get_cloned(x.key()) ?? 0, p.web.leads.places.get_cloned(x.key()) ?? 0)
+    if x.part == .ScrollMarker && p.web.leads.wish.part == .None && was & css.PartState.TargetCurrent.bit() != 0 && is & css.PartState.TargetCurrent.bit() == 0 {
+        let s = scrolled_by(p, x)
+        if s.is_some() && p.css.scrollings[p.css.style(s).scrolling].tabs { p.web.leads.focus = Lead { node: current_marker(p, s), part: .ScrollMarker } }
+    }
+    put_part_states(mut p)
+}
+
+/// The current one of a group.
+priv fn current_marker(p: page.Page, s: dom.NodeId) -> dom.NodeId {
+    markers_of(p, s).find({ n => (p.web.leads.places.get_cloned(Lead { node: n, part: .ScrollMarker }.key()) ?? 0) & css.PartState.TargetCurrent.bit() != 0 }) ?? dom.NONE
+}
+
+/// Notes who is before the current one of a group, and who comes after it.
+priv fn stand(mut places: Map<(u32, u32), u16>, all: Vec<dom.NodeId>, part: css.Pseudo, current: u64) {
+    for i in 0..all.len() {
+        let how: css.PartState = if i < current { .TargetBefore } else if i == current { .TargetCurrent } else { .TargetAfter }
+        places.insert(Lead { node: all[i], part }.key(), how.bit())
+    }
+}
+
+/// The nearest box with `scroll-target-group` around a link.
+priv fn nearest_group(p: page.Page, n: dom.NodeId) -> dom.NodeId {
+    let at = css.flat_parent(p.dom, n)
+    while at.is_some() && !p.css.scrollings[p.css.style(at).scrolling].has_links { at = css.flat_parent(p.dom, at) }
+    at
+}
+
+/// The element of this page that a link leads to.
+priv fn link_goal(p: page.Page, n: dom.NodeId) -> dom.NodeId {
+    if !is_link(p.dom, n) { return dom.NONE }
+    let to = resolve(p, p.dom.href_or_empty(n)) ?? return dom.NONE
+    let .Some(name) = to.fragment.clone() else { return dom.NONE }
+    if parse_url(page_address(p)) is .Some(here) && here.without_fragment() == to.without_fragment() { fragment_target(p.dom, name) } else { dom.NONE }
+}
+
+/// Which of the targets of a group is the current one, after the standard. Boxes that scroll can be in each other on the way there.
+priv fn current_of(mut p: page.Page, all: Vec<dom.NodeId>) -> u64 {
+    let ways = [scrollers_around(p, n) for n in all]
+    let depth = 0u64
+    while ways[0].len() > depth + 1 && ways.all({ w => w.len() > depth + 1 && w[depth + 1] == ways[0][depth + 1] }) { depth += 1 }
+    let left = [i for i in 0..all.len()]
+    loop {
+        // What scrolls in this box: a target, or another box with some in it.
+        let parts = [ways[i].get_cloned(depth + 1) ?? all[i] for i in left]
+        let items: Vec<dom.NodeId> = []
+        for x in parts { if !items.contains(x) { items.push(x) } }
+        let found = current_in(mut p, ways[left[0]][depth], items)
+        left = [left[i] for i in 0..left.len() if parts[i] == found]
+        let deeper = [i for i in left if ways[i].len() > depth + 1]
+        if deeper.is_empty() { return left[0] }
+        left = move deeper
+        depth += 1
+    }
+}
+
+/// The boxes that scroll `n`, from the outside in. The first is the page.
+priv fn scrollers_around(p: page.Page, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let b = if p.dom.is_column(n) { box_of(p, p.dom.outer_element(n)) } else if box_of(p, n).is_some() { p.tree.boxes[box_of(p, n).i].parent } else { layout.NO_BOX }
+    while b.is_some() && b != layout.PAGE {
+        if holds_scroll(p, b, .X) || holds_scroll(p, b, .Y) { out.push(p.tree.boxes[b.i].node) }
+        b = p.tree.boxes[b.i].parent
+    }
+    out.push(p.dom.html())
+    out.reverse()
+    out
+}
+
+/// Which of `all` is the one for where `s` is: what it was scrolled to last, or what comes before that in the page, or else the nearest one.
+priv fn current_in(mut p: page.Page, s: dom.NodeId, all: Vec<dom.NodeId>) -> dom.NodeId {
+    let (n, node) = (as_scroller(p, s), s)
+    let aim = p.dom.controls[p.dom.nodes[node.i].control].aim
+    if p.dom.nodes[node.i].control != 0 && aim.is_some() && p.dom.is_connected(aim) {
+        let found = dom.NONE
+        for x in all { if !p.dom.is_column(x) && (x == aim || p.dom.is_before(x, aim)) && (found.is_none() || p.dom.is_before(found, x)) { found = x } }
+        for x in all {
+            // A column comes right before the first thing that begins in it.
+            let (box, i) = (p.dom.outer_element(x), p.dom.columns_of(p.dom.outer_element(x)).index_of(x) ?? continue)
+            if x == aim || column_with(p, box, aim) == .Some(i) && (found.is_none() || !p.dom.is_inside(found, box) || (column_with(p, box, found) ?? i) < i) { return x }
+        }
+        return if found.is_some() { found } else { all[0] }
+    }
+    let (goal, left, is_vertical) = (scroll_goal(p, node), all.clone(), ways_in(p, n).mode.is_vertical())
+    for across in [is_vertical, !is_vertical] {
+        let room = one_of(across, port_size(p, n))
+        let range = one_of(across, scroll_size(p, n)) - room
+        if range <= 0.0 || left.len() < 2 { continue }
+        let sign = if one_of(across, scrolls_back(p, n)) { -1.0f32 } else { 1.0 }
+        let places = [seat_of(mut p, n, x, across) * sign for x in left]
+        let best = place_near(mut places, one_of(across, goal) * sign, room, range)
+        left = [left[i] for i in 0..left.len() if places[i] == best]
+    }
+    left[0]
+}
+
+/// Where something scrolls to, or is.
+priv fn scroll_goal(p: page.Page, node: dom.NodeId) -> (f32, f32) { if p.web.glides.all.find({ g => g.node == node }) is .Some(g) { (g.x.to, g.y.to) } else { scroll_of(p.dom, node) } }
+
+/// How far `s` would have to scroll along an axis for `n` to stand where it wants: `scroll-snap-align`, or at the start. That can be further
+/// than there is content.
+priv fn seat_of(mut p: page.Page, s: dom.NodeId, n: dom.NodeId, across: bool) -> f32 {
+    let r = with_margin(mut p, n)
+    let (lo, size) = if across { (r.x, r.w) } else { (r.y, r.h) }
+    if !is_page_scroller(p.dom, s) {
+        let view = opening(p, s)
+        lo += one_of(across, scroll_of(p.dom, s)) - if across { view.x } else { view.y }
+    }
+    let ((before, behind), ways) = (scroll_gaps(p, s, across), ways_in(p, s))
+    let (first, last) = (lo - before, lo + size + behind - one_of(across, port_size(p, s)))
+    let own = p.css.scrollings[p.css.style(n).scrolling].snap_at
+    let how = if across != ways.mode.is_vertical() { own.1 } else { own.0 }
+    if how == .Center { (first + last) / 2.0 } else if (how == .End) != one_of(across, ways.backs()) { last } else { first }
+}
+
+/// Which of these places is the one for `at`: the nearest, but one that isn't reached yet has to be less than half a window away. What is too
+/// near an end to be scrolled to shares the last stretch there with the others.
+priv fn place_near(mut all: Vec<f32>, at: f32, room: f32, range: f32) -> f32 {
+    let (edge, lo, hi) = ((room / 8.0).min(range / 2.0), all[0], all[0])
+    for x in all {
+        lo = lo.min(x)
+        hi = hi.max(x)
+    }
+    let end = range - edge
+    for x in mut all { x = if x < edge { (x - lo) / (edge - lo) * edge } else if x > end { end + (x - end) / (hi - end) * edge } else { x } }
+    let (before, behind): (Option<f32>, Option<f32>) = (.None, .None)
+    for x in all { if x <= at { before = .Some((before ?? x).max(x)) } else { behind = .Some((behind ?? x).min(x)) } }
+    let .Some(b) = behind else { return before ?? 0.0 }
+    let .Some(a) = before else { return b }
+    if b - at < at - a && b - at < room / 2.0 { b } else { a }
+}
+
+/// Where the button on this side leads, or `None` if that is where the box is.
+priv fn button_step(mut p: page.Page, s: dom.NodeId, side: css.Pseudo) -> Option<(f32, f32)> {
+    let n = as_scroller(p, s)
+    if n.is_none() || box_of(p, s).is_none() || !scrolls(p, n) { return .None }
+    let (now, across) = (scroll_goal(p, s), side is .ScrollLeft | .ScrollRight)
+    let by = page_step(p, n, across) * if side is .ScrollLeft | .ScrollUp { -1.0 } else { 1.0 }
+    let to = if across { (now.0 + by, now.1) } else { (now.0, now.1 + by) }
+    to = snap_place(p, n, now, (held_scroll(p, n, to.0, true), held_scroll(p, n, to.1, false)))
+    if (one_of(across, to) - one_of(across, now)).abs() < 0.5 { .None } else { .Some(to) }
+}
+
+// --- What people do -----------------------------------------------------------------------------
+
+/// Tells the styles in which states they all are. Answers whether that is news.
+priv fn put_part_states(mut p: page.Page) -> bool {
+    let l: view Leads = p.web.leads
+    let (under, held, focus) = (l.under, l.held, l.focus)
+    let all = l.places.clone()
+    for (x, state) in [(under, css.PartState.Hover), (held, .Active), (focus, .Focus)] {
+        if x.part == .None { continue }
+        let s = scrolled_by(p, x)
+        for name in [x.part, if x.part.is_button() { x.part.by_lines(p.css.style(x.node)) } else { x.part }] {
+            add_state(mut all, Lead { node: x.node, part: name }, state)
+            if state != .Focus { continue }
+            add_state(mut all, Lead { node: x.node, part: name }, .FocusWithin)
+            if p.dom.focus_visible { add_state(mut all, Lead { node: x.node, part: name }, .FocusVisible) }
+        }
+        // The group is around its markers.
+        if x.part == .ScrollMarker && state != .Active { add_state(mut all, Lead { node: s, part: .ScrollMarkerGroup }, if state == .Focus { .FocusWithin } else { state }) }
+    }
+    let news = p.dom.focus_apart != (focus.part != .None)
+    if news {
+        p.dom.focus_apart = !p.dom.focus_apart
+        if p.dom.focus.is_some() { p.dom.touch(p.dom.focus, .Own) }
+    }
+    let old = std.mem.replace(mut p.dom.part_states, move all)
+    let changed = [k.0 for k in old.keys() if p.dom.part_states.get_cloned(k) != old.get_cloned(k)]
+    for k in p.dom.part_states.keys() { if !old.contains(k) { changed.push(k.0) } }
+    for i in changed { p.dom.touch(dom.NodeId { i }, .Own) }
+    news || !changed.is_empty()
+}
+
+priv fn add_state(mut all: Map<(u32, u32), u16>, x: Lead, state: css.PartState) { all.insert(x.key(), (all.get_cloned(x.key()) ?? 0) | state.bit()) }
+
+/// The mouse is over this part of `n` now.
+priv fn lead_under(mut p: page.Page, n: dom.NodeId, part: u8) {
+    let which = css.Pseudo.at((part & 0x7F).to_u64())
+    let x = if n.is_some() && which.is_lead() { Lead { node: n, part: which } } else { Lead {} }
+    if x == p.web.leads.under { return }
+    p.web.leads.under = x
+    let _ = put_part_states(mut p)
+}
+
+/// The left button of the mouse holds down what is under it, or nothing.
+priv fn hold_lead(mut p: page.Page, on: bool) {
+    if on { p.web.leads.clicks = false }
+    let x = if on && p.web.leads.under.part != .ScrollMarkerGroup { p.web.leads.under } else { Lead {} }
+    if x == p.web.leads.held { return }
+    p.web.leads.held = x
+    let _ = put_part_states(mut p)
+}
+
+/// The box that gets the focus when the user presses what is under the mouse, if that is a marker or a button.
+priv fn lead_pressed(mut p: page.Page) -> dom.NodeId {
+    let x = p.web.leads.under
+    p.web.leads.wish = Lead {}
+    if !(x.part == .ScrollMarker || x.part.is_button()) || !is_usable(p, x) { return dom.NONE }
+    if x != p.web.leads.focus { p.web.leads.wish = x }
+    scrolled_by(p, x)
+}
+
+/// Scrolls to what a marker is for, or by a screen. Answers whether the focus goes there, too.
+priv fn use_lead(mut p: page.Page, x: Lead) -> bool {
+    p.update_layout()
+    let s = scrolled_by(p, x)
+    if s.is_none() || !is_usable(p, x) { return false }
+    let n = as_scroller(p, s)
+    if x.part.is_button() {
+        if button_step(mut p, s, x.part) is .Some(to) { let _ = scroll_on(mut p, n, to.0, to.1, .Onward, .Styled) }
+        return false
+    }
+    let to = (seat_of(mut p, n, x.node, true), seat_of(mut p, n, x.node, false))
+    let _ = scroll_on(mut p, n, to.0, to.1, .To, .Styled)
+    let c = p.dom.control(s)
+    p.dom.controls[c].aim = x.node
+    p.dom.start = x.node
+    p.dom.start_gone = p.dom.is_column(x.node)
+    if p.dom.start_gone {
+        // Tab goes on with what begins in the column, or after it.
+        let (box, all) = (p.dom.outer_element(x.node), p.dom.columns_of(p.dom.outer_element(x.node)))
+        let i = all.index_of(x.node) ?? 0
+        let inside = shown_elements(p.dom, box)
+        let first = inside.find_index({ n => n != box && column_with(p, box, n) is .Some(k) && k >= i }) ?? inside.len()
+        p.dom.start = inside[first - 1]
+    }
+    let _ = see_leads(mut p)
+    !p.css.scrollings[p.css.style(s).scrolling].tabs
+}
+
+/// What a key does with a marker or a button that has the focus: 0 for nothing, 1 if that was all, 2 if the focus goes, and 3 if it goes to
+/// `Leads.wish`.
+priv fn key_on_lead(mut p: page.Page, key: str) -> u64 {
+    let x = p.web.leads.focus
+    if x.part == .None { return 0 }
+    if key is "Enter" | " " { return if use_lead(mut p, x) { 2 } else { 1 } }
+    if x.part.is_button() || !key.starts_with("Arrow") { return 0 }
+    // From the current one to its neighbour, and around at the ends. Where lines or blocks begin on the other side it is the other one.
+    let s = scrolled_by(p, x)
+    let all = markers_of(p, s)
+    if all.is_empty() { return 0 }
+    let i = all.index_of(current_marker(p, s)) ?? 0
+    let is_forward = key is "ArrowRight" | "ArrowDown" != one_of(key is "ArrowLeft" | "ArrowRight", p.css.style(s).ways().backs())
+    let to = Lead { node: all[(i + if is_forward { 1 } else { all.len() - 1 }) % all.len()], part: .ScrollMarker }
+    p.web.leads.wish = to
+    let goes = use_lead(mut p, to)
+    if goes || to == x { p.web.leads.wish = Lead {} }
+    if goes { 2 } else if to == x { 1 } else { 3 }
+}
+
+/// Notes that everything around `n` was scrolled for it.
+priv fn aim_at(mut p: page.Page, n: dom.NodeId) {
+    if !p.css.has_leads() { return }
+    for s in scrollers_around(p, n) {
+        let c = p.dom.control(s)
+        p.dom.controls[c].aim = n
+    }
+}
+
+/// Something else scrolls it.
+priv fn forget_aim(mut p: page.Page, node: dom.NodeId) { if p.dom.nodes[node.i].control != 0 { p.dom.controls[p.dom.nodes[node.i].control].aim = dom.NONE } }
+
+/// Puts the markers and buttons among the stops for Tab: a group and the buttons in front of the box that they scroll, or the group behind it.
+/// Of `tabs` only the current one is a stop. What is in its element comes right after it, and what is in the others is none.
+priv fn with_leads(p: page.Page, places: Map<u32, u64>, move stops: Vec<TabStop>) -> Vec<TabStop> {
+    if !p.css.has_leads() { return move stops }
+    // Those with a `tabindex` of their own stay in front.
+    let first = stops.find_index({ x => (parse_int(p.dom.attr_or_empty(x.node, "tabindex")) ?? 0) <= 0 }) ?? stops.len()
+    let boxes: Vec<dom.NodeId> = []
+    for k in p.css.of_pseudo.keys() { if k.1 >= css.Pseudo.ScrollMarkerGroup.index().to_u32() && k.1 <= css.Pseudo.ScrollDown.index().to_u32() && !boxes.contains(dom.NodeId { i: k.0 }) { boxes.push(dom.NodeId { i: k.0 }) } }
+    for s in boxes {
+        let here = places.get_cloned(s.i) ?? continue
+        let how = p.css.scrollings[p.css.style(s).scrolling]
+        let at = if how.markers == .After { (here + shown_elements(p.dom, s).len()) * 8 - 1 } else { here * 8 }
+        let markers = markers_of(p, s)
+        for i in 0..markers.len() {
+            let x = Lead { node: markers[i], part: .ScrollMarker }
+            let is_current = markers[i] == current_marker(p, s)
+            if how.tabs {
+                let from = (places.get_cloned(markers[i].i) ?? 0) * 8
+                let to = from + shown_elements(p.dom, markers[i]).len() * 8
+                if is_current {
+                    for y in mut stops {
+                        if y.at < from || y.at >= to || y.lead.part != .None { continue }
+                        y.turn = 1 << 32 | y.at
+                        y.at = at
+                    }
+                } else { stops.retain({ y => y.at < from || y.at >= to }) }
+            }
+            if (is_current || !how.tabs) && is_usable(p, x) { stops.push(TabStop { node: s, lead: x, at, turn: i }) }
+        }
+        let sides = p.css.style(s).buttons()
+        for i in 0..4u64 {
+            let x = Lead { node: s, part: sides[i] }
+            if is_usable(p, x) { stops.push(TabStop { node: s, lead: x, at: here * 8 + 1, turn: i }) }
+        }
+    }
+    first = std.num.min(first, stops.len())
+    let rest = stops.slice(first, stops.len())
+    stops.truncate(first)
+    js.sort_by(mut rest, { a, b => if a.at == b.at { a.turn.cmp(b.turn) } else { a.at.cmp(b.at) } })
+    stops.append_move(rest)
+    stops
+}
+
+// --- For agents ---------------------------------------------------------------------------------
+
+/// What stands in front of `n`, or behind it, as a snapshot has it: a line for the buttons, and one for the group. `e12::scroll-marker` and
+/// `e12::scroll-button(right)` are targets.
+pub fn leads_told(p: page.Page, n: dom.NodeId, behind: bool) -> Vec<str> {
+    if !p.css.has_leads() { return [] }
+    let (lines, s): (Vec<str>, view css.Style) = ([], p.css.style(n))
+    let how = p.css.scrollings[s.scrolling]
+    if behind {
+        let all = [lead_told(p, Lead { node: n, part: x }, "button", x.written().replace("scroll-button(", "").replace(")", "")) for x in s.buttons() if p.css.pseudo(n, x).is_some()]
+        if !all.is_empty() { lines.push(std.text.join(all, " | ")) }
+    }
+    if how.markers == (if behind { .After } else { .Before }) {
+        let markers = markers_of(p, n)
+        if !markers.is_empty() { lines.push(std.text.join([lead_told(p, Lead { node: markers[i], part: .ScrollMarker }, if how.tabs { "tab" } else { "link" }, "${i + 1}") for i in 0..markers.len()], " | ")) }
+    }
+    lines
+}
+
+/// `button "Next" e12::scroll-button(right) (disabled)`. Without words it goes by `otherwise`.
+priv fn lead_told(p: page.Page, x: Lead, role: str, otherwise: str) -> str {
+    let name = one_line(made_text(p, x.node, x.part))
+    let state = p.web.leads.places.get_cloned(x.key()) ?? 0
+    let states = if state & css.PartState.Disabled.bit() != 0 { " (disabled)" } else if state & css.PartState.TargetCurrent.bit() != 0 { " (current)" } else { "" }
+    let of = p.dom.behind_column(x.node)
+    let column = if of != x.node { "::column(${(p.dom.columns_of(of).index_of(x.node) ?? 0) + 1})" } else { "" }
+    "$role \"${escaped(shortened(if name == "" { otherwise } else { name }, 120))}\" ${reference(p, of)}$column::${x.part.written()}$states${if p.web.leads.focus == x { page.FOCUS } else { "" }}"
+}
+
+/// The marker or the button that a target means, or none if it means something else.
+priv fn lead_called(mut p: page.Page, target: str) -> Lead fails { js.Throw } {
+    let at = target.find("::scroll-") ?? return Lead {}
+    // `e12::column(2)::scroll-marker`
+    let whose = target[..at].clone()
+    let end = whose.find("::column(") ?? at
+    let n = find_target(mut p, whose[..end].clone(), false)?
+    if end < at {
+        let (all, i) = (p.dom.columns_of(n), std.num.parse_u64(whose[end + 9..].clone().replace(")", "")) ?? 0)
+        if i == 0 || i > all.len() { fail refuse(mut p, n, "has ${all.len()} columns with markers") }
+        n = all[i - 1]
+    }
+    let name = target[at + 2..].clone().ascii_lower_str()
+    let part = p.css.lead_named(n, name) ?? .None
+    if part == .None || p.tree.box_of_pseudo(n, part).is_none() { fail refuse(mut p, p.dom.behind_column(n), "has no ${target[at..]}") }
+    Lead { node: n, part }
+}
+
+/// Where in the view the mouse gets to one.
+priv fn way_to_lead(mut p: page.Page, x: Lead) -> (f32, f32) fails { js.Throw } {
+    let b = p.tree.box_of_pseudo(x.node, x.part)
+    let r = p.tree.rect_of(p.dom, p.css, b)
+    show_rect(mut p, css.flat_parent(p.dom, scrolled_by(p, x)), r, "needed", "nearest", .Now, NO_MARGIN)
+    p.update_layout()
+    let (r, (left, top)) = (p.tree.rect_of(p.dom, p.css, p.tree.box_of_pseudo(x.node, x.part)), scroll_of(p.dom, p.dom.html()))
+    let (px, py) = (r.x - left + r.w / 2.0, r.y - top + r.h / 2.0)
+    let found = hit_at(mut p, px, py)
+    if (if found.column.is_some() { found.column } else { found.node }) != x.node || (found.part & 0x7F).to_u64() != x.part.index() { fail refuse(mut p, p.dom.behind_column(x.node), "has a ::${x.part.written()} that the mouse can't reach: ${describe(p, found.node)} is there") }
+    (px, py)
+}

@@ -1,0 +1,423 @@
+namespace web
+
+/// `DataTransfer`, and dragging things. `$.use('drag')` has:
+/// - `makeTransfer(text, html, isPlain, image, hasFiles, rtf)`: one for the clipboard. With a text it holds that and can only be read. When that is what this
+///   page copied last, everything is there that went along. `hasFiles`: `$.heldFiles()` came with it.
+/// - `keep(transfer)`: remembers what this page copies, and answers with its plain text, or with null when nothing is in it.
+/// - `textOf(transfer, type)`: the text of that type, by default the plain text.
+/// - `start(source, tell, from)`: begins to drag `source`, for which the button went down at `from`. `tell(el, type, more)` sends an event of the mouse.
+///   Answers with the function that takes what the mouse does next, or null when the page prevented it.
+///   That one answers whether there was a drop, once the drag is over.
+/// - `startText(el, tell, from)`: the same for the text that is selected in `el`.
+/// - `carry(tell)`: the same for files or a text from another program, `$.heldFiles()`. Answers whether the page used the drop.
+/// - `join(allowed, texts, tell)`: what a page of the same website drags is over this one, which is in a frame of that or the other way round.
+pub const SOURCE_DRAG: str = r##"
+const { List, TypeError, define, need, KEY, illegal, Object } = $.use('base')
+const { fire } = $.use('events')
+
+const MOVE = 0, DOWN = 1, UP = 2, GONE = 3
+// `page.MOST_HELD`
+const MOST_HELD = 800
+
+// A store is open for writing during `dragstart`, `copy` and `cut`, then for reading at `drop` and
+// `paste`. In between only the types show.
+let storeOf, makeTransfer, keep, showItems
+
+const typeName = type => {
+  type = $.lower(`${type}`).trim()
+  return type === 'text' ? 'text/plain' : type === 'url' ? 'text/uri-list' : type
+}
+
+class DataTransferItem {
+  #store
+  #entry
+  constructor(key, store, entry) {
+    illegal(key)
+    this.#store = store
+    this.#entry = entry
+  }
+  // Nothing is left of one that was taken out of the list.
+  get #isThere() {
+    if (this.#store.mode === 'gone') return false
+    for (const x of this.#store.list) if (x === this.#entry) return true
+    return false
+  }
+  get kind() { return this.#isThere ? this.#entry.kind : '' }
+  get type() { return this.#isThere ? this.#entry.type : '' }
+  getAsString(f) {
+    if (typeof f === 'function' && this.kind === 'string' && this.#store.mode !== 'hidden') $.later(f, this.#entry.data)
+  }
+  getAsFile() { return this.kind === 'file' && this.#store.mode !== 'hidden' ? this.#entry.data : null }
+  // Only what another program dropped has a place among files.
+  webkitGetAsEntry() { return this.kind === 'file' && this.#store.mode === 'read' && this.#entry.tree ? this.#entry.tree.entry(`/${$.fileName(this.#entry.data)}`) : null }
+}
+
+class DataTransferItemList {
+  #store
+  constructor(key, store) {
+    illegal(key)
+    this.#store = store
+    store.items = this
+    this.#show()
+  }
+  get length() { return this.#store.list.length }
+  add(data, type) {
+    const store = this.#store
+    if (store.mode !== 'write') return null
+    if (arguments.length > 1) {
+      type = typeName(type)
+      for (const x of store.list) if (x.kind === 'string' && x.type === type) $.fail('NotSupportedError', `Failed to execute 'add' on 'DataTransferItemList': An item already exists for type '${type}'.`)
+      store.list.push({ kind: 'string', type, data: `${data}` })
+    } else {
+      if (!$.isFile(data)) throw new TypeError('Failed to execute \'add\' on \'DataTransferItemList\': parameter 1 is not of type \'File\'.')
+      store.list.push({ kind: 'file', type: $.blobType(data), data })
+    }
+    this.#show()
+    return this[store.list.length - 1]
+  }
+  remove(index) {
+    if (this.#store.mode !== 'write') $.fail('InvalidStateError', 'Failed to execute \'remove\' on \'DataTransferItemList\': The list is not writable.')
+    this.#store.list.splice(index, 1)
+    this.#show()
+  }
+  clear() {
+    if (this.#store.mode !== 'write') return
+    this.#store.list.length = 0
+    this.#show()
+  }
+  *[Symbol.iterator]() { for (let i = 0; i < this.length; i++) yield this[i] }
+
+  // The items are properties of their own: `items[0]`.
+  #show() {
+    const { list } = this.#store
+    for (let i = 0; i in this || i < list.length; i++) {
+      if (i >= list.length) delete this[i]
+      else define(this, i, { value: list[i].item ??= new DataTransferItem(KEY, this.#store, list[i]), configurable: true, enumerable: true })
+    }
+  }
+  static { showItems = store => store.items?.#show() }
+}
+
+class DataTransfer {
+  #store = { mode: 'write', list: new List, items: null, types: null, seen: null, image: [] }
+  #effect = 'none'
+  #allowed = 'none'
+
+  get dropEffect() { return this.#effect }
+  set dropEffect(v) { if (v === 'none' || v === 'copy' || v === 'link' || v === 'move') this.#effect = v }
+  get effectAllowed() { return this.#allowed }
+  set effectAllowed(v) {
+    if (this.#store.mode !== 'write') return
+    for (const word of ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized']) if (v === word) this.#allowed = v
+  }
+  get items() { return this.#store.items ?? new DataTransferItemList(KEY, this.#store) }
+  get types() {
+    const { list, seen } = this.#store, out = []
+    // Another array only when there is something else in the list.
+    let hasFiles = false, isSame = seen?.length === list.length
+    for (let i = 0; isSame && i < list.length; i++) isSame = seen[i] === list[i]
+    if (isSame) return this.#store.types
+    const all = this.#store.seen = new List
+    for (const x of list) {
+      all.push(x)
+      if (x.kind === 'file') hasFiles = true
+      else out[out.length] = x.type
+    }
+    if (hasFiles) out[out.length] = 'Files'
+    return this.#store.types = Object.freeze(out)
+  }
+  get files() {
+    const files = new List
+    if (this.#store.mode !== 'hidden') for (const x of this.#store.list) if (x.kind === 'file') files.push(x.data)
+    return $.use('blob').makeFileList(files)
+  }
+  getData(type) {
+    need(arguments, 1, 'execute \'getData\' on \'DataTransfer\'')
+    const wanted = typeName(type)
+    if (this.#store.mode === 'hidden') return ''
+    for (const x of this.#store.list) {
+      if (x.kind !== 'string' || x.type !== wanted) continue
+      return $.lower(`${type}`).trim() === 'url' ? $.firstUrl(x.data) : x.data
+    }
+    return ''
+  }
+  setData(type, data) {
+    need(arguments, 2, 'execute \'setData\' on \'DataTransfer\'')
+    if (this.#store.mode !== 'write') return
+    this.clearData(type)
+    this.#store.list.push({ kind: 'string', type: typeName(type), data: `${data}` })
+    showItems(this.#store)
+  }
+  clearData(type) {
+    if (this.#store.mode !== 'write') return
+    const old = this.#store.list
+    const wanted = type === undefined ? undefined : typeName(type)
+    this.#store.list = new List
+    for (const x of old) if (x.kind === 'file' || wanted !== undefined && x.type !== wanted) this.#store.list.push(x)
+    showItems(this.#store)
+  }
+  setDragImage(image, x, y) {
+    need(arguments, 3, 'execute \'setDragImage\' on \'DataTransfer\'')
+    if (!$.isElement(image)) throw new TypeError('Failed to execute \'setDragImage\' on \'DataTransfer\': parameter 1 is not of type \'Element\'.')
+    if (this.#store.mode === 'write') this.#store.image = [image, x | 0, y | 0, $.isConnected(image) ? undefined : $.use('canvas').pictureOf(image, MOST_HELD)]
+  }
+
+  static {
+    storeOf = transfer => transfer.#store
+    // shortcut: another page only gets the text and the HTML, let the browser carry the rest when people miss that there
+    let kept = null
+    makeTransfer = (text, html, isPlain, image, hasFiles, rtf) => {
+      const transfer = new DataTransfer, store = transfer.#store
+      if (hasFiles && !isPlain) putFiles(store)
+      if (image) {
+        const type = 'image/png'
+        store.list.push({ kind: 'file', type, data: new ($.use('blob').File)([image], 'image.png', { type }) })
+        store.mode = 'read'
+      } else if (text !== undefined) {
+        if (kept && !isPlain && textOf(kept) === text) for (const x of storeOf(kept).list) store.list.push({ kind: x.kind, type: x.type, data: x.data })
+        else {
+          if (text || !hasFiles) transfer.setData('text/plain', text)
+          if (html && !isPlain) transfer.setData('text/html', html)
+          if (rtf && !isPlain) transfer.setData('text/rtf', rtf)
+        }
+        store.mode = 'read'
+      }
+      return transfer
+    }
+    keep = transfer => {
+      if (!storeOf(transfer).list.length) return null
+      storeOf(transfer).mode = 'gone'
+      kept = transfer
+      return textOf(transfer)
+    }
+  }
+}
+
+// What happens at a drop when the page doesn't say: the first of these that the source allows.
+const usual = allowed => {
+  switch (allowed) {
+    case 'none': case 'copy': case 'link': case 'move': return allowed
+    case 'linkMove': return 'link'
+    default: return 'copy'
+  }
+}
+const allows = (allowed, effect) => allowed === 'uninitialized' || allowed === 'all' || $.lower(allowed).includes(effect)
+
+const start = (source, tell, from) => {
+  const dataTransfer = new DataTransfer
+  dataTransfer.effectAllowed = 'uninitialized'
+  const [url, text, html] = $.dragTexts(source)
+  if (url) dataTransfer.setData('text/uri-list', url)
+  if (text) dataTransfer.setData('text/plain', text)
+  if (html) dataTransfer.setData('text/html', html)
+  return tell(source, 'dragstart', { dataTransfer }) ? follow(source, dataTransfer, tell, false, from, !!url && !text) : null
+}
+
+const startText = (el, tell, from) => {
+  const dataTransfer = new DataTransfer, html = $.selectedHtml()
+  dataTransfer.effectAllowed = 'uninitialized'
+  dataTransfer.setData('text/plain', $.selectedText())
+  if (html) dataTransfer.setData('text/html', html)
+  return tell(el, 'dragstart', { dataTransfer }) ? follow(el, dataTransfer, tell, true, from) : null
+}
+
+const linkTo = (url, text) => {
+  const a = $.document().createElement('a')
+  a.href = url
+  a.textContent = text
+  return a.outerHTML
+}
+
+// Puts what the mouse dropped where it is. What comes out of a field or an editor, `from`, leaves that, and may go to another place in there. A `picture` does so, too.
+const dropText = (el, from, picture, dataTransfer, text, x, y) => {
+  const { change } = $.use('edit'), to = $.focusTarget(el) ?? el, url = dataTransfer.getData('url')
+  if (picture) $.selectNode(picture)
+  const place = from === to ? $.dropPlace(to, x, y) : 0
+  if (place === null) return
+  if (from) change(from, 'deleteByDrag')
+  $.use('focus').moveFocus(to)
+  if (from === to) $.putCaret(to, place)
+  else $.pick(x, y, 1, false)
+  if ($.fieldKind(to) === 'editable') change(to, 'insertFromDrop', null, dataTransfer, !from && text !== '' && !url, dataTransfer.getData('text/html') || url && linkTo(url, text || url))
+  else change(to, 'insertFromDrop', text)
+}
+
+const putFiles = store => {
+  const files = $.heldFiles(), tree = $.use('entries').makeTree()
+  store.list = new List
+  for (let i = 0; i < files.length; i++) {
+    const data = files[i]
+    // A text, behind its type.
+    if (typeof data[0] === 'string') {
+      store.list.push({ kind: 'string', type: data[0], data: data[1] })
+      continue
+    }
+    const path = $.filePath(data), isFolder = path.endsWith('/')
+    tree.add(`/${path ? isFolder ? path.slice(0, -1) : path : $.fileName(data)}`, isFolder ? null : data)
+    // What is in a folder comes with that.
+    if (!path) store.list.push({ kind: 'file', type: $.blobType(data), data, tree })
+    else if (path.indexOf('/') === path.length - 1) store.list.push({ kind: 'file', type: '', data: $.use('blob').makeFile($.blobData(data), '', $.fileName(data), $.fileTime(data)), tree })
+  }
+  showItems(store)
+}
+
+const carry = tell => {
+  const dataTransfer = new DataTransfer
+  dataTransfer.effectAllowed = 'all'
+  putFiles(storeOf(dataTransfer))
+  return follow(null, dataTransfer, tell)
+}
+
+// What another page of this website drags is over this one, by its `effectAllowed` and its texts, each behind its type.
+// shortcut: files that a script put into it don't come along, make them anew here once a page wants them
+const join = (allowed, texts, tell) => {
+  const dataTransfer = new DataTransfer, store = storeOf(dataTransfer)
+  dataTransfer.effectAllowed = allowed
+  for (let i = 0; i < texts.length; i += 2) store.list.push({ kind: 'string', type: texts[i], data: texts[i + 1] })
+  store.mode = 'hidden'
+  return takePart(dataTransfer, tell)
+}
+
+// The part that the page under the mouse has in a drag: it tells its elements, and says what a drop would do. `source`: what is dragged in this page, or null
+// for something from another program. `isText`: the text that is selected in there.
+const takePart = (dataTransfer, tell, source, isText, isPicture) => {
+  const store = storeOf(dataTransfer), isOutside = source === null, hasFiles = isOutside && store.list[0]?.kind === 'file'
+  // The field or the editor that this is taken from.
+  const home = isText ? $.editTarget() : isPicture ? $.focusTarget(source) : null, from = home && $.canType(home) ? home : null
+  // The element the mouse is over, as far as it knows, and what it would do with a drop.
+  let target = null, effect = 'none'
+
+  const ask = (el, type, relatedTarget = null) => {
+    dataTransfer.dropEffect = type === 'dragleave' ? 'none' : usual(dataTransfer.effectAllowed)
+    return tell(el, type, { dataTransfer, relatedTarget })
+  }
+  // Whether a drop takes it away from there. A key copies it.
+  const moves = () => !!from && allows(dataTransfer.effectAllowed, 'move') && !$.use('input').isCopying()
+  // Whether there is something in it that the element can show.
+  const fits = el => textOf(dataTransfer) || hasMore() && $.fieldKind(el) === 'editable' && !$.isPlainOnly(el)
+  const hasMore = () => textOf(dataTransfer, 'text/html') || textOf(dataTransfer, 'text/uri-list')
+  // What takes a drop without a word from the page. Another program says its text only then, and a field hears of a picture, too.
+  const fileField = el => $.takesFiles(el) && !$.isDisabled(el)
+  const takes = el => hasFiles && fileField(el) || $.canType(el) && (isOutside || textOf(dataTransfer) || hasMore())
+  return {
+    // `last`: the part of another page, which the mouse was over until now.
+    over(x, y, last) {
+      const el = $.hit(x, y)
+      if (el !== target) {
+        const old = target
+        target = el
+        ask(el, 'dragenter', old)
+        if (old && $.isConnected(old)) ask(old, 'dragleave', el)
+      }
+      last?.leave()
+      const refused = ask(el, 'dragover')
+      const wanted = !refused ? dataTransfer.dropEffect : !takes(el) ? 'none' : moves() ? 'move' : 'copy'
+      return effect = allows(dataTransfer.effectAllowed, wanted) ? wanted : 'none'
+    },
+    leave() {
+      if (target) ask(target, 'dragleave')
+      target = null
+    },
+    // Answers what became of it.
+    drop(x, y) {
+      // Only now there is something in them.
+      if (isOutside) putFiles(store)
+      store.mode = 'read'
+      dataTransfer.dropEffect = effect
+      const text = dataTransfer.getData('text/plain')
+      const taken = !tell(target, 'drop', { dataTransfer })
+      // An editor hears a file drop, but unless it takes it the browser opens the file.
+      if (hasFiles) {
+        if (taken || !fileField(target)) effect = taken ? 'copy' : 'none'
+        // A folder is nothing for a field that takes files.
+        else if ($.putFiles(target, true)) {
+          fire(target, 'input')
+          fire(target, 'change')
+        }
+      } else if (taken || !takes(target) || !fits(target)) effect = dataTransfer.dropEffect
+      else {
+        const isMove = moves()
+        effect = isMove ? 'move' : 'copy'
+        dropText(target, isMove ? from : null, isMove && isPicture && source, dataTransfer, text, x, y)
+      }
+      store.mode = 'hidden'
+      return effect
+    },
+    isOver: el => el === target,
+    along: (x, y) => $.pullAlong($.hit(x, y), x, y, 20),
+  }
+}
+
+// `source` is null for what comes from another program. `isText`: it is the selected text in it.
+const follow = (source, dataTransfer, tell, isText, from, isPicture) => {
+  const store = storeOf(dataTransfer), own = takePart(dataTransfer, tell, source, isText, isPicture)
+  if (source) $.drags(source, isText, address(dataTransfer), dataTransfer.getData('text/html'), dataTransfer.getData('url'), from.x, from.y, store.image[0], store.image[1], store.image[2], store.image[3])
+  store.mode = 'hidden'
+  // The page that the mouse is over, where it is there, and what a drop would do.
+  let over = null, placeX = 0, placeY = 0, effect = 'none'
+  // Another page, and how that joined.
+  let guest = null, joined = null
+  // The tabs and the toolbar are above the page of the tab or at its left, and open what is dropped there.
+  let isOnBar = false
+
+  const end = () => {
+    $.showCursor('')
+    dataTransfer.dropEffect = effect
+    if (!source) return
+    $.drags()
+    tell(source, 'dragend', { dataTransfer })
+  }
+  const pageUnder = (x, y) => {
+    placeX = x
+    placeY = y
+    const there = source ? $.pageAt(x, y) : undefined
+    isOnBar = there === true
+    if (!there || isOnBar) return there === undefined ? own : null
+    if (there[0] !== guest) {
+      const texts = new List
+      for (const item of store.list) if (item.kind === 'string') texts.push(item.type), texts.push(item.data)
+      guest = there[0]
+      joined = guest(dataTransfer.effectAllowed, texts)
+    }
+    placeX = there[1]
+    placeY = there[2]
+    return joined
+  }
+
+  const drag = (kind, x, y) => {
+    // The window knows whether it is over the bar, which the page in a frame can't always say.
+    if (kind === UP && source && !over && address(dataTransfer)) $.dropAbove(address(dataTransfer))
+    if (kind === MOVE) {
+      if (source) tell(source, 'drag', { dataTransfer })
+      const next = pageUnder(x, y), last = over === next ? null : over
+      over = next
+      effect = over ? over.over(placeX, placeY, last) : 'none'
+      if (!over) last?.leave()
+      drag.effect = effect
+      $.showCursor(isOnBar && address(dataTransfer) ? 'copy' : effect === 'none' ? 'no-drop' : effect === 'link' ? 'alias' : effect === 'move' ? 'move' : 'copy')
+      return
+    }
+    if (kind === GONE || kind === DOWN) effect = 'none'
+    const isDrop = !!over && effect !== 'none'
+    if (isDrop) effect = over.drop(placeX, placeY)
+    else over?.leave()
+    end()
+    return isDrop && (source !== null || effect !== 'none')
+  }
+  drag.isOver = (el, x, y) => over === own && placeX === x && placeY === y && own.isOver(el)
+  // Held at the edge of something that scrolls, it takes that along.
+  drag.along = () => !!over?.along(placeX, placeY)
+  return drag
+}
+
+// The text a transfer has, or nothing.
+const textOf = (transfer, type = 'text/plain') => {
+  const { list } = storeOf(transfer)
+  for (let i = 0; i < list.length; i++) if (list[i].kind === 'string' && list[i].type === type) return list[i].data
+  return ''
+}
+// The same or, of a picture, where that is.
+const address = transfer => textOf(transfer) || textOf(transfer, 'text/uri-list')
+
+$.part({ DataTransfer, DataTransferItem, DataTransferItemList, makeTransfer, keep, textOf, start, startText, carry, join })
+"##

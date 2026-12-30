@@ -1,0 +1,563 @@
+/// Lines in which text runs from right to left, or both ways. Everything before this works in the order of
+/// reading; here the parts of a line get the order they are seen in, and the pieces of the inline elements
+/// around them follow.
+namespace layout
+
+/// Something on a line that runs one way.
+@derive(Copy)
+priv struct Part {
+    kind: PartKind
+    /// In `Passage.items`.
+    item: u32
+    /// The glyphs of a text.
+    from: u32
+    to: u32
+    width: f32
+    level: u8
+    /// The innermost element around it, in the list of those on the line.
+    inside: u32
+    /// For a box: its place in `Work.levels`.
+    seat: u32
+}
+
+@derive(Copy, Eq)
+priv enum PartKind {
+    Item
+    /// The inside of an element that has none.
+    Empty
+    /// Text without glyphs, which still has a place for a caret.
+    Caret
+    /// Where an element that is set apart begins or ends. Without it what is in there would go with what is before.
+    Edge
+    /// A hyphen, or an ellipsis after the last line.
+    Hyphen
+    Dots
+}
+
+/// An inline element on the line. The first of the list is the block itself.
+@derive(Copy)
+priv struct OnLine {
+    /// Its latest piece.
+    box: BoxId
+    up: u32
+    /// In `Work.levels`.
+    level: u32
+    /// It begins or ends on this line, and not on one before or after it.
+    starts: bool
+    ends: bool
+    /// How many parts there were before it.
+    before: u64
+    /// Its first and its last part, seen from left to right.
+    left: u32
+    right: u32
+    /// `box` is on this line.
+    shown: bool
+}
+
+// --- Levels -------------------------------------------------------------------------------------
+
+/// The characters that say about direction what `unicode-bidi` does, or 0: one that sets the content apart, and one that
+/// leads or forces it.
+fn turns_of(s: css.Style) -> (u32, u32) {
+    let back = s.direction == .Rtl
+    let (apart, forced) = (if back { font.RLI } else { font.LRI }, if back { font.RLO } else { font.LRO })
+    match s.unicode_bidi {
+        .Normal => (0, 0)
+        .Embed => (0, if back { font.RLE } else { font.LRE })
+        .Isolate => (apart, 0)
+        .BidiOverride => (0, forced)
+        .IsolateOverride => (apart, forced)
+        .Plaintext => (font.FSI, 0)
+    }
+}
+
+fn Work.turns(w: Work, b: BoxId) -> (u32, u32) { turns_of(w.c.styles[w.info[b.i].text_style]) }
+
+/// The same for the text of a block, which is apart anyway.
+priv fn Work.forces(w: Work, p: Passage) -> u32 {
+    let s: view css.Style = w.c.styles[p.style]
+    if s.unicode_bidi is .BidiOverride | .IsolateOverride { turns_of(s).1 } else { 0 }
+}
+
+/// Whether some of a passage may run from right to left.
+pub fn Work.runs_back(w: Work, p: Passage) -> bool {
+    if w.c.styles[p.style].direction == .Rtl || font.runs_back(p.text) { return true }
+    for b in p.open { if w.is_rtl(b) { return true } }
+    p.items.any({ x => x.kind == .Open && w.is_rtl(x.box) })
+}
+
+/// Finds the level of every item, and cuts text where that changes.
+pub fn Work.put_levels(w: Work, mut p: Passage) {
+    let chars: Vec<u32> = []
+    // The elements around, and how many characters came before each.
+    let around: Vec<(BoxId, u64)> = []
+    let forced = w.forces(p)
+    if forced != 0 { chars.push(forced) }
+    for b in p.open {
+        around.push((b, 0))
+        w.begin_turn(b, mut chars)
+    }
+    for item in p.items {
+        match item.kind {
+            // What stands in the place of one letter is like a picture of it.
+            .Text => if item.stand is .Together(_) { chars.push(BOX) } else { for c: u32 in p.text[item.from..item.to].chars() { chars.push(c) } }
+            .Tab => chars.push('\t')
+            // So is what only has its place here.
+            .Atom | .Absolute => chars.push(BOX)
+            .Break => {
+                // The next paragraph begins inside of the same elements.
+                chars.push('\n')
+                if forced != 0 { chars.push(forced) }
+                for x in around { w.begin_turn(x.0, mut chars) }
+            }
+            .Open => {
+                w.begin_turn(item.box, mut chars)
+                around.push((item.box, chars.len()))
+            }
+            .Close => {
+                let (b, before) = around[around.len() - 1]
+                around.truncate(around.len() - 1)
+                if chars.len() == before { chars.push(BOX) }
+                let (apart, forced) = w.turns(b)
+                if forced != 0 { chars.push(font.PDF) }
+                if apart != 0 { chars.push(font.PDI) }
+            }
+            _ => {}
+        }
+    }
+    p.plain = w.c.styles[p.style].unicode_bidi == .Plaintext
+    // The end of a paragraph has the level of that.
+    chars.push('\n')
+    let base: u8 = if w.c.styles[p.style].direction == .Rtl { 1 } else { 0 }
+    let levels = font.bidi_levels(chars, if p.plain { .None } else { .Some(base) })
+    p.base = levels[levels.len() - 1]
+
+    let items = std.mem.take(mut p.items)
+    let solid = p.solid.to_u64()
+    let ahead: u64 = if forced != 0 { 1 } else { 0 }
+    let at = ahead
+    around.clear()
+    for b in p.open {
+        around.push((b, 0))
+        at += w.turn_size(b)
+    }
+    for i in 0..items.len() {
+        if i == solid { p.solid = p.items.len().to_u32() }
+        let item = items[i]
+        match item.kind {
+            .Text if !(item.stand is .Together(_)) => {
+                let rest = Item { level: levels[at], ..item }
+                let byte = item.from
+                while byte < item.to {
+                    if levels[at] != rest.level {
+                        let until = rest.at + (byte - rest.from)
+                        p.items.push(Item { to: byte, until, ..rest })
+                        rest = Item { from: byte, at: until, level: levels[at], ..rest }
+                    }
+                    byte += p.text.decode_char(byte.to_u64()).len.to_u32()
+                    at += 1
+                }
+                p.items.push(rest)
+            }
+            .Text | .Tab | .Atom | .Absolute => {
+                p.items.push(Item { level: levels[at], ..item })
+                at += 1
+            }
+            .Break => {
+                p.items.push(Item { level: levels[at], ..item })
+                at += 1 + ahead
+                for x in around { at += w.turn_size(x.0) }
+            }
+            // They go with the text between them.
+            .Base => p.items.push(Item { level: levels.get_cloned(at) ?? base, ..item })
+            .Reading => p.items.push(Item { level: if at > 0 { levels[at - 1] } else { base }, ..item })
+            .Open => {
+                p.items.push(Item { level: levels[at], ..item })
+                at += w.turn_size(item.box)
+                around.push((item.box, at))
+            }
+            .Close => {
+                let (b, before) = around[around.len() - 1]
+                around.truncate(around.len() - 1)
+                let level = levels[at]
+                let size = w.turn_size(b)
+                if at == before { at += 1 } else if size > 0 { level = levels[at + size - 1] }
+                p.items.push(Item { level, ..item })
+                at += size
+            }
+            _ => p.items.push(item)
+        }
+    }
+    if solid == items.len() { p.solid = p.items.len().to_u32() }
+    p.mixed = true
+}
+
+priv fn Work.begin_turn(w: Work, b: BoxId, mut chars: Vec<u32>) {
+    let (apart, forced) = w.turns(b)
+    if apart != 0 { chars.push(apart) }
+    if forced != 0 { chars.push(forced) }
+}
+
+/// The level of the paragraph that a line belongs to which begins there.
+pub fn Passage.level_at(p: Passage, from: Spot) -> u8 {
+    if p.plain { for i in from.item.to_u64()..p.items.len() { if p.items[i].kind == .Break { return p.items[i].level } } }
+    p.base
+}
+
+/// How many characters stand for the start of an element, and as many for its end.
+priv fn Work.turn_size(w: Work, b: BoxId) -> u64 {
+    let (apart, forced) = w.turns(b)
+    (if apart != 0 { 1 } else { 0 }) + if forced != 0 { 1 } else { 0 }
+}
+
+// --- Lines --------------------------------------------------------------------------------------
+
+/// Does for a line of a mixed passage what `finish_line` does for others.
+pub fn Work.finish_mixed(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Line, mut open: Vec<BoxId>, width: f32) {
+    let _ = w.align(p, line.from, line.to, open)
+    w.open_line(p, line.from)
+    w.close_line(p, line.to)
+    let (left, _) = w.corner(b)
+    let base = p.level_at(line.from)
+    let none = OnLine { box: b, up: 0, level: 0, starts: false, ends: false, before: 0, left: NOWHERE, right: 0, shown: false }
+    let all: Vec<OnLine> = [none]
+    let now: u32 = 0
+    for piece in open {
+        let (whole, box) = (w.clones(piece), piece)
+        if whole {
+            box = w.another_piece(piece)
+            w.frame_inline(box, width)
+            w.t.boxes[box.i].begins = true
+        }
+        all.push(OnLine { box, up: now, level: all.len().to_u32(), starts: whole, ends: whole, ..none })
+        now = (all.len() - 1).to_u32()
+    }
+
+    // What is on the line, as it is read.
+    let parts: Vec<Part> = []
+    let ((gap, stretched), open_gap) = (w.stretch(p, line, at), true)
+    let seat = all.len().to_u32()
+    let read = at.x
+    // How much of the line the edges of elements take so far, and how wide the piece of text is.
+    let (edges, sum) = (0.0f32, 0.0f32)
+    for i in line.from.item..line.to.end().to_u32() {
+        let item = p.items[i]
+        let part = Part { kind: .Item, item: i, from: 0, to: 0, width: 0.0, level: item.level, inside: now, seat }
+        if p.needs_place(i.to_u64(), line.hyphen) {
+            parts.push(Part { kind: .Caret, ..part })
+            continue
+        }
+        match item.kind {
+            .Text | .Tab => {
+                let (from, to, _) = p.glyphs_on(line, i)
+                if to <= from { continue }
+                if item.kind == .Tab { w.t.glyphs[item.glyphs].advance = w.tab_width(item, p.style, line.begins + read - at.x + edges) }
+                if gap != 0.0 { open_gap = w.widen_spaces(p.text, item, from, to, stretched, gap, open_gap) }
+                // The end of a piece of text rounds up all of it.
+                let wide = w.advance(from, to)
+                sum = wide + if i > line.from.item && p.is_same_piece(i) { sum } else { 0.0 }
+                parts.push(Part { from, to, width: wide + if p.ends_piece(i, line.to.end()) { piece_width(sum) - sum } else { 0.0 }, ..part })
+            }
+            .Atom => {
+                open_gap = false
+                parts.push(Part { width: w.outer_width(item.box), ..part })
+                seat += 1
+            }
+            .Open => {
+                edges += w.edge(item.box, true)
+                if w.turns(item.box).0 != 0 { parts.push(Part { kind: .Edge, ..part }) }
+                all.push(OnLine { box: item.box, up: now, level: seat, starts: true, ends: w.clones(item.box), before: parts.len(), ..none })
+                now = (all.len() - 1).to_u32()
+                seat += 1
+                continue
+            }
+            .Close => {
+                edges += if all[now].starts { w.edge(item.box, false) } else { w.last_edge(item.box, width) }
+                let level = item.level
+                if parts.len() == all[now].before {
+                    parts.push(Part { kind: .Empty, ..part })
+                    if all[now].starts && all[now].before > 0 { level = parts[all[now].before - 1].level }
+                }
+                all[now].ends = true
+                now = all[now].up
+                if w.turns(item.box).0 != 0 { parts.push(Part { kind: .Edge, level, inside: now, ..part }) }
+                continue
+            }
+            .Base => parts.push(Part { width: p.rubies[item.from].before, ..part })
+            .Reading => parts.push(Part { width: p.rubies[item.from].after, ..part })
+            .Absolute => parts.push(part)
+            // They stand at the end of the line.
+            .Break => parts.push(Part { level: base, ..part })
+            .Float => {
+                // It goes along with the inline elements that it is in.
+                let e = now
+                while e != 0 {
+                    let (x, y) = w.relative_offset(all[e].box)
+                    w.t.boxes[item.box.i].x += x
+                    w.t.boxes[item.box.i].y += y
+                    e = all[e].up
+                }
+                continue
+            }
+            .Wrap | .Hyphen => continue
+        }
+        read += parts[parts.len() - 1].width
+    }
+    if now != 0 && parts.len() == all[now].before { parts.push(Part { kind: .Empty, item: 0, from: 0, to: 0, width: 0.0, level: base, inside: now, seat }) }
+    // The dots after the last line that shows take the place of text only where there is no room for them.
+    let clamped = line.clamped && at.width + w.cut_width(p.style, line) <= width + SLACK
+    if line.hyphen || clamped {
+        for k in 0..parts.len() {
+            let last = parts[parts.len() - 1 - k]
+            if last.kind != .Item || p.items[last.item].kind != .Text { continue }
+            let sign: Part = if clamped { Part { kind: .Dots, width: w.cut_width(p.style, line), level: base, ..last } } else {
+                Part { kind: .Hyphen, width: w.hyphen_width(p.hyphen_style(line, last.item.to_u64())), ..last }
+            }
+            parts.push(sign)
+            break
+        }
+    }
+    // What is empty stands with what comes after it, as in Chrome. At the end it goes the way of the line.
+    let k = parts.len()
+    while k > 0 {
+        k -= 1
+        if parts[k].kind is .Empty | .Caret { parts[k].level = if k + 1 < parts.len() { parts[k + 1].level } else { base } }
+    }
+    w.level_end(p, base, mut parts)
+
+    let order = font.visual_order([x.level for x in parts])
+    for v in 0..order.len() {
+        let e = parts[order[v]].inside
+        while e != 0 {
+            if all[e].left == NOWHERE { all[e].left = v.to_u32() }
+            all[e].right = v.to_u32()
+            e = all[e].up
+        }
+    }
+
+    // As it is seen. Where text doesn't fit, dots take the place of what is outside of `lo` and `hi`.
+    let (first_run, feed) = (w.t.runs.len().to_u32(), at.feed)
+    let limit = if clamped { FAR_AWAY } else { w.text_limit(b, line, at, base == 1) }
+    let (lo, hi) = if base == 1 && limit != FAR_AWAY { (limit, FAR_AWAY) } else { (-FAR_AWAY, limit) }
+    // Whether they stand already, and whether something before them is cut off.
+    let (dotted, hid) = (limit == FAR_AWAY, false)
+    // What the line begins with shows at least one letter of itself, however little room there is.
+    let ones = [v for v in 0..order.len() if !dotted && parts[order[v]].kind == .Item && p.items[parts[order[v]].item].kind is .Text | .Tab | .Atom]
+    let first = if ones.is_empty() { order.len() } else if base == 1 { ones[ones.len() - 1] } else { ones[0] }
+    let begun: Vec<Begun> = [Begun { box: b, x: 0.0, y: 0.0, moved_x: 0.0, moved_y: 0.0, level: 0, run: first_run }]
+    // The elements in `begun`.
+    let path: Vec<u32> = [0]
+    // The dots stand outside of what the line was aligned for.
+    let pen = if clamped && base == 1 { at.x - w.cut_width(p.style, line) } else { at.x }
+    // Spaces that hang at the end of the line are to the left of it here.
+    if base == 1 && w.letters_end(p, line) != NOWHERE {
+        // Elements that go on from line to line can have all of their edges on each.
+        for piece in open { if w.clones(piece) { edges += w.edge(piece, true) } }
+        let e = now
+        while e != 0 {
+            if w.clones(all[e].box) { edges += w.edge(all[e].box, false) }
+            e = all[e].up
+        }
+        pen -= (read - at.x + edges - if gap != 0.0 { line.room } else { at.width }).max(0.0)
+    }
+    // Runs of text: their glyphs, where the text begins, and whether it runs from right to left.
+    let texts: Vec<(u32, u32, u32, bool)> = []
+    // Those that dots take the place of: the item, its glyphs and the run.
+    let rest: Vec<(u32, u32, u32, Run)> = []
+    // For the readings: from where to where each item is, and what is around it.
+    let count = if p.rubies.is_empty() { 0u64 } else { line.to.end() - line.from.item.to_u64() }
+    let (seen, grounds) = (Vec.filled<(f32, f32)>(count, (FAR_AWAY, -FAR_AWAY)), Vec.filled<Begun>(count, begun[0]))
+    for v in 0..order.len() {
+        let x = parts[order[v]]
+        let wanted: Vec<u32> = []
+        let e = x.inside
+        while e != 0 {
+            wanted.push(e)
+            e = all[e].up
+        }
+        wanted.push(0)
+        wanted.reverse()
+        let same: u64 = 1
+        while same < path.len() && same < wanted.len() && path[same] == wanted[same] { same += 1 }
+        while path.len() > same { pen = w.leave(all, v.to_u32() - 1, pen, mut path, mut begun) }
+        for k in same..wanted.len() {
+            pen = w.enter(mut all, wanted[k], v.to_u32(), line, at, pen, width, mut begun)
+            path.push(wanted[k])
+        }
+        let around = begun[begun.len() - 1]
+        let baseline = at.baseline + w.levels[around.level].shift
+        if x.kind == .Hyphen || x.kind == .Dots {
+            let (item, style, left) = (p.items[x.item], p.hyphen_style(line, x.item.to_u64()), pen - at.x + around.moved_x)
+            if x.kind == .Dots { w.add_dots(p, line, at, item, around, left, base == 1) } else { let _ = w.add_sign(p, w.hyphen(style), style, item, around, left, baseline + around.moved_y, base == 1) }
+        } else if x.kind == .Caret {
+            w.seat_empty(p, p.items[x.item], around, at, pen, baseline, x.level & 1 == 1)
+        } else if x.kind == .Item {
+            let item = p.items[x.item]
+            match item.kind {
+                .Text | .Tab => {
+                    let one = if v == first { w.end_letter(x, base == 1) } else { 0.0 }
+                    let (from, to, start) = if one == 0.0 { w.part_between(x, pen, lo, hi) } else if base == 1 { w.part_between(x, pen, lo.min(pen + x.width - one), hi) } else { w.part_between(x, pen, lo, hi.max(pen + one)) }
+                    let cut = from != x.from || to != x.to
+                    let (y, back) = (baseline + around.moved_y, x.level & 1 == 1)
+                    for (a, z) in [(x.from, if to > from { from } else { x.to }), (if to > from { to } else { x.to }, x.to)] {
+                        if z > a { rest.push((x.item, a, z, new_run(item, around.box, pen + (if back { w.advance(z, x.to) } else { w.advance(x.from, a) }) - at.x + around.moved_x, y, up_to_64ths(w.advance(a, z)), back))) }
+                    }
+                    hid = hid || cut
+                    if hid && !dotted && base == 1 && to > from {
+                        // The dots stand before the first thing that is seen.
+                        dotted = true
+                        w.add_dots(p, line, at, item, around, start - w.cut_width(p.style, line) - at.x + around.moved_x, true)
+                    }
+                    if to > from {
+                        let begin = w.add_run(p, item, from, to, p.glyphs_on(line, x.item).2, new_run(item, around.box, start - at.x + around.moved_x, y, up_to_64ths(w.advance(from, to)), back))
+                        texts.push((from, to, begin, back))
+                    }
+                    if cut && !dotted && base == 0 {
+                        dotted = true
+                        w.add_dots(p, line, at, item, around, start + w.advance(from, to) - at.x + around.moved_x, false)
+                    }
+                }
+                .Atom => {
+                    w.seat_atom(item.box, around, at, pen, x.seat)
+                    let out = (pen < lo - SLACK || pen + x.width > hi + SLACK) && v != first
+                    if out { w.t.boxes[item.box.i].gone = true }
+                    hid = hid || out
+                    if hid && !dotted && out == (base == 0) {
+                        dotted = true
+                        let to = if base == 0 { pen } else { pen - w.cut_width(p.style, line) }
+                        w.add_dots(p, line, at, item, around, to - at.x + around.moved_x, base == 1)
+                    }
+                }
+                .Break => {
+                    if item.box.is_some() { w.seat_break(p, item.box, around, at, pen, baseline) }
+                    feed = Feed { node: item.node, at: item.at, x: pen - at.x + around.moved_x, style: item.style }
+                }
+                .Base | .Reading => {}
+                _ => w.note_in_line(b, item.box, around, at, line, pen, left, width, !parts[0..order[v].to_u64()].any({ y => y.width != 0.0 }) && p.comes_first(line, x.item.to_u64()), x.level & 1 == 1)
+            }
+        }
+        if x.kind == .Item && count > 0 {
+            let k = (x.item - line.from.item).to_u64()
+            seen[k] = (seen[k].0.min(pen), seen[k].1.max(pen + x.width))
+            grounds[k] = around
+        }
+        pen += x.width
+    }
+    if count > 0 { w.seat_mixed(p, line, at, seen, grounds) }
+    while path.len() > 1 { pen = w.leave(all, order.len().to_u32() - 1, pen, mut path, mut begun) }
+    let runs = Range { from: first_run, len: w.t.runs.len().to_u32() - first_run }
+    for (i, from, to, run) in rest { texts.push((from, to, w.add_run(p, p.items[i], from, to, p.glyphs_on(line, i).2, run.clone()), run.back)) }
+    for x in texts { w.own_glyphs(x.0, x.1, x.2, x.3) }
+
+    // The elements that go on in the next line.
+    open.clear()
+    while now != 0 {
+        open.push(all[now].box)
+        now = all[now].up
+    }
+    open.reverse()
+    if line.ghost { return }
+    w.finished.push(Line { runs, feed, ..at })
+}
+
+/// The edge at the end of an element that began on another line, whose pieces there have none.
+priv fn Work.last_edge(mut w: Work, b: BoxId, width: f32) -> f32 {
+    let was = w.t.boxes[b.i]
+    w.frame_inline(b, width)
+    let out = w.edge(b, false)
+    w.t.boxes[b.i] = was
+    out
+}
+
+/// Spaces at the end of a line go the way of the block, whatever stands before them.
+priv fn Work.level_end(w: Work, p: Passage, base: u8, mut parts: Vec<Part>) {
+    let k = parts.len()
+    while k > 0 {
+        k -= 1
+        let x = parts[k]
+        let kind = p.items[x.item].kind
+        if x.kind == .Edge { parts[k].level = base }
+        if x.kind is .Empty | .Caret | .Edge || kind is .Break | .Absolute { continue }
+        if x.kind != .Item || kind == .Atom { return }
+        let end = x.to
+        while end > x.from && (kind == .Tab || is_spacing(p.text.scalar_at(w.t.glyphs[end - 1].at.to_u64()))) { end -= 1 }
+        if end == x.to { return }
+        if end > x.from {
+            parts[k] = Part { to: end, width: w.advance(x.from, end), ..x }
+            let _ = try parts.insert(k + 1, Part { from: end, width: w.advance(end, x.to), level: base, ..x })
+            return
+        }
+        parts[k].level = base
+    }
+}
+
+/// Begins a piece of the element `e` with part `v`.
+priv fn Work.enter(mut w: Work, mut all: Vec<OnLine>, e: u32, v: u32, line: Broken, at: Line, pen: f32, width: f32, mut begun: Vec<Begun>) -> f32 {
+    let x = all[e]
+    let piece = x.box
+    if x.shown || !x.starts {
+        piece = w.another_piece(piece)
+        w.frame_inline(piece, width)
+    }
+    // Its left edge is where it begins, or where it ends if it runs to the left.
+    let edge = v == x.left && if w.is_rtl(piece) { x.ends } else { x.starts }
+    if !edge {
+        w.t.boxes[piece.i].margin.left = 0.0
+        w.t.boxes[piece.i].border.left = 0.0
+        w.t.boxes[piece.i].padding.left = 0.0
+    }
+    w.t.boxes[piece.i].begins = edge
+    all[e].box = piece
+    all[e].shown = true
+    w.begin_piece(piece, line, at, x.level, pen, width, mut begun)
+}
+
+/// Ends the innermost piece after part `v`.
+priv fn Work.leave(mut w: Work, all: Vec<OnLine>, v: u32, pen: f32, mut path: Vec<u32>, mut begun: Vec<Begun>) -> f32 {
+    let x = all[path[path.len() - 1]]
+    let edge = v == x.right && if w.is_rtl(x.box) { x.starts } else { x.ends }
+    let next = w.end_piece(begun[begun.len() - 1], pen, edge)
+    path.truncate(path.len() - 1)
+    begun.truncate(begun.len() - 1)
+    next
+}
+
+/// The width of the letter at the right end of a text, or at its left.
+priv fn Work.end_letter(w: Work, x: Part, right: bool) -> f32 {
+    if x.to <= x.from { return 0.0 }
+    let at = w.t.glyphs[if right == (x.level & 1 == 1) { x.from } else { x.to - 1 }].at
+    let wide = 0.0f32
+    for g in x.from..x.to { if w.t.glyphs[g].at == at { wide += w.t.glyphs[g].advance } }
+    wide
+}
+
+/// Those glyphs of a part that lie between `lo` and `hi` if it begins at `x`, and where they begin.
+priv fn Work.part_between(w: Work, x: Part, pen: f32, lo: f32, hi: f32) -> (u32, u32, f32) {
+    if pen >= lo - SLACK && pen + x.width <= hi + SLACK { return (x.from, x.to, pen) }
+    let back = x.level & 1 == 1
+    let n = x.to - x.from
+    // From left to right, whole letters only.
+    let (from, to, start, end) = (0u32, 0u32, pen, pen)
+    let k: u32 = 0
+    while k < n {
+        let next = k
+        let after = end
+        let letter = w.t.glyphs[if back { x.to - 1 - k } else { x.from + k }].at
+        while next < n {
+            let g = w.t.glyphs[if back { x.to - 1 - next } else { x.from + next }]
+            if g.at != letter { break }
+            after += g.advance
+            next += 1
+        }
+        if after > hi + SLACK { break }
+        if end < lo - SLACK {
+            from = next
+            start = after
+        }
+        end = after
+        k = next
+        to = next
+    }
+    to = std.num.max(from, to)
+    if back { (x.to - to, x.to - from, start) } else { (x.from + from, x.from + to, start) }
+}

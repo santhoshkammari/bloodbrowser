@@ -1,0 +1,215 @@
+/// What lies on a sheet besides its own program: the fields of forms, stamps and notes, and places that lead somewhere.
+namespace pdf
+
+/// A place on a sheet that leads somewhere, in points from the top left.
+pub struct Lead {
+    pub area: paint.Rect
+    pub to: Goal
+    /// Its place among all on the sheet that Tab goes to.
+    pub order: u64
+}
+
+pub enum Goal {
+    Address(str)
+    /// Another sheet, from 0, and how far down on it.
+    Sheet { number: u64, down: f32 }
+}
+
+/// A line of the contents that a file has for its readers.
+pub struct Chapter {
+    pub title: str
+    /// How many others it is below.
+    pub depth: u64
+    /// What is below it shows from the start.
+    pub is_open: bool
+    pub to: Option<Goal>
+}
+
+/// Notes on a sheet, and lines of the contents with how deep they go.
+priv const MAX_NOTES: u64 = 20_000
+/// And no click does more things. They can lead to themselves.
+priv const MAX_ACTS: u64 = 20
+priv const MAX_CHAPTERS: u64 = 10_000
+priv const MAX_LEVELS: u64 = 12
+
+/// What lies on a sheet and shows, there or on paper.
+fn Document.notes_on(mut doc: Document, sheet: Object, on_paper: bool) -> Vec<Object> {
+    let out: Vec<Object> = []
+    for x in doc.file.get(sheet, "Annots").list() {
+        if out.len() >= MAX_NOTES { break }
+        if doc.is_seen(x, on_paper) { out.push(x.clone()) }
+    }
+    out
+}
+
+fn Document.is_seen(mut doc: Document, note: Object, on_paper: bool) -> bool {
+    let flags = doc.file.number(note, "F", 0.0).max(0.0).to_u64()
+    // Hidden, or only for the other of both.
+    if flags & 2 != 0 || (if on_paper { flags & 4 == 0 } else { flags & 32 != 0 }) || doc.file.get(note, "Subtype").name() == "Popup" { return false }
+    let part = doc.file.find(note, "OC")
+    part.is_null() || doc.shows(part)
+}
+
+/// The program that draws a note, and how it goes to its place.
+fn Document.look_of(mut doc: Document, mut fonts: font.Fonts, note: Object) -> Option<(Object, paint.Matrix)> {
+    let looks = doc.file.get(note, "AP")
+    let form = doc.file.find(looks, "N")
+    if form.is_null() || doc.wants_look(note) {
+        let id: u32 = if note is .Ref(n) { n } else { 0 }
+        let made: Option<Object> = if doc.looks.get_cloned(id) is .Some(x) { .Some(x) } else { doc.made_look(mut fonts, note) }
+        if made is .Some(own) {
+            if id != 0 { doc.looks.insert(id, own.clone()) }
+            if own.raw("BBox").is_null() { return .Some((own, paint.IDENTITY)) }
+            form = own
+        }
+    }
+    // One for each state, such as a tick or none.
+    if doc.file.real(form) is .Dict(_) { form = doc.file.find(form, doc.file.get(note, "AS").name()) }
+    let look = doc.file.real(form)
+    if !(look is .Stream(_, _)) { return .None }
+    let to = rect_of(doc.file.numbers(doc.file.get(note, "Rect")))?
+    let from = matrix_of(doc.file.numbers(look.raw("Matrix"))).bounds(rect_of(doc.file.numbers(look.raw("BBox")))?)
+    if !(from.w > 0.0 && from.h > 0.0) { return .None }
+    let (kx, ky) = (to.w / from.w, to.h / from.h)
+    .Some((form, paint.Matrix { a: kx, b: 0.0, c: 0.0, d: ky, e: to.x - from.x * kx, f: to.y - from.y * ky }))
+}
+
+/// The places on a sheet that lead somewhere.
+pub fn Document.leads(mut doc: Document, sheet: u64) -> Vec<Lead> {
+    let (out, m, all): (Vec<Lead>, paint.Matrix, Vec<Object>) = ([], doc.file.sheets[sheet].place(), doc.in_order(sheet))
+    for order in 0..all.len() {
+        if doc.leads_to(all[order], sheet) is .Some(to) && rect_of(doc.file.numbers(doc.file.get(all[order], "Rect"))) is .Some(area) { out.push(Lead { area: m.bounds(area), to, order }) }
+    }
+    out
+}
+
+/// What a click on a note does, one after the other. Some do it as soon as the button of the mouse goes down.
+fn Document.acts_of(mut doc: Document, note: Object) -> Vec<Object> {
+    let (click, others) = (doc.file.get(note, "A"), doc.file.get(note, "AA"))
+    if click.is_null() { click = doc.file.get(others, "U") }
+    let (out, work): (Vec<Object>, Vec<Object>) = ([], [click, doc.file.get(others, "D")])
+    while out.len() < MAX_ACTS && work.try_pop() is .Some(act) {
+        if !(act is .Dict(_)) { continue }
+        let next = doc.file.get(act, "Next")
+        let some: Vec<Object> = if next is .List(all) { all.clone() } else { [next.clone()] }
+        some.truncate(MAX_ACTS)
+        some.reverse()
+        for x in some { work.push(doc.file.real(x)) }
+        out.push(act)
+    }
+    out
+}
+
+/// Where a link leads, or a button that does nothing else.
+fn Document.leads_to(mut doc: Document, note: Object, sheet: u64) -> Option<Goal> {
+    let is_button = doc.kind_of(note) == .Some(.Button)
+    if !is_button && doc.file.get(note, "Subtype").name() != "Link" || !doc.is_seen(note, false) { return .None }
+    let all = doc.acts_of(note)
+    if is_button && all.len() != 1 { return .None }
+    let act = all.get_cloned(0) ?? .Null
+    match doc.file.get(act, "S").name() {
+        "URI" => {
+            let address = std.text.from_utf8_lossy(doc.file.get(act, "URI").bytes())
+            if address == "" { .None } else { .Some(.Address(address)) }
+        }
+        "GoTo" => doc.goal(doc.file.get(act, "D"), 0)
+        "Named" => {
+            let last = doc.file.sheets.len() - 1
+            let number: u64 = match doc.file.get(act, "N").name() { "NextPage" => std.num.min(sheet + 1, last), "PrevPage" => sheet.saturating_sub(1), "FirstPage" => 0, "LastPage" => last, _ => return .None }
+            .Some(.Sheet { number, down: 0.0 })
+        }
+        "" => doc.goal(doc.file.get(note, "Dest"), 0)
+        _ => .None
+    }
+}
+
+/// Whether there are contents.
+pub fn Document.has_contents(mut doc: Document) -> bool {
+    let all = doc.file.get(doc.file.told("Root"), "Outlines")
+    !doc.file.get(all, "First").is_null()
+}
+
+/// The contents, line by line.
+pub fn Document.contents(mut doc: Document) -> Vec<Chapter> {
+    let out: Vec<Chapter> = []
+    let seen: Set<u32> = Set.new()
+    let all = doc.file.get(doc.file.told("Root"), "Outlines")
+    // The next line of each level.
+    let work: Vec<Object> = [doc.file.find(all, "First")]
+    while work.try_pop() is .Some(at) {
+        if out.len() == MAX_CHAPTERS { break }
+        let .Ref(id) = at else { continue }
+        if !seen.insert(id) { continue }
+        let line = doc.file.real(at)
+        let depth = work.len()
+        let act = doc.file.get(line, "A")
+        let goal = if doc.file.get(act, "S").name() == "GoTo" { doc.file.get(act, "D") } else { doc.file.get(line, "Dest") }
+        let title = words_of(doc.file.get(line, "Title").bytes()).trim().clone()
+        out.push(Chapter { title: if title == "" { "…" } else { title }, depth, is_open: doc.file.number(line, "Count", 0.0) > 0.0, to: doc.goal(goal, 0) })
+        work.push(doc.file.find(line, "Next"))
+        if work.len() < MAX_LEVELS { work.push(doc.file.find(line, "First")) }
+    }
+    out
+}
+
+/// Where a place in the file is that somebody names or describes.
+priv fn Document.goal(mut doc: Document, o: Object, depth: u32) -> Option<Goal> {
+    if depth > 4 { return .None }
+    match o {
+        .List(all) => {
+            let number = match nth(all, 0) {
+                .Ref(id) => doc.file.sheets.find_index({ s => s.object == Object.Ref(id) })?
+                .Number(n) => n.max(0.0).to_u64()
+                _ => { return .None }
+            }
+            if number >= doc.file.sheets.len() { return .None }
+            let at = [doc.file.real(x).number() for x in all]
+            let up: Option<f64> = match nth(all, 1).name() { "XYZ" => at.get_cloned(3) ?? .None, "FitH" | "FitBH" => at.get_cloned(2) ?? .None, "FitR" => at.get_cloned(5) ?? .None, _ => .None }
+            let down = if up is .Some(y) { doc.file.sheets[number].place().apply(0.0, y.to_f32()).1.max(0.0) } else { 0.0 }
+            .Some(.Sheet { number, down })
+        }
+        .Dict(_) => {
+            let to = doc.file.get(o, "D")
+            doc.goal(to, depth + 1)
+        }
+        .Name(name) => {
+            let to = doc.file.get(doc.file.get(doc.file.told("Root"), "Dests"), name)
+            doc.goal(to, depth + 1)
+        }
+        .Text(name) => {
+            if doc.goals is .None { doc.goals = .Some(doc.all_goals()) }
+            let to: Object = if doc.goals is .Some(all) { all.get_cloned(name) ?? .Null } else { .Null }
+            let real = doc.file.real(to)
+            doc.goal(real, depth + 1)
+        }
+        _ => .None
+    }
+}
+
+/// Every place with a name.
+priv fn Document.all_goals(mut doc: Document) -> Map<Vec<u8>, Object> {
+    let out: Map<Vec<u8>, Object> = Map.new()
+    let names = doc.file.get(doc.file.told("Root"), "Names")
+    let work: Vec<Object> = [doc.file.find(names, "Dests")]
+    let seen: Set<u32> = Set.new()
+    while work.try_pop() is .Some(node) {
+        if node is .Ref(id) && !seen.insert(id) { continue }
+        for x in doc.file.get(node, "Kids").list() { work.push(x.clone()) }
+        let all = doc.file.get(node, "Names").list()
+        for i in 0..all.len() / 2 { if doc.file.real(all[2 * i]) is .Text(name) { out.insert(name.clone(), all[2 * i + 1].clone()) } }
+    }
+    out
+}
+
+/// Where a name after `#` in the address of a file leads to: `page=3`, or a place that the file names.
+pub fn Document.named_goal(mut doc: Document, name: str) -> Option<Goal> {
+    for part in name.split("&") {
+        if part.starts_with("page=") {
+            let n: Option<u64> = try std.num.parse_u64(part[5..])
+            if n is .Some(x) && x > 0 && x <= doc.file.sheets.len() { return .Some(.Sheet { number: x - 1, down: 0.0 }) }
+        }
+    }
+    let wanted = if name.starts_with("nameddest=") { name[10..].clone() } else { name.clone() }
+    let found = doc.goal(.Text(std.bytes.of_str(wanted)), 0)
+    if found is .Some(_) { found } else { doc.goal(.Name(wanted), 0) }
+}

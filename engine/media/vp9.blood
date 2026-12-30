@@ -1,0 +1,834 @@
+namespace media
+
+// VP9 (the bitstream specification of its version 0.7). Where that has a short name for something, this has the same. Nearly all films
+// have 8 bits and colours at half the size: profile 0. The makers below are for these. The others are in `vp9_deep.blood`.
+//
+// `Vp9` only reads. What it finds in a picture is a `Vp9Plan`, and a `Vp9Maker` makes the samples of that: one for brightness, and
+// another one for the colours. They need nothing of each other, so that all three can work at the same time.
+
+/// What a picture says: all that its samples are made of.
+pub struct Vp9Plan {
+    priv time: f64
+    /// It shows the one in this slot, and is none itself.
+    priv again: Option<u64>
+    priv wide: u64
+    priv high: u64
+    priv look: Look9
+    priv is_full: bool
+    priv matrix: u8
+    priv is_shown: bool
+    /// Which slots it goes to, a bit for each.
+    priv refresh: u32
+    /// The slots of those it is made from, by `ref_frame`.
+    priv refs: [u64; 3]
+    priv is_lossless: bool
+    /// The edges between its blocks are smoothed.
+    priv smooths: bool
+    priv sharpness: u8
+    /// Nothing of it comes from other pictures.
+    priv is_alone: bool
+    /// The blocks of 8x8 of each column of tiles: the first and the one behind the last.
+    priv columns: Vec<(u64, u64)>
+    /// The blocks in their order, one column of tiles after the other, and for each 8x8 which one is there.
+    priv blocks: Vec<Vp9Block>
+    priv grid: Vec<u32>
+    /// For each 64 rows of each tile, one column of tiles after the other: which rows, counted by 64, and their first block.
+    priv bands: Vec<(u32, u32)>
+    /// The coefficients by column of tiles and plane: see `read_levels`.
+    priv numbers: Vec<[Vec<i32>; 3]>
+}
+
+priv fn Vp9Plan.new() -> Vp9Plan {
+    Vp9Plan {
+        time: 0.0, again: .None, wide: 0, high: 0, look: USUAL, is_full: false, matrix: 2, is_shown: false, refresh: 0, refs: [0; 3], is_lossless: false, smooths: false, sharpness: 0, is_alone: false, columns: [],
+        blocks: [], grid: [], bands: [], numbers: [],
+    }
+}
+
+/// How many bits a sample has, and by how many powers of 2 the planes of colours are narrower and lower than that of brightness.
+@derive(Copy, Eq)
+struct Look9 {
+    depth: u64
+    sub_x: u64
+    sub_y: u64
+}
+
+const USUAL: Look9 = Look9 { depth: 8, sub_x: 1, sub_y: 1 }
+
+/// By plane. `T` is that of the samples: with bytes it is known what comes out, and the code for nearly all films has it in it.
+@inline(always)
+fn Look9.halves<T: Dot>(l: Look9, p: u64) -> (u64, u64) { if p == 0 { (0, 0) } else if is_deep<T>() { (l.sub_x, l.sub_y) } else { (1, 1) } }
+
+/// A picture that others are made from, with a margin around each plane. A maker has only its own planes.
+struct Shot {
+    wide: u64
+    high: u64
+    planes: [Vec<u8>; 3]
+    is_full: bool
+    matrix: u8
+}
+
+/// The margin in samples: motion ends up to 71 behind the edge.
+priv const BORDER: u64 = 80
+
+fn Shot.new(wide: u64, high: u64, colours: bool) -> Shot {
+    let s = Shot { wide, high, planes: [[], [], []], is_full: false, matrix: 2 }
+    // Some more behind the end, since samples are read by 32.
+    for p in planes_of(colours) { s.planes[p] = Vec.filled(s.stride(p) * ((high + 7 >> 3) * (if p == 0 { 8 } else { 4 }) + BORDER * 2) + 64, 0) }
+    s
+}
+
+/// The planes that a maker of brightness makes, or one of colours.
+@inline(always)
+fn planes_of(colours: bool) -> std.Range { if colours { std.iter.range(1, 3) } else { std.iter.range(0, 1) } }
+
+/// From one row to the next. Planes hold whole blocks of 8x8.
+@inline
+@overflow(wrap)
+fn Shot.stride(s: Shot, p: u64) -> u64 { (s.wide + 7 >> 3) * (if p == 0 { 8 } else { 4 }) + BORDER * 2 }
+
+@inline
+@overflow(wrap)
+fn Shot.place(s: Shot, p: u64, x: u64, y: u64) -> u64 { (BORDER + y) * s.stride(p) + BORDER + x }
+
+/// What the start of a picture says.
+@derive(Copy)
+priv struct Vp9Head {
+    /// Nothing in it is taken from other pictures: `FrameIsIntra`.
+    is_intra: bool
+    /// The slots of the pictures it is made from, and by `ref_frame` whether one comes later: `ref_frame_sign_bias`.
+    refs: [u64; 3]
+    after: [bool; 4]
+    is_exact: bool
+    /// `interpolation_filter`: 4 when each block says it.
+    filter: u8
+    is_lossless: bool
+    /// `tx_mode`: 4 when each block says it.
+    squares: u64
+    /// `reference_mode`: whether blocks are made from one picture (0), from two (1), or as each says (2); and then `CompFixedRef`
+    /// and `CompVarRef`.
+    refs_kind: u8
+    fixed: u8
+    others: [u8; 2]
+}
+
+/// Parts of a picture may differ in how coarse they are and so on.
+@derive(Copy)
+priv struct Segments {
+    is_on: bool
+    /// This picture says which block is in which, maybe with a guess from the last one.
+    has_map: bool
+    is_guessed: bool
+    is_absolute: bool
+    tree: [u8; 7]
+    guess: [u8; 3]
+    has: [[bool; 4]; 8]
+    data: [[i32; 4]; 8]
+}
+
+/// The chances of all that isn't the same in each picture, in the order of clause 10.5.
+@derive(Copy)
+priv struct Chances {
+    levels: [[u8; 3]; 576]
+    skip: [u8; 3]
+    squares8: [[u8; 1]; 2]
+    squares16: [[u8; 2]; 2]
+    squares32: [[u8; 3]; 2]
+    motions: [[u8; 3]; 7]
+    filters: [[u8; 2]; 4]
+    moves: [u8; 4]
+    both: [u8; 5]
+    refs: [[u8; 2]; 5]
+    others: [u8; 5]
+    modes: [[u8; 9]; 4]
+    colour_modes: [[u8; 9]; 10]
+    partitions: [[u8; 3]; 16]
+    lines: [u8; 3]
+    signs: [u8; 2]
+    classes: [[u8; 10]; 2]
+    first_bits: [u8; 2]
+    bits: [[u8; 10]; 2]
+    first_parts: [[[u8; 3]; 2]; 2]
+    parts: [[u8; 3]; 2]
+    first_fine: [u8; 2]
+    fine: [u8; 2]
+}
+
+priv const FIRST_CHANCES: Chances = Chances {
+    levels: COEFS, skip: SKIP, squares8: SIZES_8, squares16: SIZES_16, squares32: SIZES_32, motions: MOTION_MODES, filters: FILTER_KINDS, moves: INTER, both: TWO_REFS,
+    refs: ONE_REF, others: SECOND_REF, modes: MODES, colour_modes: COLOUR_MODES, partitions: PARTITION, lines: MV_JOINT, signs: MV_SIGN, classes: MV_CLASS,
+    first_bits: MV_ZERO_BIT, bits: MV_BITS, first_parts: MV_ZERO_PART, parts: MV_PART, first_fine: MV_ZERO_FINE, fine: MV_FINE,
+}
+
+/// How often each thing came in a picture, which makes the chances of the next one.
+@derive(Copy)
+struct Counts {
+    more: [[u32; 2]; 576]
+    levels: [[u32; 3]; 576]
+    skip: [[u32; 2]; 3]
+    /// By the largest squares there could be, from 8x8 on.
+    squares: [[[u32; 4]; 2]; 3]
+    motions: [[u32; 4]; 7]
+    filters: [[u32; 3]; 4]
+    moves: [[u32; 2]; 4]
+    both: [[u32; 2]; 5]
+    refs: [[[u32; 2]; 2]; 5]
+    others: [[u32; 2]; 5]
+    modes: [[u32; 10]; 4]
+    colour_modes: [[u32; 10]; 10]
+    partitions: [[u32; 4]; 16]
+    lines: [u32; 4]
+    signs: [[u32; 2]; 2]
+    classes: [[u32; 11]; 2]
+    first_bits: [[u32; 2]; 2]
+    bits: [[[u32; 2]; 10]; 2]
+    first_parts: [[[u32; 4]; 2]; 2]
+    parts: [[u32; 4]; 2]
+    first_fine: [[u32; 2]; 2]
+    fine: [[u32; 2]; 2]
+}
+
+const NO_COUNTS: Counts = Counts {
+    more: [[0; 2]; 576], levels: [[0; 3]; 576], skip: [[0; 2]; 3], squares: [[[0; 4]; 2]; 3], motions: [[0; 4]; 7], filters: [[0; 3]; 4], moves: [[0; 2]; 4], both: [[0; 2]; 5],
+    refs: [[[0; 2]; 2]; 5], others: [[0; 2]; 5], modes: [[0; 10]; 4], colour_modes: [[0; 10]; 10], partitions: [[0; 4]; 16], lines: [0; 4], signs: [[0; 2]; 2],
+    classes: [[0; 11]; 2], first_bits: [[0; 2]; 2], bits: [[[0; 2]; 10]; 2], first_parts: [[[0; 4]; 2]; 2], parts: [[0; 4]; 2], first_fine: [[0; 2]; 2], fine: [[0; 2]; 2],
+}
+
+/// Puts what came in one part of a picture to that of the others.
+fn Counts.add(mut a: Counts, b: Counts) {
+    for i in 0..576 {
+        put_to(mut a.more[i], b.more[i])
+        put_to(mut a.levels[i], b.levels[i])
+    }
+    for i in 0..3 {
+        put_to(mut a.skip[i], b.skip[i])
+        for k in 0..2 { put_to(mut a.squares[i][k], b.squares[i][k]) }
+    }
+    for i in 0..4 {
+        put_to(mut a.filters[i], b.filters[i])
+        put_to(mut a.moves[i], b.moves[i])
+        put_to(mut a.modes[i], b.modes[i])
+    }
+    for i in 0..5 {
+        put_to(mut a.both[i], b.both[i])
+        put_to(mut a.others[i], b.others[i])
+        for k in 0..2 { put_to(mut a.refs[i][k], b.refs[i][k]) }
+    }
+    for i in 0..7 { put_to(mut a.motions[i], b.motions[i]) }
+    for i in 0..10 { put_to(mut a.colour_modes[i], b.colour_modes[i]) }
+    for i in 0..16 { put_to(mut a.partitions[i], b.partitions[i]) }
+    put_to(mut a.lines, b.lines)
+    for i in 0..2 {
+        put_to(mut a.signs[i], b.signs[i])
+        put_to(mut a.classes[i], b.classes[i])
+        put_to(mut a.first_bits[i], b.first_bits[i])
+        for k in 0..10 { put_to(mut a.bits[i][k], b.bits[i][k]) }
+        for k in 0..2 { put_to(mut a.first_parts[i][k], b.first_parts[i][k]) }
+        put_to(mut a.parts[i], b.parts[i])
+        put_to(mut a.first_fine[i], b.first_fine[i])
+        put_to(mut a.fine[i], b.fine[i])
+    }
+}
+
+@overflow(wrap)
+priv fn put_to(mut a: [u32], b: [u32]) { for i in 0..a.len { a[i] += b[i] } }
+
+/// What a reader has to know of a picture that others are made from.
+@derive(Copy)
+priv struct Known {
+    /// 0 when there is none.
+    wide: u64
+    high: u64
+    look: Look9
+    is_full: bool
+    matrix: u8
+}
+
+priv const NOTHING_KNOWN: Known = Known { wide: 0, high: 0, look: USUAL, is_full: false, matrix: 2 }
+
+/// Reads VP9.
+pub struct Vp9 {
+    // Blocks of 8x8 in a picture.
+    priv rows: u64
+    priv cols: u64
+    /// By `ref_frame_idx`.
+    priv slots: [Known; 8]
+    priv head: Vp9Head
+    /// Whether the pictures that this one is made from have a size that is possible.
+    priv fits: [bool; 3]
+    priv chances: Chances
+    priv saved: Vec<Chances>
+    priv counts: Counts
+    priv segments: Segments
+    /// The segment of each block of 8x8: what the last pictures said, and this one.
+    priv last_map: Vec<u8>
+    priv map: Vec<u8>
+    /// `loop_filter_ref_deltas` and `loop_filter_mode_deltas`
+    priv ref_changes: [i32; 4]
+    priv mode_changes: [i32; 2]
+    /// By segment, by `ref_frame`, and by kind of motion, how strong edges are smoothed; and by that number how much samples may
+    /// differ: `limit`, `blimit` and `thresh`.
+    priv levels: [[[u8; 2]; 4]; 8]
+    priv sharpness: u8
+    /// By segment, and for brightness and colours, how coarse the first coefficient is, and the others.
+    priv steps: [[(i32, i32); 2]; 8]
+    /// Which block of this picture is where, and all of the last one.
+    priv grid: Vec<u32>
+    priv last_blocks: Vec<Vp9Block>
+    priv last_grid: Vec<u32>
+    /// Motion may be like in the last picture.
+    priv has_last: bool
+    // About the last picture.
+    priv was_key: bool
+    priv was_shown: bool
+    priv last_size: (u64, u64)
+    priv orders: Vec<Vec<Step>>
+    // The sample: where the pictures in it are that are still to be read, and the plans of the others.
+    priv sample: Vec<u8>
+    priv rest: Vec<(u64, u64)>
+    priv plans: Vec<Vp9Plan>
+    priv time: f64
+    priv is_late: bool
+    priv trouble: str
+    /// The bytes of the picture that is read, what it will be, and what it changes for others.
+    priv bytes: Vec<u8>
+    priv plan: Option<Vp9Plan>
+    priv is_parallel: bool
+    priv refreshes: bool
+    priv context: u64
+    priv is_key: bool
+    priv now: Known
+    /// Columns and plans that are over, whose memory the next ones can have.
+    priv columns: Vec<Vp9Column>
+    priv spare: Vec<Vp9Plan>
+}
+
+/// All that a decoder needs to know comes with the pictures.
+pub fn Vp9.new() -> Vp9 {
+    Vp9 {
+        rows: 0, cols: 0, slots: [NOTHING_KNOWN; 8],
+        head: Vp9Head { is_intra: true, refs: [0; 3], after: [false; 4], is_exact: false, filter: 0, is_lossless: false, squares: 0, refs_kind: 0, fixed: 0, others: [0; 2] },
+        fits: [false; 3], chances: FIRST_CHANCES, saved: [], counts: NO_COUNTS,
+        segments: Segments { is_on: false, has_map: false, is_guessed: false, is_absolute: false, tree: [255; 7], guess: [255; 3], has: [[false; 4]; 8], data: [[0; 4]; 8] },
+        last_map: [], map: [], ref_changes: [1, 0, -1, -1], mode_changes: [0, 0], levels: [[[0; 2]; 4]; 8], sharpness: 0, steps: [[(0, 0); 2]; 8],
+        grid: [], last_blocks: [], last_grid: [], has_last: false, was_key: false, was_shown: false, last_size: (0, 0), orders: orders(), sample: [], rest: [], plans: [], time: 0.0,
+        is_late: false, trouble: "", bytes: [], plan: .None, is_parallel: false, refreshes: false, context: 0, is_key: false, now: NOTHING_KNOWN, columns: [], spare: [],
+    }
+}
+
+/// Reads a sample. It may have several pictures in it, of which only one is to be seen. With `is_late` one that no other needs is
+/// left out.
+pub fn Vp9.read(mut v: Vp9, data: [u8], time: f64, is_late: bool) -> Vec<Vp9Plan> fails { Broken } {
+    v.open(data, time, is_late)
+    loop {
+        let columns = v.begin()
+        if columns.is_empty() { return v.close()? }
+        for t in mut columns { t.read(v) }
+        v.end(move columns)
+    }
+}
+
+/// The same in steps, for many threads: once it is open, `begin` gives the columns of tiles of the next picture, until there are none. Each
+/// has to `read`, side by side, and then `end` takes them all back. `close` answers what came of it.
+pub fn Vp9.open(mut v: Vp9, data: [u8], time: f64, is_late: bool) {
+    v.sample.clear()
+    v.sample.push_bytes(data)
+    v.rest = pictures_in(data)
+    v.plans = []
+    v.time = time
+    v.is_late = is_late
+    v.trouble = ""
+}
+
+pub fn Vp9.begin(mut v: Vp9) -> Vec<Vp9Column> {
+    while v.rest.try_remove(0) is .Some((from, to)) {
+        let data = std.mem.take(mut v.sample)
+        let made = try v.read_head(data.view_of()[from..to])
+        v.sample = move data
+        match move made {
+            .Ok(columns) => if !columns.is_empty() { return move columns }
+            .Err(e) => v.give_up(e.why)
+        }
+    }
+    []
+}
+
+/// The pictures behind a broken one don't count, but those before it do.
+priv fn Vp9.give_up(mut v: Vp9, why: str) {
+    v.trouble = why.clone()
+    v.rest = []
+}
+
+pub fn Vp9.close(mut v: Vp9) -> Vec<Vp9Plan> fails { Broken } {
+    // The makers have to hear of those that were fine.
+    if v.plans.is_empty() && v.trouble != "" { fail Broken { why: v.trouble.clone() } }
+    std.mem.take(mut v.plans)
+}
+
+/// Takes the memory of a plan back that is over, for the next one.
+pub fn Vp9.take_back(mut v: Vp9, move p: Vp9Plan) { if v.spare.len() < 6 { v.spare.push(move p) } }
+
+/// Where the pictures in a sample are: annex B. The last bytes say it, when there are several.
+priv fn pictures_in(data: [u8]) -> Vec<(u64, u64)> {
+    if data.is_empty() { return [] }
+    let last = data[data.len - 1]
+    let (count, size) = ((last & 7).to_u64() + 1, (last >> 3 & 3).to_u64() + 1)
+    let index = 2 + count * size
+    if last & 0xE0 != 0xC0 || data.len < index || data[data.len - index] != last { return [(0, data.len)] }
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for i in 0..count {
+        let n: u64 = 0
+        for k in 0..size { n |= data[data.len - index + 1 + i * size + k].to_u64() << (k * 8) }
+        if n > data.len - index - at { break }
+        if n > 0 { out.push((at, at + n)) }
+        at += n
+    }
+    out
+}
+
+/// Reads the start of a picture, up to its tiles: clause 6.1. Answers the columns of those, or none if there is nothing more to read.
+priv fn Vp9.read_head(mut v: Vp9, data: [u8]) -> Vec<Vp9Column> fails { Broken } {
+    let b = Bits.new(data[..std.num.min(data.len, 256)].to_vec())
+    if b.take(2) != 2 { fail Broken { why: "a picture that isn't VP9" } }
+    let profile = b.take(1) + b.take(1) * 2
+    if profile == 3 { let _ = b.flag() }
+    if b.flag() {
+        let slot = b.take(3).to_u64()
+        if v.slots[slot].wide == 0 { fail Broken { why: "a picture that isn't there" } }
+        v.plans.push(Vp9Plan { time: v.time, again: .Some(slot), look: v.slots[slot].look, ..Vp9Plan.new() })
+        return []
+    }
+    let is_key = !b.flag()
+    let is_shown = b.flag()
+    // It can be read without having seen others.
+    let is_robust = b.flag()
+    let (is_intra, reset, refresh) = (is_key, 0u32, 255u32)
+    let h = Vp9Head { is_intra: true, refs: [0; 3], after: [false; 4], is_exact: false, filter: 0, is_lossless: false, squares: 0, refs_kind: 0, fixed: 0, others: [0; 2] }
+    let (wide, high) = (0u64, 0u64)
+    let (look, is_full, matrix) = (USUAL, false, 6u8)
+    if !is_key {
+        is_intra = !is_shown && b.flag()
+        if !is_robust { reset = b.take(2) }
+    }
+    if is_intra {
+        if b.take(24) != 0x49_8342 { fail Broken { why: "a picture that isn't VP9" } }
+        if is_key || profile > 0 {
+            if profile > 1 { look.depth = if b.flag() { 12 } else { 10 } }
+            let space = b.take(3)
+            // 0 stands for green, blue and red themselves.
+            matrix = [6u8, 6, 1, 6, 7, 9, 6, 0][space.to_u64()]
+            is_full = space == 7 || b.flag()
+            if profile & 1 == 1 {
+                look.sub_x = if space == 7 { 0 } else { b.take(1).to_u64() }
+                look.sub_y = if space == 7 { 0 } else { b.take(1).to_u64() }
+                let _ = b.flag()
+            } else if space == 7 { fail Broken { why: "red, green and blue without a sample each" } }
+        }
+        if !is_key { refresh = b.take(8) }
+        wide = b.take(16).to_u64() + 1
+        high = b.take(16).to_u64() + 1
+    } else {
+        refresh = b.take(8)
+        for i in 0..3 {
+            h.refs[i] = b.take(3).to_u64()
+            if v.slots[h.refs[i]].wide == 0 { fail Broken { why: "a picture made from one that isn't there" } }
+            // Only those that depend on others say which come later.
+            h.after[i + 1] = b.flag() && !is_robust
+        }
+        for r in h.refs {
+            if wide == 0 && b.flag() {
+                wide = v.slots[r].wide
+                high = v.slots[r].high
+            }
+        }
+        if wide == 0 {
+            wide = b.take(16).to_u64() + 1
+            high = b.take(16).to_u64() + 1
+        }
+        look = v.slots[h.refs[0]].look
+        is_full = v.slots[h.refs[0]].is_full
+        matrix = v.slots[h.refs[0]].matrix
+    }
+    // The size it is to be shown with.
+    if b.flag() { let _ = b.take(32) }
+    if !is_intra {
+        h.is_exact = b.flag()
+        h.filter = if b.flag() { 4 } else { [1u8, 0, 2, 3][b.take(2).to_u64()] }
+    }
+    h.is_intra = is_intra
+    v.set_size(wide, high, !is_robust && !is_intra)?
+    v.was_shown = is_shown
+    let now = Known { wide, high, look, is_full, matrix }
+    v.now = now
+    for i in 0..3 { v.fits[i] = !is_intra && v.slots[h.refs[i]].look == look && scale_of((v.slots[h.refs[i]].wide, v.slots[h.refs[i]].high), (wide, high)).0 != 0 }
+
+    let refreshes = !is_robust && b.flag()
+    let is_parallel = is_robust || b.flag()
+    let context = b.take(2).to_u64()
+    if is_intra || is_robust {
+        // It stands alone, so all starts anew.
+        v.segments.has = [[false; 4]; 8]
+        v.segments.data = [[0; 4]; 8]
+        v.segments.is_absolute = false
+        std.slice.fill(mut v.last_map, 0)
+        v.ref_changes = [1, 0, -1, -1]
+        v.mode_changes = [0, 0]
+        if v.saved.is_empty() || is_key || is_robust || reset == 3 { v.saved = Vec.filled(4, FIRST_CHANCES) } else if reset == 2 { v.saved[context] = FIRST_CHANCES }
+        context = 0
+    }
+    if v.saved.is_empty() { fail Broken { why: "a picture made from one that isn't there" } }
+    v.read_strengths(mut b, mut h)
+    // Tiles are between 256 and 4096 samples wide.
+    let squares = v.cols + 7 >> 3
+    let (tile_cols, tile_rows) = (0u64, 0u64)
+    while 64 << tile_cols < squares { tile_cols += 1 }
+    while squares >> (tile_cols + 1) >= 4 && b.flag() { tile_cols += 1 }
+    if b.flag() { tile_rows = 1 + b.take(1).to_u64() }
+    let size = b.take(16).to_u64()
+    let at = b.at + 7 >> 3
+    if size == 0 || b.is_over() || size > data.len - at { fail Broken { why: "a picture that ends too early" } }
+
+    v.bytes.clear()
+    v.bytes.push_bytes(data)
+    for _ in 0..TAIL { v.bytes.push(0) }
+    v.chances = v.saved[context]
+    v.head = h
+    v.read_chances(at, at + size)?
+    at += size
+
+    let columns = std.mem.take(mut v.columns)
+    while columns.len() < 1 << tile_cols { columns.push(Vp9Column.new()) }
+    for i in 0..columns.len() { columns[i].clear(v, (tile_edge(i, v.cols, tile_cols), tile_edge(i + 1, v.cols, tile_cols))) }
+    columns.truncate(1 << tile_cols)
+    let count = 1u64 << tile_cols + tile_rows
+    for i in 0..count {
+        let end = data.len
+        if i + 1 < count {
+            end = at + 4 + be(data, at, 4)?
+            at += 4
+        }
+        if end > data.len { fail Broken { why: "a picture that ends too early" } }
+        let row = i >> tile_cols
+        columns[i & (1 << tile_cols) - 1].tiles.push((at, end, tile_edge(row, v.rows, tile_rows), tile_edge(row + 1, v.rows, tile_rows)))
+        at = end
+    }
+    v.is_parallel = is_parallel
+    v.refreshes = refreshes
+    v.context = context
+    v.is_key = is_key
+    v.plan = .Some(Vp9Plan { time: v.time, again: .None, wide, high, look, is_full, matrix, is_shown, refresh, refs: h.refs, is_lossless: v.head.is_lossless, smooths: v.levels != [[[0; 2]; 4]; 8], sharpness: v.sharpness, is_alone: is_intra, ..v.spare.pop() ?? Vp9Plan.new() })
+    move columns
+}
+
+/// Takes the columns of tiles that were read, and makes the plan of them.
+@overflow(wrap)
+pub fn Vp9.end(mut v: Vp9, move columns: Vec<Vp9Column>) {
+    let made = std.mem.replace(mut v.plan, .None)
+    let .Some(x) = move made else { return }
+    if columns.view_of().find_index({ t => t.trouble != "" }) is .Some(i) {
+        v.give_up(columns[i].trouble)
+        v.columns = move columns
+        return
+    }
+    x.blocks.clear()
+    x.bands.clear()
+    x.columns = [t.edges for t in columns]
+    let n = NO_COUNTS
+    let has_map = v.segments.is_on && v.segments.has_map
+    for i in 0..columns.len() {
+        let t: view Vp9Column = columns[i]
+        let first = x.blocks.len()
+        x.blocks.append_copy(t.blocks)
+        for b in first..x.blocks.len() { x.blocks[b].column = i.to_u8() }
+        for b in t.bands { x.bands.push((b.0, b.1 + first.to_u32())) }
+        for row in 0..v.rows {
+            let (from, to) = (row * v.cols + t.edges.0, row * v.cols + t.edges.1)
+            for k in from..to { v.grid[k] = t.grid[k] + first.to_u32() }
+            if has_map { for k in from..to { v.map[k] = t.map[k] } }
+        }
+        n.add(t.counts)
+    }
+    while x.numbers.len() < columns.len() { x.numbers.push([[], [], []]) }
+    for i in 0..columns.len() { std.mem.swap(mut x.numbers[i], mut columns[i].numbers) }
+    v.columns = move columns
+    v.counts = n
+    if !v.is_parallel { v.adapt(v.context, v.is_key) }
+    if v.refreshes { v.saved[v.context] = v.chances }
+    v.was_key = v.is_key
+    if has_map { std.mem.swap(mut v.map, mut v.last_map) }
+    for i in 0..8 { if x.refresh >> i.to_u32() & 1 != 0 { v.slots[i] = v.now } }
+    // The next picture looks at the motion of this one, so that both the plan and the reader need its blocks.
+    v.last_blocks.clear()
+    v.last_blocks.append_copy(x.blocks)
+    x.grid.clear()
+    x.grid.append_copy(v.grid)
+    std.mem.swap(mut v.grid, mut v.last_grid)
+    // What one says that nobody needs has to be read all the same, for the chances of the next one.
+    if v.is_late && x.refresh == 0 { v.take_back(move x) } else { v.plans.push(move x) }
+}
+
+/// `get_tile_offset`
+priv fn tile_edge(i: u64, blocks: u64, log: u64) -> u64 { std.num.min((i * (blocks + 7 >> 3) >> log) << 3, blocks) }
+
+/// How much larger one picture is than another: clause 8.5.2.3. At most twice as large or 16 times as small, or else 0.
+fn scale_of(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    if a.0 > b.0 * 2 || a.1 > b.1 * 2 || b.0 > a.0 * 16 || b.1 > a.1 * 16 { (0, 0) } else { ((a.0 << 14) / b.0, (a.1 << 14) / b.1) }
+}
+
+/// Makes room for a picture of this size: clause 7.2.6. `may_look` is whether motion may be like in the last picture.
+priv fn Vp9.set_size(mut v: Vp9, wide: u64, high: u64, may_look: bool) fails { Broken } {
+    // The largest of level 6.2.
+    if wide > 16384 || high > 16384 || wide * high > MAX_BLOCKS * 256 { fail Broken { why: "a picture that is too large" } }
+    let same = v.last_size == (wide, high)
+    v.has_last = may_look && same && v.was_shown
+    if same { return }
+    v.last_size = (wide, high)
+    v.rows = high + 7 >> 3
+    v.cols = wide + 7 >> 3
+    let n = v.rows * v.cols
+    v.last_map = Vec.filled(n, 0)
+    v.map = Vec.filled(n, 0)
+    v.grid = Vec.filled(n, 0)
+    v.last_grid = Vec.filled(n, 0)
+}
+
+/// Reads how strong edges are smoothed, how coarse coefficients are, and what the segments change of that: clauses 6.2.8 to
+/// 6.2.11.
+priv fn Vp9.read_strengths(mut v: Vp9, mut b: Bits, mut h: Vp9Head) {
+    let level = b.take(6).to_i32()
+    v.sharpness = b.take(3).to_u8()
+    let has_changes = b.flag()
+    if has_changes && b.flag() {
+        for i in 0..4 { if b.flag() { v.ref_changes[i] = with_sign(mut b, 6) } }
+        for i in 0..2 { if b.flag() { v.mode_changes[i] = with_sign(mut b, 6) } }
+    }
+    let q = b.take(8).to_i32()
+    let changes = [0i32; 3]
+    for i in 0..3 { if b.flag() { changes[i] = with_sign(mut b, 4) } }
+    h.is_lossless = q == 0 && changes == [0, 0, 0]
+    let (first, others): (view [i16], view [i16]) = match v.now.look.depth { 8 => (DC_STEPS[..], AC_STEPS[..]), 10 => (DC_STEPS_DEEP[0][..], AC_STEPS_DEEP[0][..]), _ => (DC_STEPS_DEEP[1][..], AC_STEPS_DEEP[1][..]) }
+
+    let s = v.segments
+    s.is_on = b.flag()
+    s.has_map = false
+    s.is_guessed = false
+    if s.is_on {
+        s.has_map = b.flag()
+        if s.has_map {
+            for i in 0..7 { s.tree[i] = if b.flag() { b.take(8).to_u8() } else { 255 } }
+            s.is_guessed = b.flag()
+            for i in 0..3 { s.guess[i] = if s.is_guessed && b.flag() { b.take(8).to_u8() } else { 255 } }
+        }
+        if b.flag() {
+            s.is_absolute = b.flag()
+            for i in 0..8 {
+                for k in 0..4 {
+                    s.has[i][k] = b.flag()
+                    s.data[i][k] = if !s.has[i][k] { 0 } else if k < 2 { with_sign(mut b, if k == 0 { 8 } else { 6 }) } else if k == 2 { b.take(2).to_i32() } else { 0 }
+                }
+            }
+        }
+    }
+    v.segments = s
+
+    for i in 0..8 {
+        let q = if !s.is_on || !s.has[i][0] { q } else { std.num.clamp(if s.is_absolute { s.data[i][0] } else { q + s.data[i][0] }, 0, 255) }
+        v.steps[i] = [(step_at(first, q + changes[0]), step_at(others, q)), (step_at(first, q + changes[1]), step_at(others, q + changes[2]))]
+        let strength = if !s.is_on || !s.has[i][1] { level } else { std.num.clamp(if s.is_absolute { s.data[i][1] } else { level + s.data[i][1] }, 0, 63) }
+        // Strong ones change by twice as much.
+        let by = 1 << (level >> 5)
+        for r in 0..4 {
+            for k in 0..2 {
+                let change = if has_changes { v.ref_changes[r] + (if r > 0 { v.mode_changes[k] } else { 0 }) } else { 0 }
+                v.levels[i][r][k] = if level == 0 { 0 } else { std.num.clamp(strength + change * by, 0, 63).to_u8() }
+            }
+        }
+    }
+}
+
+/// A number, and then its sign.
+priv fn with_sign(mut b: Bits, n: u64) -> i32 {
+    let x = b.take(n).to_i32()
+    if b.flag() { -x } else { x }
+}
+
+priv fn step_at(steps: [i16], q: i32) -> i32 { steps[std.num.clamp(q, 0, 255).to_u64()].to_i32() }
+
+// --- Chances ------------------------------------------------------------------------------------
+
+/// Reads what changes in the chances: clause 6.3.
+priv fn Vp9.read_chances(mut v: Vp9, from: u64, to: u64) fails { Broken } {
+    let b = START_BOOLS
+    let data = std.mem.take(mut v.bytes)
+    b.start(data, from, to)?
+    let c = v.chances
+    let h = v.head
+    if !h.is_lossless {
+        h.squares = b.take(data, 2)
+        if h.squares == 3 { h.squares += b.take(data, 1) }
+    }
+    if h.squares == 4 {
+        for i in 0..2 { change(mut b, data, mut c.squares8[i]) }
+        for i in 0..2 { change(mut b, data, mut c.squares16[i]) }
+        for i in 0..2 { change(mut b, data, mut c.squares32[i]) }
+    }
+    for s in 0..std.num.min(h.squares, 3) + 1 {
+        if b.take(data, 1) == 0 { continue }
+        // The first band has only three contexts.
+        for i in 0..144 { if i % 36 < 3 || i % 36 > 5 { change(mut b, data, mut c.levels[s * 144 + i]) } }
+    }
+    change(mut b, data, mut c.skip)
+    if !h.is_intra {
+        for i in 0..7 { change(mut b, data, mut c.motions[i]) }
+        if h.filter == 4 { for i in 0..4 { change(mut b, data, mut c.filters[i]) } }
+        change(mut b, data, mut c.moves)
+        // Whether blocks can be made from two pictures: only when some come before and some after.
+        if (h.after[2] != h.after[1] || h.after[3] != h.after[1]) && b.take(data, 1) != 0 { h.refs_kind = 1 + b.take(data, 1).to_u8() }
+        let (fixed, others): (u8, [u8; 2]) = if h.after[1] == h.after[2] { (3, [1, 2]) } else if h.after[1] == h.after[3] { (2, [1, 3]) } else { (1, [2, 3]) }
+        h.fixed = fixed
+        h.others = others
+        if h.refs_kind == 2 { change(mut b, data, mut c.both) }
+        if h.refs_kind != 1 { for i in 0..5 { change(mut b, data, mut c.refs[i]) } }
+        if h.refs_kind != 0 { change(mut b, data, mut c.others) }
+        for i in 0..4 { change(mut b, data, mut c.modes[i]) }
+        for i in 0..16 { change(mut b, data, mut c.partitions[i]) }
+        replace(mut b, data, mut c.lines)
+        for i in 0..2 {
+            c.signs[i] = replaced(mut b, data, c.signs[i])
+            replace(mut b, data, mut c.classes[i])
+            c.first_bits[i] = replaced(mut b, data, c.first_bits[i])
+            replace(mut b, data, mut c.bits[i])
+        }
+        for i in 0..2 {
+            for k in 0..2 { replace(mut b, data, mut c.first_parts[i][k]) }
+            replace(mut b, data, mut c.parts[i])
+        }
+        if h.is_exact {
+            for i in 0..2 {
+                c.first_fine[i] = replaced(mut b, data, c.first_fine[i])
+                c.fine[i] = replaced(mut b, data, c.fine[i])
+            }
+        }
+    }
+    let is_over = b.is_over()
+    v.bytes = move data
+    v.chances = c
+    v.head = h
+    if is_over { fail Broken { why: "a picture that ends too early" } }
+}
+
+/// `diff_update_prob` for some chances: clauses 6.3.3 to 6.3.6.
+priv fn change(mut b: Bools, data: [u8], mut chances: [u8]) {
+    for i in 0..chances.len {
+        if b.read(data, 252) == 0 { continue }
+        let x = if b.take(data, 1) == 0 { b.take(data, 4) } else if b.take(data, 1) == 0 { b.take(data, 4) + 16 } else if b.take(data, 1) == 0 { b.take(data, 5) + 32 } else {
+            let x = b.take(data, 7)
+            if x < 65 { x + 64 } else { (x << 1) - 1 + b.take(data, 1) }
+        }
+        let by = INV_MAP[x].to_i32()
+        let old = chances[i].to_i32() - 1
+        // Changes go away from the nearer end.
+        chances[i] = (if old < 128 { 1 + shifted(by, old) } else { 255 - shifted(by, 254 - old) }).to_u8()
+    }
+}
+
+/// `inv_recenter_nonneg`
+priv fn shifted(by: i32, from: i32) -> i32 { if by > 2 * from { by } else if by & 1 != 0 { from - (by + 1 >> 1) } else { from + (by >> 1) } }
+
+/// `update_mv_prob`
+priv fn replaced(mut b: Bools, data: [u8], old: u8) -> u8 { if b.read(data, 252) == 0 { old } else { (b.take(data, 7) << 1 | 1).to_u8() } }
+
+priv fn replace(mut b: Bools, data: [u8], mut chances: [u8]) { for i in 0..chances.len { chances[i] = replaced(mut b, data, chances[i]) } }
+
+/// Makes the chances for the next pictures from what came in this one: clause 8.4. They start from those that were there before
+/// this one changed them.
+priv fn Vp9.adapt(mut v: Vp9, context: u64, is_key: bool) {
+    let c = v.saved[context]
+    let n = v.counts
+    let most: u32 = if !v.head.is_intra && v.was_key { 128 } else { 112 }
+    for i in 0..576 {
+        let (m, l) = (n.more[i], n.levels[i])
+        c.levels[i] = [merged(c.levels[i][0], m[0], m[1], 24, most), merged(c.levels[i][1], l[0], l[1] + l[2], 24, most), merged(c.levels[i][2], l[1], l[2], 24, most)]
+    }
+    if v.head.is_intra {
+        c.skip = v.chances.skip
+        c.squares8 = v.chances.squares8
+        c.squares16 = v.chances.squares16
+        c.squares32 = v.chances.squares32
+        v.chances = c
+        return
+    }
+    for i in 0..4 { c.moves[i] = met(c.moves[i], n.moves[i]) }
+    for i in 0..5 {
+        c.both[i] = met(c.both[i], n.both[i])
+        c.others[i] = met(c.others[i], n.others[i])
+        for k in 0..2 { c.refs[i][k] = met(c.refs[i][k], n.refs[i][k]) }
+    }
+    for i in 0..7 { let _ = merge(MOTION_TREE[..], 0, mut c.motions[i], n.motions[i]) }
+    for i in 0..4 { let _ = merge(MODE_TREE[..], 0, mut c.modes[i], n.modes[i]) }
+    for i in 0..10 { let _ = merge(MODE_TREE[..], 0, mut c.colour_modes[i], n.colour_modes[i]) }
+    for i in 0..16 { let _ = merge(LINE_TREE[..], 0, mut c.partitions[i], n.partitions[i]) }
+    for i in 0..3 { c.skip[i] = met(c.skip[i], n.skip[i]) }
+    if v.head.filter == 4 { for i in 0..4 { let _ = merge(FILTER_TREE[..], 0, mut c.filters[i], n.filters[i]) } }
+    if v.head.squares == 4 {
+        for i in 0..2 {
+            let (a, d, e) = (n.squares[0][i], n.squares[1][i], n.squares[2][i])
+            c.squares8[i] = [met(c.squares8[i][0], [a[0], a[1]])]
+            c.squares16[i] = [met(c.squares16[i][0], [d[0], d[1] + d[2]]), met(c.squares16[i][1], [d[1], d[2]])]
+            let _ = merge(LINE_TREE[..], 0, mut c.squares32[i], e)
+        }
+    }
+    let _ = merge(LINE_TREE[..], 0, mut c.lines, n.lines)
+    for i in 0..2 {
+        c.signs[i] = met(c.signs[i], n.signs[i])
+        let _ = merge(CLASS_TREE[..], 0, mut c.classes[i], n.classes[i])
+        c.first_bits[i] = met(c.first_bits[i], n.first_bits[i])
+        for k in 0..10 { c.bits[i][k] = met(c.bits[i][k], n.bits[i][k]) }
+        for k in 0..2 { let _ = merge(LINE_TREE[..], 0, mut c.first_parts[i][k], n.first_parts[i][k]) }
+        let _ = merge(LINE_TREE[..], 0, mut c.parts[i], n.parts[i])
+        if v.head.is_exact {
+            c.first_fine[i] = met(c.first_fine[i], n.first_fine[i])
+            c.fine[i] = met(c.fine[i], n.fine[i])
+        }
+    }
+    v.chances = c
+}
+
+/// `merge_prob`: moves a chance towards what came, the more the more often it did.
+priv fn merged(old: u8, zeros: u32, ones: u32, enough: u32, most: u32) -> u8 {
+    let all = zeros.to_u64() + ones.to_u64()
+    if all == 0 { return old }
+    let new = std.num.clamp((zeros.to_u64() * 256 + (all >> 1)) / all, 1, 255).to_u32()
+    let by = most * std.num.min(all, enough.to_u64()).to_u32() / enough
+    (old.to_u32() * (256 - by) + new * by + 128 >> 8).to_u8()
+}
+
+priv fn met(old: u8, n: [u32; 2]) -> u8 { merged(old, n[0], n[1], 20, 128) }
+
+/// `merge_probs`: the same for the chances of a tree, from the place `i` on. Answers how often it came there.
+priv fn merge(tree: [i8], i: u64, mut chances: [u8], n: [u32]) -> u32 {
+    let sides = [0u32; 2]
+    for k in 0..2 {
+        let next = tree[i + k]
+        sides[k] = if next <= 0 { n[(-next).to_u64()] } else { merge(tree, next.to_u64(), mut chances, n) }
+    }
+    chances[i >> 1] = met(chances[i >> 1], sides)
+    sides[0] + sides[1]
+}
+
+test "the VP9 filter sees only the outside of copied blocks, also in colours" {
+    let x = Vp9Plan { wide: 60, high: 54, ..Vp9Plan.new() }
+    // Four blocks of 32 by 32, cut short at the right and bottom.
+    for i in 0..4 {
+        x.blocks.push(Vp9Block { row: (i / 2 * 4).to_u16(), col: (i % 2 * 4).to_u16(), size: 9, squares: 2, level: 30, refs: [1, 0], skip: true, ..NOBODY })
+    }
+    x.grid = [(i / 32 * 2 + i % 8 / 4).to_u32() for i in 0..56]
+    for p in 0..3 {
+        let edge: u64 = if p == 0 { 32 } else { 16 }
+        let plane = [((i % 64 & 56) + (i / 64 & 56)).to_u8() for i in 0..4096]
+        smooth_square(x, p, 0, 0, false, mut plane, 0, 64)
+        assert plane[edge] < edge.to_u8() && plane[edge * 64] < edge.to_u8()
+        assert plane[edge / 2] == (edge / 2).to_u8() && plane[edge / 2 * 64] == (edge / 2).to_u8()
+    }
+}

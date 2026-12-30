@@ -1,0 +1,162 @@
+/// Input methods: programs that turn several keys into one character, as for Chinese, Japanese and Korean. They speak IBus over
+/// D-Bus (`bus.blood`), and Fcitx does so too.
+namespace hemo.window
+
+/// The connection to the user's input method. Without one, `fd` is -1 and nothing here does anything.
+pub struct Method {
+    /// Watch it for reading, and for writing as long as `flush` answers true.
+    pub fd: i32
+    priv bus: Bus
+    /// What we wait for, with the number of the message that asked.
+    priv asked: Vec<(u32, Wish)>
+    /// The object that stands for our window there, once we have one, and whether the user types in the window.
+    priv context: str
+    priv is_focused: bool
+    /// It shall not learn from what the user types here.
+    priv is_private: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Wish { Context, Key }
+
+pub enum MethodNews {
+    /// It can be offered keys from now on.
+    Ready
+    /// Whether it took the key that was offered first, of those it hasn't answered for yet.
+    Took(bool)
+    /// A key that it has for us, although nobody pressed it now: the server's code of it and the state of the others.
+    Key { code: u8, state: u32, down: bool }
+    /// Text that isn't final yet, with the caret behind so many of its characters.
+    Draft { text: str, at: u32 }
+    /// Text that is.
+    Text(str)
+}
+
+priv const BUS: str = "org.freedesktop.IBus"
+priv const CONTEXT: str = "org.freedesktop.IBus.InputContext"
+/// In the state of a key: it came up, or an input method forwards it.
+priv const RELEASED: u32 = 1 << 30
+
+/// Connects to the input method of the user's desktop, if there is one. `is_private`: it shall not learn from what the user types.
+pub fn Method.open(is_private: bool) -> Method needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let bus = Bus.open(std.sys.Env.var("IBUS_ADDRESS") ?? find_address())
+    Method { fd: bus.fd, bus: move bus, is_private, ..Method.new(-1) }
+}
+
+pub fn Method.new(fd: i32) -> Method { Method { fd, bus: Bus.new(fd), asked: [], context: "", is_focused: false } }
+
+/// IBus leaves its address in a file for every display.
+priv fn find_address() -> str needs { std.sys.Env, std.sys.Fs } {
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.config"
+    let machine = (std.sys.Fs.read_text("/etc/machine-id") ?? std.sys.Fs.read_text("/var/lib/dbus/machine-id") ?? "").trim()
+    for display in [std.sys.Env.var("WAYLAND_DISPLAY") ?? "", (std.sys.Env.var("DISPLAY") ?? "").replace(":", "").split(".")[0].clone()] {
+        for line in (std.sys.Fs.read_text("$config/ibus/bus/$machine-unix-$display") ?? "").lines() {
+            if line.starts_with("IBUS_ADDRESS=") { return line[13..].clone() }
+        }
+    }
+    ""
+}
+
+// --- What the window says -----------------------------------------------------------------------
+
+/// Offers it a key, by its symbol, the server's code and the state of the others. `Took` answers.
+pub fn Method.offer(mut m: Method, key: RawKey) {
+    let body = std.bytes.Bytes.new()
+    for word in [key.symbol, key.code.to_u32().saturating_sub(8), key.state | if key.down { 0 } else { RELEASED }] { body.push_u32_le(word) }
+    m.asked.push((m.bus.serial + 1, .Key))
+    m.tell("ProcessKeyEvent", "uuu", body)
+}
+
+/// Whether it can be offered keys.
+pub fn Method.is_ready(m: Method) -> bool { m.context != "" && m.is_focused }
+
+/// The user types in our window from now on, or not any more.
+pub fn Method.focus(mut m: Method, on: bool) {
+    if m.context == "" || std.mem.replace(mut m.is_focused, on) == on { return }
+    m.tell(if on { "FocusIn" } else { "FocusOut" }, "", [])
+}
+
+/// Forgets what isn't final yet.
+pub fn Method.reset(mut m: Method) { if m.context != "" { m.tell("Reset", "", []) } }
+
+/// Where on the screen the caret is, in device pixels: what there is to choose from shows beside it.
+pub fn Method.place(mut m: Method, x: i32, y: i32, width: i32, height: i32) {
+    if m.context == "" { return }
+    let body = std.bytes.Bytes.new()
+    for word in [x, y, width, height] { body.push_u32_le(word.cast_unsigned()) }
+    m.tell("SetCursorLocation", "iiii", body)
+}
+
+priv fn Method.tell(mut m: Method, name: str, kinds: str, body: [u8]) { let _ = m.bus.call(BUS, m.context.clone(), CONTEXT, name, kinds, body) }
+
+/// Sends what it takes right now. Answers whether something is left.
+pub fn Method.flush(mut m: Method) -> bool needs { std.os.Libc } { m.bus.flush() }
+
+pub fn Method.close(m: Method) needs { std.os.Libc } { std.sys.close_raw(m.fd) }
+
+// --- What it says -------------------------------------------------------------------------------
+
+/// Everything that it said since the last time, or nothing any more when it is gone.
+pub fn Method.read(mut m: Method) -> Option<Vec<MethodNews>> needs { std.os.Libc } {
+    let letters = m.bus.read()?
+    .Some(m.hear(letters))
+}
+
+fn Method.hear(mut m: Method, letters: [Letter]) -> Vec<MethodNews> {
+    let news: Vec<MethodNews> = []
+    if m.bus.is_open && m.context == "" && m.asked.is_empty() {
+        let name = std.bytes.Bytes.new()
+        put_text(mut name, "hemo")
+        m.asked.push((m.bus.call(BUS, "/org/freedesktop/IBus", BUS, "CreateInputContext", "s", name), .Context))
+    }
+    for x in letters { m.take(mut news, x) }
+    news
+}
+
+priv fn Method.take(mut m: Method, mut news: Vec<MethodNews>, x: Letter) {
+    let body = x.body.view_of()
+    if x.kind == ANSWERED || x.kind == FAILED {
+        let (_, wish) = m.asked.try_remove(m.asked.find_index({ a => a.0 == x.answers }) ?? return) ?? return
+        if wish == .Key { return news.push(.Took(x.kind == ANSWERED && word_at(body, 0) != 0)) }
+        if x.kind == FAILED { return }
+        m.context = text_at(body, 0)
+        // It shows us text that isn't final, and asks whether we have the focus.
+        let abilities = std.bytes.Bytes.new()
+        abilities.push_u32_le(1 | 8)
+        m.tell("SetCapabilities", "u", abilities)
+        if m.is_private {
+            // `ContentType`, a pair of numbers in a variant: any text, with the hint "private".
+            let about = std.bytes.Bytes.new()
+            for text in [CONTEXT, "ContentType"] { put_text(mut about, text) }
+            about.push_str("\x04(uu)\0")
+            align(mut about, 8)
+            for word in [0u32, 1 << 11] { about.push_u32_le(word) }
+            let _ = m.bus.call(BUS, m.context.clone(), "org.freedesktop.DBus.Properties", "Set", "ssv", about)
+        }
+        return news.push(.Ready)
+    }
+    if x.kind != SIGNAL { return }
+    match x.name {
+        "CommitText" => news.push(.Text(draft_in(body)))
+        // Behind the text are where the caret is in it, whether it shows, and in the newer one what becomes of it without the focus.
+        "UpdatePreeditText" | "UpdatePreeditTextWithMode" => {
+            let tail = body.len().saturating_sub(if x.name == "UpdatePreeditText" { 8 } else { 12 })
+            let shows = word_at(body, tail + 4) != 0
+            news.push(.Draft { text: if shows { draft_in(body) } else { "" }, at: word_at(body, tail) })
+        }
+        "HidePreeditText" => news.push(.Draft { text: "", at: 0 })
+        "ForwardKeyEvent" => {
+            let state = word_at(body, 8)
+            news.push(.Key { code: (word_at(body, 4) & 0xFF).to_u8().saturating_add(8), state: state & 0xFFFF, down: state & RELEASED == 0 })
+        }
+        _ => {}
+    }
+}
+
+/// The text in an IBusText, which is wrapped twice: `v(sa{sv}sv)`, with "IBusText" and a list of attachments before it.
+priv fn draft_in(body: [u8]) -> str {
+    let kinds = b"(sa{sv}sv)"
+    if body.len() < 16 || body[0].to_u64() != kinds.len() || !std.bytes.eq(body[1..11], kinds) { return "" }
+    let list = aligned(16 + 4 + word_at(body, 16).to_u64() + 1, 4)
+    text_at(body, aligned(aligned(list + 4, 8) + word_at(body, list).to_u64(), 4))
+}

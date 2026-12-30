@@ -1,0 +1,1862 @@
+/// Drawing `<svg>` elements straight from the document.
+namespace paint
+
+/// How deep elements may lie inside each other, `use` included.
+const MAX_DEPTH: u32 = 100
+/// How much one picture may take, in units of about a microsecond. Elements that `use` others that `use`
+/// others would go on for ever.
+const MAX_WORK: i64 = 1_000_000
+
+/// What an element takes from the one around it.
+@derive(Copy)
+pub struct Look {
+    pub color: css.Color
+    pub fill: css.Paint
+    pub stroke: css.Paint
+    pub fill_opacity: f32
+    pub stroke_opacity: f32
+    pub stroke_width: f32
+    pub even_odd: bool
+    pub visible: bool
+    pub ends: css.LineEnds
+    pub corners: css.LineCorners
+    pub miter_limit: f32
+    /// In `Css.dashes`.
+    pub dashes: u32
+    pub dash_offset: css.Length
+    /// What stands at the start, the corners and the end of a line, in `Css.strings`.
+    pub markers: [u32; 3]
+    pub anchor: css.TextAnchor
+    pub baseline: css.Baseline
+    /// As in `css.Style.paint_order`.
+    pub order: u8
+    /// The pen has its size on the screen.
+    pub fixed: bool
+    /// Edges are never soft.
+    pub crisp: bool = false
+    /// How far below its line text is.
+    pub lowered: f32 = 0.0
+    /// What percentages refer to: the size of the innermost picture.
+    pub w: f32
+    pub h: f32
+    pub depth: u32
+    /// Inside of a `use`, what comes from the element's own surroundings doesn't count. Then `vars` are the custom properties
+    /// around the `use`: `css.Style.vars`.
+    pub used: bool
+    pub vars: u32 = 0
+    /// How much `zoom` makes of a pixel, which counts only for the outermost `<svg>`.
+    pub zoom: f32 = 1.0
+    /// How many pixels of the screen one here is. Fonts are as high as whole ones of those.
+    pub grain: f32 = 1.0
+    /// What `context-fill` and `context-stroke` are: those of the shape that a marker is on, or of the `use`.
+    pub context: (css.Paint, css.Paint)
+    /// Of text: how much of it `opacity` leaves, with that of the elements around in the same `<text>`.
+    pub faded: f32 = 1.0
+    /// Of text: the place of all its letters, which gradients and patterns go by.
+    pub box: Option<Rect> = .None
+}
+
+/// What drawing a picture keeps track of.
+priv struct Walk {
+    /// How much work is still allowed.
+    pub left: i64
+    /// The elements that `use` shows right now. None of them can be in itself.
+    pub open: Vec<dom.NodeId>
+    /// Those at a point, and whether all of them are wanted: `svg_hits`.
+    pub hits: Vec<dom.NodeId> = []
+    pub all: bool = false
+    /// What each `<image>` shows, by node.
+    pub pictures: view Map<u32, Bitmap>
+    /// The page's, where a `use` can take something from another file.
+    pub files: Option<view layout.Images> = .None
+    /// Inside of such a file: the styles of the page, and the custom properties around the `use` there.
+    // shortcut: text in such a file goes without them, pass them on to `lines_of` once a drawing needs that
+    pub around: Option<(view css.Css, u32)> = .None
+    /// The page itself, for HTML in the drawing and for what is selected, and which of its steps come next.
+    pub page: Option<view layout.Scene> = .None
+    pub next: u64 = 0
+    /// Pixels of the canvas per pixel around the drawing.
+    pub scale: f32 = 1.0
+    /// `extent_of` counts all that can get colour, and not only the shapes themselves.
+    pub inked: bool = false
+    /// It is inside of a group, where shapes without a size don't count.
+    pub in_group: bool = false
+    /// For `svg_hits`: from the coordinates of the element that it is at to those of the picture's box.
+    pub to_box: Matrix = IDENTITY
+    /// As in `Units`.
+    pub in_filter: bool = false
+}
+
+/// Draws an inline `<svg>` element into `box`. `pictures` has what its images show, by node, and `files` the files that it takes
+/// something from. It is cut off at `window` if that isn't the box, too. `page`: the one that it is in, whose steps from `next` on paint HTML in it.
+pub fn Canvas.draw_svg(
+    mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, root: dom.NodeId, box: Rect, files: Option<view layout.Images> = .None,
+    window: Option<Rect> = .None, page: Option<view layout.Scene> = .None, next: u64 = 0,
+) {
+    if box.is_empty() { return }
+    let cut = window ?? box
+    let area = touched(c.now.matrix.bounds(cut), c.now.clip)
+    if area.is_empty() { return }
+    let walk = Walk { left: MAX_WORK, open: [], pictures, files, page, next, scale: hypot(c.now.matrix.a, c.now.matrix.b) * s.style(root).zoom }
+    let (sheet, was_colorful) = (c.sheet, c.is_colorful)
+    if c.way == .Sign {
+        let (colors, parts) = made_of(d, s, root)
+        c.sheet = c.place_of(box)
+        c.is_colorful = colors > 6
+        let side = c.sheet.w.min(c.sheet.h).floor()
+        if colors < 3 && parts > 60 && side > 60.0 && side < 800.0 && c.sheet.w.max(c.sheet.h) < side * 1.02 + 1.0 {
+            let aside = Canvas.new(side.to_u32(), side.to_u32())
+            aside.transform(Matrix { a: side / box.w, d: side / box.h, e: -box.x * side / box.w, f: -box.y * side / box.h, ..IDENTITY })
+            aside.draw_svg(d, s, mut fonts, pictures, root, box, files)
+            if aside.bitmap.code() is .Some(around) {
+                c.way = .Keep
+                c.draw_bitmap(aside.bitmap.on_paper(around), aside.bitmap.area().rect(), box, 1.0, false)
+                c.way = .Sign
+                c.sheet = sheet
+                c.is_colorful = was_colorful
+                return
+            }
+        }
+    }
+    let (first, is_small) = (c.floors.len(), c.way == .Sign && c.sheet.h < 120.0 * c.grid.scale.max(1.0))
+    let before = if is_small { c.bitmap.tiled(area.x0.to_i64(), area.y0.to_i64(), area.width().to_u32(), area.height().to_u32()) } else { new_bitmap(0, 0) }
+    c.save()
+    c.clip_rect(cut)
+    draw_view(mut c, d, s, mut fonts, mut walk, root, look_at(d, s, root, plain_look(box.w, box.h, 0)), box, false)
+    c.restore()
+    if is_small && c.is_filled(first) {
+        // Once more, as it is.
+        for y in 0..area.height() {
+            let (at, from) = ((area.y0.to_u64() + y) * c.bitmap.width.to_u64() + area.x0.to_u64(), y * area.width())
+            let _ = std.slice.copy_from(mut c.bitmap.pixels.slice_mut(at, at + area.width()), before.pixels.view_of()[from..from + area.width()])
+        }
+        c.way = .Keep
+        c.draw_svg(d, s, mut fonts, pictures, root, box, files, window, page, next)
+        c.way = .Sign
+    }
+    c.sheet = sheet
+    c.is_colorful = was_colorful
+}
+
+/// How many colours the shapes of a drawing have, up to 7 (one with more than 6 is a picture and no sign), and about how many parts.
+priv fn made_of(d: dom.Dom, s: css.Css, root: dom.NodeId) -> (u64, u64) {
+    let (seen, parts, at): (Set<u32>, u64, dom.NodeId) = (Set.new(), 0, d.following(root, root))
+    while at.is_some() && seen.len() <= 6 {
+        if d.is_element(at) && s.style(at).fill is .Color(k) && d.tag_name(at) is "path" | "rect" | "circle" | "ellipse" | "polygon" {
+            let _ = seen.insert(k.rgba)
+            parts += 1 + if d.attr(at, "d") is .Some(v) { v.len() / 16 } else { 0 }
+        }
+        at = d.following(at, root)
+    }
+    (seen.len(), parts)
+}
+
+/// The look of something that has nothing around it.
+priv fn plain_look(w: f32, h: f32, depth: u32) -> Look {
+    Look {
+        color: css.BLACK, fill: .None, stroke: .None, fill_opacity: 1.0, stroke_opacity: 1.0, stroke_width: 1.0,
+        even_odd: false, visible: true, ends: .Butt, corners: .Miter, miter_limit: 4.0, dashes: 0, dash_offset: css.px(0.0),
+        markers: [0; 3], anchor: .Start, baseline: .Auto, order: 0, fixed: false, w, h, depth, used: false, context: (.None, .None),
+    }
+}
+
+/// Draws what is inside of an `<svg>` or `<symbol>`, whose `viewBox` goes into `box`.
+priv fn draw_view(
+    mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, box: Rect, clip: bool,
+) {
+    let .Some((place, inside)) = view_of(d, n, l, box) else { return }
+    c.save()
+    if clip { c.clip_rect(box) }
+    c.transform(place)
+    draw_children(mut c, d, s, mut fonts, mut walk, n, inside)
+    c.restore()
+}
+
+/// The matrix that puts what is inside of an `<svg>` or the like into `box`, and the look in there. `None` when
+/// nothing shows.
+priv fn view_of(d: dom.Dom, n: dom.NodeId, l: Look, box: Rect) -> Option<(Matrix, Look)> {
+    if box.is_empty() { return .None }
+    if view_box(d, n) is .Some(v) {
+        if v.is_empty() { return .None }
+        return .Some((fit_view(v, box, d.shown_or_empty(n, "preserveAspectRatio")), Look { w: v.w, h: v.h, zoom: 1.0, ..l }))
+    }
+    .Some((Matrix { a: l.zoom, d: l.zoom, e: box.x, f: box.y, ..IDENTITY }, Look { w: box.w / l.zoom, h: box.h / l.zoom, zoom: 1.0, ..l }))
+}
+
+/// The matrix that puts `view` into `box` the way `preserveAspectRatio` asks.
+priv fn fit_view(view: Rect, box: Rect, how: str) -> Matrix {
+    let (kx, ky) = (box.w / view.w, box.h / view.h)
+    if !how.contains("none") {
+        kx = if how.contains("slice") { kx.max(ky) } else { kx.min(ky) }
+        ky = kx
+    }
+    // Where the space that is left goes: before, half and half, or after.
+    let x = if how.contains("xMin") { 0.0 } else if how.contains("xMax") { 1.0 } else { 0.5 }
+    let y = if how.contains("YMin") { 0.0 } else if how.contains("YMax") { 1.0 } else { 0.5 }
+    Matrix {
+        a: kx, b: 0.0, c: 0.0, d: ky, e: box.x - view.x * kx + (box.w - view.w * kx) * x,
+        f: box.y - view.y * ky + (box.h - view.h * ky) * y,
+    }
+}
+
+priv fn draw_children(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look) {
+    let at = d.nodes[n.i].first
+    while at.is_some() {
+        if d.is_element(at) { draw_element(mut c, d, s, mut fonts, mut walk, at, l) }
+        at = d.nodes[at.i].next
+    }
+}
+
+priv fn draw_element(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, around: Look) {
+    let own = s.style(n)
+    walk.left -= 1
+    if own.display == .None || walk.left < 0 || around.depth >= MAX_DEPTH { return }
+    let name = d.tag_name(n)
+    if is_unseen(name) || is_for_others(d, n) { return }
+    let l = look_at(d, s, n, around, walk.around)
+    c.save()
+    c.transform(own_matrix(d, s, n, l, mut walk.left))
+    let way = std.mem.replace(mut c.way, .Keep)
+    clip_to(mut c, d, s, mut fonts, mut walk, n, l)
+    mask_with(mut c, d, s, mut fonts, mut walk, n, name, l)
+    c.way = way
+    // One colour can fade by itself. Anything more has to do it as a whole.
+    let outline = shape_of(d, s, n, name, l, own.font_size, mut walk.left)
+    if outline is .Some(path) && path.commands.is_empty() { return c.restore() }
+    let alone = outline.is_some() && (l.fill is .None || l.stroke is .None) && l.markers == [0; 3]
+    // What is in a group with a clip or a mask mixes with nothing outside of it.
+    let apart = own.isolated || own.will & css.WILL_STACK != 0 || (own.clip_path != 0 || own.masked) && outline.is_none() && holds_blend(d, s, n)
+    // A mask counts once for all that is in there, or what overlaps would show through each other where it lets only a part through.
+    let layer = own.filter != 0 || own.blend != .Normal || apart || ((own.opacity < 1.0 || own.masked) && !alone)
+    if layer {
+        let k = walk.scale
+        let box = if s.filters[own.filter].any({ f => f is .Url(_) }) { extent_of(d, s, mut fonts, mut walk, n, l, k) } else { Option<Rect>.None }
+        let view = Rect { x: 0.0, y: 0.0, w: l.w, h: l.h }
+        c.push_effects(own.opacity, effects_of(d, s, mut fonts, walk.pictures, walk.files, n, s.filters[own.filter], Units { box: box ?? Rect { w: 0.0, h: 0.0, ..view }, view, scale: c.now.matrix.scale(), in_filter: walk.in_filter }))
+    }
+    if outline is .Some(path) {
+        if !(name is "path" | "line" | "polyline" | "polygon") { l.markers = [0; 3] }
+        draw_shape(mut c, d, s, mut fonts, mut walk, n, path, l, if layer { 1.0 } else { own.opacity })
+    } else {
+        match name {
+            "g" | "a" => draw_children(mut c, d, s, mut fonts, mut walk, n, l)
+            "switch" => {
+                let at = switched(d, n, walk.files.is_some())
+                if at.is_some() { draw_element(mut c, d, s, mut fonts, mut walk, at, l) }
+            }
+            "svg" => draw_view(mut c, d, s, mut fonts, mut walk, n, l, box_of(d, s, n, l, own.font_size), !(own.overflow_x is .Visible))
+            "use" => draw_use(mut c, d, s, mut fonts, mut walk, n, l, own.font_size)
+            "text" => draw_text(mut c, d, s, mut fonts, mut walk, n, l)
+            "image" => draw_picture(mut c, d, s, walk, n, l, own)
+            "foreignObject" => if walk.page is .Some(w) { layout.draw_html(mut c, w, mut fonts, n, mut walk.next) }
+            _ => {}
+        }
+    }
+    if layer { c.pop_mixed(layout.mix_of(own.blend)) }
+    if !(own.outline_style is .None | .Hidden) && l.visible { draw_outline(mut c, d, s, mut fonts, mut walk, n, l) }
+    c.restore()
+}
+
+/// Draws the `outline` of an element, around all that it shows.
+// shortcut: always one line in one colour, draw dashes and double lines once a drawing has them there
+priv fn draw_outline(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look) {
+    let own = s.style(n).to_owned()
+    let is_ring = own.outline_style == .Auto
+    let .Some(box) = extent_of(d, s, mut fonts, mut walk, n, l, 1.0) else { return }
+    let inner = box.grow((if is_ring { 0.0 } else { own.outline_offset }) + if l.stroke is .None { 0.0 } else { l.stroke_width * 0.5 })
+    c.fill_ring(inner.grow(if is_ring { 2.0 } else { own.outline_width }), SQUARE, inner, SQUARE, .Color(own.outline_color))
+}
+
+/// Draws an element by itself for a filter, as if nothing were around it but a picture with that view.
+fn draw_alone(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, n: dom.NodeId, view: Rect) {
+    let walk = Walk { left: MAX_WORK / 10, open: [n], pictures, scale: hypot(c.now.matrix.a, c.now.matrix.b), in_filter: true }
+    draw_element(mut c, d, s, mut fonts, mut walk, n, plain_look(view.w, view.h, MAX_DEPTH / 2))
+}
+
+/// Whether something in an element mixes with what is below it.
+pub fn holds_blend(d: dom.Dom, s: css.Css, n: dom.NodeId) -> bool {
+    let at = d.following(n, n)
+    while at.is_some() {
+        if d.is_element(at) && s.style(at).blend != .Normal { return true }
+        at = d.following(at, n)
+    }
+    false
+}
+
+/// The child of a `<switch>` that shows: the first one for this browser. `html` tells whether HTML can be among them.
+// shortcut: everybody reads English here; ask for the languages of the user once a drawing has several
+pub fn switched(d: dom.Dom, n: dom.NodeId, html: bool) -> dom.NodeId {
+    for at in d.children(n) {
+        if d.is_element(at) && !is_unseen(d.tag_name(at)) && (html || d.tag_name(at) != "foreignObject") && !is_for_others(d, at) { return at }
+    }
+    dom.NONE
+}
+
+/// Whether an element is for people who read a language that one reads here.
+priv fn speaks_here(d: dom.Dom, n: dom.NodeId) -> bool { d.shown(n, "systemLanguage") is .None || std.text.lower(d.shown_or_empty(n, "systemLanguage")).split(",").any({ x => x.trim().starts_with("en") }) }
+
+/// Whether an element, or one around it, is for others.
+pub fn is_left_out(d: dom.Dom, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() && d.is_element(at) {
+        if is_for_others(d, at) { return true }
+        at = d.nodes[at.i].parent
+    }
+    false
+}
+
+/// Whether an element itself is for other browsers or languages.
+priv fn is_for_others(d: dom.Dom, n: dom.NodeId) -> bool { asks_too_much(d, n) || !speaks_here(d, n) }
+
+/// Whether an element is only for browsers with something else than HTML and MathML in drawings.
+priv fn asks_too_much(d: dom.Dom, n: dom.NodeId) -> bool {
+    let names = (d.shown(n, "requiredExtensions") ?? return false).split_whitespace()
+    names.is_empty() || !names.all({ x => x == dom.HTML_SPACE || x == dom.MATH_SPACE })
+}
+
+/// Elements that only show where others refer to them, or never, like those that nobody knows.
+pub fn is_unseen(name: str) -> bool {
+    !(name is "svg" | "g" | "a" | "switch" | "use" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "text" | "tspan" | "textPath" | "image" | "foreignObject")
+}
+
+/// The place that `x`, `y`, `width` and `height` name. For a picture in a picture only the attributes count, as in other browsers:
+/// many pages have `svg { width: 100% }` and mean the outer ones. Of `rect`, `image` and `foreignObject` a side is below 0 that nothing
+/// says how long it is, or only nonsense: `sized`.
+priv fn box_of(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, em: f32) -> Rect {
+    if d.tag_name(n) is "svg" | "use" | "symbol" {
+        return Rect {
+            x: size_of(d, n, "x", l.w, em) ?? 0.0, y: size_of(d, n, "y", l.h, em) ?? 0.0, w: size_of(d, n, "width", l.w, em) ?? l.w, h: size_of(d, n, "height", l.h, em) ?? l.h,
+        }
+    }
+    let own = s.shape(n)
+    Rect {
+        x: place_of(d, s, n, own.x, "x", l.w, em) ?? 0.0, y: place_of(d, s, n, own.y, "y", l.h, em) ?? 0.0,
+        w: place_of(d, s, n, set_size(s.style(n).width), "width", l.w, em) ?? -1.0, h: place_of(d, s, n, set_size(s.style(n).height), "height", l.h, em) ?? -1.0,
+    }
+}
+
+priv fn set_size(x: css.Size) -> Option<css.Length> { if x is .Length(l) { .Some(l) } else { .None } }
+
+/// A length that the style may name, or else an attribute.
+priv fn place_of(d: dom.Dom, s: css.Css, n: dom.NodeId, own: Option<css.Length>, name: str, whole: f32, em: f32) -> Option<f32> {
+    if own is .Some(l) { .Some(s.px(l, whole)) } else { size_of(d, n, name, whole, em) }
+}
+
+priv fn draw_use(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look, em: f32) {
+    if walk.files is .Some(files) && files.of(n).drawing is .Some(file) {
+        // Something of another file, which has styles and lists of its own. Colours come along, but not what is in the lists of
+        // this one.
+        let link = d.href_or_empty(n)
+        let node = if link.contains("#") { pointed(file.d, dom.DOCUMENT, link[link.find("#") ?? 0..]) } else { file.d.html() }
+        let look = Look { fill: own_paint(l.fill), stroke: own_paint(l.stroke), dashes: 0, dash_offset: css.px(0.0), markers: [0; 3], ..l }
+        let inside = Walk { left: walk.left, open: [], pictures: file.pictures, around: .Some((s, s.style(n).vars)), scale: walk.scale }
+        if used_in(d, s, n, look, em, file.d, file.c, node) is .Some(u) { draw_used(mut c, file.d, file.c, mut fonts, mut inside, u) }
+        walk.left = inside.left
+        return
+    }
+    if used_by(d, s, walk, n, l, em) is .Some(u) { draw_used(mut c, d, s, mut fonts, mut walk, u) }
+}
+
+priv fn own_paint(p: css.Paint) -> css.Paint { if p is .Url(_) { .None } else { p } }
+
+priv fn draw_used(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, u: Used) {
+    walk.open.push(u.node)
+    defer walk.open.truncate(walk.open.len() - 1)
+    if u.is_view { return draw_view(mut c, d, s, mut fonts, mut walk, u.node, look_at(d, s, u.node, u.look, walk.around), u.box, !(s.style(u.node).overflow_x is .Visible)) }
+    c.translate(u.box.x, u.box.y)
+    draw_element(mut c, d, s, mut fonts, mut walk, u.node, u.look)
+}
+
+/// What a `use` shows.
+priv struct Used {
+    pub node: dom.NodeId
+    /// The look around it.
+    pub look: Look
+    /// Where it goes. A `symbol` or an `svg` fills it, and others only start there.
+    pub box: Rect
+    pub is_view: bool
+}
+
+priv fn used_by(d: dom.Dom, s: css.Css, walk: Walk, n: dom.NodeId, l: Look, em: f32) -> Option<Used> {
+    let node = linked(d, n)
+    if node.is_none() || d.is_inside(n, node) || walk.open.contains(node) { return .None }
+    // One inside of what another shows hands on the custom properties around that, unless it sets some itself.
+    let own = s.style(n).vars
+    let vars = if l.used && own == s.style(d.parent_element(n)).vars { l.vars } else { own }
+    used_in(d, s, n, Look { vars, ..l }, em, d, s, node)
+}
+
+/// The same for the `node` of a document `to` that may be another one, with its styles `s`.
+priv fn used_in(d: dom.Dom, around: css.Css, n: dom.NodeId, l: Look, em: f32, to: dom.Dom, s: css.Css, node: dom.NodeId) -> Option<Used> {
+    if node.is_none() || !to.is_element(node) { return .None }
+    let box = box_of(d, around, n, l, em)
+    let name = to.tag_name(node)
+    let is_view = name == "symbol" || name == "svg"
+    if is_view {
+        if s.style(node).display == .None { return .None }
+        // Its own size counts when the `use` has none.
+        let own = box_of(to, s, node, l, em)
+        if !d.shown(n, "width").is_some() { box.w = own.w }
+        if !d.shown(n, "height").is_some() { box.h = own.h }
+    }
+    .Some(Used { node, look: Look { used: true, context: (l.fill, l.stroke), ..l }, box, is_view })
+}
+
+/// The element that `href` names, if it is in this document.
+priv fn linked(d: dom.Dom, n: dom.NodeId) -> dom.NodeId {
+    let link = d.href_or_empty(n).trim()
+    let i = link.find("#") ?? return dom.NONE
+    if i == 0 || d.inward.contains(n.i) { pointed(d, n, link[i..]) } else { dom.NONE }
+}
+
+/// The element that `#id` names, as seen from `n`.
+priv fn pointed(d: dom.Dom, n: dom.NodeId, link: str) -> dom.NodeId {
+    let id = if link.starts_with("#") { link[1..].clone() } else { link.clone() }
+    // A colour can follow, for the case that nothing is there, or modifiers.
+    if id.find_byte_from(0, { c => c == ' ' || c == 0 }) is .Some(i) { id = id[..i].clone() }
+    let found = d.by_id(id, n)
+    if found.is_none() && id.contains("%") { d.by_id(url.decoded(id), n) } else { found }
+}
+
+/// The element that `url(#id)` names. Those of another file are none of this document, even if there is no such file.
+priv fn named(d: dom.Dom, s: css.Css, n: dom.NodeId, text: str) -> dom.NodeId {
+    let i = text.find("#") ?? return dom.NONE
+    if i > 0 && text[..i] != s.page && !leads_here(s, text[..i]) { dom.NONE } else { pointed(d, n, text[i..]) }
+}
+
+/// Whether an address that isn't written in full is that of the page.
+priv fn leads_here(s: css.Css, address: str) -> bool {
+    if address.contains(":") { return false }
+    let base = url.parse(s.base, .None) catch { url.BadUrl { .. } => return false }
+    (try url.parse(address, .Some(base))) is .Ok(u) && u.text() == s.page
+}
+
+/// The same for a paint or a marker: an id has no `#` there.
+fn linked_to(d: dom.Dom, s: css.Css, n: dom.NodeId, link: str) -> dom.NodeId { if link.contains("#") { named(d, s, n, link) } else { pointed(d, n, link) } }
+
+// --- Style --------------------------------------------------------------------------------------
+
+/// The look of an element inside of one that looks like `around`. `page`: `Walk.around`.
+priv fn look_at(d: dom.Dom, s: css.Css, n: dom.NodeId, around: Look, page: Option<(view css.Css, u32)> = .None) -> Look {
+    let own = s.style(n)
+    let l = around
+    l.depth += 1
+    l.zoom = own.zoom
+    // Where a `use` put it, only what the element doesn't share with its parent is its own, and a paint that it asks for itself.
+    // shortcut: any other property that it says as its parent has it counts for nothing, mark those like paints once a drawing needs that
+    let parent = s.style(d.parent_element(n))
+    let all = !around.used
+    if all || own.color != parent.color { l.color = own.color }
+    if all || own.fill_text == css.SAID || !same_paint(own.fill, parent.fill) { l.fill = own.fill }
+    if all || own.stroke_text == css.SAID || !same_paint(own.stroke, parent.stroke) { l.stroke = own.stroke }
+    if all || own.fill_opacity != parent.fill_opacity { l.fill_opacity = own.fill_opacity }
+    if all || own.stroke_opacity != parent.stroke_opacity { l.stroke_opacity = own.stroke_opacity }
+    if all || own.stroke_width != parent.stroke_width { l.stroke_width = s.px(own.stroke_width, l.diagonal()).max(0.0) }
+    if all || own.fill_even_odd != parent.fill_even_odd { l.even_odd = own.fill_even_odd }
+    if all || own.visibility != parent.visibility { l.visible = own.visibility == .Visible }
+    if all || own.line_ends != parent.line_ends { l.ends = own.line_ends }
+    if all || own.line_corners != parent.line_corners { l.corners = own.line_corners }
+    if all || own.miter_limit != parent.miter_limit { l.miter_limit = own.miter_limit }
+    if all || own.dashes != parent.dashes { l.dashes = own.dashes }
+    if all || own.dash_offset != parent.dash_offset { l.dash_offset = own.dash_offset }
+    if all || own.marker_start != parent.marker_start { l.markers[0] = own.marker_start }
+    if all || own.marker_mid != parent.marker_mid { l.markers[1] = own.marker_mid }
+    if all || own.marker_end != parent.marker_end { l.markers[2] = own.marker_end }
+    if all || own.text_anchor != parent.text_anchor { l.anchor = own.text_anchor }
+    if all || own.baseline != parent.baseline { l.baseline = own.baseline }
+    if all || own.paint_order != parent.paint_order { l.order = own.paint_order }
+    if all || own.extra.kept != parent.extra.kept { l.crisp = s.word_of(own, .ShapeRendering) is "crispedges" | "optimizespeed" }
+    l.fixed = own.fixed_stroke
+    if l.fill is .ContextFill { l.fill = around.context.0 } else if l.fill is .ContextStroke { l.fill = around.context.1 }
+    if l.stroke is .ContextFill { l.stroke = around.context.0 } else if l.stroke is .ContextStroke { l.stroke = around.context.1 }
+    if !all {
+        l.fill = l.asked(s, own.fill_text, l.fill, around.fill, page)
+        l.stroke = l.asked(s, own.stroke_text, l.stroke, around.stroke, page)
+    }
+    l
+}
+
+/// What a paint that is written as `text` is where a `use` put it, with the colour and the custom properties there. `own` is what
+/// it is where the element itself is.
+priv fn Look.asked(l: Look, s: css.Css, text: u32, own: css.Paint, around: css.Paint, page: Option<(view css.Css, u32)>) -> css.Paint {
+    if text is 0 | css.SAID | css.CURRENT_AROUND { return own }
+    if text == css.CURRENT { return .Color(l.color) }
+    let v = if page is .Some((p, vars)) { p.filled(vars, s.strings[text]) } else { s.filled(l.vars, s.strings[text]) }
+    if v == "" { return around }
+    if v == "none" { return .None }
+    if color_text(v, l.color) is .Some(c) { .Color(c) } else { own }
+}
+
+priv fn same_paint(a: css.Paint, b: css.Paint) -> bool {
+    match a {
+        .None => b is .None
+        .Color(x) => if b is .Color(y) { x == y } else { false }
+        .Url(x) => if b is .Url(y) { x == y } else { false }
+        .ContextFill => b is .ContextFill
+        .ContextStroke => b is .ContextStroke
+    }
+}
+
+/// What percentages refer to that are neither across nor down.
+priv fn Look.diagonal(l: Look) -> f32 { hypot(l.w, l.h) * 0.70710678 }
+
+/// The next `name: value` of a `style` attribute.
+// shortcut: a semicolon always ends one, also in a text or a URL, and rules don't count for sizes and places such as
+// `r`, until css knows these properties
+priv fn declaration(text: str, mut at: u64) -> Option<(view str, view str)> from { text } {
+    while at < text.len() {
+        let end = text.find_from(";", at) ?? text.len()
+        let part: view str = text[at..end]
+        at = std.num.min(end + 1, text.len())
+        if (try part.find(":")).ok() is .Some(colon) {
+            return .Some((std.text.trim_view(part[..colon]), std.text.trim_view(part[colon + 1..])))
+        }
+    }
+    .None
+}
+
+/// What an element itself says about a property, in its `style` or as an attribute.
+priv fn own_value(d: dom.Dom, n: dom.NodeId, name: str) -> Option<view str> from { d } {
+    if d.shown(n, "style") is .Some(text) {
+        let at: u64 = 0
+        while declaration(text, mut at) is .Some(p) { if p.0 == name { return .Some(p.1) } }
+    }
+    d.shown(n, name)
+}
+
+/// The length in an attribute.
+priv fn size_of(d: dom.Dom, n: dom.NodeId, name: str, whole: f32, em: f32) -> Option<f32> {
+    if d.shown(n, name) is .Some(text) { length(text, whole, em) } else { .None }
+}
+
+/// The transform of an element. `<animateMotion>` moves all of that.
+priv fn own_matrix(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, mut left: i64) -> Matrix {
+    if d.moved_to(n, "motion") is .Some(way) { return (transform_list(way) ?? IDENTITY).after(still_matrix(d, s, n, l, mut left)) }
+    still_matrix(d, s, n, l, mut left)
+}
+
+priv fn still_matrix(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, mut left: i64) -> Matrix {
+    let own = s.style(n)
+    let moved = d.moved_to(n, "transform")
+    if own.transform == 0 && moved.is_none() { return IDENTITY }
+    let box = own_frame(d, s, n, l, mut left)
+    let (x, y) = (box.x + s.px(own.origin_x, box.w), box.y + s.px(own.origin_y, box.h))
+    if moved is .Some(text) { return Matrix { e: x, f: y, ..IDENTITY }.after(transform_list(text) ?? IDENTITY).after(Matrix { e: -x, f: -y, ..IDENTITY }) }
+    if own.offset != 0 { return s.matrix_on_way(own, x, y, box.w, box.h, way_of(d, s, own, n, Rect { x: 0.0, y: 0.0, w: l.w, h: l.h }, SQUARE, box, (0.0, 0.0))) }
+    Matrix { e: x, f: y, ..IDENTITY }.after(s.matrix(own, box.w, box.h)).after(Matrix { e: -x, f: -y, ..IDENTITY })
+}
+
+/// Whether a child of a group shows there.
+priv fn shows_in(d: dom.Dom, s: css.Css, n: dom.NodeId, at: dom.NodeId) -> bool {
+    d.is_element(at) && !is_unseen(d.tag_name(at)) && s.style(at).display != .None && !is_for_others(d, at) && (d.tag_name(n) != "switch" || at == switched(d, n, true))
+}
+
+/// What percentages in the transform of an element, and the origin of it, refer to.
+priv fn own_frame(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, mut left: i64) -> Rect {
+    let view = Rect { x: 0.0, y: 0.0, w: l.w, h: l.h }
+    let how = s.style(n).transform_box
+    if how == .ViewBox { view } else { shapes_in(d, s, n, l, mut left, how is .StrokeBox | .BorderBox) ?? Rect { w: 0.0, h: 0.0, ..view } }
+}
+
+/// The rectangle around the shapes in an element, in its own coordinates. `stroked`: with their lines.
+// shortcut: no text and no `use`; pass fonts along when a page turns those around their middle. Lines go as far as they are wide,
+// though sharp corners stick out more
+priv fn shapes_in(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, mut left: i64, stroked: bool = false) -> Option<Rect> {
+    left -= 1
+    if left < 0 || l.depth >= MAX_DEPTH { return .None }
+    if d.tag_name(n) is "image" | "foreignObject" { return .Some(sized(d, s, Map.new(), n, l)) }
+    if shape_of(d, s, n, d.tag_name(n), l, s.style(n).font_size, mut left) is .Some(path) {
+        return if path.commands.is_empty() { .None } else { .Some(path.extent().grow(if stroked && !l.fixed && !(l.stroke is .None) { l.stroke_width * 0.5 } else { 0.0 })) }
+    }
+    let out: Option<Rect> = .None
+    for at in d.children(n) {
+        if !shows_in(d, s, n, at) { continue }
+        let own = look_at(d, s, at, l)
+        if shapes_in(d, s, at, own, mut left, stroked) is .Some(r) { out = joined(out, own_matrix(d, s, at, own, mut left).bounds(r)) }
+    }
+    out
+}
+
+// --- Shapes -------------------------------------------------------------------------------------
+
+/// The outline of an element that is a shape. Empty when a size is missing or makes no sense.
+priv fn shape_of(d: dom.Dom, s: css.Css, n: dom.NodeId, name: str, l: Look, em: f32, mut left: i64) -> Option<Path> {
+    let p = Path.new()
+    let own = s.shape(n)
+    match name {
+        "path" => {
+            let text: view str = if own.d is .Some(i) { s.strings[i] } else { d.shown(n, "d") ?? return .Some(p) }
+            left -= text.len().to_i64() / 100
+            return .Some(path_data(text))
+        }
+        "rect" => {
+            let r = Rect {
+                x: place_of(d, s, n, own.x, "x", l.w, em) ?? 0.0, y: place_of(d, s, n, own.y, "y", l.h, em) ?? 0.0,
+                w: place_of(d, s, n, set_size(s.style(n).width), "width", l.w, em) ?? 0.0, h: place_of(d, s, n, set_size(s.style(n).height), "height", l.h, em) ?? 0.0,
+            }
+            let (rx, ry) = radii_of(d, s, n, l, em)
+            if r.is_empty() { return .Some(p) }
+            if rx > 0.0 && ry > 0.0 { p.add_rounded(r, Radii { x: [rx.min(r.w * 0.5); 4], y: [ry.min(r.h * 0.5); 4] }) } else { p.add_rect(r) }
+        }
+        "circle" | "ellipse" => {
+            let (cx, cy) = (place_of(d, s, n, own.cx, "cx", l.w, em) ?? 0.0, place_of(d, s, n, own.cy, "cy", l.h, em) ?? 0.0)
+            let r = place_of(d, s, n, own.r, "r", l.diagonal(), em) ?? 0.0
+            let (rx, ry) = if name == "circle" { (r, r) } else { radii_of(d, s, n, l, em) }
+            if rx > 0.0 && ry > 0.0 {
+                // Dashes start on the right.
+                p.add_ellipse(cx, cy, rx, ry)
+            }
+        }
+        "line" => {
+            p.move_to(size_of(d, n, "x1", l.w, em) ?? 0.0, size_of(d, n, "y1", l.h, em) ?? 0.0)
+            p.line_to(size_of(d, n, "x2", l.w, em) ?? 0.0, size_of(d, n, "y2", l.h, em) ?? 0.0)
+        }
+        "polyline" | "polygon" => {
+            let v = numbers(d.shown_or_empty(n, "points"))
+            left -= v.len().to_i64() / 20
+            let i: u64 = 0
+            while i + 1 < v.len() {
+                if i == 0 { p.move_to(v[0], v[1]) } else { p.line_to(v[i], v[i + 1]) }
+                i += 2
+            }
+            if name == "polygon" && i > 0 { p.close() }
+        }
+        _ => return .None
+    }
+    .Some(p)
+}
+
+/// `rx` and `ry`. One that is missing or makes no sense is like the other.
+priv fn radii_of(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, em: f32) -> (f32, f32) {
+    let own = s.shape(n)
+    let (rx, ry) = (place_of(d, s, n, own.rx, "rx", l.w, em) ?? -1.0, place_of(d, s, n, own.ry, "ry", l.h, em) ?? -1.0)
+    ((if rx < 0.0 { ry } else { rx }).max(0.0), (if ry < 0.0 { rx } else { ry }).max(0.0))
+}
+
+priv fn draw_shape(
+    mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, path: Path, l: Look, opacity: f32,
+) {
+    if !l.visible || path.commands.is_empty() { return }
+    for k in 0..3u8 {
+        match if l.order == 0 { k } else { l.order >> (k * 2) & 3 } {
+            0 => fill_shape(mut c, d, s, mut fonts, mut walk, n, path, l, opacity)
+            1 => draw_line(mut c, d, s, mut fonts, mut walk, n, path, l, opacity)
+            _ => draw_markers(mut c, d, s, mut fonts, mut walk, n, path, l)
+        }
+    }
+}
+
+priv fn fill_shape(
+    mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, path: Path, l: Look, opacity: f32,
+) {
+    let rule: FillRule = if l.even_odd { .EvenOdd } else { .NonZero }
+    if brush_of(d, s, n, path, l, l.fill, l.fill_opacity * opacity, mut walk.left) is .Some(ink) {
+        if c.on_paper() { return c.write_path(path, rule, ink.0, ink.1) }
+        let own = c.toned_shape(path, rule, ink.0)
+        let brush: view Brush = if own.is_empty() { ink.0 } else { own[0] }
+        c.raster.crisp = l.crisp
+        if load(mut c, path) { fill_as(mut c, rule, brush, ink.1, mut walk.left) }
+        c.raster.crisp = false
+    } else if l.fill is .Url(i) && pattern_at(d, s, n, s.strings[i], l) is .Some(pattern) {
+        c.save()
+        c.clip_path(path, rule)
+        draw_pattern(mut c, d, s, mut fonts, mut walk, pattern, l.box ?? path.extent(), l, l.fill_opacity * opacity)
+        c.restore()
+    }
+}
+
+/// Goes along a shape with the pen.
+priv fn draw_line(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, path: Path, l: Look, opacity: f32) {
+    if !(l.stroke_width > 0.0) { return }
+    let pen = stroke_of(d, s, n, path, l)
+    // Without soft edges, what is thinner than a pixel is as wide as one, and fainter.
+    let thin = if l.crisp { (pen.width * (if l.fixed { walk.scale } else { c.now.matrix.scale() })).clamp(1.0e-6, 1.0) } else { 1.0 }
+    pen.width /= thin
+    let much = l.stroke_opacity * opacity * thin
+    let pattern = if l.stroke is .Url(i) { pattern_at(d, s, n, s.strings[i], l) } else { Option<dom.NodeId>.None }
+    let ink = brush_of(d, s, n, path, l, l.stroke, much, mut walk.left)
+    if ink.is_none() && pattern.is_none() { return }
+    if c.on_paper() && !(ink is .Some((.Color(_), _))) {
+        let area = c.now.clip
+        c.push_aside(area)
+        draw_line(mut c, d, s, mut fonts, mut walk, n, path, l, opacity)
+        return c.pop_aside()
+    }
+    c.raster.crisp = l.crisp
+    defer c.raster.crisp = false
+    let loaded = if l.fixed {
+        // The shape as it is on the canvas, for a pen that nothing in the drawing makes larger or smaller.
+        let m = c.now.matrix
+        let flat = Path.new()
+        flat.add_path(path, m)
+        pen.width *= walk.scale
+        pen.dash_offset *= walk.scale
+        for v in mut pen.dashes { v *= walk.scale }
+        c.now.matrix = IDENTITY
+        let done = if c.on_paper() { if ink is .Some(x) { c.stroke_path(flat, pen, x.0) }; false } else { load_stroke(mut c, flat, pen) }
+        c.now.matrix = m
+        done
+    } else if c.on_paper() { if ink is .Some(x) { c.stroke_path(path, pen, x.0) }; false } else { load_stroke(mut c, path, pen) }
+    if !loaded { return }
+    if ink is .Some(x) {
+        let own = c.toned_brush(path.bounds(), x.0)
+        let brush: view Brush = if own.is_empty() { x.0 } else { own[0] }
+        return fill_as(mut c, .NonZero, brush, x.1, mut walk.left)
+    }
+    c.save()
+    c.clip_loaded()
+    if pattern is .Some(tiles) { draw_pattern(mut c, d, s, mut fonts, mut walk, tiles, l.box ?? path.extent(), l, much) }
+    c.restore()
+}
+
+/// The pen that goes along a shape.
+priv fn stroke_of(d: dom.Dom, s: css.Css, n: dom.NodeId, path: Path, l: Look) -> Stroke {
+    let stroke = Stroke {
+        width: l.stroke_width, miter_limit: l.miter_limit, dashes: [s.px(v, l.diagonal()) for v in s.dashes[l.dashes]], dash_offset: s.px(l.dash_offset, l.diagonal()),
+        cap: match l.ends { .Butt => .Butt, .Round => .Round, .Square => .Square }, join: match l.corners { .Round => .Round, .Bevel => .Bevel, _ => .Miter },
+    }
+    if stroke.dashes.is_empty() { return stroke }
+    // Whoever writes down how long the path is counts dashes in that measure.
+    let long = size_of(d, n, "pathLength", 1.0, 1.0) ?? -1.0
+    // Every dash is longer than that.
+    if long == 0.0 { stroke.dashes.clear() }
+    if long > 0.0 {
+        let k = path.length() / long
+        for v in mut stroke.dashes { v *= k }
+        stroke.dash_offset *= k
+    }
+    stroke
+}
+
+/// Draws arrowheads and the like at the corners of a line.
+priv fn draw_markers(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, path: Path, l: Look) {
+    if l.markers == [0; 3] { return }
+    let spots = path.corners()
+    for i in 0..spots.len() {
+        let which: u64 = if i == 0 { 0 } else if i + 1 == spots.len() { 2 } else { 1 }
+        if l.markers[which] == 0 { continue }
+        let marker = linked_to(d, s, n, s.strings[l.markers[which]])
+        if marker.is_none() || !d.is_element(marker) || d.tag_name(marker) != "marker" || walk.open.contains(marker) { continue }
+        walk.left -= 1
+        if walk.left < 0 { return }
+        let own = look_at(d, s, marker, Look { context: (l.fill, l.stroke), ..plain_look(l.w, l.h, l.depth) })
+        let box = Rect {
+            x: 0.0, y: 0.0, w: size_of(d, marker, "markerWidth", l.w, 16.0) ?? 3.0, h: size_of(d, marker, "markerHeight", l.h, 16.0) ?? 3.0,
+        }
+        // The point that sits on the corner is in the coordinates of what is inside.
+        let .Some((place, inside)) = view_of(d, marker, own, box) else { continue }
+        let (x, y) = place.apply(size_of(d, marker, "refX", inside.w, 16.0) ?? 0.0, size_of(d, marker, "refY", inside.h, 16.0) ?? 0.0)
+        let (dx, dy) = spots[i].turned(d.shown_or_empty(marker, "orient"), i == 0)
+        let k = if d.shown_or_empty(marker, "markerUnits") == "userSpaceOnUse" { 1.0f32 } else if l.fixed { l.stroke_width * walk.scale / c.now.matrix.scale().max(1.0e-6) } else { l.stroke_width }
+        walk.open.push(marker)
+        c.save()
+        c.transform(Matrix { a: dx * k, b: dy * k, c: -dy * k, d: dx * k, e: spots[i].x, f: spots[i].y })
+        c.translate(-x, -y)
+        draw_view(mut c, d, s, mut fonts, mut walk, marker, own, box, !(s.style(marker).overflow_x is .Visible))
+        c.restore()
+        walk.open.truncate(walk.open.len() - 1)
+    }
+}
+
+/// Where a marker points to that is asked to `orient` itself.
+priv fn Spot.turned(spot: Spot, orient: str, first: bool) -> (f32, f32) {
+    if orient == "auto-start-reverse" && first { return (-spot.dx, -spot.dy) }
+    if orient == "auto" || orient == "auto-start-reverse" { return (spot.dx, spot.dy) }
+    let at: u64 = 0
+    let angle = (number(orient, mut at) ?? 0.0) * match orient[at..] { "rad" => 1.0, "turn" => std.f32.PI * 2.0, "grad" => std.f32.PI / 200.0, _ => std.f32.PI / 180.0 }
+    (angle.cos(), angle.sin())
+}
+
+/// Fills the shape in the raster with a brush that has a transform of its own.
+priv fn fill_as(mut c: Canvas, rule: FillRule, brush: Brush, m: Matrix, mut left: i64) {
+    left -= cost(c.raster)
+    let before = c.now.matrix
+    c.now.matrix = before.after(m)
+    fill_raster(mut c, rule, brush)
+    c.now.matrix = before
+}
+
+/// What it takes to fill the shape in the raster.
+priv fn cost(r: Raster) -> i64 { r.width.to_i64() * r.height.to_i64() / 5000 + (r.crossed * 0.01).to_i64() }
+
+// --- Paint and clips ----------------------------------------------------------------------------
+
+/// What `fill` or `stroke` stands for on this shape: a brush, and the transform it needs.
+priv fn brush_of(
+    d: dom.Dom, s: css.Css, n: dom.NodeId, path: Path, l: Look, paint: css.Paint, opacity: f32, mut left: i64,
+) -> Option<(Brush, Matrix)> {
+    match paint {
+        .None | .ContextFill | .ContextStroke => .None
+        .Color(k) => .Some((.Color(faded(k, opacity)), IDENTITY))
+        .Url(i) => {
+            let link: view str = s.strings[i]
+            if gradient_of(d, s, linked_to(d, s, n, link), path, l, opacity, mut left) is .Some(brush) { return .Some(brush) }
+            // The colour behind the address, if there is no pattern either.
+            let at = link.find_byte_from(0, { c => c == ' ' }) ?? return .None
+            if pattern_at(d, s, n, link, l) is .Some(_) { return .None }
+            .Some((.Color(faded(color_text(link[at + 1..], l.color)?, opacity)), IDENTITY))
+        }
+    }
+}
+
+priv fn faded(k: css.Color, opacity: f32) -> css.Color {
+    css.Color { rgba: k.rgba & 0xFFFF_FF00 | ((k.rgba & 255).to_f32() * part(opacity) + 0.5).to_u32() }
+}
+
+/// A `<linearGradient>` or `<radialGradient>` for a shape.
+priv fn gradient_of(
+    d: dom.Dom, s: css.Css, n: dom.NodeId, path: Path, l: Look, opacity: f32, mut left: i64,
+) -> Option<(Brush, Matrix)> {
+    if n.is_none() || !d.is_element(n) { return .None }
+    let name = d.tag_name(n)
+    if name != "linearGradient" && name != "radialGradient" { return .None }
+    let chain = chain_from(d, n)
+    let ramp = Ramp { stops: [], spread: match said(d, chain, "spreadMethod") ?? "" { "repeat" => .Repeat, "reflect" => .Reflect, _ => .Pad } }
+    let last: Option<(f32, css.Wide, f32)> = .None
+    for g in chain {
+        if !ramp.stops.is_empty() { break }
+        for at in d.children(g) {
+            left -= 1
+            if left < 0 || !d.is_element(at) || d.tag_name(at) != "stop" { continue }
+            let own = s.style(at)
+            let (to, color, much) = (part(size_of(d, at, "offset", 1.0, 1.0) ?? 0.0), s.wide(own.stop_color), part(own.stop_opacity) * opacity)
+            // Colours such as oklch() mix in Oklab, as in CSS.
+            if last is .Some((from, before, was)) && !(before.legacy && color.legacy) {
+                let (a, b) = (before.to(.Oklab), color.to(.Oklab))
+                for i in 1..16u32 {
+                    let t = i.to_f32() / 16.0
+                    ramp.add_stop(from + (to - from) * t, faded(css.mix(a, b, t.to_f64(), .Shorter).color(), was + (much - was) * t))
+                }
+            }
+            ramp.add_stop(to, faded(own.stop_color, much))
+            last = .Some((to, color, much))
+        }
+    }
+    // In shares of the shape's own box, unless it says otherwise.
+    let own_box = (said(d, chain, "gradientUnits") ?? "") != "userSpaceOnUse"
+    let (w, h) = if own_box { (1.0f32, 1.0f32) } else { (l.w, l.h) }
+    let m = transform_said(d, s, chain, "gradientTransform", l)
+    if m.det() == 0.0 { return .None }
+    if own_box {
+        let b = l.box ?? path.extent()
+        if b.is_empty() { return .None }
+        m = Matrix { a: b.w, b: 0.0, c: 0.0, d: b.h, e: b.x, f: b.y }.after(m)
+    }
+    if name == "linearGradient" {
+        return .Some((.Linear {
+            x0: length(said(d, chain, "x1") ?? "0", w, 16.0) ?? 0.0, y0: length(said(d, chain, "y1") ?? "0", h, 16.0) ?? 0.0,
+            x1: length(said(d, chain, "x2") ?? "100%", w, 16.0) ?? 0.0, y1: length(said(d, chain, "y2") ?? "0", h, 16.0) ?? 0.0, ramp: move ramp,
+        }, m))
+    }
+    let (cx, cy) = (length(said(d, chain, "cx") ?? "50%", w, 16.0) ?? 0.0, length(said(d, chain, "cy") ?? "50%", h, 16.0) ?? 0.0)
+    let size = if own_box { 1.0 } else { l.diagonal() }
+    .Some((.Radial {
+        x0: length(said(d, chain, "fx") ?? "", w, 16.0) ?? cx, y0: length(said(d, chain, "fy") ?? "", h, 16.0) ?? cy,
+        r0: length(said(d, chain, "fr") ?? "0", size, 16.0) ?? 0.0, x1: cx, y1: cy, r1: length(said(d, chain, "r") ?? "50%", size, 16.0) ?? 0.0,
+        squash: 1.0, ramp: move ramp,
+    }, m))
+}
+
+/// SVG, fonts and canvases mix colours and opacities apart, `Ramp` together. Steps between two stops of different opacity
+/// make up for it.
+pub fn Ramp.add_stop(mut r: Ramp, at: f32, color: css.Color) {
+    let b = color.exact()
+    if !r.stops.is_empty() {
+        let (from, a) = r.stops[r.stops.len() - 1]
+        if a[3] != b[3] {
+            for i in 1..16u32 {
+                let t = i.to_f32() / 16.0
+                r.stops.push((from + (at - from) * t, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]))
+            }
+        }
+    }
+    r.stops.push((at, b))
+}
+
+/// A gradient or pattern, and those it links to: they say what it doesn't say itself.
+priv fn chain_from(d: dom.Dom, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = [n]
+    while out.len() < 16 {
+        let next = linked(d, out[out.len() - 1])
+        if next.is_none() || !d.is_element(next) { break }
+        out.push(next)
+    }
+    out
+}
+
+/// The transform of the first of these elements that has one.
+priv fn transform_said(d: dom.Dom, s: css.Css, chain: Vec<dom.NodeId>, name: str, l: Look) -> Matrix {
+    for n in chain {
+        if s.style(n).transform != 0 && d.moved_to(n, name).is_none() { return s.matrix(s.style(n), l.w, l.h) }
+        let text = d.shown_or_empty(n, name)
+        if text.trim() != "" && transform_list(text) is .Some(m) { return m }
+    }
+    IDENTITY
+}
+
+/// The first of these elements that has the attribute decides.
+priv fn said(d: dom.Dom, chain: Vec<dom.NodeId>, name: str) -> Option<view str> from { d } {
+    for n in chain { if d.shown(n, name) is .Some(v) { return .Some(v) } }
+    .None
+}
+
+/// The `<pattern>` that a fill names, if it is one with something in it.
+priv fn pattern_at(d: dom.Dom, s: css.Css, n: dom.NodeId, id: str, l: Look) -> Option<dom.NodeId> {
+    let p = linked_to(d, s, n, id)
+    if p.is_none() || !d.is_element(p) || d.tag_name(p) != "pattern" { return .None }
+    let chain = chain_from(d, p)
+    if !chain.any({ x => d.children(x).any { y => d.is_element(y) } }) || transform_said(d, s, chain, "patternTransform", l).det() == 0.0 { return .None }
+    .Some(p)
+}
+
+/// Covers what the clip shows with the tiles of a pattern, for a shape in the box `b`.
+priv fn draw_pattern(
+    mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, pattern: dom.NodeId, b: Rect, l: Look, opacity: f32,
+) {
+    let chain = chain_from(d, pattern)
+    let .Some(source) = chain.find({ n => d.children(n).any { x => d.is_element(x) } }) else { return }
+    // In shares of the shape's own box, unless it says otherwise.
+    let own_box = (said(d, chain, "patternUnits") ?? "") != "userSpaceOnUse"
+    let (w, h) = if own_box { (1.0f32, 1.0f32) } else { (l.w, l.h) }
+    let tile = Rect {
+        x: length(said(d, chain, "x") ?? "0", w, 16.0) ?? 0.0, y: length(said(d, chain, "y") ?? "0", h, 16.0) ?? 0.0,
+        w: length(said(d, chain, "width") ?? "0", w, 16.0) ?? 0.0, h: length(said(d, chain, "height") ?? "0", h, 16.0) ?? 0.0,
+    }
+    if own_box { tile = Rect { x: b.x + tile.x * b.w, y: b.y + tile.y * b.h, w: tile.w * b.w, h: tile.h * b.h } }
+    if tile.is_empty() || walk.open.contains(source) { return }
+    let look = look_at(d, s, source, plain_look(l.w, l.h, l.depth))
+    let place = if (said(d, chain, "patternContentUnits") ?? "") == "objectBoundingBox" { Matrix { a: b.w, d: b.h, ..IDENTITY } } else { IDENTITY }
+    if chain.find({ n => view_box(d, n).is_some() }) is .Some(n) {
+        let .Some((view, inside)) = view_of(d, n, look, Rect { x: 0.0, y: 0.0, ..tile }) else { return }
+        place = view
+        look = inside
+    }
+    c.save()
+    defer c.restore()
+    c.transform(transform_said(d, s, chain, "patternTransform", l))
+    // One tile in as many pixels as it has on the canvas, but whole ones, so that tiles leave no gaps.
+    let m = c.now.matrix
+    let (across, down) = ((tile.w * hypot(m.a, m.b)).round().max(1.0).min(4096.0), (tile.h * hypot(m.c, m.d)).round().max(1.0).min(4096.0))
+    let (kx, ky) = (across / tile.w, down / tile.h)
+    let one = Canvas.new(across.to_u32(), down.to_u32())
+    one.lie_on(c, c.clip_bounds())
+    one.transform(Matrix { a: kx, d: ky, ..IDENTITY }.after(place))
+    walk.open.push(source)
+    draw_children(mut one, d, s, mut fonts, mut walk, source, look)
+    walk.open.truncate(walk.open.len() - 1)
+    let r = c.clip_bounds()
+    let (x0, y0) = (((r.x - tile.x) * kx).floor(), ((r.y - tile.y) * ky).floor())
+    let (wide, high) = (((r.x + r.w - tile.x) * kx).ceil() - x0, ((r.y + r.h - tile.y) * ky).ceil() - y0)
+    walk.left -= (wide * high / 5000.0).to_i64()
+    if !(wide > 0.0 && high > 0.0) || c.pave(one.bitmap, tile, opacity) || wide * high > 16.0e6 { return }
+    let sheet = one.bitmap.tiled(x0.to_i64(), y0.to_i64(), wide.to_u32(), high.to_u32())
+    let to = Rect { x: tile.x + x0 / kx, y: tile.y + y0 / ky, w: wide / kx, h: high / ky }
+    c.draw_bitmap(sheet, sheet.area().rect(), to, opacity, false)
+}
+
+/// Draws what an `<image>` shows, as large as fits into its box.
+priv fn draw_picture(mut c: Canvas, d: dom.Dom, s: css.Css, walk: Walk, n: dom.NodeId, l: Look, own: css.Style) {
+    let .Some(b) = walk.pictures.get_view(n.i) else { return }
+    if !l.visible { return }
+    let ((w, h), way) = (size_shown(b, own), way_shown(b, own))
+    let box = sized(d, s, walk.pictures, n, l)
+    if box.is_empty() || !(w > 0.0 && h > 0.0) { return }
+    let how = d.shown_or_empty(n, "preserveAspectRatio")
+    if how.contains("slice") { c.clip_rect(box) }
+    let whole = Rect { x: 0.0, y: 0.0, w, h }
+    c.transform(fit_view(whole, box, how))
+    if way > 1 {
+        c.transform(Matrix { a: w, d: h, ..IDENTITY }.after(turned_back(way)))
+        whole = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    }
+    c.draw_bitmap(b, b.area().rect(), whole, 1.0, own.image_rendering is .Pixelated | .CrispEdges)
+}
+
+/// Which way a picture lies, as cameras write it down, unless the page turns it itself.
+priv fn way_shown(b: Bitmap, own: css.Style) -> u8 { if own.unturned && !b.secret { b.turned } else { 1 } }
+
+/// How large a picture is by itself.
+priv fn size_shown(b: Bitmap, own: css.Style) -> (f32, f32) {
+    let (w, h) = (b.width.to_f32() / b.density.max(0.01), b.height.to_f32() / b.density.max(0.01))
+    if way_shown(b, own) > 4 { (h, w) } else { (w, h) }
+}
+
+/// Clips to what the `clip-path` of an element leaves of it, if there is one.
+priv fn clip_to(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look) {
+    let own = s.style(n).clip_path
+    if own == 0 { return }
+    if s.clips[own].shape is .Url(address) {
+        if walk.files is .Some(files) && files.part(s, address, "clipPath") is .Some(file) {
+            let box = shapes_in(d, s, n, l, mut walk.left)
+            let inside = Walk { left: walk.left, open: [], pictures: file.pictures, scale: walk.scale }
+            clip_with(mut c, file.d, file.c, mut fonts, mut inside, file.d.target, box, IDENTITY, l)
+            walk.left = inside.left
+            return
+        }
+        let clip = named(d, s, n, s.strings[address])
+        if is_clip(d, s, clip) && !is_plain(d, s, clip) {
+            let box = shapes_in(d, s, n, l, mut walk.left)
+            return clip_with(mut c, d, s, mut fonts, mut walk, clip, box, IDENTITY, l)
+        }
+    }
+    let .Some((path, rule)) = clip_of(d, s, n, l, mut walk.left) else { return }
+    // Most clips are just a box, which needs no mask.
+    if path.as_rect() is .Some(r) {
+        c.clip_rect(r)
+    } else {
+        c.clip_path(path, rule)
+        walk.left -= cost(c.raster)
+    }
+}
+
+/// Clips a box of the page to what the `<clipPath>` with this address leaves of it, if there is one.
+/// `zoom`: how large a pixel in there is.
+pub fn Canvas.clip_by(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, n: dom.NodeId, address: str, r: Rect, zoom: f32) {
+    let clip = named(d, s, n, address)
+    if !is_clip(d, s, clip) { return }
+    let none: Map<u32, Bitmap> = Map.new()
+    let walk = Walk { left: MAX_WORK, open: [], pictures: none }
+    let (l, place) = (plain_look(r.w / zoom, r.h / zoom, 0), Matrix { a: zoom, d: zoom, e: r.x, f: r.y, ..IDENTITY })
+    if !is_plain(d, s, clip) { clip_with(mut c, d, s, mut fonts, mut walk, clip, .Some(r), place, l) } else if clip_element(d, s, clip, .Some(r), place, l, mut walk.left) is .Some(x) { c.clip_path(x.0, x.1) }
+}
+
+priv fn is_clip(d: dom.Dom, s: css.Css, n: dom.NodeId) -> bool { n.is_some() && d.is_element(n) && d.tag_name(n) == "clipPath" && !is_unshown(d, s, n) }
+
+/// Whether something with `display: none` holds it. A clip or a mask there takes nothing away in Chrome, whatever the standard says, and pages put whole sheets
+/// of icons there. Only a `<g>` keeps what is in it.
+priv fn is_unshown(d: dom.Dom, s: css.Css, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if s.style(at).display == .None && d.tag_name(at) != "g" { return true }
+        at = d.parent_element(at)
+    }
+    false
+}
+
+/// Whether what is in a `<clipPath>` makes one outline, as in most of them: nothing in it is clipped itself, and nothing can take
+/// away from another shape.
+priv fn is_plain(d: dom.Dom, s: css.Css, clip: dom.NodeId) -> bool {
+    if s.style(clip).clip_path != 0 { return false }
+    let (count, turns) = (0u32, false)
+    for at in d.children(clip) {
+        if !d.is_element(at) || s.style(at).display == .None { continue }
+        let own = s.style(at)
+        if own.visibility != .Visible || own.clip_path != 0 || d.tag_name(at) is "use" | "text" { return false }
+        count += 1
+        turns = turns || own.clip_even_odd || d.tag_name(at) is "path" | "polygon" | "polyline"
+    }
+    count < 2 || !turns
+}
+
+/// Clips to a `<clipPath>` by drawing its shapes, each with its own rule and clip, and its text. `box` is around what gets clipped,
+/// and `user` leads to it from the coordinates that it has itself.
+priv fn clip_with(
+    mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, clip: dom.NodeId, box: Option<Rect>, user: Matrix, l: Look,
+) {
+    if walk.open.contains(clip) { return }
+    walk.open.push(clip)
+    defer walk.open.truncate(walk.open.len() - 1)
+    // One that is clipped itself: by the same box.
+    if s.clips[s.style(clip).clip_path].shape is .Url(address) {
+        let next = named(d, s, clip, s.strings[address])
+        if is_clip(d, s, next) { clip_with(mut c, d, s, mut fonts, mut walk, next, box, user, l) }
+    }
+    c.push_layer(1.0, [])
+    c.transform(clip_matrix(d, s, clip, box ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, user, l, mut walk.left))
+    for at in d.children(clip) {
+        walk.left -= 1
+        if walk.left < 0 || !d.is_element(at) || s.style(at).display == .None { continue }
+        c.save()
+        c.transform(own_matrix(d, s, at, l, mut walk.left))
+        clip_to(mut c, d, s, mut fonts, mut walk, at, l)
+        let target = at
+        if d.tag_name(at) == "use" {
+            target = linked(d, at)
+            c.translate(size_of(d, at, "x", l.w, 16.0) ?? 0.0, size_of(d, at, "y", l.h, 16.0) ?? 0.0)
+            if target.is_some() && d.is_element(target) {
+                c.transform(own_matrix(d, s, target, l, mut walk.left))
+                clip_to(mut c, d, s, mut fonts, mut walk, target, l)
+            }
+        }
+        if target.is_some() && d.is_element(target) {
+            let look = Look { fill: .Color(css.BLACK), grain: c.now.matrix.scale(), used: false, visible: s.style(target).visibility == .Visible, ..l }
+            if d.tag_name(target) == "text" {
+                let t = lines_of(d, s, mut fonts, target, look)
+                for r in mut t.runs { r.look = Look { visible: r.look.visible, ..look } }
+                draw_lines(mut c, d, s, mut fonts, mut walk, t, false)
+            } else if s.style(target).visibility == .Visible && shape_of(d, s, target, d.tag_name(target), l, s.style(target).font_size, mut walk.left) is .Some(path) {
+                c.fill_path(path, if s.style(target).clip_even_odd { .EvenOdd } else { .NonZero }, .Color(css.BLACK))
+            }
+        }
+        c.restore()
+    }
+    c.pop_mask(false)
+}
+
+/// From what is in a `<clipPath>` to the coordinates that `box` is in. Its own transform counts in those that `user` leads there from,
+/// also where all in it is a share of the box.
+priv fn clip_matrix(d: dom.Dom, s: css.Css, clip: dom.NodeId, box: Rect, user: Matrix, l: Look, mut left: i64) -> Matrix {
+    let own = user.after(own_matrix(d, s, clip, l, mut left))
+    if d.shown_or_empty(clip, "clipPathUnits") != "objectBoundingBox" { return own }
+    own.after((user.inverse() ?? IDENTITY).after(Matrix { a: box.w, d: box.h, e: box.x, f: box.y, ..IDENTITY }))
+}
+
+/// What the `clip-path` of an element, if any, leaves of it.
+priv fn clip_of(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, mut left: i64) -> Option<(Path, FillRule)> {
+    let own = s.style(n)
+    if own.clip_path == 0 { return .None }
+    let shape = s.clips[own.clip_path]
+    let .Url(address) = shape.shape else {
+        // One of css, for the box around what is there.
+        let box = match shape.area {
+            .ViewBox => Rect { x: 0.0, y: 0.0, w: l.w, h: l.h }
+            .FillBox | .ContentBox | .PaddingBox => shapes_in(d, s, n, l, mut left)?
+            _ => shapes_in(d, s, n, l, mut left, true)?
+        }
+        if box_clip(s, shape, box, SQUARE) is .Some((r, radii)) {
+            let path = Path.new()
+            path.add_rounded(r, radii)
+            return .Some((move path, .NonZero))
+        }
+        return outline_clip(s, shape, box)
+    }
+    let clip = named(d, s, n, s.strings[address])
+    let box = if clip.is_some() && d.shown_or_empty(clip, "clipPathUnits") == "objectBoundingBox" { shapes_in(d, s, n, l, mut left) } else { Option<Rect>.None }
+    clip_element(d, s, clip, box, IDENTITY, l, mut left)
+}
+
+/// About what the `<clipPath>` with this address leaves of a box of the page, or `None` when there is no such element.
+pub fn clip_outline(d: dom.Dom, s: css.Css, n: dom.NodeId, address: str, r: Rect, zoom: f32) -> Option<(Path, FillRule)> {
+    let left = MAX_WORK
+    clip_element(d, s, named(d, s, n, address), .Some(r), Matrix { a: zoom, d: zoom, e: r.x, f: r.y, ..IDENTITY }, plain_look(r.w / zoom, r.h / zoom, 0), mut left)
+}
+
+/// What a `<clipPath>` leaves of something that is in `box`, where `user` leads from its own coordinates.
+priv fn clip_element(d: dom.Dom, s: css.Css, clip: dom.NodeId, box: Option<Rect>, user: Matrix, l: Look, mut left: i64) -> Option<(Path, FillRule)> {
+    if !is_clip(d, s, clip) { return .None }
+    let all = Path.new()
+    let rule: FillRule = .NonZero
+    if box.is_none() && d.shown_or_empty(clip, "clipPathUnits") == "objectBoundingBox" { return .None }
+    let outer = clip_matrix(d, s, clip, box ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, user, l, mut left)
+    for at in d.children(clip) {
+        // shortcut: where these don't all belong to one outline, only `clip_with` is exact, and the mouse goes by this
+        left -= 1
+        if left < 0 || !d.is_element(at) || s.style(at).display == .None { continue }
+        let m = outer.after(own_matrix(d, s, at, l, mut left))
+        let target = at
+        if d.tag_name(at) == "use" {
+            target = linked(d, at)
+            if target.is_none() || !d.is_element(target) { continue }
+            m = m.after(Matrix { e: size_of(d, at, "x", l.w, 16.0) ?? 0.0, f: size_of(d, at, "y", l.h, 16.0) ?? 0.0, ..IDENTITY })
+            m = m.after(own_matrix(d, s, target, l, mut left))
+        }
+        let .Some(path) = shape_of(d, s, target, d.tag_name(target), l, 16.0, mut left) else { continue }
+        if s.style(target).clip_even_odd { rule = .EvenOdd }
+        all.add_path(path, m)
+    }
+    .Some((move all, rule))
+}
+
+/// Lets through only as much of an element as its masks do: `<mask>` elements, pictures and gradients.
+priv fn mask_with(
+    mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, name: str, l: Look,
+) {
+    let own = s.style(n).to_owned()
+    if !own.masked { return }
+    let layers = s.backgrounds[own.mask].clone()
+    let near = [if x.image is .Url(k) { named(d, s, n, s.strings[k]) } else { dom.NONE } for x in layers]
+    for i in 0..near.len() { if !is_mask(d, near[i]) || is_unshown(d, s, near[i]) { near[i] = dom.NONE } }
+    if near.any({ x => x.is_some() && (walk.open.contains(x) || d.is_inside(n, x)) }) { return }
+    // An address of the document without a `<mask>` says nothing.
+    let absent = [layers[i].image is .None || near[i].is_none() && layers[i].image is .Url(k) && (s.strings[k].starts_with("#") || is_lost(s, walk, k, layers.len())) for i in 0..layers.len()]
+    if absent.all({ x => x }) { return }
+    // Only some of them have to know it.
+    let is_free = layers.len() == 1 && near[0].is_some() && d.shown_or_empty(near[0], "maskUnits") == "userSpaceOnUse" && d.shown_or_empty(near[0], "maskContentUnits") != "objectBoundingBox"
+    let box = if is_free { Option<Rect>.None } else { shapes_in(d, s, n, l, mut walk.left) }
+    c.push_layer(1.0, [])
+    let bright = false
+    for i in 0..layers.len() {
+        let k = layers.len() - 1 - i
+        let layer = layers[k]
+        if layers.len() > 1 { c.push_layer(1.0, []) }
+        bright = layer.mode == .Luminance
+        let usual = layer.mode == .MatchSource
+        if near[k].is_some() {
+            bright = bright || usual && is_bright(s, near[k])
+            draw_mask(mut c, d, s, mut fonts, mut walk, near[k], box, l)
+        } else if layer.image is .Url(address) && walk.files is .Some(files) && files.part(s, address, "mask") is .Some(file) {
+            bright = bright || usual && is_bright(file.c, file.d.target)
+            let inside = Walk { left: walk.left, open: [], pictures: file.pictures, scale: walk.scale }
+            draw_mask(mut c, file.d, file.c, mut fonts, mut inside, file.d.target, box, l)
+            walk.left = inside.left
+        } else if !absent[k] {
+            let (place, area) = (mask_area(d, s, n, l, mut walk.left, layer.origin), mask_area(d, s, n, l, mut walk.left, layer.clip))
+            if layer.clip == .NoClip { area = c.clip_bounds() }
+            if walk.files is .Some(files) { layout.draw_layer(mut c, s, mut fonts, files, layer, place, area, own) } else { layout.draw_layer(mut c, s, mut fonts, layout.Images.new(), layer, place, area, own) }
+        }
+        // The lowest has nothing below that it could go together with.
+        if layers.len() > 1 { c.join_masks(if i == 0 { .Add } else { layer.composite }, bright) }
+    }
+    c.pop_mask(bright && layers.len() == 1)
+}
+
+/// Whether a picture isn't there that would be the only mask.
+priv fn is_lost(s: css.Css, walk: Walk, address: u32, count: u64) -> bool { count == 1 && !(walk.files is .Some(files) && !files.at(s.strings[address]).is_missing()) }
+
+/// What the edges of a box mean for something in a drawing.
+priv fn mask_area(d: dom.Dom, s: css.Css, n: dom.NodeId, l: Look, mut left: i64, which: css.BoxArea) -> Rect {
+    if which == .ViewBox { return Rect { x: 0.0, y: 0.0, w: l.w, h: l.h } }
+    shapes_in(d, s, n, l, mut left, !(which is .FillBox | .ContentBox | .PaddingBox)) ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+fn is_mask(d: dom.Dom, n: dom.NodeId) -> bool { n.is_some() && d.is_element(n) && d.tag_name(n) == "mask" }
+
+/// Whether a `<mask>` lets through as much as it is bright, and not as it is opaque.
+pub fn is_bright(s: css.Css, mask: dom.NodeId) -> bool { !s.shape(mask).mask_alpha }
+
+/// Draws a `<mask>` for something in `box`.
+priv fn draw_mask(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, mask: dom.NodeId, box: Option<Rect>, l: Look) {
+    walk.open.push(mask)
+    defer walk.open.truncate(walk.open.len() - 1)
+    c.save()
+    // It ends a tenth outside of the box unless it says where.
+    let shares = d.shown_or_empty(mask, "maskUnits") != "userSpaceOnUse"
+    let b: Option<Rect> = if shares { box } else { .Some(Rect { x: 0.0, y: 0.0, w: l.w, h: l.h }) }
+    if b is .Some(r) {
+        let at = [size_of(d, mask, name, if shares { 1.0 } else { whole }, 16.0) for (name, whole) in [("x", l.w), ("y", l.h), ("width", l.w), ("height", l.h)]]
+        let (kx, ky) = if shares { (r.w, r.h) } else { (1.0f32, 1.0f32) }
+        c.clip_rect(Rect {
+            x: r.x + if at[0] is .Some(v) { v * kx } else { -0.1 * r.w }, y: r.y + if at[1] is .Some(v) { v * ky } else { -0.1 * r.h },
+            w: if at[2] is .Some(v) { v * kx } else { 1.2 * r.w }, h: if at[3] is .Some(v) { v * ky } else { 1.2 * r.h },
+        })
+    }
+    clip_to(mut c, d, s, mut fonts, mut walk, mask, l)
+    mask_with(mut c, d, s, mut fonts, mut walk, mask, "mask", l)
+    if d.shown_or_empty(mask, "maskContentUnits") == "objectBoundingBox" { if box is .Some(r) { c.transform(Matrix { a: r.w, d: r.h, e: r.x, f: r.y, ..IDENTITY }) } }
+    draw_children(mut c, d, s, mut fonts, mut walk, mask, look_at(d, s, mask, plain_look(l.w, l.h, l.depth)))
+    c.restore()
+}
+
+/// The element that the address of a mask names in this document.
+pub fn mask_at(d: dom.Dom, s: css.Css, n: dom.NodeId, address: str) -> dom.NodeId {
+    let found = named(d, s, n, address)
+    if is_mask(d, found) { found } else { dom.NONE }
+}
+
+/// Draws a `<mask>` for a box of the page, whose coordinates start in its corner. `zoom`: how large a pixel in there is.
+pub fn Canvas.draw_mask_for(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, mask: dom.NodeId, r: Rect, zoom: f32) {
+    let walk = Walk { left: MAX_WORK, open: [], pictures, scale: hypot(c.now.matrix.a, c.now.matrix.b) }
+    c.save()
+    c.transform(Matrix { a: zoom, d: zoom, e: r.x, f: r.y, ..IDENTITY })
+    draw_mask(mut c, d, s, mut fonts, mut walk, mask, .Some(Rect { x: 0.0, y: 0.0, w: r.w / zoom, h: r.h / zoom }), plain_look(r.w / zoom, r.h / zoom, 0))
+    c.restore()
+}
+
+/// The rectangle that a path is, if it is one.
+fn Path.as_rect(p: Path) -> Option<Rect> {
+    if p.commands.len() < 4 || p.points.len() != 8 || p.commands[0] != .Move { return .None }
+    let v = p.points
+    let across = v[1] == v[3] && v[2] == v[4] && v[5] == v[7] && v[6] == v[0]
+    let down = v[0] == v[2] && v[3] == v[5] && v[4] == v[6] && v[7] == v[1]
+    if across || down { .Some(p.bounds()) } else { .None }
+}
+
+// --- Text ---------------------------------------------------------------------------------------
+
+/// Text on its way to the canvas: runs in one style each.
+pub struct Lines {
+    pub runs: Vec<Written> = []
+    /// The pen.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// The first run of the piece that `text-anchor` moves as one, and how it is anchored.
+    pub first: u64 = 0
+    pub anchor: css.TextAnchor = .Start
+    /// The text begins on the right.
+    pub back: bool = false
+    /// The last character was a space, `space` wide, so that another one doesn't count.
+    pub blank: bool = true
+    pub space: f32 = 0.0
+    /// The room after the last letter that `textLength` made, for the case that another one follows.
+    pub trail: f32 = 0.0
+    /// What the text of each `<textPath>` goes along. The first is empty, for a straight line.
+    pub paths: Vec<Path> = [Path.new()]
+    /// The one that text goes along now, and where on it `x` counts from. There `x` is the way along it, and `y` how far beside.
+    pub path: u64 = 0
+    pub start: f32 = 0.0
+    /// The lines run down the page: `x` goes that way, and `y` to the left.
+    // shortcut: `sideways-lr` runs down, too, turn it the other way once a drawing asks for that
+    pub down: bool = false
+    /// How many characters there were, and what the elements around say about their places, the innermost last.
+    pub count: u64 = 0
+    pub given: Vec<Given> = []
+    /// Of a text that may run both ways: first only what its characters are, among those that say how it runs, which are `false`. Then
+    /// the level of each: `font.bidi_levels`.
+    pub gathers: bool = false
+    pub said: Vec<(u32, bool)> = []
+    pub levels: Vec<u8> = []
+    /// How far `dx` has moved the pen since the last place that was given.
+    pub moved: f32 = 0.0
+}
+
+/// The numbers in `x`, `y`, `dx`, `dy` and `rotate` of an element, one for each of its characters as far as they go.
+pub struct Given {
+    /// How many characters came before the element.
+    pub from: u64
+    pub lists: Vec<Vec<f32>>
+}
+
+pub struct Written {
+    pub text: str
+    /// The text node that it is from, and the byte of that which each of its own comes from, with one more for its end.
+    pub source: dom.NodeId
+    pub places: Vec<u32>
+    pub glyphs: Vec<font.Glyph>
+    pub size: f32
+    pub x: f32
+    pub y: f32
+    pub node: dom.NodeId
+    pub look: Look
+    /// In `Lines.paths`.
+    pub path: u64 = 0
+    /// How much wider than in the font its glyphs are. Their places and widths have that in them.
+    pub stretch: f32 = 1.0
+    /// How far its glyphs are turned, in degrees.
+    pub turn: f32 = 0.0
+    /// How far below its line it stands, which `y` has in it: `dominant-baseline`.
+    pub drop: f32 = 0.0
+    /// Its place is given, whatever comes before it.
+    pub fixed: bool = false
+    /// Its line runs down the page, and then maybe its letters stand upright.
+    pub down: bool = false
+    pub stands: bool = false
+    /// Odd if it runs from right to left.
+    pub level: u8 = 0
+    /// How much of `x` is from `dx`.
+    pub moved: f32 = 0.0
+}
+
+/// From places along a line that runs down, and to the left of it, to those in the drawing.
+priv const DOWN: Matrix = Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 0.0, f: 0.0 }
+
+/// From a glyph that is `x` after the start of its run to where it goes: on a path that is its middle. `None` past the ends.
+pub fn Lines.place(t: Lines, r: Written, x: f32, advance: f32) -> Option<Matrix> {
+    let angle = r.turn * std.f32.PI / 180.0
+    let turned = Matrix { a: angle.cos(), b: angle.sin(), c: -angle.sin(), d: angle.cos(), ..IDENTITY }
+    if r.path == 0 {
+        let on_line = Matrix { a: r.stretch, e: r.x + x, f: r.y, ..IDENTITY }.after(turned)
+        return .Some(if r.down { DOWN.after(on_line) } else { on_line })
+    }
+    let far = r.x + x + advance * 0.5
+    let spot = t.paths[r.path].at(far)
+    if far < 0.0 || far > spot.far + 0.01 { return .None }
+    let along = Matrix { a: spot.dx, b: spot.dy, c: -spot.dy, d: spot.dx, e: spot.x, f: spot.y }
+    .Some(along.after(Matrix { f: r.y, ..IDENTITY }).after(turned).after(Matrix { a: r.stretch, e: -advance * 0.5, ..IDENTITY }))
+}
+
+/// Whether its glyphs stand in the order of its text.
+priv fn Written.is_straight(r: Written) -> bool {
+    for j in 1..r.glyphs.len() { if r.glyphs[j].at < r.glyphs[j - 1].at { return false } }
+    true
+}
+
+/// Of a run from right to left: puts its glyphs from the order of its text into that on the line, or the other way round.
+priv fn Written.turn_back(mut r: Written) {
+    let n = r.glyphs.len()
+    if r.level & 1 == 1 { font.turn_around(mut r.glyphs, 0, n) }
+}
+
+/// A run in parts, each from one of the glyphs `starts` to the next, right where they are. These are in the order of its text.
+priv fn Written.cut(move r: Written, starts: Vec<u64>) -> Vec<Written> {
+    if starts.len() < 2 { return [r] }
+    let out: Vec<Written> = []
+    let x = r.x
+    for k in 0..starts.len() {
+        let to = starts.get_cloned(k + 1) ?? r.glyphs.len()
+        let (a, b) = (if k == 0 { 0u32 } else { r.glyphs[starts[k]].at }, if to < r.glyphs.len() { r.glyphs[to].at.to_u64() } else { r.text.len() })
+        let glyphs = [font.Glyph { at: g.at - a, ..g } for g in r.glyphs[starts[k]..to]]
+        let wide = 0.0f32
+        for g in glyphs { wide += g.advance }
+        out.push(Written {
+            text: r.text[a..b].clone(), source: r.source, places: [x for x in r.places.view_of()[a.to_u64()..b + 1]], glyphs: move glyphs, size: r.size, x, y: r.y, node: r.node, look: r.look, path: r.path, stretch: r.stretch, turn: r.turn, drop: r.drop,
+            fixed: r.fixed && k == 0, down: r.down, stands: r.stands, level: r.level,
+        })
+        x += wide
+    }
+    out
+}
+
+priv fn draw_text(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, n: dom.NodeId, l: Look) {
+    let t = lines_of(d, s, mut fonts, n, Look { grain: c.now.matrix.scale(), ..l })
+    if t.runs.any({ r => r.look.fill is .Url(_) || r.look.stroke is .Url(_) }) {
+        let box: Option<Rect> = .None
+        for r in t.runs { box = joined(box, t.area(r, s, mut fonts, c.now.matrix.scale())) }
+        for r in mut t.runs { r.look.box = box }
+    }
+    draw_lines(mut c, d, s, mut fonts, mut walk, t)
+}
+
+/// `shaded`: with shadows, which are no part of a clip.
+priv fn draw_lines(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, t: Lines, shaded: bool = true) {
+    for r in t.runs {
+        // What is in a pattern, a mask or a `use` isn't the text itself.
+        if shaded && walk.open.is_empty() && walk.page is .Some(w) { light_up(mut c, s, mut fonts, w, t, r) }
+        // The first shadow is on top.
+        let shadows = if shaded { s.text_shadows(s.style(r.node)) } else { [] }
+        for i in 0..shadows.len() {
+            let x = shadows[shadows.len() - 1 - i]
+            let ink: css.Paint = .Color(x.color)
+            let look = Look { fill: if r.look.fill is .None { .None } else { ink }, stroke: if r.look.stroke is .None { .None } else { ink }, fill_opacity: 1.0, stroke_opacity: 1.0, ..r.look }
+            // A blur in CSS counts twice the deviation that a filter does.
+            let blur: Vec<css.Filter> = if x.blur > 0.0 { [.Blur(x.blur * 0.5)] } else { [] }
+            c.push_layer(1.0, blur)
+            c.save()
+            c.translate(x.x, x.y)
+            draw_run(mut c, d, s, mut fonts, mut walk, t, r, look)
+            c.restore()
+            c.pop_layer()
+        }
+        if r.look.visible && r.is_plain(r.look) { c.tell(r.text) }
+        if shaded { decorate(mut c, d, s, mut fonts, mut walk, r, false) }
+        draw_run(mut c, d, s, mut fonts, mut walk, t, r, r.look)
+        if shaded { decorate(mut c, d, s, mut fonts, mut walk, r, true) }
+    }
+}
+
+/// Paints what lies behind the letters of a run: what is found, marked or selected there.
+priv fn light_up(mut c: Canvas, s: css.Css, mut fonts: font.Fonts, w: layout.Scene, t: Lines, r: Written) {
+    let grounds = layout.grounds_behind(w, r.source, s.style(r.node))
+    if grounds.is_empty() || !r.look.visible { return }
+    let cells = t.letters(r, s, mut fonts, c.now.matrix.scale())
+    let way = std.mem.replace(mut c.way, .Keep)
+    for (from, to, color) in grounds {
+        for (m, q) in cells_between(cells, from, to) {
+            c.save()
+            c.transform(m)
+            c.fill_rect(layout.snapped(layout.area_of(q), c.now.matrix).rect(), .Color(color))
+            c.restore()
+        }
+    }
+    c.way = way
+}
+
+/// Draws the lines that `text-decoration` of the elements around a run asks for: those under and over it, or that `through` it.
+// shortcut: they have the colours of the run and not of the element that says so, and there are none on a path, in lines that run
+// down or where letters turn
+priv fn decorate(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, r: Written, through: bool) {
+    let kinds: u8 = 0
+    let at = r.node
+    while at.is_some() && !d.is_tag(at, .Svg) {
+        // An element without a box draws none.
+        if s.style(at).display != .Contents { kinds = kinds | s.style(at).text_decoration }
+        walk.left -= 1
+        at = d.parent_element(at)
+    }
+    if kinds == 0 || r.path != 0 || r.turn != 0.0 || r.down || !r.look.visible { return }
+    let (ascent, thick, wide) = (fonts.metrics_on(r.look.grain, s.style(r.node).font(), r.size).ascent, r.size * 0.1, 0.0f32)
+    for g in r.glyphs { wide += g.advance }
+    if !(wide > 0.0) { return }
+    let lines = Path.new()
+    for (kind, y) in [(css.UNDERLINE, thick * 0.5), (css.OVERLINE, -ascent), (css.LINE_THROUGH, -ascent / 3.0 - thick * 0.5)] {
+        if kinds & kind != 0 && (kind == css.LINE_THROUGH) == through { lines.add_rect(Rect { x: r.x, y: r.y + y, w: wide, h: thick }) }
+    }
+    if !lines.commands.is_empty() { draw_shape(mut c, d, s, mut fonts, mut walk, r.node, lines, Look { markers: [0; 3], ..r.look }, r.look.faded) }
+}
+
+/// Whether nothing about it is unusual: letters beside each other, each filled with one colour.
+priv fn Written.is_plain(r: Written, l: Look) -> bool { l.fill is .Color(_) && l.stroke is .None && r.path == 0 && r.stretch == 1.0 && r.turn == 0.0 && !r.down }
+
+/// Draws a run of text that looks like `l`.
+priv fn draw_run(mut c: Canvas, d: dom.Dom, s: css.Css, mut fonts: font.Fonts, mut walk: Walk, t: Lines, r: Written, l: Look) {
+    walk.left -= 1 + r.glyphs.len().to_i64() / 10
+    if r.is_plain(l) && l.fill is .Color(k) {
+        let way = c.way
+        if way == .Sign { c.way = .Ink }
+        if l.visible { c.draw_glyphs(mut fonts, r.glyphs, r.size, r.x, r.y, faded(k, l.fill_opacity * l.faded)) }
+        c.way = way
+        return
+    }
+    let all = Path.new()
+    let x = 0.0f32
+    for g in r.glyphs {
+        if t.place(r, x, g.advance) is .Some(m) {
+            let own = m.after(Matrix { e: g.x / r.stretch, f: g.y, ..IDENTITY })
+            all.add_path(fonts.outline(g.face, g.id, r.size), if r.stands { own.after(Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, ..IDENTITY }) } else { own })
+        }
+        x += g.advance
+    }
+    draw_shape(mut c, d, s, mut fonts, mut walk, r.node, all, Look { crisp: false, ..l }, l.faded)
+}
+
+/// The text of a `<text>` element, each run where it goes.
+priv fn lines_of(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, n: dom.NodeId, l: Look) -> Lines {
+    let t = Lines { back: s.style(n).direction == .Rtl, down: s.style(n).writing_mode.is_vertical(), gathers: may_run_back(d, s, n) }
+    let look = Look { lowered: lowered_by(s, mut fonts, n, l), ..l }
+    if t.gathers {
+        // Which way a letter runs depends on all the others.
+        write(d, s, mut fonts, n, look, mut t)
+        let levels = font.bidi_levels([x.0 for x in t.said], .Some(if t.back { 1 } else { 0 }))
+        t = Lines { back: t.back, down: t.down, levels: [levels[i] for i in 0..levels.len() if t.said[i].1] }
+    }
+    write(d, s, mut fonts, n, look, mut t)
+    // A space at the end is nothing.
+    let last = t.runs.len()
+    if last > 0 && t.blank {
+        let run = std.mem.take(mut t.runs[last - 1].text)
+        t.runs[last - 1].text = run[..run.len() - 1].clone()
+        t.runs[last - 1].places.truncate(run.len())
+        t.runs[last - 1].glyphs.retain { g => g.at.to_u64() + 1 < run.len() }
+        t.x -= t.space
+        t.space = 0.0
+    }
+    t.settle()
+    t
+}
+
+/// Whether some of a text may run from right to left.
+priv fn may_run_back(d: dom.Dom, s: css.Css, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if d.is_element(at) && s.style(at).direction == .Rtl || d.is_text(at) && font.runs_back(d.nodes[at.i].text) { return true }
+        at = d.following(at, n)
+    }
+    false
+}
+
+/// A part of the text, which comes next, cut up where it goes another way.
+priv fn Lines.one_way(t: Lines, part: str) -> Vec<(str, u8)> {
+    if t.levels.is_empty() { return [(part.clone(), 0)] }
+    let out: Vec<(str, u8)> = []
+    let (from, at, i) = (0u64, 0u64, t.count)
+    while at < part.len() {
+        let level = t.levels.get_cloned(i) ?? 0
+        at += part.decode_char(at).len
+        i += 1
+        if at < part.len() && t.levels.get_cloned(i) == .Some(level) { continue }
+        out.push((part[from..at].clone(), level))
+        from = at
+    }
+    out
+}
+
+/// The parts of a text whose letters stand upright in a line that runs down, and those whose letters lie on their side.
+priv fn parts_down(text: str, how: css.TextOrientation) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let (from, at, last) = (0u64, 0u64, how == .Upright)
+    while at < text.len() && how == .Mixed {
+        let stands = font.stands(text.scalar_at(at))
+        if at > from && stands != last {
+            out.push((text[from..at].clone(), last))
+            from = at
+        }
+        last = stands
+        at = std.text.next_grapheme(text, at)
+    }
+    out.push((text[from..].clone(), last))
+    out
+}
+
+/// How far below the line around it an element puts its text.
+priv fn lowered_by(s: css.Css, mut fonts: font.Fonts, n: dom.NodeId, l: Look) -> f32 {
+    let own = s.style(n)
+    if own.extra.own == 0 { return 0.0 }
+    let m = fonts.metrics_on(l.grain, own.font(), own.font_size)
+    let on = s.stands_on(own, .Auto)
+    let raised = match s.extras[own.extra.own].shift {
+        .Super => (m.ascent + m.descent) * 0.5
+        .Sub => (m.ascent + m.descent) * -0.5
+        .By(l) => s.px(l, own.font_size)
+        _ => 0.0
+    }
+    if on == .Auto { -raised } else { dropped(m, on) - dropped(m, own.baseline) - raised }
+}
+
+/// How far down text goes that stands on its line with `on` and not with the feet of its letters.
+priv fn dropped(m: font.Metrics, on: css.Baseline) -> f32 {
+    match on {
+        .Auto | .Alphabetic | .UseScript | .NoChange | .ResetSize => 0.0
+        .Middle => m.x_height * 0.5
+        .Central => (m.ascent - m.descent) * 0.5
+        .Hanging => m.ascent * 0.8
+        .Mathematical => m.ascent * 0.5
+        .TextBeforeEdge => m.ascent
+        .TextAfterEdge | .Ideographic => -m.descent
+    }
+}
+
+/// Adds the text of an element and of those inside of it.
+priv fn write(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, n: dom.NodeId, l: Look, mut t: Lines) {
+    let own = s.style(n)
+    let em = own.font_size
+    let is_path = d.tag_name(n) == "textPath"
+    if is_path {
+        // Its own path comes first, unless nothing in it makes sense.
+        let path = path_data(d.shown_or_empty(n, "path"))
+        let k = 1.0f32
+        if path.commands.is_empty() {
+            let target = linked(d, n)
+            if target.is_none() || !d.is_element(target) { return }
+            let left = MAX_WORK
+            path.add_path(shape_of(d, s, target, d.tag_name(target), l, em, mut left) ?? return, own_matrix(d, s, target, l, mut left))
+            // Whoever writes down how long that is counts in that measure.
+            if size_of(d, target, "pathLength", 1.0, 1.0) is .Some(long) && long >= 0.0 { k = path.length() / long }
+        }
+        if d.shown_or_empty(n, "side") == "right" { path = path.reversed() }
+        t.settle()
+        let start = d.shown_or_empty(n, "startOffset")
+        t.start = length(start, path.length(), em) ?? 0.0
+        if t.start != 0.0 && !start.contains("%") { t.start *= k }
+        t.x = t.start
+        t.y = 0.0
+        t.path = t.paths.len()
+        t.paths.push(move path)
+    }
+    let names = if t.down { ["y", "x", "dy", "dx", "rotate"] } else { ["x", "y", "dx", "dy", "rotate"] }
+    let lists = [lengths(d, n, name, if name is "x" | "dx" { l.w } else { l.h }, em) for name in names]
+    if t.down { for k in [1u64, 3] { for v in mut lists[k] { v = -v } } }
+    let says = lists.any { x => !x.is_empty() }
+    if says { t.given.push(Given { from: t.count, lists: move lists }) }
+    let turns = if t.gathers { layout.turns_of(own) } else { (0u32, 0u32) }
+    for c in [turns.0, turns.1] { if c != 0 { t.said.push((c, false)) } }
+    let first = t.runs.len()
+    let q = own.font()
+    let keep = own.white_space is .Pre | .PreWrap | .BreakSpaces
+    for at in d.children(n) {
+        if d.is_element(at) {
+            if s.style(at).display != .None && l.depth < MAX_DEPTH && d.tag_name(at) is "tspan" | "a" | "textPath" {
+                let lowered = l.lowered + lowered_by(s, mut fonts, at, l)
+                write(d, s, mut fonts, at, Look { faded: l.faded * s.style(at).opacity, lowered, ..look_at(d, s, at, l) }, mut t)
+            }
+            continue
+        }
+        if d.kind(at) != .Text { continue }
+        let (text, places, was_blank) = ("", Vec.new<u32>(), t.blank)
+        let raw: view str = d.nodes[at.i].text
+        let tongue = layout.tongue_of(d, at)
+        let (in_word, i) = (false, 0u64)
+        while i < raw.len() {
+            let (x, from) = (raw.decode_char(i), i)
+            let blank = x.c == ' ' || (x.c >= 9 && x.c <= 13)
+            i += x.len
+            if blank && !keep && was_blank { continue }
+            was_blank = blank && !keep
+            let before = text.len()
+            if blank { text.push(" ") } else { i = layout.push_cased(mut text, raw, from, raw.len(), own.text_transform, in_word, tongue) }
+            for _ in before..text.len() { places.push(from.to_u32()) }
+            in_word = layout.stays_in_word(in_word, x.c)
+        }
+        if text.is_empty() { continue }
+        if t.gathers {
+            for x in text.chars() {
+                let c: u32 = x
+                t.said.push((c, true))
+            }
+            t.blank = !keep && text.ends_with(" ")
+            continue
+        }
+        places.push(raw.len().to_u32())
+        let begin: u64 = 0
+        let how: css.TextOrientation = if own.writing_mode is .VerticalRl | .VerticalLr && t.down { own.text_orientation } else { .Sideways }
+        for (part, stands) in move parts_down(text, how) {
+            for (piece, level) in move t.one_way(part) {
+                let end = begin + piece.len()
+                let run = Written {
+                    text: move piece, source: at, places: [x for x in places.view_of()[begin..end + 1]], glyphs: [], size: em, x: 0.0, y: 0.0, node: n, look: l, path: t.path,
+                    down: t.down, stands, level,
+                }
+                begin = end
+                fonts.shape(font.Query { down: stands, ..q }, em, run.text, 0, run.text.len(), level & 1 == 1, mut run.glyphs)
+                for g in mut run.glyphs { g.advance += own.letter_spacing + if run.text.byte(g.at.to_u64()) == ' ' { own.word_spacing } else { 0.0 } }
+                // Lines that run down go through the middle of their letters.
+                let on: css.Baseline = if t.down && l.baseline == .Auto && how != .Sideways { .Central } else { l.baseline }
+                if !(on is .Auto | .Alphabetic) { run.drop = dropped(fonts.metrics_on(l.grain, q, em), on) }
+                t.put(move run, keep)
+            }
+        }
+    }
+    if turns.1 != 0 { t.said.push((font.PDF, false)) }
+    if turns.0 != 0 { t.said.push((font.PDI, false)) }
+    if says { let _ = t.given.try_pop() }
+    if size_of(d, n, "textLength", l.w, em) is .Some(want) && want > 0.0 && first < t.runs.len() { t.fit(first, want, d.shown_or_empty(n, "lengthAdjust") == "spacingAndGlyphs") }
+    if is_path {
+        t.settle()
+        // What comes after it goes on at the end of the path.
+        let end = t.paths[t.path].at(std.f32.MAX)
+        t.x = end.x
+        t.y = end.y
+        t.path = 0
+        t.start = 0.0
+    }
+}
+
+/// The numbers in a list, or none if one of them is wrong.
+priv fn lengths(d: dom.Dom, n: dom.NodeId, name: str, whole: f32, em: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for word in d.shown_or_empty(n, name).replace(",", " ").split_whitespace() { out.push(length(word, whole, em) ?? return []) }
+    out
+}
+
+/// What the innermost element that has something for character `at` in the list `which` says there. An angle also counts for all
+/// characters after the last one that has its own.
+priv fn Lines.given_to(t: Lines, which: u64, at: u64) -> Option<f32> {
+    let i = t.given.len()
+    while i > 0 {
+        i -= 1
+        let list: view Vec<f32> = t.given[i].lists[which]
+        let k = at - t.given[i].from
+        if k < list.len() { return .Some(list[k]) }
+        if which == 4 && !list.is_empty() { return .Some(list[list.len() - 1]) }
+    }
+    .None
+}
+
+/// Whether something is said about the place of character `at`, so that it can't just follow the one before.
+priv fn Lines.is_placed(t: Lines, at: u64) -> bool {
+    t.given_to(0, at).is_some() || t.given_to(1, at).is_some() || [(2u64, at), (3, at), (4, at), (4, at - 1)].any({ x => (t.given_to(x.0, x.1) ?? 0.0) != 0.0 })
+}
+
+/// Adds a run, whose glyphs are in the order of its text, where the pen is, cut up where characters have places of their own.
+priv fn Lines.put(mut t: Lines, move run: Written, keep: bool) {
+    // The glyphs that begin a part, and the number of the character there.
+    let (starts, chars): (Vec<u64>, Vec<u64>) = ([0], [t.count])
+    let (at, byte) = (t.count, 0u64)
+    if !t.given.is_empty() && run.is_straight() {
+        for j in 1..run.glyphs.len() {
+            if run.glyphs[j].at == run.glyphs[j - 1].at { continue }
+            while byte < std.num.min(run.glyphs[j].at.to_u64(), run.text.len()) {
+                byte += run.text.decode_char(byte).len
+                at += 1
+            }
+            if !t.is_placed(at) { continue }
+            starts.push(j)
+            chars.push(at)
+        }
+    }
+    while byte < run.text.len() {
+        byte += run.text.decode_char(byte).len
+        at += 1
+    }
+    t.count = at
+    let k: u64 = 0
+    for part in move run.cut(starts) {
+        part.turn_back()
+        let c = chars[k]
+        k += 1
+        // Across the path that it goes along there is no place to give.
+        let (x, y) = (t.given_to(0, c), if t.path == 0 { t.given_to(1, c) } else { Option<f32>.None })
+        if x.is_some() || y.is_some() {
+            t.settle()
+            if x is .Some(v) { t.x = t.start + v }
+            t.y = y ?? t.y
+        }
+        let by = t.given_to(2, c) ?? 0.0
+        t.x += std.mem.replace(mut t.trail, 0.0) + by
+        t.moved += by
+        t.y += t.given_to(3, c) ?? 0.0
+        if t.runs.len() == t.first { t.anchor = part.look.anchor }
+        part.x = t.x
+        part.moved = t.moved
+        part.y = t.y + part.drop + part.look.lowered
+        part.turn = t.given_to(4, c) ?? 0.0
+        part.fixed = x.is_some()
+        for g in part.glyphs {
+            t.x += g.advance
+            if g.at.to_u64() + 1 == part.text.len() { t.space = g.advance }
+        }
+        t.blank = !keep && part.text.ends_with(" ")
+        t.runs.push(move part)
+    }
+}
+
+/// Makes the runs from `first` on as long together as `textLength` says: with room between the letters, or with wider ones.
+priv fn Lines.fit(mut t: Lines, first: u64, want: f32, stretches: bool) {
+    let end = if t.blank { t.space } else { 0.0 }
+    let (width, pen) = (-end, t.runs[first].x)
+    for i in first..t.runs.len() {
+        if !t.runs[i].fixed { width += t.runs[i].x - pen }
+        width += t.runs[i].width()
+        pen = t.runs[i].x + t.runs[i].width()
+    }
+    if stretches {
+        if width <= 0.0 { return }
+        let k = want / width
+        // Where the last place was that is given, or the first.
+        let from = t.runs[first].x
+        for i in first..t.runs.len() {
+            if t.runs[i].fixed { from = t.runs[i].x }
+            t.runs[i].x = from + (t.runs[i].x - from) * k
+            t.runs[i].stretch *= k
+            for g in mut t.runs[i].glyphs {
+                g.advance *= k
+                g.x *= k
+            }
+        }
+        t.space *= k
+        t.x = from + (t.x - from) * k
+        return
+    }
+    // Glyphs that belong to one character stay together.
+    let letters: u64 = 0
+    for r in t.runs[first..] { for j in 0..r.glyphs.len() { if j == 0 || r.glyphs[j].at != r.glyphs[j - 1].at { letters += 1 } } }
+    if end > 0.0 { letters -= 1 }
+    if letters < 2 { return }
+    let gap = (want - width) / (letters - 1).to_f32()
+    let (moved, seen, piece) = (0.0f32, 0u64, t.first)
+    let runs: Vec<Written> = []
+    for i in first..t.runs.len() {
+        let r = t.runs[i].clone()
+        if r.fixed { moved = 0.0 }
+        if i == piece { t.first = first + runs.len() }
+        r.x += moved
+        let starts: Vec<u64> = [0]
+        r.turn_back()
+        for j in 1..r.glyphs.len() { if r.glyphs[j].at != r.glyphs[j - 1].at { starts.push(j) } }
+        let before = moved
+        for part in move r.cut(starts) {
+            part.turn_back()
+            part.x += moved - before
+            seen += 1
+            if seen < letters && !part.glyphs.is_empty() { moved += gap }
+            runs.push(move part)
+        }
+    }
+    t.runs.truncate(first)
+    t.runs.append_move(move runs)
+    t.x += moved
+    t.trail = gap
+}
+
+/// Moves the runs since the last place that was given to where they are anchored.
+priv fn Lines.settle(mut t: Lines) {
+    let from = if t.first < t.runs.len() { t.runs[t.first].x } else { 0.0 }
+    if !t.levels.is_empty() { t.put_in_order() }
+    // `dx` can put any of them first or last.
+    let (left, right) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for r in t.runs[t.first..] {
+        left = left.min(r.x)
+        right = right.max(r.x + r.width())
+    }
+    let shift = from - match t.anchor { .Middle => (left + right) * 0.5, .Start if !t.back => left, .End if t.back => left, _ => right }
+    if shift.is_finite() { for i in t.first..t.runs.len() { t.runs[i].x += shift } }
+    t.first = t.runs.len()
+    t.trail = 0.0
+    t.moved = 0.0
+}
+
+/// Puts the runs since the last place that was given in the order in which they stand on their line. `dx` moves whatever it moves
+/// afterwards.
+priv fn Lines.put_in_order(mut t: Lines) {
+    let some = t.runs.view_of()[t.first..]
+    let levels = [r.level for r in some]
+    let starts = [r.x - r.moved for r in some]
+    if levels.is_empty() { return }
+    let pen = starts[0]
+    starts.push(t.x - t.moved)
+    for k in font.visual_order(levels) {
+        let (i, room) = (t.first + k.to_u64(), starts[k.to_u64() + 1] - starts[k])
+        // What `textLength` leaves behind a letter is on its left there.
+        let before = if t.runs[i].level & 1 == 1 { room - t.runs[i].width() } else { 0.0 }
+        t.runs[i].x = pen + before + t.runs[i].moved
+        pen += room
+    }
+}

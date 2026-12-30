@@ -1,0 +1,92 @@
+namespace hemo.net
+
+test "files of the user go out from the disk, the page hears how much has left, and it reads only those that it was given" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let (path, text) = ("${std.sys.temp_dir()}/hemo-lent-${std.sync.next_unique_id()}-${std.sys.Clock.now()}", "All work and no play. ".repeat(100_000))
+            std.sys.write_text(path, text) ?? ()
+            // Over HTTP/1.1 and over HTTP/2.
+            for shares in [false, true] {
+                if shares { lay(net, site) }
+                let _ = open(net, mut l, 1, "$site/")
+                let changed = if (try std.sys.Fs.stat(path)) is .Ok(x) { x.modified.ns } else { 0 }
+                let id = net.lend(1, FilePart { path: path.clone(), from: 0, to: text.len(), size: text.len(), changed })
+                let lent: Vec<page.LentPart> = [page.LentPart { at: 1, id: id.clone(), from: 4, to: text.len() }]
+                let post = page.Request { method: "POST", asks: true, body: std.bytes.of_str("<>"), lent: lent.clone(), ..request(2, "$site/say?body=got") }
+                l.inbox.clear()
+                assert ask(net, mut l, post.clone()).body == "got" && last(seen).ends_with("\r\n\r\n<${text[4..]}>")
+                let told: Vec<u64> = []
+                for (_, m) in l.inbox { if m is .Sent { id: 2, sent } { told.push(sent) } }
+                let size = text.len() - 2
+                assert !told.is_empty() && told[told.len() - 1] == size && field(last(seen), "content-length") == "$size"
+                for i in 1..told.len() { assert told[i] > told[i - 1] }
+                // What is in it, or a part of that, goes no further than here.
+                let before = count(seen).0
+                let read = page.Made { type: "a/b", data: std.bytes.of_str("<>"), lent }.request(3, "blob:$site/x")
+                let whole = ask(net, mut l, read.clone())
+                assert whole.body == "<${text[4..]}>" && whole.head.status == 200 && whole.head.headers.contains(("content-type", "a/b"))
+                read.headers.push(("range", "bytes=0-5"))
+                let part = ask(net, mut l, read.clone())
+                assert part.body == "<${text[4..9]}" && part.head.status == 206 && part.head.part == .Some((0, size)) && part.head.headers.contains(("content-range", "bytes 0-5/$size"))
+                assert count(seen).0 == before
+                // Not one that nobody gave to a page, nor more than there is, nor what is another one by now.
+                for (other, to) in [("0".repeat(32), 5u64), (id, text.len() + 1)] {
+                    assert ask(net, mut l, page.Request { lent: [page.LentPart { at: 1, id: other.clone(), from: 0, to: to.clone() }], ..post.clone() }).failed == NOT_LENT
+                }
+                std.sys.write_text(path, "another") ?? ()
+                assert ask(net, mut l, post.clone()).failed.contains("isn't the one") && ask(net, mut l, read).failed.contains("isn't the one")
+                std.sys.write_text(path, text) ?? ()
+                // With the page it is over.
+                let _ = open(net, mut l, 1, "$site/")
+                assert ask(net, mut l, post).failed == NOT_LENT
+            }
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+}
+
+test "the last upload count and the answer arrive together on an HTTP/2 stream" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let net = Net.new(poller.waker(CALL)?, "Tester/1.0", [])
+        defer net.close()
+        let tab = net.add_page(1, Who {})
+        for (sent, size) in [(6u64, 6u64), (2, 6), (6, 0)] {
+            let h = hand_of(net)
+            h.tab = tab
+            h.id = 2
+            let stream = Stream { sent, answer: .Some(answered(200, [])), end: .Done }
+            let c = Conn { line: .Stream(std.sync.Shared.new_mutex(move stream), 0), to: "", space: .Local }
+            let got = try c.answer(net, mut h, size)
+            c.close()
+            let_go(net, move h)
+            assert got is .Ok(a) && a.status == 200
+            let heard = net.take()
+            if size == 0 { assert heard.is_empty() }
+            else { assert heard.len() == 1 && heard[0].0 == 1 && heard[0].1 is .Sent { id: 2, sent: n } && n == sent }
+        }
+    }
+}
+
+test "an early answer over HTTP/1.1 stops the upload only when the server refuses it and closes" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, _ =>
+            let _ = open(net, mut l, 1, "$site/")
+            for status in [100u16, 200, 413] {
+                let size: u64 = 12 * 1024 * 1024
+                let post = page.Request { method: "POST", asks: true, body: std.bytes.of_str("a".repeat(size)), ..request(2, "$site/early/$status") }
+                let got = ask(net, mut l, move post)
+                let last: u64 = 0
+                for (_, m) in l.inbox { if m is .Sent { id: 2, sent } { last = sent } }
+                if status == 413 {
+                    assert got.head.status == 413 && got.body == "too big"
+                    assert last < size
+                } else {
+                    assert got.head.status == 200 && got.body == "ok" && last == size
+                }
+                l.inbox.clear()
+            }
+        }
+    }
+}

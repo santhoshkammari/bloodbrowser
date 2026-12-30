@@ -1,0 +1,321 @@
+namespace css
+
+// Declared values as scripts read them back.
+
+/// A value as scripts read it back: single spaces, colours as numbers, and lengths with a unit.
+pub fn Css.written(mut c: Css, prop: Prop, v: [Token]) -> str {
+    // These have an order of their own, whichever way they are written.
+    if prop is .FontLanguageOverride | .FontVariantEastAsian | .FontSynthesis | .TextBox | .TextBoxEdge || prop == .FontPalette && !v.any({ t => t.kind == .Function && is_math(lower(c, t.word)) }) {
+        let x = Cx.new(Style.initial(), NO_VIEW)
+        if apply(mut c, mut x, prop, v) { return c.detail_text(x.s, prop) }
+    }
+    // Names of counter styles have one way to write them, but addresses stay as they are.
+    if prop is .ListStyleType | .Content && !v.any({ t => t.kind == .Url || t.kind == .Function && !(lower(c, t.word) is "counter" | "counters" | "attr" | "symbols") }) {
+        let x = Cx.new(Style.initial(), NO_VIEW)
+        if apply(mut c, mut x, prop, v) {
+            if prop == .ListStyleType { return c.list_type_text(x.s) }
+            if x.s.content is .Some(i) { return c.content_text(c.contents[i]) }
+        }
+    }
+    let out = if v.any({ t => is_anchoring(c, t) }) { c.written_in(prop, anchors_first(c, v), 0) } else { c.written_in(prop, v, 0) }
+    if prop == .AnimationName {
+        // Names are names however they are written, but for these words.
+        out = std.text.join([
+            if v[i].kind == .String { if is_taken(lower(c, v[i].word)) || c.words.text(v[i].word).eq_ignore_ascii_case("none") { token_text(c.words, v[i]) } else { name_text(c.words.text(v[i].word)) } }
+            else { if token_text(c.words, v[i]).eq_ignore_ascii_case("none") { "none" } else { token_text(c.words, v[i]) } }
+            for i in 0..v.len() if v[i].kind is .String | .Name | .Function
+        ], ", ")
+        if v.any({ t => t.kind == .Function }) { return c.written_in(prop, v, 0) }
+    }
+    // What is still open where the text ends, ends there. More may come after it now.
+    let open: Vec<str> = []
+    let i: u64 = 0
+    let quoted = false
+    while i < out.len() {
+        match out.byte(i) {
+            '\\' => i += 1
+            '"' => quoted = !quoted
+            _ if quoted => {}
+            '(' => open.push(")")
+            '[' => open.push("]")
+            '{' => open.push("}")
+            ')' | ']' | '}' => { let _ = open.try_pop() }
+            _ => {}
+        }
+        i += 1
+    }
+    while open.try_pop() is .Some(end) { out.push(end) }
+    // Nobody knows its parts yet.
+    if v.any({ t => t.kind == .Function && lower(c, t.word) is "var" | "env" | "attr" | "if" }) { return out }
+    // With an exponent it would be no whole number any more.
+    if prop is .ZIndex | .Order && v.len() == 1 && v[0].kind == .Number && v[0].num.abs() > 2.0e9 { return "${v[0].num.to_i32()}" }
+    match prop {
+        .FontSizeAdjust if out.starts_with("ex-height ") => out[10..].clone()
+        .FontStyle if out is "oblique 0deg" | "oblique 0grad" | "oblique 0rad" | "oblique 0turn" => "normal"
+        .FontFeatureSettings => std.text.join([if f.ends_with("\" 1") || f.ends_with("\" on") { f[..(f.rfind(" ") ?? 0)].clone() } else if f.ends_with("\" off") { "${f[..f.len() - 3]}0" } else { f.clone() } for f in out.split(", ")], ", ")
+        .StrokeDasharray if !out.contains("(") => std.text.join(out.replace(",", " ").split_whitespace(), ", ")
+        .Custom | .FontFamily => out
+        // The old name, `-webkit-perspective`, takes a plain number.
+        .Perspective if v.len() == 1 && v[0].kind == .Number && v[0].num != 0.0 => "${out}px"
+        .Font => {
+            let text = worded(prop, out)
+            let parts = split(prop, text) ?? return text
+            let names = tokenize(mut c.words, parts[6])
+            parts[6] = c.written(.FontFamily, names)
+            joined(prop, parts) ?? text
+        }
+        _ => worded(prop, out)
+    }
+}
+
+priv fn is_anchoring(c: Css, t: Token) -> bool { t.kind == .Function && lower(c, t.word) is "anchor" | "anchor-size" }
+
+/// The same tokens, with the anchor before its side: `anchor(--a top)` for `anchor(top --a)`.
+priv fn anchors_first(c: Css, v: [Token]) -> Vec<Token> {
+    let out = v.to_vec()
+    for i in 0..out.len() {
+        if !is_anchoring(c, out[i]) { continue }
+        let (a, b) = trim(out, i + 1, find_kind(out, i + 1, std.num.min(i + out[i].n.to_u64(), out.len()), .Comma))
+        if b < a + 3 || out[b - 1].kind != .Name || !c.words.text(out[b - 1].word).starts_with("--") || out[b - 2].kind != .Space { continue }
+        let (name, space) = (out[b - 1], out[b - 2])
+        for k in 0..b - 2 - a { out[b - 1 - k] = out[b - 3 - k] }
+        out[a] = name
+        out[a + 1] = space
+    }
+    out
+}
+
+/// The same for what is in `depth` colours. Nobody has checked descriptors, so there can be any number.
+fn Css.written_in(mut c: Css, prop: Prop, v: [Token], depth: u32) -> str {
+    if c.written_anchoring(prop, v) is .Some(text) { return text }
+    if prop == .FontFamily && written_families(c.words, v) is .Some(text) { return text }
+    let aligns = prop is .AlignContent | .JustifyContent | .AlignItems | .JustifyItems | .AlignSelf | .JustifySelf | .PlaceContent | .PlaceItems | .PlaceSelf
+    let out = ""
+    // Parts can stand side by side without a space, as in `scale(2)translate(1px)`. Here they have one, by which `worded` tells them apart.
+    let ended = false
+    // The functions around a token: where each ends, what it is called, and whether percentages are numbers of their own there.
+    let around: Vec<(u64, str, bool)> = [(v.len(), "", prop is .Opacity | .FillOpacity | .StrokeOpacity | .StopOpacity | .FloodOpacity | .Scale)]
+    let i: u64 = 0
+    while i < v.len() {
+        while around.len() > 1 && around[around.len() - 1].0 < i { around.truncate(around.len() - 1) }
+        let t = v[i]
+        let begins = !(t.kind is .Space | .Comma | .Colon | .Semicolon | .Delim | .CloseRound | .CloseSquare | .CloseCurly)
+        if ended && begins && prop != .Custom { out.push(" ") }
+        ended = !(t.kind is .Space | .Comma | .Colon | .Semicolon | .Delim | .Function | .OpenRound | .OpenSquare | .OpenCurly)
+        if t.kind is .Hash | .Function && depth < MAX_DEPTH && c.written_color(v[i..after(v, i)], depth + 1) is .Some(text) {
+            out.push(text)
+            ended = true
+            i = after(v, i)
+            continue
+        }
+        if t.kind == .Function && is_math(lower(c, t.word)) && c.written_math(prop, v[i..after(v, i)], around[around.len() - 1].2) is .Some(text) {
+            out.push(text)
+            ended = true
+            i = after(v, i)
+            continue
+        }
+        match t.kind {
+            // `first baseline` is `baseline`.
+            .Name if aligns && std.text.eq_ignore_ascii_case(c.words.text(t.word), "first") => {}
+            .Space => {
+                let next = if i + 1 < v.len() { v[i + 1].kind } else { TokenKind.CloseRound }
+                if !(next is .Comma | .CloseRound) && !out.is_empty() && !out.ends_with("(") && !out.ends_with(" ") { out.push(" ") }
+            }
+            .Percent if around.len() == 1 && prop is .Opacity | .StopOpacity | .FillOpacity | .StrokeOpacity | .FloodOpacity | .ShapeImageThreshold => out.push(number_text((t.num / 100.0).to_f32()))
+            .Number if t.num == 0.0 => out.push("0${zero_unit(prop, around[around.len() - 1].1)}")
+            .Name if !has_own_names(prop) && !c.words.text(t.word).starts_with("--") => {
+                let name = token_text(c.words, t).ascii_lower_str()
+                // Of a colour space, in `color(from red xyz x y z)` or `linear-gradient(in xyz, red, blue)`.
+                out.push(if name == "xyz" && around.len() > 1 { "xyz-d65" } else { name })
+            }
+            .Delim if t.is_delim('/') || t.is_delim('*') => out.push(if out.ends_with(" ") { "${token_text(c.words, t)} " } else { " ${token_text(c.words, t)} " })
+            _ => {
+                if t.kind == .Function {
+                    let name = c.words.text(t.word).to_owned().ascii_lower_str()
+                    around.push((i + t.n.to_u64(), name.clone(), name is "anchor" | "scale" | "scalex" | "scaley" | "scalez" | "scale3d"))
+                    // What is left of these two are colours that are made from another.
+                    if name is "rgba" | "hsla" {
+                        out.push("${name[..3]}(")
+                        i += 1
+                        continue
+                    }
+                }
+                out.push(token_text(c.words, t))
+            }
+        }
+        i += 1
+    }
+    out.trim()
+}
+
+/// `"Times New Roman", Arial`: names of fonts are in quotes only where they need them. Nothing while a `var()` is among them.
+pub fn written_families(words: dom.Words, v: [Token]) -> Option<str> {
+    if v.any({ t => !(t.kind is .Name | .String | .Space | .Comma) }) { return .None }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < v.len() {
+        let end = find_kind(v, i, v.len(), .Comma)
+        let name = std.text.join([words.text(t.word).to_owned() for t in v[i..end] if t.kind is .Name | .String], " ")
+        let quotes = v[i..end].any({ t => t.kind == .String })
+        // Without quotes these mean something else.
+        let is_word = keyword<Common>(name).is_some() || is_generic(name) || name.eq_ignore_ascii_case("default")
+        out.push(if quotes && is_word { quoted(name) } else if is_word { name.ascii_lower_str() } else { families_text([name]) })
+        i = end + 1
+    }
+    .Some(std.text.join(out, ", "))
+}
+
+/// A token as scripts read it back.
+pub fn token_text(words: dom.Words, t: Token) -> str {
+    let word = words.text(t.word).to_owned()
+    match t.kind {
+        .Name => name_text(word)
+        .Function => "${name_text(word)}("
+        .At => "@${name_text(word)}"
+        .Hash => "#${name_text(word)}"
+        .String => quoted(word)
+        .Url => url_text(word)
+        .Number => js.number_text(t.num)
+        .Percent => "${js.number_text(t.num)}%"
+        .Dimension => "${js.number_text(t.num)}${word.ascii_lower_str()}"
+        .Comma => ", "
+        .Space => " "
+        .Colon => ":"
+        .Semicolon => ";"
+        .OpenRound => "("
+        .CloseRound => ")"
+        .OpenSquare => "["
+        .CloseSquare => "]"
+        .OpenCurly => "{"
+        .CloseCurly => "}"
+        .Delim => {
+            let one = ""
+            one.push_scalar(t.n)
+            one
+        }
+        .BadString | .BadUrl | .Html => ""
+    }
+}
+
+/// A colour, if scripts read it back in other words than those in `v`.
+priv fn Css.written_color(mut c: Css, v: [Token], depth: u32) -> Option<str> {
+    let name = if v[0].kind == .Hash { "" } else { c.words.text(v[0].word).to_owned().ascii_lower_str() }
+    if name == "color-mix" { return .Some(c.written_mix(v, depth)) }
+    // What is made from another colour stays as it is.
+    let first: u64 = 1
+    while first < v.len && v[first].kind == .Space { first += 1 }
+    if first < v.len && v[first].kind == .Name && c.words.text(v[first].word).eq_ignore_ascii_case("from") { return .None }
+    // These are always the same colour, unless a calculation in them waits for the element.
+    let is_old = name is "rgb" | "rgba" | "hsl" | "hsla" | "hwb"
+    if name == "" || is_old && !v.any({ t => t.kind == .Dimension && (t.unit.is_of_font() || t.unit.is_of_view()) || t.kind == .Function && is_counting(c.words.text(t.word)) }) {
+        let r = Reader.new(Cx.new(Style.initial(), c.cascade.scratch.view), .Color, v)
+        return if (try r.color(mut c)) is .Ok(color) { .Some(c.color_text(color)) } else { .None }
+    }
+    let (space, full) = channels_of(name) ?? return .None
+    let out: Vec<str> = []
+    let (alpha, in_alpha) = ("", false)
+    let i: u64 = 1
+    while i < v.len() {
+        let t = v[i]
+        let next = after(v, i)
+        let k = std.num.min(out.len(), 2)
+        // Percentages become numbers, and those stay within what they can be. Calculations are left alone.
+        let x: Option<f64> = match t.kind {
+            .Number => .Some(t.num)
+            .Percent => .Some(t.num * (if in_alpha { 1.0 } else { full[k] }) / 100.0)
+            .Dimension => .Some(t.num * (if c.words.text(t.word).eq_ignore_ascii_case("rad") { 180.0 / std.f64.PI } else if c.words.text(t.word).eq_ignore_ascii_case("grad") { 0.9 } else if c.words.text(t.word).eq_ignore_ascii_case("turn") { 360.0 } else { 1.0 }))
+            _ => .None
+        }
+        if t.is_delim('/') || t.kind == .Comma && out.len() == 3 { in_alpha = true } else if x is .Some(x) {
+            if in_alpha { if x < 1.0 { alpha = number_text(x.max(0.0).to_f32()) } } else { out.push(number_text((if name.starts_with("rgb") { x.clamp(0.0, 255.0) } else { space.limit(k, x, full[k]) }).to_f32())) }
+        } else if t.kind is .Name | .Function {
+            let text = c.written_in(.Color, v[i..next], depth)
+            if in_alpha { alpha = text } else { out.push(if text == "xyz" { "xyz-d65" } else { text }) }
+        }
+        i = next
+    }
+    .Some("${if name is "rgba" | "hsla" { name[..3].clone() } else { name }}(${std.text.join(out, " ")}${if alpha == "" { "" } else { " / $alpha" }})")
+}
+
+/// `color-mix(in srgb, 20% red, blue)` as `color-mix(in srgb, red 20%, blue 80%)`. Shares that are all the same go without
+/// saying.
+priv fn Css.written_mix(mut c: Css, v: [Token], depth: u32) -> str {
+    let method = ""
+    // The colours, and their shares in percent; NaN for those that are only known later, or that nobody wrote.
+    let parts: Vec<(str, str, f64)> = []
+    let from: u64 = 1
+    let i: u64 = 1
+    while i <= v.len() {
+        let is_end = i == v.len() || v[i].kind == .CloseRound
+        if !is_end && v[i].kind != .Comma {
+            i = after(v, i)
+            continue
+        }
+        while from < i && v[from].kind == .Space { from += 1 }
+        let to = i
+        while to > from && v[to - 1].kind == .Space { to -= 1 }
+        if parts.is_empty() && method == "" && from < to && v[from].kind == .Name && c.words.text(v[from].word).eq_ignore_ascii_case("in") {
+            method = c.written_in(.Color, v[from..to], depth).replace(" shorter hue", "")
+            // The second is what it does anyway.
+            if method == "in xyz" { method = "in xyz-d65" } else if method == "in oklab" { method = "" }
+        } else {
+            let (color, share, x) = ("", "", std.f64.NAN)
+            while from < to {
+                let next = after(v, from)
+                let t = v[from]
+                let text = c.written_in(.Color, v[from..next], depth)
+                if t.kind == .Percent {
+                    share = text
+                    x = t.num
+                } else if t.kind == .Function && is_math(c.words.text(t.word)) { share = text } else if t.kind != .Space { color = text }
+                from = next
+            }
+            parts.push((color, share, x))
+        }
+        if is_end { break }
+        i += 1
+        from = i
+    }
+    let count = parts.len().to_f64()
+    if !parts.is_empty() && !parts.any({ p => p.1 != "" && p.2.is_nan() }) {
+        let (sum, open) = (0.0f64, 0.0f64)
+        for p in parts { if p.2.is_nan() { open += 1.0 } else { sum += p.2 } }
+        for k in 0..parts.len() { if parts[k].2.is_nan() { parts[k].2 = (100.0 - sum).max(0.0) / open } }
+        let same = parts.all({ p => p.2 == parts[0].2 }) && parts[0].2 >= 99.9999 / count
+        for k in 0..parts.len() { parts[k].1 = if same { "" } else { "${number_text(parts[k].2.to_f32())}%" } }
+    }
+    let out: Vec<str> = if method == "" { [] } else { [method] }
+    for p in parts { out.push(if p.1 == "" { p.0.clone() } else { "${p.0} ${p.1}" }) }
+    "color-mix(${std.text.join(out, ", ")})"
+}
+
+/// Whether names in the values of a property are the page's own, so that their case matters.
+priv fn has_own_names(prop: Prop) -> bool {
+    prop is .Custom | .FontFamily | .Font | .FontVariant | .FontVariantAlternates | .Animation | .AnimationName | .Container | .ContainerName | .Content | .CounterReset | .CounterSet | .CounterIncrement
+        | .ListStyle | .ListStyleType | .Grid | .GridTemplate | .GridTemplateRows | .GridTemplateColumns | .GridTemplateAreas
+        | .GridArea | .GridRow | .GridColumn | .GridRowStart | .GridRowEnd | .GridColumnStart | .GridColumnEnd | .ViewTransitionName | .ViewTransitionClass | .ViewTransitionGroup | .WillChange
+}
+
+/// What a 0 without a unit is in a value, or inside of one of its functions.
+priv fn zero_unit(prop: Prop, function: str) -> str {
+    match function {
+        "" => if takes_length(prop) { "px" } else { "" }
+        "translate" | "translatex" | "translatey" | "translatez" | "translate3d" | "perspective" | "blur" | "drop-shadow"
+        | "inset" | "circle" | "ellipse" | "polygon" | "shape" | "minmax" | "fit-content" | "repeat" => "px"
+        "rotate" | "rotatex" | "rotatey" | "rotatez" | "skew" | "skewx" | "skewy" | "hue-rotate" => "deg"
+        _ => ""
+    }
+}
+
+/// Whether a plain 0 is a length for a property.
+priv fn takes_length(prop: Prop) -> bool {
+    if prop is .LineHeight | .TabSize | .StrokeWidth | .StrokeDashoffset | .FontSizeAdjust { return false }
+    if prop is .Top | .Right | .Bottom | .Left | .Background | .Mask | .TextStroke | .Border | .Outline | .ColumnRule | .Translate | .Columns | .X | .Y | .Cx | .Cy | .R | .Rx | .Ry
+        | .Grid | .GridAutoRows | .GridAutoColumns { return true }
+    let name = keyword_text(prop)
+    if name.starts_with("border-image") { return false }
+    for part in ["margin", "padding", "width", "height", "inset", "radius", "gap", "spacing", "indent", "position", "origin", "basis", "size", "offset", "shadow", "border-", "grid-template"] {
+        if name.contains(part) { return true }
+    }
+    false
+}

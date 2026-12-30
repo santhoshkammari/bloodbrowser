@@ -1,0 +1,196 @@
+/// What someone reads stays where it is when something above it gets higher or lower: a picture that comes late, an ad, a
+/// banner that goes away. CSS Scroll Anchoring.
+namespace web
+
+/// What shows in something that is scrolled, and stays where it is there until somebody scrolls again or the focus goes elsewhere.
+@derive(Copy)
+pub struct Anchor {
+    /// What scrolls, `<html>` for the page.
+    target: dom.NodeId
+    node: dom.NodeId
+    /// How far below the top of what shows it is to be. The content can be too short for that, often only for a moment: a field that grows with its text gets
+    /// small at each key before the page measures it.
+    y: f32
+    /// Whether the page itself moves or resizes something around it with the layout to come. Nobody can tell then what is to stay.
+    is_upset: bool = false
+    /// Where `target` was, if no script heard since then that it scrolled.
+    home: Option<(f32, f32)> = .None
+    /// A frame waited for its own layout before it told them.
+    has_waited: bool = false
+}
+
+/// Right before a layout: finds what shows in all that is scrolled, as the last one has it, where nothing is held yet or that can't be held any more.
+pub fn find_anchors(mut p: page.Page) {
+    let (held, found) = (std.mem.take(mut p.anchors), Vec<Anchor>.new())
+    let is_stale = p.memory.is_stale(p.css)
+    let (uprooted, is_other): (Vec<dom.NodeId>, bool) = if is_stale || p.rolled.is_empty() { ([], false) } else { p.memory.uprooted(p.css) }
+    if std.mem.replace(mut p.web.held_with, p.dom.focus) != p.dom.focus || is_other { held.clear() }
+    let upset = [roller_around(p, box_of(p, n)) for n in uprooted]
+    for target in p.rolled {
+        // A page that comes back finds its place by the number. And at the top, what comes in above is what one wants to see.
+        if p.goes_back() || scroll_of(p.dom, target).1 <= 0.0 || !p.dom.is_connected(target) { continue }
+        let n = if target == p.dom.html() { page_scroller(p.dom) } else { target }
+        let how = p.css.scrollings[p.css.style(target).scrolling]
+        // What snaps comes back to its stop by itself.
+        if n.is_none() || how.unanchored || how.snaps is .Y | .Block | .Both { continue }
+        let a = held.find({ a => a.target == target && is_there(p, a.node, target) }) ?? if is_stale { continue } else { new_anchor(p, n, target) ?? continue }
+        found.push(Anchor { is_upset: !is_stale && (upset.contains(scrolled_box(p, target)) || is_reshaped(p, a.node, target)), ..a })
+    }
+    p.anchors = move found
+    p.dom.parted = if p.rolled.is_empty() { .None } else { .Some(Set.new()) }
+}
+
+/// The first thing that shows in what `n` scrolls, or in what somebody writes in.
+priv fn new_anchor(p: page.Page, n: dom.NodeId, target: dom.NodeId) -> Option<Anchor> {
+    let b = scrolled_box(p, target)
+    if b.is_none() { return .None }
+    let ((x, y), (wide, high), gaps) = (scroll_of(p.dom, target), port_size(p, n), scroll_gaps(p, n, false))
+    let edges = if b == layout.PAGE { (0.0f32, 0.0f32) } else { (p.tree.boxes[b.i].border.left, p.tree.boxes[b.i].border.top) }
+    let seen = layout.Area { left: x + edges.0, top: y + edges.1 + gaps.0, right: x + edges.0 + wide, bottom: y + edges.1 + high - gaps.1 }
+    let own = p.dom.focus
+    let way = if own.is_some() && is_editable(p, own) { boxes_out(p, box_of(p, own), b) } else { [] }
+    let node = first_seen(p, target, b, 0.0, 0.0, seen, way) ?? first_seen(p, target, b, 0.0, 0.0, seen, []) ?? first_text(p, target, b, 0.0, seen)?
+    .Some(Anchor { target, node, y: depth_of(p, node, b)?.round() - y })
+}
+
+/// The boxes from `b` out to the last one in `around`, or none if it isn't in there. What is in a line stands for the block with that line.
+priv fn boxes_out(p: page.Page, b: layout.BoxId, around: layout.BoxId) -> Vec<layout.BoxId> {
+    let (out, at): (Vec<layout.BoxId>, layout.BoxId) = ([], b)
+    while at.is_some() && at != around {
+        if !out.is_empty() || p.tree.boxes[at.i].kind != .Inline { out.push(at) }
+        at = p.tree.boxes[at.i].parent
+    }
+    if at == around { out } else { [] }
+}
+
+/// Whether `n` is still in `target`, where it was at the last layout, and `target` can hold on to it.
+priv fn is_there(p: page.Page, n: dom.NodeId, target: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() && at != target {
+        // Somebody took it out, and maybe put it elsewhere.
+        if p.dom.parted is .Some(all) && all.contains(at) { return false }
+        if p.dom.is_element(at) {
+            let s: view css.Style = p.css.style(at)
+            if s.display == .None || (if s.display == .Contents { at == n } else { is_passed(p, s) }) { return false }
+        }
+        at = css.flat_parent(p.dom, at)
+    }
+    at.is_some()
+}
+
+/// Whether nothing is held by what has this style, nor by anything in it.
+priv fn is_passed(p: page.Page, s: css.Style) -> bool { s.position == .Fixed || s.position == .Sticky && s.inset != css.all_edges(css.Size.Auto) || p.css.scrollings[s.scrolling].unanchored || s.is_gone() }
+
+/// Whether the page itself moved or resized something from `n` out to `target` since the last layout.
+priv fn is_reshaped(p: page.Page, n: dom.NodeId, target: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if p.memory.is_reshaped(p.css, at) { return true }
+        if at == target { return false }
+        at = css.flat_parent(p.dom, at)
+    }
+    false
+}
+
+/// Whether what scrolled only did because its content got too short, and may be back where it was after the layout that is still to come: once.
+pub fn may_come_back(mut p: page.Page, target: dom.NodeId) -> bool {
+    let i = p.anchors.find_index({ a => a.target == target && a.home.is_some() && !a.has_waited }) ?? return false
+    p.anchors[i].has_waited = true
+    (off_place(p, p.anchors[i]) ?? 0.0) >= 1.0
+}
+
+/// How much further something should be scrolled for its anchor to be in its place again, if that is still there.
+priv fn off_place(p: page.Page, a: Anchor) -> Option<f32> { .Some(depth_of(p, a.node, scrolled_box(p, a.target))?.round() - scroll_of(p.dom, a.target).1 - a.y) }
+
+/// Scrolls `n` so that what shows in it stays where it was, as far as there is content for that.
+fn hold_place(mut p: page.Page, n: dom.NodeId, target: dom.NodeId) {
+    let (was, is_told) = (scroll_of(p.dom, target), !p.scrolled.contains(target))
+    let _ = move_scroll(mut p, n, was.0, was.1)
+    let a = p.anchors.find({ a => a.target == target }) ?? return
+    p.anchors.retain({ a => a.target != target })
+    if is_told { a = Anchor { home: .Some(was), has_waited: false, ..a } }
+    if off_place(p, a) is .Some(by) && (!a.is_upset || by.abs() < 1.0) {
+        let _ = move_scroll(mut p, n, was.0, scroll_of(p.dom, target).1 + by)
+        p.anchors.push(Anchor { is_upset: false, ..a })
+    }
+    if a.home == .Some(scroll_of(p.dom, target)) { p.scrolled.retain { s => s != target } }
+}
+
+/// The box whose content `target` scrolls.
+priv fn scrolled_box(p: page.Page, target: dom.NodeId) -> layout.BoxId { if target == p.dom.html() { layout.PAGE } else { box_of(p, target) } }
+
+/// The box around `b` whose content it scrolls along with.
+priv fn roller_around(p: page.Page, b: layout.BoxId) -> layout.BoxId {
+    if b.is_none() { return b }
+    let at = p.tree.boxes[b.i].parent
+    while at.is_some() && at != layout.PAGE && !holds_scroll(p, at, .X) && !holds_scroll(p, at, .Y) { at = p.tree.boxes[at.i].parent }
+    at
+}
+
+/// How far down `n` is in box `around`: an element by its box, a text by the first line with something of it.
+priv fn depth_of(p: page.Page, n: dom.NodeId, around: layout.BoxId) -> Option<f32> {
+    if !p.dom.is_text(n) { return depth_in(p, box_of(p, n), around) }
+    let run = p.tree.runs.find_index({ r => r.node == n })?
+    let (b, line) = p.tree.line_of(run.to_u32())?
+    .Some(depth_in(p, b, around)? + p.tree.lines[line].y - if b == around { 0.0 } else { scrolled_in(p, b).1 })
+}
+
+/// How far the content of a box in the page is scrolled.
+priv fn scrolled_in(p: page.Page, b: layout.BoxId) -> (f32, f32) { if holds_scroll(p, b, .Y) || holds_scroll(p, b, .X) { scroll_of(p.dom, p.tree.boxes[b.i].node) } else { (0.0, 0.0) } }
+
+/// How far down box `b` is in box `around`, or `None` if it isn't in there.
+priv fn depth_in(p: page.Page, b: layout.BoxId, around: layout.BoxId) -> Option<f32> {
+    let (y, at) = (0.0f32, b)
+    while at.is_some() && at != around {
+        y += p.tree.boxes[at.i].y
+        at = p.tree.boxes[at.i].parent
+        if at != around { y -= scrolled_in(p, at).1 }
+    }
+    if at.is_some() { .Some(y) } else { .None }
+}
+
+/// The first element in `b` that is all in `seen`, or the innermost one that is partly in there. Of one that is only partly there it is the first text that
+/// shows. The corner of `b` is at `x` and `y`. With a `way` only in the first box of that, which goes from there out to `b`.
+priv fn first_seen(p: page.Page, target: dom.NodeId, b: layout.BoxId, x: f32, y: f32, seen: layout.Area, way: [layout.BoxId]) -> Option<dom.NodeId> {
+    let at = p.tree.boxes[b.i].first
+    while at.is_some() {
+        let k = p.tree.boxes[at.i]
+        if !way.is_empty() && at != way[way.len() - 1] {
+            at = k.next
+            continue
+        }
+        // What it says now counts, not what it said when the box was made.
+        let s: view css.Style = if k.node.is_some() && k.pseudo == .None { p.css.style(k.node) } else { p.css.styles[k.style] }
+        let (left, top) = (x + k.x, y + k.y)
+        // In pieces of a line there can be blocks. And what hangs out of a box counts, too: many pages say how high their body is, and some only hold what
+        // floats.
+        let is_inline = k.kind == .Inline
+        let hangs = if holds_scroll(p, at, .Y) || s.overflow_y == .Clip { 0.0 } else { k.border.top + k.scroll_height }
+        let bottom = top + k.height.max(hangs)
+        let shows = k.width > 0.0 && bottom > top && left < seen.right && left + k.width > seen.left && top < seen.bottom && bottom > seen.top
+        if !is_passed(p, s) && k.pseudo == .None && k.kind != .Marker && (shows || is_inline) {
+            let can_be = way.len() < 2 && !is_inline && k.node.is_some() && is_there(p, k.node, target)
+            if !(can_be && top >= seen.top && bottom <= seen.bottom) {
+                let (far_x, far_y) = scrolled_in(p, at)
+                let inner = first_seen(p, target, at, left - far_x, top - far_y, seen, if way.is_empty() { way } else { way[..way.len() - 1] })
+                if inner.is_none() && way.len() < 2 { inner = first_text(p, target, at, top - far_y, seen) }
+                if inner.is_some() { return inner }
+            }
+            if can_be { return .Some(k.node) }
+        }
+        if !way.is_empty() { break }
+        at = k.next
+    }
+    .None
+}
+
+/// The first text in the lines of `b` that shows.
+priv fn first_text(p: page.Page, target: dom.NodeId, b: layout.BoxId, y: f32, seen: layout.Area) -> Option<dom.NodeId> {
+    let lines = p.tree.boxes[b.i].lines
+    for i in lines.from..lines.from + lines.len {
+        let k = p.tree.lines[i]
+        if y + k.y >= seen.bottom || y + k.y + k.height <= seen.top || k.turn != .None { continue }
+        for r in p.tree.runs[k.runs.from.to_u64()..(k.runs.from + k.runs.len).to_u64()] { if p.dom.is_text(r.node) && is_there(p, r.node, target) { return .Some(r.node) } }
+    }
+    .None
+}

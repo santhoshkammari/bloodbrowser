@@ -1,0 +1,615 @@
+/// Form controls: what they hold, who they belong to, and whether they are on. Selectors, layout and
+/// scripts all ask here, so that they agree.
+namespace dom
+
+/// `<input type>`, in the order the `type` attribute can name them.
+@derive(Copy, Eq, js.Builtins)
+pub enum InputType {
+    Text, Hidden, Search, Tel, Url, Email, Password, Date, Month, Week, Time,
+    @js.Builtins(name: "datetime-local") DatetimeLocal, Number, Range, Color, Checkbox, Radio, File, Submit, Image, Reset,
+    Button,
+}
+
+/// The type of an `<input>`; `.Text` for anything else.
+pub fn Dom.input_type(d: Dom, n: NodeId) -> InputType {
+    let .Some(v) = d.attr(n, "type") else { return .Text }
+    type_named(v)
+}
+
+priv fn type_named(text: str) -> InputType {
+    for i in 0..InputType.count() { if std.text.eq_ignore_ascii_case(InputType.name(i), text) { return InputType.at(i) } }
+    .Text
+}
+
+/// Whether the value is something the user enters. That of the others is in the `value` attribute, or in files.
+priv fn InputType.is_field(t: InputType) -> bool { !(t is .Hidden | .Checkbox | .Radio | .File | .Submit | .Image | .Reset | .Button) }
+
+/// Whether scripts can select parts of the value.
+pub fn InputType.has_selection(t: InputType) -> bool { t is .Text | .Search | .Url | .Tel | .Password }
+
+/// Does what another `type` means for what an `<input>` holds.
+pub fn Dom.retype(mut d: Dom, n: NodeId, was: InputType) {
+    let now = d.input_type(n)
+    if was == .Password && now != was {
+        let i = d.control(n)
+        d.controls[i].no_restart = true
+    }
+    let c = d.nodes[n.i].control
+    if c == 0 || now == was { return }
+    let held = d.clean_as(n, was, d.controls[c].value.clone())
+    if was.is_field() && !now.is_field() && now != .File && held != "" { d.set_attr(n, "value", held.clone()) }
+    if was.is_field() != now.is_field() { d.controls[c].value_set = false }
+    d.controls[c].value = d.clean_as(n, now, move held)
+    d.controls[c].typed = false
+    d.controls[c].draft = false
+    if now.has_selection() && !was.has_selection() {
+        d.controls[c].from = 0
+        d.controls[c].to = 0
+        d.controls[c].backward = false
+        d.controls[c].forward = false
+    }
+}
+
+/// Whether the control holds one line or more of text that the user types.
+pub fn Dom.is_text_field(d: Dom, n: NodeId) -> bool {
+    if d.is_tag(n, .Textarea) { return true }
+    d.is_tag(n, .Input) && d.input_type(n) is .Text | .Search | .Tel | .Url | .Email | .Password | .Number
+}
+
+/// A field has to qualify when somebody writes, when the old browser leaves it and when the new one arrives.
+pub fn Dom.can_keep_text(d: Dom, n: NodeId) -> bool {
+    if !d.is_text_field(n) || d.input_type(n) == .Password || d.controls[d.nodes[n.i].control].no_restart || d.has_attr(n, "hidden") { return false }
+    for x in [n, d.form_of(n)] {
+        if x.is_none() { continue }
+        for word in d.attr_or_empty(x, "autocomplete").ascii_lower_str().split_whitespace() {
+            if word is "off" | "current-password" | "new-password" | "one-time-code" | "webauthn" || word.starts_with("cc-") || word.starts_with("transaction-") { return false }
+        }
+    }
+    true
+}
+
+/// Whether `n` is one of the elements a form counts as its own.
+pub fn Dom.is_listed(d: Dom, n: NodeId) -> bool {
+    match d.nodes[n.i].tag {
+        .Button | .Fieldset | .Object | .Output | .Select | .Textarea => true
+        .Input => d.input_type(n) != .Image
+        .Other => d.is_form_custom(n)
+        _ => false
+    }
+}
+
+/// Whether a `<label>` can be for `n`.
+pub fn Dom.is_labelable(d: Dom, n: NodeId) -> bool {
+    match d.nodes[n.i].tag {
+        .Button | .Meter | .Output | .Progress | .Select | .Textarea => true
+        .Input => d.input_type(n) != .Hidden
+        .Other => d.is_form_custom(n)
+        _ => false
+    }
+}
+
+/// Whether `n` is an element that scripts defined to belong to forms.
+@inline(always)
+pub fn Dom.is_form_custom(d: Dom, n: NodeId) -> bool {
+    !d.form_customs.is_empty() && d.is_custom(n) && d.nodes[n.i].flags & UPGRADED != 0 && d.form_customs.contains(d.definition_of(n))
+}
+
+/// Whether a custom element may belong to another form, or be off or on, now that `n` came or went: that is in there, or a form, a legend or something with an id.
+fn Dom.brings_ties(d: Dom, n: NodeId) -> bool {
+    if d.form_customs.is_empty() { return false }
+    let at = n
+    while at.is_some() {
+        if d.nodes[at.i].tag is .Form | .Legend || d.nodes[at.i].id != NO_WORD || d.is_form_custom(at) { return true }
+        at = d.following(at, n)
+    }
+    false
+}
+
+/// The form a control belongs to, or `NONE`.
+pub fn Dom.form_of(d: Dom, n: NodeId) -> NodeId {
+    if d.is_tag(n, .Option) || d.is_tag(n, .Legend) {
+        let owner = if d.is_tag(n, .Option) { d.select_of(n) } else { d.nodes[n.i].parent }
+        return if owner.is_some() && d.is_listed(owner) { d.form_of(owner) } else { NONE }
+    }
+    if d.attr(n, "form") is .Some(id) {
+        if d.nodes[n.i].flags & CONNECTED != 0 {
+            let form = d.by_id(id, d.root(n))
+            return if d.is_tag(form, .Form) { form } else { NONE }
+        }
+    }
+    if d.owners.get_cloned(n.i) is .Some(form) { if d.root(form) == d.root(n) { return form } }
+    let at = d.parent_element(n)
+    while at.is_some() && !d.is_tag(at, .Form) { at = d.parent_element(at) }
+    at
+}
+
+/// The control a `<label>` is for, or `NONE`.
+pub fn Dom.labeled(d: Dom, label: NodeId) -> NodeId {
+    if d.attr(label, "for") is .Some(id) {
+        let n = d.by_id(id, d.root(label))
+        return if n.is_some() && d.is_labelable(n) { n } else { NONE }
+    }
+    let at = d.following(label, label)
+    while at.is_some() && !(d.is_element(at) && d.is_labelable(at)) { at = d.following(at, label) }
+    at
+}
+
+/// Whether the user can't use a control, because of itself, its option group or a fieldset around it.
+pub fn Dom.is_disabled(d: Dom, n: NodeId) -> bool {
+    match d.nodes[n.i].tag {
+        .Button | .Input | .Select | .Textarea | .Fieldset | .Optgroup => {}
+        .Other if d.is_form_custom(n) => {}
+        .Option => {
+            let group = d.group_of(n)
+            return d.has_attr(n, "disabled") || group.is_some() && d.has_attr(group, "disabled")
+        }
+        _ => { return false }
+    }
+    if d.has_attr(n, "disabled") { return true }
+    if d.is_tag(n, .Optgroup) { return false }
+    let inner = n
+    let at = d.parent_element(n)
+    while at.is_some() {
+        if d.is_tag(at, .Fieldset) && d.has_attr(at, "disabled") {
+            // What is in its first legend stays usable, to turn the rest on.
+            let legend = d.first_element(at)
+            while legend.is_some() && !d.is_tag(legend, .Legend) { legend = d.next_element(legend) }
+            if legend != inner { return true }
+        }
+        inner = at
+        at = d.parent_element(at)
+    }
+    false
+}
+
+/// Whether the user can type at `n`, as the nearest `contenteditable` around it has it that says so.
+pub fn Dom.editable(d: Dom, n: NodeId) -> Option<bool> {
+    let at = n
+    while at.is_some() {
+        if d.attr(at, "contenteditable") is .Some(v) {
+            match v.to_owned().ascii_lower_str() {
+                "" | "true" | "plaintext-only" => return .Some(true)
+                "false" => return .Some(false)
+                _ => {}
+            }
+        }
+        at = d.nodes[at.i].parent
+    }
+    .None
+}
+
+/// Whether the user can't change the text of a control.
+pub fn Dom.is_read_only(d: Dom, n: NodeId) -> bool { d.has_attr(n, "readonly") || d.is_disabled(n) }
+
+// --- Values -------------------------------------------------------------------------------------
+
+/// What a control holds, as scripts read `value`.
+pub fn Dom.value(d: Dom, n: NodeId) -> str {
+    let c: view Control = d.controls[d.nodes[n.i].control]
+    match d.nodes[n.i].tag {
+        .Input => match d.input_type(n) {
+            .Hidden | .Submit | .Image | .Reset | .Button => d.attr_or_empty(n, "value")
+            .Checkbox | .Radio => if d.attr(n, "value") is .Some(v) { v.to_owned() } else { "on" }
+            .File => if c.files.is_empty() { "" } else { "C:\\fakepath\\${c.files[0].last_name()}" }
+            kind => {
+                let text = if c.value_set { c.value.clone() } else { d.attr_or_empty(n, "value") }
+                // `1.` counts while the rest is on its way, and `+1` is a number to people.
+                if c.typed && kind == .Number {
+                    if text.starts_with("+") { text = text[1..].clone() }
+                    if text.ends_with(".") && !text.contains("e") { text = text[..text.len() - 1].clone() }
+                }
+                d.clean_value(n, if c.typed && kind.is_moment() { moment_value(kind, text) } else { move text })
+            }
+        }
+        .Textarea => if c.value_set { c.value.clone() } else { d.default_text(n).replace("\r\n", "\n").replace("\r", "\n") }
+        .Select => {
+            let option = d.selected_option(n)
+            if option.is_none() { "" } else { d.value(option) }
+        }
+        .Option => if d.attr(n, "value") is .Some(v) { v.to_owned() } else { d.option_text(n) }
+        _ => d.attr_or_empty(n, "value")
+    }
+}
+
+/// What a text field shows: as `value`, but with what the user typed even while it isn't valid, and numbers as the user writes them.
+pub fn Dom.typed_value(d: Dom, n: NodeId) -> str {
+    let c: view Control = d.controls[d.nodes[n.i].control]
+    let text = if c.typed { c.value.clone() } else { d.value(n) }
+    if d.has_comma(n) { text.replace(".", ",") } else { move text }
+}
+
+/// Whether what is `1.5` for scripts shows as `1,5`.
+pub fn Dom.has_comma(d: Dom, n: NodeId) -> bool { d.comma && d.is_tag(n, .Input) && d.input_type(n) == .Number }
+
+/// A number in an attribute.
+pub fn Dom.number_attr(d: Dom, n: NodeId, name: str, otherwise: f32) -> f32 {
+    let x = (std.num.parse_f64(d.attr_or_empty(n, name).trim()) ?? otherwise.to_f64()).to_f32()
+    if x.is_finite() { x } else { otherwise }
+}
+
+/// How much of a `<meter>` is full, from 0 to 1, and how far its value is from the best ones: 0 for one of them, 1 for one next to
+/// them, 2 for one at the other end.
+pub fn Dom.meter(d: Dom, n: NodeId) -> (f32, u64) {
+    let (min, max) = (d.number_attr(n, "min", 0.0), d.number_attr(n, "max", 1.0))
+    let value = d.number_attr(n, "value", 0.0).max(min).min(max)
+    let low = d.number_attr(n, "low", min).max(min).min(max.max(min))
+    let high = d.number_attr(n, "high", max).max(low).min(max.max(low))
+    let best = d.number_attr(n, "optimum", (min + max) * 0.5)
+    // 0 below `low`, 1 up to `high`, 2 above.
+    let zone = if value < low { 0i32 } else if value <= high { 1 } else { 2 }
+    let good = if best < low { 0i32 } else if best <= high { 1 } else { 2 }
+    (if max > min { ((value - min) / (max - min)).max(0.0).min(1.0) } else { 0.0 }, (zone - good).abs().to_u64())
+}
+
+/// The text a `<textarea>` starts with.
+pub fn Dom.default_text(d: Dom, n: NodeId) -> str {
+    let out = ""
+    let c = d.nodes[n.i].first
+    while c.is_some() {
+        if d.kind(c) == .Text { out.push(d.nodes[c.i].text) }
+        c = d.nodes[c.i].next
+    }
+    out
+}
+
+/// Sets what a control holds, for a script or, with `typed`, for the user. The caret goes to the end.
+pub fn Dom.set_value(mut d: Dom, n: NodeId, text: str, typed: bool) {
+    let clean = if d.is_tag(n, .Textarea) { text.replace("\r\n", "\n").replace("\r", "\n") } else if !typed { d.clean_value(n, text.clone()) } else if d.has_comma(n) { text.replace(",", ".") } else { text.clone() }
+    let old = d.typed_value(n)
+    let end = units(clean)
+    let i = d.control(n)
+    d.controls[i].value = move clean
+    d.controls[i].value_set = true
+    d.controls[i].typed = typed
+    d.controls[i].draft = typed && d.by_person
+    if d.controls[i].draft {
+        d.controls[i].claimed = true
+        if !d.can_keep_text(n) { d.controls[i].no_restart = true }
+    }
+    if d.typed_value(n) == old { return }
+    if typed && d.controls[i].edited is .None { d.controls[i].edited = .Some(move old) }
+    // In a date, that is the part that keys are for, which stays.
+    if !(d.is_tag(n, .Input) && d.input_type(n).is_moment()) {
+        d.controls[i].from = end
+        d.controls[i].to = end
+        d.controls[i].backward = false
+        d.controls[i].forward = false
+    }
+    d.touch_control(n)
+}
+
+/// Chooses the files of an `<input type=file>`.
+/// The name alone, without the folders.
+pub fn File.last_name(f: File) -> str {
+    let parts = f.name.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn Dom.set_files(mut d: Dom, n: NodeId, move files: Vec<File>) {
+    let c = d.control(n)
+    d.controls[c].files = move files
+    d.controls[c].file_list = 0
+    d.touch_control(n)
+}
+
+/// The user is done with a control, for now at least.
+pub fn Dom.judge(mut d: Dom, n: NodeId) {
+    if !(d.nodes[n.i].tag is .Input | .Select | .Textarea) { return }
+    let c = d.control(n)
+    if d.controls[c].judged { return }
+    d.controls[c].judged = true
+    d.touch_control(n)
+}
+
+/// Notes that the state of a control changed.
+pub fn Dom.touch_control(mut d: Dom, n: NodeId) {
+    d.content_version += 1
+    d.filled = true
+    if d.noted is .Some(_) { d.note_control(n) }
+    // The options of a `<select>` have a part in it.
+    d.touch(n, .All)
+}
+
+priv fn Dom.note_control(mut d: Dom, n: NodeId) {
+    let .Some(all) = std.mem.replace(mut d.noted, .None) else { return }
+    if !all.contains(n) { all.push(n) }
+    d.noted = .Some(all)
+}
+
+// --- Checkboxes and radio buttons ---------------------------------------------------------------
+
+/// Whether a checkbox or a radio button is on.
+pub fn Dom.is_checked(d: Dom, n: NodeId) -> bool {
+    let c: view Control = d.controls[d.nodes[n.i].control]
+    if c.checked_set { c.checked } else { d.has_attr(n, "checked") }
+}
+
+/// Turns a checkbox or a radio button on or off. Of radio buttons that belong together, only one is
+/// ever on.
+pub fn Dom.set_checked(mut d: Dom, n: NodeId, on: bool) {
+    let was = d.is_checked(n)
+    let c = d.control(n)
+    d.controls[c].checked = on
+    d.controls[c].checked_set = true
+    d.touch_control(n)
+    d.settle_radio(n)
+    if was && !on { d.stir_group(n) }
+}
+
+/// Turns the others off when `n` is a radio button that is on, since it came to be that last.
+pub fn Dom.settle_radio(mut d: Dom, n: NodeId) {
+    if !d.is_tag(n, .Input) || d.input_type(n) != .Radio || !d.is_checked(n) { return }
+    let group = d.radio_group(n)
+    d.kept_radios.retain { r => !group.contains(r) }
+    for other in group {
+        if other == n || !d.is_checked(other) { continue }
+        let c = d.control(other)
+        d.controls[c].checked = false
+        d.controls[c].checked_set = true
+        d.touch_control(other)
+    }
+    d.stir_group(n)
+}
+
+/// The same for an input that may be in another group than before.
+fn Dom.join_radios(mut d: Dom, n: NodeId) {
+    d.kept_radios.retain { r => r != n }
+    d.settle_radio(n)
+}
+
+/// A radio button has the focus.
+pub fn Dom.keep_radio(mut d: Dom, n: NodeId) {
+    let group = d.radio_group(n)
+    d.kept_radios.retain { r => !group.contains(r) }
+    if !d.is_checked(n) { d.kept_radios.push(n) }
+}
+
+/// The radio buttons that belong together with `n`, itself included, in their order.
+pub fn Dom.radio_group(d: Dom, n: NodeId) -> Vec<NodeId> {
+    let name = d.attr_or_empty(n, "name")
+    if name == "" { return [n] }
+    let form = d.form_of(n)
+    let top = d.root(n)
+    // A page can have hundreds of groups, each of a few.
+    if d.few_named(name) is .Some(few) {
+        few.retain { x => d.is_grouped(x, name, form) && d.root(x) == top }
+        js.sort_by(mut few, { a, b => if a == b { .Equal } else if d.is_before(a, b) { .Less } else { .Greater } })
+        few.dedup()
+        return few
+    }
+    let out: Vec<NodeId> = []
+    let at = top
+    while at.is_some() {
+        if d.is_grouped(at, name, form) { out.push(at) }
+        at = d.following(at, top)
+    }
+    out
+}
+
+priv fn Dom.is_grouped(d: Dom, n: NodeId, name: str, form: NodeId) -> bool { d.is_tag(n, .Input) && d.input_type(n) == .Radio && d.attr_or_empty(n, "name") == name && d.form_of(n) == form }
+
+// --- Options ------------------------------------------------------------------------------------
+
+/// The options of a `<select>` or a `<datalist>`.
+pub fn Dom.options(d: Dom, select: NodeId) -> Vec<NodeId> { d.first_options(select, std.u64.MAX) }
+
+/// So many of them at most.
+pub fn Dom.first_options(d: Dom, select: NodeId, most: u64) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let is_select = d.is_tag(select, .Select)
+    let at = d.following(select, select)
+    while at.is_some() && out.len() < most {
+        if d.is_tag(at, .Option) && (!is_select || d.select_of(at) == select) { out.push(at) }
+        at = d.following(at, select)
+    }
+    out
+}
+
+/// The `<datalist>` that an `<input>` takes its suggestions from, or `NONE`.
+pub fn Dom.list_of(d: Dom, n: NodeId) -> NodeId {
+    let id = d.attr_or_empty(n, "list")
+    if id == "" || !d.is_tag(n, .Input) || !d.input_type(n).is_field() || d.input_type(n) == .Password { return NONE }
+    let list = d.by_id(id, d.root(n))
+    if d.is_tag(list, .Datalist) { list } else { NONE }
+}
+
+/// Whether there is something to choose from beside the text of a field.
+pub fn Dom.has_suggestions(d: Dom, n: NodeId) -> bool {
+    let list = if d.is_text_field(n) { d.list_of(n) } else { NONE }
+    list.is_some() && !d.options(list).is_empty()
+}
+
+/// The `<select>` an option belongs to, or `NONE`. One in another option isn't one of its own. Nor is one in what a `<selectedcontent>`
+/// shows, unlike in Chrome: a copy of what is chosen that can be chosen itself would go on without an end.
+pub fn Dom.select_of(d: Dom, option: NodeId) -> NodeId {
+    let at = d.parent_element(option)
+    let in_group = false
+    while at.is_some() {
+        match d.nodes[at.i].tag {
+            .Select => return at
+            .Option | .Datalist | .Hr | .Selectedcontent => return NONE
+            .Optgroup if in_group => return NONE
+            .Optgroup => in_group = true
+            _ => {}
+        }
+        at = d.parent_element(at)
+    }
+    NONE
+}
+
+/// The `<optgroup>` that an option belongs to, whatever is between them, or `NONE`.
+pub fn Dom.group_of(d: Dom, option: NodeId) -> NodeId {
+    let at = d.holder_of(option)
+    if d.is_tag(at, .Optgroup) { at } else { NONE }
+}
+
+/// The nearest part of a `<select>` or a list around `n`, or `NONE`.
+priv fn Dom.holder_of(d: Dom, n: NodeId) -> NodeId {
+    let at = d.parent_element(n)
+    while at.is_some() && !(d.nodes[at.i].tag is .Select | .Option | .Datalist | .Hr | .Optgroup) { at = d.parent_element(at) }
+    at
+}
+
+/// The `<select>` that an option or a group is in the list of, or `NONE`.
+pub fn Dom.list_around(d: Dom, n: NodeId) -> NodeId {
+    if d.is_tag(n, .Option) { return d.select_of(n) }
+    let at = d.holder_of(n)
+    if d.is_tag(at, .Select) { at } else { NONE }
+}
+
+/// What is chosen in `n`, which just came into a `<select>`, is what that shows.
+fn Dom.choose_inserted(mut d: Dom, n: NodeId) {
+    let new: Vec<NodeId> = if d.is_tag(n, .Option) { [n] } else { d.options(n) }
+    let i = new.len()
+    while i > 0 {
+        i -= 1
+        if !d.is_marked(new[i]) { continue }
+        let select = d.select_of(new[i])
+        if select.is_none() { return }
+        d.reveal_choice(select)
+        if d.has_attr(select, "multiple") { return }
+        for o in d.options(select) {
+            if o == new[i] || !d.is_marked(o) { continue }
+            let c = d.control(o)
+            d.controls[c].checked = false
+            d.controls[c].checked_set = true
+        }
+        return
+    }
+}
+
+/// Options such as `n`, or those in it, come or go: a `<select>` that a script left without a choice has one again.
+fn Dom.choose_anew(mut d: Dom, n: NodeId) {
+    let option = if d.is_tag(n, .Option) { n } else { d.options(n).get(0) ?? return }
+    let select = d.select_of(option)
+    if select.is_some() && d.controls[d.nodes[select.i].control].value_set { d.controls[d.nodes[select.i].control].value_set = false }
+}
+
+/// The option a `<select>` shows: the last one that is on or, in a menu, the first usable one.
+/// `NONE` when there is none.
+pub fn Dom.selected_option(d: Dom, select: NodeId) -> NodeId { d.selected_of(select, d.options(select)) }
+
+/// The same for who knows its options.
+pub fn Dom.selected_of(d: Dom, select: NodeId, options: [NodeId]) -> NodeId {
+    let multiple = d.has_attr(select, "multiple")
+    let first = NONE
+    let last = NONE
+    for o in options {
+        if d.is_marked(o) {
+            if multiple { return o }
+            last = o
+        }
+        if first.is_none() && !d.is_disabled(o) { first = o }
+    }
+    // A script can take the choice away, with `selectedIndex = -1`.
+    if last.is_some() || multiple || d.list_size(select) > 1 || d.controls[d.nodes[select.i].control].value_set { last } else { first }
+}
+
+/// A `<select>` takes just one choice from now on: the first that it has, or its first option.
+fn Dom.keep_first(mut d: Dom, select: NodeId) {
+    let marked = [o for o in d.options(select) if d.is_marked(o)]
+    for i in 1..marked.len() {
+        let c = d.control(marked[i])
+        d.controls[c].checked = false
+        d.controls[c].checked_set = true
+    }
+    let c = d.control(select)
+    d.controls[c].value_set = false
+}
+
+/// All that a `<select>` has chosen.
+pub fn Dom.selected_options(d: Dom, select: NodeId) -> Vec<NodeId> {
+    if d.has_attr(select, "multiple") { return [o for o in d.options(select) if d.is_marked(o)] }
+    let one = d.selected_option(select)
+    if one.is_some() { [one] } else { [] }
+}
+
+/// An integer the way HTML reads attributes: `-3`, ` 12px`.
+pub fn integer(text: str) -> Option<i32> {
+    let t: view str = text.trim_view()
+    let from: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let to = from
+    while to < t.len() && t.byte(to) >= '0' && t.byte(to) <= '9' { to += 1 }
+    if to == from { return .None }
+    let n = std.num.parse_i64(t[from..to]) ?? return .None
+    if n > std.i32.MAX.to_i64() { return .None }
+    .Some(if t.starts_with("-") { -n.to_i32() } else { n.to_i32() })
+}
+
+/// How many options a `<select>` shows at once.
+pub fn Dom.list_size(d: Dom, select: NodeId) -> u64 {
+    let size = integer(d.attr_or_empty(select, "size")) ?? 0
+    if size > 0 { size.to_u64() } else if d.has_attr(select, "multiple") { 4 } else { 1 }
+}
+
+/// Whether the page, a script or the user marked an option as chosen.
+priv fn Dom.is_marked(d: Dom, option: NodeId) -> bool {
+    let c: view Control = d.controls[d.nodes[option.i].control]
+    if c.checked_set { c.checked } else { d.has_attr(option, "selected") }
+}
+
+/// Whether an option is the one, or one of those, that its `<select>` has chosen.
+pub fn Dom.is_selected(d: Dom, option: NodeId) -> bool {
+    let select = d.select_of(option)
+    if select.is_none() || d.has_attr(select, "multiple") { return d.is_marked(option) }
+    // Styles ask each option of long menus: without a mark only the first that can be chosen is.
+    let before = d.prev_element(option)
+    if !d.is_marked(option) && d.is_tag(before, .Option) && !d.is_disabled(before) { return false }
+    d.selected_option(select) == option
+}
+
+/// Chooses an option or, with `on` false, takes the choice back.
+pub fn Dom.set_selected(mut d: Dom, option: NodeId, on: bool) {
+    let select = d.select_of(option)
+    let changes = on || d.is_selected(option)
+    if on && select.is_some() && !d.has_attr(select, "multiple") { d.clear_selected(select) }
+    let c = d.control(option)
+    d.controls[c].checked = on
+    d.controls[c].checked_set = true
+    if select.is_some() { d.mirror(select, true) }
+    if select.is_some() && changes {
+        let s = d.control(select)
+        d.controls[s].value_set = false
+        d.touch_control(select)
+        if on { d.reveal_choice(select) }
+    }
+}
+
+priv fn Dom.reveal_choice(mut d: Dom, select: NodeId) { if d.list_size(select) > 1 && !d.reveals.contains(select) { d.reveals.push(select) } }
+
+/// Leaves a `<select>` without a chosen option.
+pub fn Dom.clear_selected(mut d: Dom, select: NodeId) {
+    for o in d.options(select) {
+        if !d.is_marked(o) { continue }
+        let c = d.control(o)
+        d.controls[c].checked = false
+        d.controls[c].checked_set = true
+    }
+    let s = d.control(select)
+    d.controls[s].value_set = true
+    d.mirror(select, true)
+    d.touch_control(select)
+}
+
+/// What an option is called for the user.
+pub fn Dom.option_label(d: Dom, option: NodeId) -> str {
+    let label = d.attr_or_empty(option, "label")
+    if label == "" { d.option_text(option) } else { label }
+}
+
+/// What a group of options is called: what its `<legend>` says, if that comes first, or its label.
+pub fn Dom.group_label(d: Dom, group: NodeId) -> str {
+    let first = d.first_element(group)
+    if first.is_some() && d.is_tag(first, .Legend) { d.option_text(first) } else { d.attr_or_empty(group, "label") }
+}
+
+/// The text of an option: without scripts and what is in pictures, and with single spaces.
+pub fn Dom.option_text(d: Dom, option: NodeId) -> str {
+    let out = ""
+    let at = d.following(option, option)
+    while at.is_some() {
+        if d.kind(at) == .Text { out.push(d.nodes[at.i].text) }
+        at = if d.is_element(at) && (d.nodes[at.i].tag is .Script | .Img || d.nodes[at.i].space == .Svg && d.tag_name(at) == "script") { d.after(at, option) } else { d.following(at, option) }
+    }
+    std.text.join(out.split_whitespace(), " ")
+}

@@ -1,0 +1,1630 @@
+/// The interpreter's loop.
+///
+/// `run_quick` has the instructions that programs spend their time on, and only the common case of each. It knows the heap but not the
+/// page, and nothing in there can fail or run a script. Whatever takes longer is left to `interpret`, whose functions do every case.
+///
+/// In `run_quick`, `pc` and `base` are locals. `Exec.base` is right all the time, `Exec.pc` once it leaves.
+namespace js
+
+/// Why the interpreter stops.
+@derive(Copy, Eq)
+priv enum Halt {
+    /// The call that Blood code waits for is over. `Exec.result` has what it gave.
+    Done
+    /// The fuel is gone.
+    Paused
+}
+
+/// An operand as the signed number it stands for.
+@inline(always)
+priv fn signed(x: u16) -> f64 { x.to_i16().to_f64() }
+
+@inline(always)
+priv fn signed_bits(x: u16) -> i32 { x.to_i16().to_i32() }
+
+/// Whether a jump goes if its comparison gives `holds`.
+@inline(always)
+priv fn goes(w: Word, holds: bool) -> bool { holds == (w.op & UNLESS == 0) }
+
+/// b as a value, of an instruction with `OF_SPECIAL` or `OF_INT`.
+@inline(always)
+priv fn constant_of(w: Word) -> Value { Value { bits: if w.op & OF_INT == 0 { SPECIAL | w.b.to_u64() } else { signed(w.b).to_bits() } } }
+
+@inline(always)
+priv fn whole(x: i32) -> Value { Value { bits: x.to_f64().to_bits() } }
+
+/// What a value counts as where only true and false do.
+@inline(always)
+priv fn truth(objs: Vec<ObjCell>, strs: Vec<StrCell>, bigints: Pool<std.bigint.BigInt>, v: Value) -> bool {
+    if v.tag() == SPECIAL >> 48 { return v == TRUE }
+    if v.is_obj() { return objs[v.index()].flags & UNDETECTABLE == 0 }
+    if v.is_num() { return v.as_num() != 0.0 && v.as_num() == v.as_num() }
+    if v.is_str() { return strs[v.as_str().id].len != 0 }
+    if v.is_bigint() && objs[v.index()].kind is .BigInt(id) { return !bigints.cells[id].is_zero() }
+    v.is_symbol()
+}
+
+/// `v == null`
+@inline(always)
+priv fn is_like_null(objs: Vec<ObjCell>, v: Value) -> bool { v.is_nullish() || v.is_obj() && objs[v.index()].flags & UNDETECTABLE != 0 }
+
+/// The whole number in 32 bits that a value counts as for `&`, `|` and shifts, if that is easy to say.
+@inline(always)
+priv fn cut(v: Value) -> Option<i32> {
+    let i = near_whole(v.as_num())
+    if i.to_f64() == v.as_num() { return .Some(i.to_i32()) }
+    if v.as_num().abs() < 9.0e18 { .Some(v.as_num().to_i64().to_i32()) } else { .None }
+}
+
+/// Whether one of them is NaN, and with that maybe no number at all.
+@inline(always)
+priv fn no_order(x: f64, y: f64) -> bool { !(x < y) && !(x >= y) }
+
+/// Whether two texts of one length say the same, if both lie there in one piece.
+@inline(never)
+priv fn same_text(strs: [StrCell], x: u32, y: u32) -> Option<bool> {
+    if strs[x].chars is .Ascii(s) && strs[y].chars is .Ascii(t) {
+        // Most differ in their first letter, and to see that takes a fraction of what the C library needs.
+        let a: [u8] = s
+        let b: [u8] = t
+        .Some(a.is_empty() || a[0] == b[0] && s == t)
+    } else { .None }
+}
+
+/// Whether `x === y`, if that is easy to say.
+@inline(always)
+priv fn look_same(strs: Vec<StrCell>, x: Value, y: Value) -> Option<bool> {
+    if !no_order(x.as_num(), y.as_num()) { return .Some(x.as_num() == y.as_num()) }
+    if x == y { return .Some(x != NAN) }
+    if x.is_str() && y.is_str() {
+        if strs[x.as_str().id].len != strs[y.as_str().id].len { return .Some(false) }
+        // Texts that were the name of something have the number of that.
+        let (k, l) = (strs[x.as_str().id].key, strs[y.as_str().id].key)
+        return if k != NO_KEY && l != NO_KEY { .Some(k == l) } else { same_text(strs, x.as_str().id, y.as_str().id) }
+    }
+    if x.is_bigint() && y.is_bigint() { .None } else { .Some(false) }
+}
+
+/// The same for `x == y`.
+@inline(always)
+priv fn look_equal(strs: Vec<StrCell>, x: Value, y: Value) -> Option<bool> {
+    if !no_order(x.as_num(), y.as_num()) { return .Some(x.as_num() == y.as_num()) }
+    if x.tag() != y.tag() { return .None }
+    if x.tag() == SPECIAL >> 48 { .Some(x == y || x.is_nullish() && y.is_nullish()) } else { look_same(strs, x, y) }
+}
+
+/// The property `key` of the object `x`, or of its prototypes, if `Vm.lookups` knows all about it. `EMPTY` if that takes more. `getter`: the getter that
+/// it has, and `EMPTY` if it has none.
+@inline(never)
+priv fn seen_prop(objs: [ObjCell], slots: [Value], shapes: [Shape], lookups: [Lookup], x: Value, key: Key, getter: bool) -> Value {
+    let o = x.index()
+    for _ in 0..8u32 {
+        let shape = objs[o].shape
+        let hit = lookups[lookup_place(shape, key)]
+        if hit.shape != shape || hit.key != key { return EMPTY }
+        // Of an array only elements and the length aren't in its shape.
+        if objs[o].flags & EXOTIC != 0 && (key.is_index() || key == Name.Length.key() || !(objs[o].kind is .Array)) { return EMPTY }
+        if hit.slot != NO_SLOT {
+            let v = slots[objs[o].base + hit.slot]
+            if v.is_obj() && objs[v.index()].kind is .Accessor { get, .. } { return if getter { get } else { EMPTY } }
+            return if getter { EMPTY } else { v }
+        }
+        o = shapes[shape].proto.id
+        if o == NO_OBJECT.id { return if getter { EMPTY } else { UNDEFINED } }
+    }
+    EMPTY
+}
+
+/// `x.hasOwnProperty(k)`, if `Vm.lookups` knows it, or else `EMPTY`. The two values come first and so in registers: behind the lists they were read as
+/// one, and for what has just been written as two the processor waits.
+@inline(never)
+priv fn seen_own(x: Value, k: Value, objs: [ObjCell], strs: [StrCell], lookups: [Lookup]) -> Value {
+    if !x.is_obj() || !k.is_str() || objs[x.index()].flags & EXOTIC != 0 { return EMPTY }
+    let (shape, key) = (objs[x.index()].shape, strs[k.as_str().id].key)
+    let hit = lookups[lookup_place(shape, key)]
+    if key != NO_KEY && hit.shape == shape && hit.key == key { Value.bool(hit.slot != NO_SLOT) } else { EMPTY }
+}
+
+/// The name that `x[k]` is about. `NO_KEY` for a number, and for a text that was never the name of anything.
+@inline(always)
+priv fn item_key(strs: [StrCell], k: Value) -> Key { if k.is_str() { strs[k.as_str().id].key } else if k.is_symbol() { k.as_key() } else { NO_KEY } }
+
+/// `k in x`, if `Vm.lookups` knows it, or else `EMPTY`.
+@inline(never)
+priv fn seen_in(objs: [ObjCell], strs: [StrCell], shapes: [Shape], lookups: [Lookup], k: Value, x: Value) -> Value {
+    let key = item_key(strs, k)
+    if !x.is_obj() || key == NO_KEY { return EMPTY }
+    let o = x.index()
+    for _ in 0..8u32 {
+        let shape = objs[o].shape
+        let hit = lookups[lookup_place(shape, key)]
+        if objs[o].flags & EXOTIC != 0 || hit.shape != shape || hit.key != key { return EMPTY }
+        if hit.slot != NO_SLOT { return TRUE }
+        o = shapes[shape].proto.id
+        if o == NO_OBJECT.id { return FALSE }
+    }
+    EMPTY
+}
+
+/// `x instanceof y` for a function `y` with the usual `prototype`, if `Vm.lookups` knows that, or else `EMPTY`.
+@inline(never)
+priv fn seen_instance(objs: [ObjCell], slots: [Value], shapes: [Shape], lookups: [Lookup], x: Value, y: Value) -> Value {
+    if !y.is_obj() || !(objs[y.index()].kind is .Function(_) | .Native(_)) { return EMPTY }
+    let asked = seen_prop(objs, slots, shapes, lookups, y, WellKnown.HasInstance.key(), false)
+    if !asked.is_obj() || !(objs[asked.index()].kind is .Native(f) && f.call is .Run(.Method(.HasInstance))) { return EMPTY }
+    let proto = seen_prop(objs, slots, shapes, lookups, y, Name.Prototype.key(), false)
+    if !proto.is_obj() { return EMPTY }
+    let o = x.obj_or_none().id
+    for _ in 0..100u32 {
+        if objs[o].kind is .Proxy { .. } { return EMPTY }
+        o = if o == NO_OBJECT.id { o } else { shapes[objs[o].shape].proto.id }
+        if o == NO_OBJECT.id { return FALSE }
+        if o == proto.index() { return TRUE }
+    }
+    EMPTY
+}
+
+/// What the text `x` has under a name, if that is its length, or `Vm.lookups` knows it of `proto`, which all texts inherit from. Or else `EMPTY`.
+@inline(never)
+priv fn seen_of_text(objs: [ObjCell], strs: [StrCell], slots: [Value], lookups: [Lookup], proto: Object, x: Value, k: Value) -> Value {
+    let key = item_key(strs, k)
+    if !x.is_str() || key == NO_KEY { return EMPTY }
+    if key == Name.Length.key() { return Value.int(strs[x.as_str().id].len.to_u64()) }
+    let shape = objs[proto.id].shape
+    let hit = lookups[lookup_place(shape, key)]
+    if hit.shape != shape || hit.key != key || hit.slot == NO_SLOT { return EMPTY }
+    let v = slots[objs[proto.id].base + hit.slot]
+    if v.is_obj() && objs[v.index()].kind is .Accessor { .. } { EMPTY } else { v }
+}
+
+/// What `c` says about a property of `x`, whose shape is the one that `c` has.
+@inline(always)
+priv fn cached_prop(objs: Vec<ObjCell>, slots: Vec<Value>, epoch: u32, x: Value, c: view Cache) -> Option<Value> {
+    if c.holder.is_none() { return .Some(slots[objs[x.index()].base.to_u64() + c.slot.to_u64()]) }
+    if c.epoch == epoch { .Some(slots[c.slot]) } else { .None }
+}
+
+/// The property of `x` that an instruction with the words `w` and `more` knows: see `cache.blood`.
+@inline(always)
+priv fn known_prop(
+    objs: Vec<ObjCell>, slots: Vec<Value>, shapes: Vec<Shape>, lookups: Vec<Lookup>, sites: Vec<Site>, epoch: u32, x: Value, w: Word, more: Word,
+) -> Option<Value> {
+    let shape = PRIMITIVE_SHAPES + STRING_INDEX
+    if x.is_obj() {
+        shape = objs[x.index()].shape
+        if shape == more.high() { return .Some(slots[objs[x.index()].base.to_u64() + w.c.to_u64()]) }
+    } else if !x.is_str() { return .None }
+    if w.c != HAS_SITE { return .None }
+    let site: view Site = sites[more.low()]
+    if site.last.shape == shape { return cached_prop(objs, slots, epoch, x, site.last) }
+    if site.before.shape == shape { return cached_prop(objs, slots, epoch, x, site.before) }
+    if site.misses < MANY || !x.is_obj() { return .None }
+    let v = seen_prop(objs, slots, shapes, lookups, x, site.key, false)
+    if v == EMPTY { .None } else { .Some(v) }
+}
+
+/// The global variable that an instruction with these words knows, or else `EMPTY`. `names`: how many `let`, `const` and classes scripts have.
+@inline(always)
+priv fn known_global(objs: Vec<ObjCell>, slots: Vec<Value>, sites: Vec<Site>, names: u64, w: Word, more: Word) -> Value {
+    if w.c != HAS_SITE { return EMPTY }
+    let c = sites[more.low()].last
+    if objs[c.holder.id].shape != c.shape || c.epoch != names { EMPTY } else { slots[objs[c.holder.id].base + c.slot] }
+}
+
+/// `x.name = v`, if an instruction with the words `w` and `more` knows where that is. Answers whether it did it.
+@inline(always)
+@overflow(wrap)
+priv fn set_known(mut objs: Vec<ObjCell>, mut slots: Vec<Value>, mut kept: Kept, sites: Vec<Site>, epoch: u32, x: Value, w: Word, more: Word, v: Value) -> bool {
+    if !x.is_obj() { return false }
+    let (o, slot) = (x.index(), w.c.to_u64())
+    if objs[o].shape != more.high() {
+        if w.c != HAS_SITE { return false }
+        let site = sites[more.low()]
+        let c = if site.last.shape == objs[o].shape { site.last } else { site.before }
+        slot = c.slot.to_u64()
+        if c.shape != objs[o].shape { return false }
+        if c.holder.is_some() {
+            // A new property, if there is room for it.
+            if c.epoch != epoch || objs[o].flags & (EXTENSIBLE | USED_AS_PROTO | LAZY) != EXTENSIBLE || slot >= slot_room(objs[o].class) { return false }
+            objs[o].shape = c.holder.id
+        }
+    }
+    slots[objs[o].base.to_u64() + slot] = v
+    kept.note(o)
+    true
+}
+
+/// `x.length` of what counts its elements itself.
+@inline(always)
+priv fn own_length(objs: Vec<ObjCell>, strs: Vec<StrCell>, x: Value) -> Value {
+    if x.is_obj() && (objs[x.index()].kind is .Array || objs[x.index()].flags & LAZY != 0 && objs[x.index()].kind is .Arguments { .. }) { Value.int(objs[x.index()].items.len()) }
+    else if x.is_str() { Value.int(strs[x.as_str().id].len.to_u64()) } else { EMPTY }
+}
+
+/// `x.length` of a typed array, if the instruction with these words has found the getter there that all of them begin with, or else `EMPTY`.
+@inline(never)
+priv fn seen_view_length(objs: [ObjCell], slots: [Value], buffers: [Buffer], sites: [Site], epoch: u32, x: Value, w: Word, more: Word) -> Value {
+    if !x.is_obj() || w.c != HAS_SITE { return EMPTY }
+    let .View(v) = objs[x.index()].kind else { return EMPTY }
+    let (site, shape) = (sites[more.low()], objs[x.index()].shape | GETTER_SHAPE)
+    let c = if site.last.shape == shape { site.last } else { site.before }
+    if c.shape != shape || c.epoch != epoch { return EMPTY }
+    let .Accessor { get, .. } = objs[slots[c.slot].obj_or_none().id].kind else { return EMPTY }
+    if !(objs[get.obj_or_none().id].kind is .Native(g) && g.call is .Data(.Typed(.Getter(.Length)))) { return EMPTY }
+    // Not one that goes on to the end of its buffer, nor one whose buffer is gone.
+    if v.len == REST || v.offset.to_u64() + (v.len.to_u64() << v.kind.shift()) > buffers[v.data].bytes.len() { EMPTY } else { Value.int(v.len.to_u64()) }
+}
+
+/// Goes on at `to`. To go back costs a little of the fuel. When it is time for a rest it stays where it is and answers false: then `interpret`
+/// does it.
+@inline(always)
+@overflow(wrap)
+priv fn jump(mut pc: u64, to: u64, mut fuel: u64) -> bool {
+    if to <= pc {
+        if fuel <= 1 { return false }
+        fuel -= 1
+    }
+    pc = to
+    true
+}
+
+/// The same for as many words behind this one as c says. If that says 0, it is too far for one word.
+@inline(always)
+@overflow(wrap)
+priv fn hop(mut pc: u64, w: Word, mut fuel: u64) -> bool {
+    let words = w.c.to_i16().to_i64()
+    if words <= 0 {
+        if words == 0 || fuel <= 1 { return false }
+        fuel -= 1
+    }
+    pc = (pc.to_i64() + 1 + words).to_u64()
+    true
+}
+
+/// Runs scripts until the call that Blood code waits for is over or the fuel is gone.
+@inline(never)
+@overflow(wrap)
+priv fn interpret(mut p: page.Page, commons: Option<view Commons>) -> Halt fails { Throw } {
+    loop {
+        let (pc, base) = (p.vm.exec.pc.to_u64(), p.vm.exec.base.to_u64())
+        while run_quick(mut p.vm, commons, mut pc, mut base) { if p.vm.debt >= p.vm.debt_limit && rest(mut p, pc) { return .Paused } }
+        let w = p.vm.exec.code[pc]
+        let from = (pc + 1).to_u32()
+        p.vm.exec.pc = from
+        // Whether to count what happened and to look at the time.
+        let counts = true
+        match w.kind() {
+            .Call => {
+                // After a rest it runs again.
+                if tick(mut p, from.to_u64() - 1) { return .Paused }
+                p.vm.exec.pc = from
+                start_call(mut p, w)?
+                counts = false
+            }
+            .Return => {
+                let v = if w.op & OF_SPECIAL == 0 { p.vm.exec.stack[p.vm.exec.base + w.a.to_u32()] } else { constant_of(w) }
+                if end_call(mut p, v)? { return .Done }
+            }
+            .Each => { if begin_each(mut p)? { return .Done } }
+            _ => {
+                if if w.op.to_u64() & 0xFF < Op.index(.NewObject) { interpret_more(mut p, w)? } else { interpret_rest(mut p, w)? } { return .Done }
+                // The condition of a loop.
+                counts = p.vm.exec.pc < from
+            }
+        }
+        if (counts || p.vm.debt >= p.vm.debt_limit) && tick(mut p, p.vm.exec.pc.to_u64()) { return .Paused }
+    }
+}
+
+/// Runs what is quick, up to the first instruction that isn't, which is then the one at `pc`. Or up to one that got the whole `vm`: then the
+/// answer is true, and this goes on at `pc` once somebody has looked whether there is too much by now. As far as the compiler knows, such a
+/// one may have moved the code and the stack. `registers` always has the same length, which is as many as an operand can name, so no
+/// register needs a check.
+@inline(always)
+@overflow(wrap)
+priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut base: u64) -> bool {
+    let code: [Word] = vm.exec.code
+    let calls: [Frame] = vm.exec.frames.slice_mut(0, CALLS)
+    let registers: [Value] = vm.exec.stack.slice_mut(base, base + WINDOW)
+    loop {
+        let w: view Word = code[pc]
+        match w.kind() {
+            .Load => {
+                registers[w.a] = Value { bits: code[pc + 1].bits() }
+                pc += 1
+            }
+            .Text => { registers[w.a] = Value { bits: STRING | w.high().to_u64() } }
+            .Int => { registers[w.a] = Value { bits: signed(w.b).to_bits() } }
+            .Special => { registers[w.a] = Value { bits: SPECIAL | w.b.to_u64() } }
+            .Move => { registers[w.a] = registers[w.b] }
+            .Clear => { for i in 0..w.b.to_u64() { registers[w.a.to_u64() + i & 0xFFFF] = UNDEFINED } }
+
+            // --- Variables
+            .GetSlot => {
+                let v = vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()]
+                if v == EMPTY { return false }
+                registers[w.a] = v
+            }
+            .PeekSlot => { registers[w.a] = vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()] }
+            .SetSlot => {
+                let i = vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()
+                if vm.slots[i] == EMPTY { return false }
+                vm.slots[i] = registers[w.a]
+                vm.kept.note(registers[w.b].index())
+            }
+            .InitSlot => {
+                vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()] = registers[w.a]
+                vm.kept.note(registers[w.b].index())
+            }
+            .GetOuter => {
+                let v = vm.slots[vm.objs[outer_cell(vm.objs, registers[0].index(), w.b.to_u64())].base.to_u64() + w.c.to_u64()]
+                if v == EMPTY { return false }
+                registers[w.a] = v
+            }
+            .Check => if registers[w.a] == EMPTY { return false }
+            .GetGlobal | .PeekGlobal => {
+                let v = known_global(vm.objs, vm.slots, vm.exec.sites, vm.exec.lexical.len(), w, code[pc + 1])
+                if v == EMPTY { return false }
+                registers[w.a] = v
+                pc += 1
+            }
+
+            // --- Operators. What isn't a number is a NaN, so whatever comes out is NaN as well
+            .Add => {
+                let r = registers[w.b].as_num() + registers[w.c].as_num()
+                if r != r {
+                    let (to, x, y) = (base + w.a.to_u64(), registers[w.b], registers[w.c])
+                    if !vm.add_texts(x, y, to) { return false }
+                    pc += 1
+                    return true
+                }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .Sub => {
+                let r = registers[w.b].as_num() - registers[w.c].as_num()
+                if r != r { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .Mul => {
+                let r = registers[w.b].as_num() * registers[w.c].as_num()
+                if r != r { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .Div => {
+                let r = registers[w.b].as_num() / registers[w.c].as_num()
+                if r != r { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .Mod => {
+                let .Some(r) = whole_mod(registers[w.b].as_num(), registers[w.c].as_num()) else { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .BitAnd => {
+                let (.Some(m), .Some(n)) = (cut(registers[w.b]), cut(registers[w.c])) else { return false }
+                registers[w.a] = whole(m & n)
+            }
+            .BitOr => {
+                let (.Some(m), .Some(n)) = (cut(registers[w.b]), cut(registers[w.c])) else { return false }
+                registers[w.a] = whole(m | n)
+            }
+            .BitXor => {
+                let (.Some(m), .Some(n)) = (cut(registers[w.b]), cut(registers[w.c])) else { return false }
+                registers[w.a] = whole(m ^ n)
+            }
+            .Shl => {
+                let (.Some(m), .Some(n)) = (cut(registers[w.b]), cut(registers[w.c])) else { return false }
+                registers[w.a] = whole(m << (n & 31))
+            }
+            .Shr => {
+                let (.Some(m), .Some(n)) = (cut(registers[w.b]), cut(registers[w.c])) else { return false }
+                registers[w.a] = whole(m >> (n & 31))
+            }
+            .UShr => {
+                let (.Some(m), .Some(n)) = (cut(registers[w.b]), cut(registers[w.c])) else { return false }
+                registers[w.a] = Value { bits: (m.to_u32() >> (n.to_u32() & 31)).to_f64().to_bits() }
+            }
+            .BitNot => {
+                let .Some(m) = cut(registers[w.b]) else { return false }
+                registers[w.a] = whole(~m)
+            }
+            .AddInt => {
+                let r = registers[w.b].as_num() + signed(w.c)
+                if r != r {
+                    let (to, x, y) = (base + w.a.to_u64(), registers[w.b], Value { bits: signed(w.c).to_bits() })
+                    if !vm.add_texts(x, y, to) { return false }
+                    pc += 1
+                    return true
+                }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .SubInt => {
+                let r = registers[w.b].as_num() - signed(w.c)
+                if r != r { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .MulInt => {
+                let r = registers[w.b].as_num() * signed(w.c)
+                if r != r { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .BitAndInt => {
+                let .Some(m) = cut(registers[w.b]) else { return false }
+                registers[w.a] = whole(m & signed_bits(w.c))
+            }
+            .BitOrInt => {
+                let .Some(m) = cut(registers[w.b]) else { return false }
+                registers[w.a] = whole(m | signed_bits(w.c))
+            }
+            .ShlInt => {
+                let .Some(m) = cut(registers[w.b]) else { return false }
+                registers[w.a] = whole(m << (signed_bits(w.c) & 31))
+            }
+            .ShrInt => {
+                let .Some(m) = cut(registers[w.b]) else { return false }
+                registers[w.a] = whole(m >> (signed_bits(w.c) & 31))
+            }
+            .UShrInt => {
+                let .Some(m) = cut(registers[w.b]) else { return false }
+                registers[w.a] = Value { bits: (m.to_u32() >> (w.c.to_u32() & 31)).to_f64().to_bits() }
+            }
+            .Inc => {
+                let r = registers[w.b].as_num() + 1.0
+                if r != r { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .Dec => {
+                let r = registers[w.b].as_num() - 1.0
+                if r != r { return false }
+                registers[w.a] = Value { bits: r.to_bits() }
+            }
+            .Numeric | .Plus => {
+                let x = registers[w.b]
+                if !x.is_num() { return false }
+                registers[w.a] = x
+            }
+            .Not => { registers[w.a] = Value.bool(!truth(vm.objs, vm.strs, vm.bigints, registers[w.b])) }
+            .TypeOf => { registers[w.a] = vm.atoms[type_of(vm.objs, registers[w.b]).word().key().bits].text.value() }
+            .IsType => { registers[w.a] = Value.bool(goes(w, type_of(vm.objs, registers[w.b]) == TypeName.at(w.c.to_u64()))) }
+            .Same | .NotSame => {
+                let .Some(yes) = look_same(vm.strs, registers[w.b], registers[w.c]) else { return false }
+                registers[w.a] = Value.bool(yes == (w.kind() == .Same))
+            }
+            .Eq | .NotEq => {
+                let .Some(yes) = look_equal(vm.strs, registers[w.b], registers[w.c]) else { return false }
+                registers[w.a] = Value.bool(yes == (w.kind() == .Eq))
+            }
+            .Less => {
+                let (x, y) = (registers[w.b].as_num(), registers[w.c].as_num())
+                if no_order(x, y) { return false }
+                registers[w.a] = Value.bool(x < y)
+            }
+            .LessEq => {
+                let (x, y) = (registers[w.b].as_num(), registers[w.c].as_num())
+                if no_order(x, y) { return false }
+                registers[w.a] = Value.bool(x <= y)
+            }
+            .Greater => {
+                let (x, y) = (registers[w.b].as_num(), registers[w.c].as_num())
+                if no_order(x, y) { return false }
+                registers[w.a] = Value.bool(x > y)
+            }
+            .GreaterEq => {
+                let (x, y) = (registers[w.b].as_num(), registers[w.c].as_num())
+                if no_order(x, y) { return false }
+                registers[w.a] = Value.bool(x >= y)
+            }
+
+            .In => {
+                let v = seen_in(vm.objs, vm.strs, vm.shapes, vm.lookups, registers[w.b], registers[w.c])
+                if v == EMPTY { return false }
+                registers[w.a] = v
+            }
+
+            .InstanceOf => {
+                let v = seen_instance(vm.objs, vm.slots, vm.shapes, vm.lookups, registers[w.b], registers[w.c])
+                if v == EMPTY { return false }
+                registers[w.a] = v
+            }
+
+            // --- Jumps
+            .Jump => {
+                if !jump(mut pc, w.high().to_u64(), mut vm.exec.fuel) { return false }
+                continue
+            }
+            .JumpIf => if truth(vm.objs, vm.strs, vm.bigints, registers[w.a]) {
+                if !jump(mut pc, w.high().to_u64(), mut vm.exec.fuel) { return false }
+                continue
+            }
+            .JumpUnless => if !truth(vm.objs, vm.strs, vm.bigints, registers[w.a]) {
+                if !jump(mut pc, w.high().to_u64(), mut vm.exec.fuel) { return false }
+                continue
+            }
+            .JumpNullish => if registers[w.a].is_nullish() {
+                pc = w.high().to_u64()
+                continue
+            }
+            .JumpNotNullish => if !registers[w.a].is_nullish() {
+                pc = w.high().to_u64()
+                continue
+            }
+            .JumpEqNull => if is_like_null(vm.objs, registers[w.a]) {
+                if !jump(mut pc, w.high().to_u64(), mut vm.exec.fuel) { return false }
+                continue
+            }
+            .JumpNotEqNull => if !is_like_null(vm.objs, registers[w.a]) {
+                if !jump(mut pc, w.high().to_u64(), mut vm.exec.fuel) { return false }
+                continue
+            }
+            .JumpDefined => if !registers[w.a].is_undefined() {
+                pc = w.high().to_u64()
+                continue
+            }
+            .JumpLess => {
+                let (x, y) = (registers[w.a].as_num(), registers[w.b].as_num())
+                if no_order(x, y) { return false }
+                if goes(w, x < y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpLessEq => {
+                let (x, y) = (registers[w.a].as_num(), registers[w.b].as_num())
+                if no_order(x, y) { return false }
+                if goes(w, x <= y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpGreater => {
+                let (x, y) = (registers[w.a].as_num(), registers[w.b].as_num())
+                if no_order(x, y) { return false }
+                if goes(w, x > y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpGreaterEq => {
+                let (x, y) = (registers[w.a].as_num(), registers[w.b].as_num())
+                if no_order(x, y) { return false }
+                if goes(w, x >= y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpLessInt => {
+                let (x, y) = (registers[w.a].as_num(), signed(w.b))
+                if no_order(x, y) { return false }
+                if goes(w, x < y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpLessEqInt => {
+                let (x, y) = (registers[w.a].as_num(), signed(w.b))
+                if no_order(x, y) { return false }
+                if goes(w, x <= y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpGreaterInt => {
+                let (x, y) = (registers[w.a].as_num(), signed(w.b))
+                if no_order(x, y) { return false }
+                if goes(w, x > y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpGreaterEqInt => {
+                let (x, y) = (registers[w.a].as_num(), signed(w.b))
+                if no_order(x, y) { return false }
+                if goes(w, x >= y) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpSame => {
+                let .Some(yes) = look_same(vm.strs, registers[w.a], registers[w.b]) else { return false }
+                if goes(w, yes) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpEq => {
+                let .Some(yes) = look_equal(vm.strs, registers[w.a], registers[w.b]) else { return false }
+                if goes(w, yes) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpBits => {
+                let .Some(m) = cut(registers[w.a]) else { return false }
+                if goes(w, m & signed_bits(w.b) != 0) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpEqInt => {
+                if !registers[w.a].is_num() { return false }
+                if goes(w, registers[w.a].as_num() == signed(w.b)) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpSameInt => {
+                if goes(w, registers[w.a].as_num() == signed(w.b)) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpSameText => {
+                let x = registers[w.a]
+                let more: view Word = code[pc + 1]
+                let same = false
+                if x.is_str() {
+                    let (s, t) = (x.as_str().id, more.low())
+                    same = s == t
+                    if !same && vm.strs[s].len == vm.strs[t].len {
+                        let .Some(yes) = if vm.strs[s].key == NO_KEY { same_text(vm.strs, s, t) } else { Option.Some(vm.strs[s].key.bits == more.high()) } else { return false }
+                        same = yes
+                    }
+                }
+                if goes(w, same) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+                pc += 1
+            }
+            .JumpSpecial => {
+                if goes(w, registers[w.a].bits == SPECIAL | w.b.to_u64()) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .JumpTypeOf => {
+                if goes(w, type_of(vm.objs, registers[w.a]) == TypeName.at(w.b.to_u64())) {
+                    if !hop(mut pc, w, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+
+            // --- Properties
+            .GetProp => {
+                let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) else { return false }
+                registers[w.a] = v
+                pc += 1
+            }
+            .GetMethod => {
+                let x = registers[w.b]
+                let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, x, w, code[pc + 1]) else { return false }
+                registers[w.a.to_u64() + 1] = x
+                registers[w.a] = v
+                pc += 1
+            }
+            .GetTwo => {
+                let .Some(y) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) else { return false }
+                registers[w.a] = y
+                let next: view Word = code[pc + 2]
+                if known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[next.b], next, code[pc + 3]) is .Some(v) {
+                    registers[next.a] = v
+                    pc += 2
+                }
+                pc += 1
+            }
+            .GetSlotProp => {
+                let y = vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()]
+                if y == EMPTY { return false }
+                registers[w.a] = y
+                let next: view Word = code[pc + 1]
+                if known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, y, next, code[pc + 2]) is .Some(v) {
+                    registers[next.a] = v
+                    pc += 2
+                }
+            }
+            .GetPropTest => {
+                let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) else { return false }
+                registers[w.a] = v
+                pc += 2
+                let next: view Word = code[pc]
+                match next.kind() {
+                    .JumpSpecial | .JumpSameInt => if goes(next, if next.kind() == .JumpSpecial { v.bits == SPECIAL | next.b.to_u64() } else { v.as_num() == signed(next.b) }) {
+                        if !hop(mut pc, next, mut vm.exec.fuel) { return false }
+                        continue
+                    }
+                    _ => if truth(vm.objs, vm.strs, vm.bigints, v) == (next.kind() == .JumpIf) {
+                        if !jump(mut pc, next.high().to_u64(), mut vm.exec.fuel) { return false }
+                        continue
+                    }
+                }
+            }
+            .GetLength => {
+                let v = own_length(vm.objs, vm.strs, registers[w.b])
+                if v == EMPTY { v = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) ?? EMPTY }
+                if v == EMPTY { v = seen_view_length(vm.objs, vm.slots, vm.buffers.cells, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) }
+                if v == EMPTY { return false }
+                registers[w.a] = v
+                pc += 1
+            }
+            .GetLengthLess => {
+                let v = own_length(vm.objs, vm.strs, registers[w.b])
+                if v == EMPTY { v = seen_view_length(vm.objs, vm.slots, vm.buffers.cells, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) }
+                if v == EMPTY { return false }
+                registers[w.a] = v
+                pc += 2
+                let next: view Word = code[pc]
+                let i = registers[next.a].as_num()
+                if i != i { return false }
+                if goes(next, i < v.as_num()) {
+                    if !hop(mut pc, next, mut vm.exec.fuel) { return false }
+                    continue
+                }
+            }
+            .SetProp => {
+                let v = if w.op & (OF_SPECIAL | OF_INT) == 0 { registers[w.b] } else { constant_of(w) }
+                if !set_known(mut vm.objs, mut vm.slots, mut vm.kept, vm.exec.sites, vm.epoch, registers[w.a], w, code[pc + 1], v) { return false }
+                pc += 1
+            }
+            .PutProp => {
+                let (x, v) = (registers[w.a], registers[w.b])
+                vm.exec.pc = pc.to_u32() + 2
+                if !vm.put_known(x.as_obj(), v) { return false }
+                pc += 2
+                return true
+            }
+            .GetPropSet => {
+                let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) else { return false }
+                registers[w.a] = v
+                pc += 2
+                let next: view Word = code[pc]
+                if !set_known(mut vm.objs, mut vm.slots, mut vm.kept, vm.exec.sites, vm.epoch, registers[next.a], next, code[pc + 1], v) { return false }
+                pc += 1
+            }
+            .GetPrivate => {
+                let (x, k) = (registers[w.b], registers[w.c].as_key())
+                if code[pc + 1].bits() >= vm.exec.sites.len() { return false }
+                let c = vm.exec.sites[code[pc + 1].low()].last
+                if !x.is_obj() || vm.objs[x.index()].shape != c.shape || c.epoch != k.bits { return false }
+                registers[w.a] = vm.slots[vm.objs[x.index()].base.to_u64() + c.slot.to_u64()]
+                pc += 1
+            }
+            .SetPrivate => {
+                let (x, k) = (registers[w.a], registers[w.b].as_key())
+                if code[pc + 1].bits() >= vm.exec.sites.len() { return false }
+                let c = vm.exec.sites[code[pc + 1].low()].last
+                if !x.is_obj() || vm.objs[x.index()].shape != c.shape || c.epoch != k.bits { return false }
+                vm.slots[vm.objs[x.index()].base.to_u64() + c.slot.to_u64()] = registers[w.c]
+                vm.kept.note(x.index())
+                pc += 1
+            }
+            .GetItem => {
+                let (x, k) = (registers[w.b], registers[w.c])
+                let v = EMPTY
+                let i = near_whole(k.as_num()).to_u32()
+                if x.is_obj() {
+                    if i.to_f64() == k.as_num() {
+                        if vm.objs[x.index()].kind is .Array {
+                            if i < vm.objs[x.index()].items.len() { v = vm.objs[x.index()].items[i] }
+                            // Neither it nor what it inherits from has that one: see `bare_protos`.
+                            if v == EMPTY && i < 0x8000_0000 && vm.bare_epoch == vm.epoch && vm.bare_proto == vm.shapes[vm.objs[x.index()].shape].proto { v = UNDEFINED }
+                        } else if vm.objs[x.index()].kind is .View(s) {
+                            v = peek_view(vm.buffers, s, i.to_u64())
+                            if v == EMPTY && commons is .Some(c) { v = c.peek(vm.objs, vm.buffers, x.index(), i.to_u64()) }
+                        }
+                        else if vm.objs[x.index()].kind is .Arguments { id: 0, .. } { if i < vm.objs[x.index()].items.len() { v = vm.objs[x.index()].items[i] } }
+                        else if i < 0x8000_0000 { v = seen_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, x, Key.from_index(i), false) }
+                    } else {
+                        let key = item_key(vm.strs, k)
+                        // A text gets one now, and then this runs again.
+                        if key == NO_KEY { return k.is_str() && vm.name_text(k.as_str()) }
+                        v = seen_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, x, key, false)
+                    }
+                } else {
+                    let u = unit_at(vm.strs, x, k)
+                    v = if u < 128 { vm.ascii_strs[u].value() } else { seen_of_text(vm.objs, vm.strs, vm.slots, vm.lookups, vm.protos[Proto.index(.String)], x, k) }
+                }
+                if v == EMPTY { return false }
+                registers[w.a] = v
+            }
+            .GetIndex => {
+                let (x, i) = (registers[w.b], w.c.to_u64())
+                if !x.is_obj() || !(vm.objs[x.index()].kind is .Array) || i >= vm.objs[x.index()].items.len() { return false }
+                let v = vm.objs[x.index()].items[i]
+                if v == EMPTY { return false }
+                registers[w.a] = v
+            }
+            .SetItem | .SetItemStrict => {
+                let (x, k, v) = (registers[w.a], registers[w.b], registers[w.c])
+                if !x.is_obj() { return false }
+                let i = near_whole(k.as_num()).to_u32()
+                let cell = x.index()
+                let done = false
+                if i.to_f64() == k.as_num() {
+                    if vm.objs[cell].kind is .Array {
+                        let flags = vm.objs[cell].flags
+                        done = i < vm.objs[cell].items.len() && if vm.objs[cell].items[i] != EMPTY { flags & (FROZEN | USED_AS_PROTO) == 0 } else {
+                            // A hole, of which `Array(n)` is full: see `bare_protos`.
+                            flags & (EXTENSIBLE | USED_AS_PROTO) == EXTENSIBLE && vm.bare_epoch == vm.epoch && vm.bare_proto == vm.shapes[vm.objs[cell].shape].proto
+                        }
+                        if done {
+                            vm.objs[cell].items[i] = v
+                            vm.kept.note(cell)
+                        }
+                    } else if vm.objs[cell].kind is .View(s) && v.is_num() {
+                        done = poke_view(mut vm.buffers, s, i.to_u64(), v.as_num())
+                        if !done && commons is .Some(c) { done = c.poke(vm.objs, vm.buffers, cell, i.to_u64(), v.as_num()) }
+                    }
+                }
+                if !done {
+                    if !vm.write_plain(Object { id: cell }, k, v) { return false }
+                    pc += 1
+                    return true
+                }
+            }
+            .Destructure => {
+                if registers[w.a].is_nullish() { return false }
+                pc += 1
+            }
+            .DestructureProp => {
+                let next: view Word = code[pc + 2]
+                let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[next.b], next, code[pc + 3]) else { return false }
+                registers[next.a] = v
+                pc += 3
+            }
+
+            // --- Calls
+            .GetByGetter => {
+                let to = vm.call_getter(pc, base)
+                if to == NOWHERE { return false }
+                pc = to.to_u64()
+                base = vm.exec.base.to_u64()
+                return true
+            }
+            .Call | .GetSlotCall | .GetMethodCall | .GetPropCall | .GetSlotPropCall | .GetGlobalPropCall | .GetItemCall => {
+                match w.kind() {
+                    .GetGlobalPropCall => {
+                        let x = known_global(vm.objs, vm.slots, vm.exec.sites, vm.exec.lexical.len(), w, code[pc + 1])
+                        if x == EMPTY { return false }
+                        registers[w.a] = x
+                        pc += 2
+                        let next: view Word = code[pc]
+                        let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, x, next, code[pc + 1]) else { return false }
+                        registers[next.a] = v
+                        pc += 2
+                    }
+                    .GetItemCall => {
+                        let (x, k) = (registers[w.b], registers[w.c])
+                        let i = near_whole(k.as_num()).to_u32()
+                        let f = if !x.is_obj() { seen_of_text(vm.objs, vm.strs, vm.slots, vm.lookups, vm.protos[Proto.index(.String)], x, k) } else if i.to_f64() != k.as_num() { seen_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, x, item_key(vm.strs, k), false) } else if vm.objs[x.index()].kind is .Array && i < vm.objs[x.index()].items.len() { vm.objs[x.index()].items[i] } else { EMPTY }
+                        if f == EMPTY { return false }
+                        registers[w.a] = f
+                        pc += 1
+                    }
+                    .GetSlotCall => {
+                        let f = vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()]
+                        if f == EMPTY { return false }
+                        registers[w.a] = f
+                        pc += 1
+                    }
+                    .GetMethodCall => {
+                        let x = registers[w.b]
+                        let .Some(f) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, x, w, code[pc + 1]) else { return false }
+                        registers[w.a.to_u64() + 1] = x
+                        registers[w.a] = f
+                        pc += 2
+                    }
+                    .GetPropCall => {
+                        let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) else { return false }
+                        registers[w.a] = v
+                        pc += 2
+                    }
+                    .GetSlotPropCall => {
+                        let x = vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()]
+                        if x == EMPTY { return false }
+                        registers[w.a] = x
+                        pc += 1
+                        let next: view Word = code[pc]
+                        let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, x, next, code[pc + 1]) else { return false }
+                        registers[next.a] = v
+                        pc += 2
+                    }
+                    _ => {}
+                }
+                let w: view Word = code[pc]
+                // Where the function is, how many arguments it gets, and where this goes on.
+                let (first, count, next) = (w.b.to_u64(), w.c.to_u64(), pc + 1)
+                if w.op & PLAIN != 0 { registers[first + 1] = UNDEFINED }
+                if w.op & WITH != 0 {
+                    let from: view Word = code[pc + 1]
+                    next += 1
+                    if from.op != 0 { registers[first + 2] = registers[from.op] }
+                    if from.a != 0 { registers[first + 3] = registers[from.a] }
+                    if from.high() != 0 {
+                        if from.b != 0 { registers[first + 4] = registers[from.b] }
+                        if from.c != 0 { registers[first + 5] = registers[from.c] }
+                    }
+                }
+                if !registers[first].is_obj() { return false }
+                let id = registers[first].index()
+                let g = if vm.objs[id].kind is .Function(g) { g } else {
+                    let quick = vm.objs[id].quick
+                    if quick == .Call && count > 0 && registers[first + 1].is_obj() {
+                        // `f.call(this, x)`: everything is in place already, one further.
+                        first += 1
+                        count -= 1
+                        id = registers[first].index()
+                        quick = vm.objs[id].quick
+                    }
+                    if quick != .Script {
+                        // `s.charCodeAt(i)` and `s.charAt(i)`: whoever reads or hashes a text does little else.
+                        let v = if quick.is_of_values() { quick_value(vm.objs, quick, count, if count > 0 { registers[first + 2] } else { UNDEFINED }, if count > 1 { registers[first + 3] } else { UNDEFINED }) } else if quick == .CharCodeAt && count == 1 {
+                            let u = unit_at(vm.strs, registers[first + 1], registers[first + 2])
+                            if u < 0x10000 { Value { bits: u.to_f64().to_bits() } } else { EMPTY }
+                        } else if quick == .CharAt && count == 1 {
+                            let u = unit_at(vm.strs, registers[first + 1], registers[first + 2])
+                            if u < 128 { vm.ascii_strs[u].value() } else { EMPTY }
+                        } else if quick == .HasOwn && count > 0 { seen_own(registers[first + 1], registers[first + 2], vm.objs, vm.strs, vm.lookups) } else { EMPTY }
+                        if v == EMPTY {
+                            let to = base + w.a.to_u64()
+                            if !vm.call_quick(quick, base + first, count, to) { return false }
+                            pc = next
+                            return true
+                        }
+                        registers[w.a] = v
+                        pc = next
+                        continue
+                    }
+                    let .Function(g) = vm.objs[id].kind else { return false }
+                    g
+                }
+                let n = vm.exec.depth
+                if n >= MAX_FRAMES || vm.objs[id].realm != vm.realm || vm.exec.fuel <= 1 { return false }
+                // Nobody looks at it before `depth` counts it.
+                calls[n] = Frame { code: g.code, f: Object { id }, pc: next.to_u32(), to: w.a.to_u32(), base: base.to_u32(), top: vm.exec.top, count: count.to_u32(), kind: .Near, realm: vm.realm }
+                let c = vm.exec.codes[g.code]
+                let at = base + first
+                let top = at + c.registers.to_u64()
+                if top > STACK_SIZE - STACK_RESERVE.to_u64() { return false }
+                if c.flags & (CODE_CLASS | CODE_UNUSED | CODE_READER | CODE_TABLE) != 0 {
+                    if c.flags & CODE_TABLE != 0 {
+                        // Out of the loop and back: a call in the middle of it would take a register from everything else.
+                        let (x, to) = (if count > 0 { registers[first + 2] } else { UNDEFINED }, base + w.a.to_u64())
+                        if !vm.call_table(c.start, g.scope, x, to) { return false }
+                        pc = next
+                        return true
+                    }
+                    if c.flags & (CODE_CLASS | CODE_UNUSED) != 0 || !is_short_text(vm.strs, registers[first + c.text.to_u64() & 0xFFFF]) { return false }
+                }
+                vm.exec.depth = n + 1
+                vm.exec.fuel -= 1
+                vm.exec.top = top.to_u32()
+                vm.exec.base = at.to_u32()
+                registers[first] = Value.obj(g.scope)
+                pc = c.start.to_u64()
+                base = at.to_u32().to_u64()
+                registers = vm.exec.stack.slice_mut(base, base + WINDOW)
+                // Arguments that are missing, and variables.
+                if c.flags & CODE_FILLED != 0 || count < c.params.to_u64() { for i in (FIRST_PARAMETER.to_u64() + std.num.min(count, c.params.to_u64()))..c.filled.to_u64() { registers[i & 0xFFFF] = UNDEFINED } }
+                continue
+            }
+            .Return | .GetPropReturn => {
+                if w.kind() == .GetPropReturn {
+                    let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) else { return false }
+                    registers[w.a] = v
+                    pc += 2
+                }
+                let w: view Word = code[pc]
+                let v = if w.op & OF_SPECIAL == 0 { registers[w.a] } else { constant_of(w) }
+                // Not as a copy of the whole frame: see `pop_frame`.
+                let n = vm.exec.depth - 1
+                let f = calls[n & (CALLS - 1)]
+                if f.kind != .Near {
+                    if f.kind == .Each && vm.exec.fuel > 1 {
+                        if !vm.goes_round(v) { return false }
+                        vm.exec.fuel -= 1
+                        pc = vm.exec.pc.to_u64()
+                        return true
+                    }
+                    if !(f.kind is .Plain | .Construct) || f.to == NOWHERE || f.realm != vm.realm { return false }
+                    if f.kind == .Construct && !v.is_obj() {
+                        v = registers[THIS_REGISTER]
+                        learn_room(vm.objs, mut vm.exec.codes, f.code, v)
+                    }
+                }
+                vm.exec.depth = n
+                vm.exec.base = f.base
+                vm.exec.top = f.top
+                pc = f.pc.to_u64()
+                base = f.base.to_u64()
+                registers = vm.exec.stack.slice_mut(base, base + WINDOW)
+                registers[f.to & 0xFFFF] = v
+                continue
+            }
+            .CoerceThis => if !registers[THIS_REGISTER].is_obj() {
+                if !registers[THIS_REGISTER].is_nullish() { return false }
+                registers[THIS_REGISTER] = Value.obj(vm.global)
+            }
+
+            // --- Iteration
+            .Iterate => {
+                let (to, x) = (base + w.a.to_u64(), registers[w.b])
+                if w.c.to_u32() & (ITERATE_ASYNC | ITERATE_ALL) != 0 || !vm.is_plain_list(x) { return false }
+                vm.exec.stack[to] = x
+                vm.exec.stack[to + 1] = EMPTY
+                vm.exec.stack[to + 2] = ZERO
+                pc += 1
+                return true
+            }
+            .Step | .JumpStep => {
+                if w.kind() == .JumpStep && !jump(mut pc, w.high().to_u64(), mut vm.exec.fuel) { return false }
+                let w: view Word = code[pc]
+                let from = w.b.to_u64()
+                let it = registers[from]
+                if registers[from + 1] != EMPTY || !it.is_obj() || !(vm.objs[it.index()].kind is .Array) { return false }
+                let i = registers[from + 2].as_num().to_u32()
+                if i < vm.objs[it.index()].items.len() {
+                    let v = vm.objs[it.index()].items[i]
+                    if v == EMPTY { return false }
+                    registers[w.a] = v
+                    registers[from + 2] = Value { bits: (i + 1).to_f64().to_bits() }
+                    pc += 1
+                } else {
+                    registers[w.a] = UNDEFINED
+                    registers[from] = UNDEFINED
+                    pc = code[pc + 1].high().to_u64()
+                    continue
+                }
+            }
+            .Close => {
+                if !registers[w.a].is_undefined() && registers[w.a.to_u64() + 1] != EMPTY { return false }
+                registers[w.a] = UNDEFINED
+            }
+            .NextName => {
+                let from = w.b.to_u64()
+                let (list, i) = (registers[from].index(), registers[from + 2].as_num().to_u32())
+                // The object still has the shape that the list of names belongs to: then none is gone.
+                if i >= vm.objs[list].items.len() {
+                    pc = code[pc + 1].high().to_u64()
+                    continue
+                }
+                if vm.shapes[vm.objs[registers[from + 1].index()].shape].names.id != list { return false }
+                registers[w.a] = vm.objs[list].items[i]
+                registers[from + 2] = Value { bits: (i + 1).to_f64().to_bits() }
+                pc += 1
+            }
+
+            // --- What makes something
+            .NewScope => {
+                let (to, parent, unset, more) = (base + w.a.to_u64(), registers[w.b].as_obj(), w.c.to_u32(), code[pc + 1].bits())
+                let cell = vm.new_scope(parent, more.to_u32(), more.to_u32() - unset, (more >> 32).to_u32())
+                vm.exec.stack[to] = cell.value()
+                pc += 2
+                return true
+            }
+            .Closure => {
+                let (to, scope, home, f) = (base + w.a.to_u64(), registers[w.b].as_obj(), if w.c == 0 { NO_OBJECT } else { registers[w.c].as_obj() }, code[pc + 1].low())
+                vm.exec.stack[to] = vm.new_function(f, scope, home).value()
+                pc += 2
+                return true
+            }
+            .MakeObject => {
+                let (to, from, literal) = (base + w.a.to_u64(), base + w.b.to_u64(), code[pc + 1].bits())
+                vm.exec.stack[to] = vm.make_object(literal, from.to_u32()).value()
+                pc += 2
+                return true
+            }
+            .MakeArray => {
+                let (to, from, count) = (base + w.a.to_u64(), base + w.b.to_u64(), w.c.to_u64())
+                let items = vm.take_from_stack(from, count)
+                vm.exec.stack[to] = vm.new_array(move items).value()
+                pc += 1
+                return true
+            }
+            .NewObject => {
+                let to = base + w.a.to_u64()
+                vm.exec.stack[to] = vm.new_object().value()
+                pc += 1
+                return true
+            }
+            .Collect => {
+                let (object, rest, from) = (w.a.to_u32(), w.b.to_u32(), w.c.to_u32())
+                vm.collect_arguments(object, rest, from)
+                pc += 1
+                return true
+            }
+            .Concat => {
+                let (to, from, count) = (base + w.a.to_u64(), base + w.b.to_u64(), w.c.to_u64())
+                if !vm.join_short(from, count, to) { return false }
+                pc += 1
+                return true
+            }
+            .Switch => {
+                let (v, table) = (registers[w.a], code[pc + 1].bits())
+                pc = if vm.switch_target(table, v) is .Some(to) { to.to_u64() } else { pc + 2 }
+                return true
+            }
+            _ => { return false }
+        }
+        pc += 1
+    }
+}
+
+/// Calls the getter of a script that the `GetByGetter` at `pc` finds. Answers where that begins, or `NOWHERE`. If it got `pc` itself to change, the
+/// loop would have to keep that in memory.
+@inline(never)
+@overflow(wrap)
+priv fn Vm.call_getter(mut vm: Vm, pc: u64, base: u64) -> u32 {
+    let w = vm.exec.code[pc]
+    let x = vm.exec.stack[base + w.b.to_u64()]
+    if !x.is_obj() || vm.exec.fuel <= 1 || vm.exec.depth >= MAX_FRAMES { return NOWHERE }
+    vm.exec.pc = pc.to_u32() + 2
+    let f = vm.known_getter(x.as_obj())
+    if f == EMPTY { f = seen_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, x, vm.exec.name_here(), true) }
+    if !f.is_obj() || vm.objs[f.index()].realm != vm.realm { return NOWHERE }
+    let .Function(g) = vm.objs[f.index()].kind else { return NOWHERE }
+    let (c, at) = (vm.exec.codes[g.code], vm.exec.top)
+    let top = at + c.registers
+    if c.flags & (CODE_CLASS | CODE_UNUSED) != 0 || vm.exec.is_full(top.to_u64()) { return NOWHERE }
+    vm.exec.stack[at] = Value.obj(g.scope)
+    vm.exec.stack[at + THIS_REGISTER] = x
+    for i in FIRST_PARAMETER..c.filled { vm.exec.stack[at + i] = UNDEFINED }
+    vm.exec.enter(Frame { code: g.code, f: f.as_obj(), pc: pc.to_u32() + 2, to: w.a.to_u32(), base: base.to_u32(), top: at, count: 0, kind: .Near, realm: vm.realm })
+    vm.exec.fuel -= 1
+    vm.exec.base = at
+    vm.exec.top = top
+    c.start
+}
+
+/// Any of the calls that `run_quick` leaves.
+@inline(always)
+@overflow(wrap)
+priv fn start_call(mut p: page.Page, w: Word) fails { Throw } {
+    let (at, count, to) = (p.vm.exec.base + w.b.to_u32(), w.c.to_u32(), w.a.to_u32())
+    if w.op & PLAIN != 0 { p.vm.exec.stack[at + 1] = UNDEFINED }
+    if w.op & WITH != 0 {
+        let from = next_word(mut p)
+        for i in 0..4u32 {
+            let r = (from >> (16 * i)).to_u32() & 0xFFFF
+            if r != 0 { p.vm.exec.stack[at + FIRST_PARAMETER + i] = p.vm.exec.stack[p.vm.exec.base + r] }
+        }
+    }
+    let f = p.vm.exec.stack[at]
+    let quick = if f.is_obj() { p.vm.objs[f.index()].quick } else { Quick.None }
+    if f.is_obj() && quick != .Special && quick != .Call && p.vm.objs[f.index()].kind is .Native(g) { call_builtin(mut p, f, g.call, g.data, at, count, to)? } else { begin_call(mut p, at, count, to, .Plain)? }
+}
+
+/// The unit at `i` of a string that isn't joined, or `NOWHERE`: that is for others to find out.
+@inline(always)
+priv fn unit_at(strs: Vec<StrCell>, s: Value, i: Value) -> u32 {
+    if !s.is_str() || !i.is_num() { return NOWHERE }
+    let k = near_whole(i.as_num()).to_u32()
+    if k.to_f64() != i.as_num() { return NOWHERE }
+    match strs[s.as_str().id].chars {
+        .Ascii(text) => if k.to_u64() < text.len() { text.byte(k.to_u64()).to_u32() } else { NOWHERE }
+        .Wide(units) => if k.to_u64() < units.len() { units[k].to_u32() } else { NOWHERE }
+        .Part { of, from } => if k < strs[s.as_str().id].len { strs[of.id].chars.at(from.to_u64() + k.to_u64()).to_u32() } else { NOWHERE }
+        _ => NOWHERE
+    }
+}
+
+/// The scope cell `steps` further out.
+@inline(always)
+priv fn outer_cell(objs: Vec<ObjCell>, from: u32, steps: u64) -> u32 {
+    let cell = from
+    for _ in 0..steps { if objs[cell].kind is .Scope { parent, .. } { cell = parent.id } }
+    cell
+}
+
+/// The second word of the instruction at hand.
+@inline(always)
+@overflow(wrap)
+priv fn next_word(mut p: page.Page) -> u64 {
+    let w = p.vm.exec.code[p.vm.exec.pc]
+    p.vm.exec.pc += 1
+    w.bits()
+}
+
+/// Goes where the second word of the instruction says.
+priv fn jump_away(mut p: page.Page, more: u64) { p.vm.exec.pc = (more >> 32).to_u32() }
+
+/// What `run_quick` leaves, up to `NewObject`: every case of each instruction, or only those that aren't quick. Answers whether the call that
+/// Blood code waits for has ended.
+@inline(never)
+@overflow(wrap)
+priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
+    let base = p.vm.exec.base
+    let (ra, rb, rc) = (w.a.to_u32(), w.b.to_u32(), w.c.to_u32())
+    let (a, b, c) = (base + ra, base + rb, base + rc)
+    let op = w.kind()
+    let small = Value { bits: signed(w.c).to_bits() }
+    match op {
+        .GetSlot | .SetSlot | .GetOuter | .Check | .GetSlotProp | .GetSlotCall | .GetSlotPropCall => { fail unset_error(mut p) }
+        .Jump | .JumpStep => { p.vm.exec.pc = rb | rc << 16 }
+        .JumpIf | .JumpUnless => { if p.vm.to_bool(p.vm.exec.stack[a]) == (op == .JumpIf) { p.vm.exec.pc = rb | rc << 16 } }
+        .JumpEqNull | .JumpNotEqNull => { if is_like_null(p.vm.objs, p.vm.exec.stack[a]) == (op == .JumpEqNull) { p.vm.exec.pc = rb | rc << 16 } }
+        .CopyScope => { p.vm.exec.stack[a] = p.vm.copy_scope(p.vm.exec.stack[a].as_obj()).value() }
+        .SetOuter => {
+            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[base].index(), rb.to_u64())
+            set_slot(mut p, cell, rc, p.vm.exec.stack[a])?
+        }
+        .GetFar => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
+            let v = p.vm.slots[p.vm.objs[cell].base + slot]
+            if v == EMPTY { fail unset_error(mut p) }
+            p.vm.exec.stack[a] = v
+        }
+        .SetFar => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
+            set_slot(mut p, cell, slot, p.vm.exec.stack[a])?
+        }
+        .InitFar => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
+            p.vm.slots[p.vm.objs[cell].base + slot] = p.vm.exec.stack[a]
+            p.vm.kept.note(cell)
+        }
+        .BadAssign => { fail type_error(mut p, "Assignment to constant variable.") }
+        .GetImport => {
+            let (cell, slot) = p.vm.exec.imports[next_word(mut p)]
+            let v = if cell.is_none() { EMPTY } else { p.vm.slots[p.vm.objs[cell.id].base + slot] }
+            if v == EMPTY { fail unset_error(mut p) }
+            p.vm.exec.stack[a] = v
+        }
+        .GetGlobal | .GetGlobalPropCall | .PeekGlobal => {
+            let _ = next_word(mut p)
+            p.vm.exec.stack[a] = read_global(mut p, op == .PeekGlobal)?
+        }
+        .SetGlobal => {
+            let _ = next_word(mut p)
+            if rb == 0 { write_global(mut p, p.vm.exec.stack[a], w.op & STRICT != 0)? } else { write_held(mut p, p.vm.exec.stack[b], p.vm.exec.stack[a])? }
+        }
+        .DeleteGlobal => { p.vm.exec.stack[a] = Value.bool(delete_global(mut p, next_word(mut p))?) }
+        .Declare => declare_shared(mut p, next_word(mut p))?
+        .DeclareIn => { p.vm.exec.stack[a] = declare_in(mut p, next_word(mut p), p.vm.exec.stack[a]) }
+        .WithGet | .WithFind | .WithDelete => with_name(mut p, op, a, p.vm.exec.stack[b], rc, next_word(mut p))?
+        .Add => { p.vm.exec.stack[a] = add_values(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])? }
+        .AddInt => { p.vm.exec.stack[a] = add_values(mut p, p.vm.exec.stack[b], small)? }
+        .Sub | .Mul | .Div | .Mod | .Pow | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => { p.vm.exec.stack[a] = operate(mut p, op, p.vm.exec.stack[b], p.vm.exec.stack[c])? }
+        .SubInt => { p.vm.exec.stack[a] = operate(mut p, .Sub, p.vm.exec.stack[b], small)? }
+        .MulInt => { p.vm.exec.stack[a] = operate(mut p, .Mul, p.vm.exec.stack[b], small)? }
+        .BitAndInt => { p.vm.exec.stack[a] = operate(mut p, .BitAnd, p.vm.exec.stack[b], small)? }
+        .BitOrInt => { p.vm.exec.stack[a] = operate(mut p, .BitOr, p.vm.exec.stack[b], small)? }
+        .ShlInt => { p.vm.exec.stack[a] = operate(mut p, .Shl, p.vm.exec.stack[b], small)? }
+        .ShrInt => { p.vm.exec.stack[a] = operate(mut p, .Shr, p.vm.exec.stack[b], small)? }
+        .UShrInt => { p.vm.exec.stack[a] = operate(mut p, .UShr, p.vm.exec.stack[b], small)? }
+        .Inc | .Dec => { p.vm.exec.stack[a] = step_number(mut p, p.vm.exec.stack[b], op == .Inc)? }
+        .Eq => { p.vm.exec.stack[a] = Value.bool(loose_eq(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])?) }
+        .NotEq => { p.vm.exec.stack[a] = Value.bool(!loose_eq(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])?) }
+        .Same => { p.vm.exec.stack[a] = Value.bool(strict_eq(mut p.vm, p.vm.exec.stack[b], p.vm.exec.stack[c])) }
+        .NotSame => { p.vm.exec.stack[a] = Value.bool(!strict_eq(mut p.vm, p.vm.exec.stack[b], p.vm.exec.stack[c])) }
+        .Less | .LessEq | .Greater | .GreaterEq => {
+            p.vm.exec.stack[a] = Value.bool(compare_values(mut p, op, p.vm.exec.stack[b], p.vm.exec.stack[c])?)
+        }
+        .In => { p.vm.exec.stack[a] = Value.bool(value_in(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])?) }
+        .InstanceOf => check_instance(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], ra)?
+        .Minus | .BitNot | .Plus | .Numeric => { p.vm.exec.stack[a] = operate_one(mut p, op, p.vm.exec.stack[b])? }
+        .ToKey => {
+            if rc != 0 && p.vm.exec.stack[c].is_nullish() { fail item_error(mut p, p.vm.exec.stack[c], p.vm.exec.stack[b]) }
+            p.vm.exec.stack[a] = key_from(mut p, p.vm.exec.stack[b])?
+        }
+        .ToObject => { p.vm.exec.stack[a] = to_object(mut p, p.vm.exec.stack[b])?.value() }
+        .Concat => { p.vm.exec.stack[a] = join_all(mut p, b, rc)? }
+        .JumpLess | .JumpLessEq | .JumpGreater | .JumpGreaterEq | .JumpEq | .JumpSame | .JumpLessInt | .JumpLessEqInt | .JumpGreaterInt | .JumpGreaterEqInt | .JumpSameInt | .JumpEqInt | .JumpBits | .JumpSameText | .JumpSpecial | .JumpTypeOf => {
+            let (x, y, small) = (p.vm.exec.stack[a], if rb < WINDOW { p.vm.exec.stack[b] } else { ZERO }, Value { bits: signed(w.b).to_bits() })
+            let from = p.vm.exec.pc
+            let holds = match op {
+                .JumpLess => compare_values(mut p, .Less, x, y)?
+                .JumpLessEq => compare_values(mut p, .LessEq, x, y)?
+                .JumpGreater => compare_values(mut p, .Greater, x, y)?
+                .JumpGreaterEq => compare_values(mut p, .GreaterEq, x, y)?
+                .JumpEq => loose_eq(mut p, x, y)?
+                .JumpSame => strict_eq(mut p.vm, x, y)
+                .JumpLessInt => compare_values(mut p, .Less, x, small)?
+                .JumpLessEqInt => compare_values(mut p, .LessEq, x, small)?
+                .JumpGreaterInt => compare_values(mut p, .Greater, x, small)?
+                .JumpGreaterEqInt => compare_values(mut p, .GreaterEq, x, small)?
+                .JumpSameInt => strict_eq(mut p.vm, x, small)
+                .JumpEqInt => loose_eq(mut p, x, small)?
+                .JumpBits => operate(mut p, .BitAnd, x, small)? != ZERO
+                .JumpSameText => strict_eq(mut p.vm, x, Value.str(Str { id: next_word(mut p).to_u32() }))
+                .JumpSpecial => x.bits == SPECIAL | w.b.to_u64()
+                _ => type_of(p.vm.objs, x) == TypeName.at(w.b.to_u64())
+            }
+            if goes(w, holds) {
+                let words = w.c.to_i16().to_i64()
+                p.vm.exec.pc = if words == 0 { p.vm.exec.far.get_cloned(from - 1) ?? from } else { (from.to_i64() + words).to_u32() }
+            }
+        }
+        .GetProp | .GetTwo | .GetPropTest | .GetPropSet | .GetPropCall | .GetPropReturn | .GetByGetter | .GetLength | .GetLengthLess | .GetMethod | .GetMethodCall => {
+            let _ = next_word(mut p)
+            let x = p.vm.exec.stack[b]
+            if op == .GetMethod || op == .GetMethodCall { p.vm.exec.stack[a + 1] = x }
+            read_prop(mut p, x, ra)?
+        }
+        .SetProp => {
+            let _ = next_word(mut p)
+            write_prop(mut p, p.vm.exec.stack[a], if w.op & (OF_SPECIAL | OF_INT) == 0 { p.vm.exec.stack[b] } else { constant_of(w) }, w.op & STRICT != 0)?
+        }
+        .GetItem | .GetItemCall => read_item(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], ra)?
+        .GetIndex => read_item(mut p, p.vm.exec.stack[b], Value.int(rc.to_u64()), ra)?
+        .SetItem | .SetItemStrict => write_item(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b], p.vm.exec.stack[c], op == .SetItemStrict)?
+        .PutProp => {
+            let _ = next_word(mut p)
+            put_prop(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b])?
+        }
+        .PutItem => put_item(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c])?
+        .Delete | .DeleteStrict => { p.vm.exec.stack[a] = Value.bool(delete_item(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], op == .DeleteStrict)?) }
+        .PutMethod => put_method(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c], next_word(mut p))?
+        .SetName => name_function(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], rc)
+        .SetProto => {
+            let proto = p.vm.exec.stack[b]
+            if proto.is_obj() || proto == NULL { p.vm.replace_proto(p.vm.exec.stack[a].as_obj(), proto.obj_or_none()) }
+        }
+        .CopyProps => {
+            let skip: Vec<Key> = []
+            for i in 0..next_word(mut p).to_u32() { skip.push(to_key(mut p, p.vm.exec.stack[c + i])?) }
+            copy_data(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], skip)?
+        }
+        .Destructure | .DestructureProp => {
+            let name = Key { bits: next_word(mut p).to_u32() }
+            if p.vm.exec.stack[a].is_nullish() { fail destructure_error(mut p, p.vm.exec.stack[a], name, rb != 0) }
+        }
+        .GetSuper => {
+            let this = p.vm.exec.stack[base + next_word(mut p).to_u32()]
+            read_super(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], this, ra)?
+        }
+        .SetSuper => {
+            let more = next_word(mut p)
+            write_super(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], p.vm.exec.stack[base + more.to_u32()], p.vm.exec.stack[a], more >> 32 != 0)?
+        }
+        .GetPrivate => {
+            let _ = next_word(mut p)
+            read_private(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c].as_key(), ra)?
+        }
+        .SetPrivate => {
+            let _ = next_word(mut p)
+            write_private(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c])?
+        }
+        .AddPrivate => {
+            let _ = next_word(mut p)
+            add_field(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c])?
+        }
+        .PutPrivate => {
+            let bits = next_word(mut p)
+            add_private(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c], bits, FIXED)?
+        }
+        .HasPrivate => { p.vm.exec.stack[a] = Value.bool(has_private(mut p, p.vm.exec.stack[c], p.vm.exec.stack[b].as_key())?) }
+        .NewPrivate => {
+            let name = Key { bits: next_word(mut p).to_u32() }
+            if !p.vm.is_private_key(name) { name = p.vm.new_private(p.vm.key_str(name)) }
+            p.vm.exec.stack[a] = Value.symbol(name)
+        }
+        _ => {}
+    }
+    false
+}
+
+/// The same from `NewObject` on.
+@inline(never)
+@overflow(wrap)
+priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
+    let base = p.vm.exec.base
+    let (ra, rb, rc) = (w.a.to_u32(), w.b.to_u32(), w.c.to_u32())
+    let (a, b, c) = (base + ra, base + rb, base + rc)
+    match w.kind() {
+        .Append => {
+            let o = p.vm.exec.stack[a].index()
+            p.vm.debt += rc.to_u64() * 8
+            for i in 0..rc { p.vm.objs[o].items.push(p.vm.exec.stack[b + i]) }
+            p.vm.kept.note(o)
+        }
+        .AppendAll => {
+            let more = next_word(mut p)
+            let x = p.vm.exec.stack[b]
+            if append_array(mut p, p.vm.exec.stack[a].as_obj(), x)? { jump_away(mut p, more) } else { begin_iteration(mut p, c, x, more.to_u32() * ITERATE_RESULT)? }
+        }
+        .SpreadWhole => {
+            let more = next_word(mut p)
+            if p.vm.is_plain_list(p.vm.exec.stack[b]) || p.vm.is_plain_rest(p.vm.exec.stack[b]) {
+                p.vm.exec.stack[a] = p.vm.exec.stack[b]
+                jump_away(mut p, more)
+            }
+        }
+        .MakeClass => make_class_pair(mut p, a, p.vm.exec.stack[b].as_obj(), next_word(mut p).to_u32())?
+        .SetFields => {
+            let class = p.vm.exec.stack[a].as_obj()
+            let key = p.vm.exec.fields_key
+            p.vm.define(class, key, p.vm.exec.stack[b], FIXED)
+        }
+        .MakeRegExp => {
+            let at = next_word(mut p)
+            let (pattern, flags) = (p.vm.exec.consts[at].as_str(), p.vm.exec.consts[at + 1].as_str())
+            p.vm.exec.stack[a] = new_regexp(mut p, pattern, flags)?.value()
+        }
+        .MakeTemplate => { p.vm.exec.stack[a] = p.vm.template_object(next_word(mut p)).value() }
+        .CallList => {
+            let list = p.vm.exec.stack[b + 2]
+            let n = spread_arguments(mut p, b, list)?
+            begin_call(mut p, b, n, ra, .Plain)?
+        }
+        .CallEval => call_eval(mut p, b, rc, ra, next_word(mut p))?
+        .New => begin_new(mut p, b, rc, ra, p.vm.exec.stack[b])?
+        .NewList => {
+            let list = p.vm.exec.stack[b + 2]
+            let n = spread_arguments(mut p, b, list)?
+            begin_new(mut p, b, n, ra, p.vm.exec.stack[b])?
+        }
+        .SuperCall => begin_super(mut p, b, rc, ra)?
+        .SuperList => {
+            let list = p.vm.exec.stack[b + 2]
+            let n = spread_arguments(mut p, b, list)?
+            begin_super(mut p, b, n, ra)?
+        }
+        .BindThis => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
+            let i = p.vm.objs[cell].base + slot
+            if p.vm.slots[i] != EMPTY { fail reference_error(mut p, "Super constructor may only be called once") }
+            p.vm.slots[i] = p.vm.exec.stack[a]
+            p.vm.kept.note(cell)
+        }
+        .InitFields => begin_fields(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b])?
+        .StartFields => {
+            let class = p.vm.exec.called().f.value()
+            begin_fields(mut p, class, p.vm.exec.stack[base + THIS_REGISTER])?
+        }
+        .ForwardSuper => {
+            let class = p.vm.exec.called().f.value()
+            let at = p.vm.exec.top
+            let n = p.vm.exec.called().count
+            if p.vm.exec.is_full((at + n).to_u64()) { fail overflow_error(mut p) }
+            // From the last to the first, since the two places can overlap.
+            for i in 0..n { p.vm.exec.stack[at + 1 + n - i] = p.vm.exec.stack[base + 1 + n - i] }
+            p.vm.exec.stack[at] = class
+            p.vm.exec.stack[at + 1] = p.vm.exec.new_target
+            p.vm.exec.stack[b] = class
+            begin_super(mut p, at, n, ra)?
+        }
+        .CallBuiltin => {
+            let f = p.vm.exec.builtins[next_word(mut p)]
+            let v = call_native(mut p, f.0, UNDEFINED, Args { base: b + 2, len: rc, new_target: UNDEFINED, data: UNDEFINED })?
+            p.vm.exec.stack[a] = v
+        }
+        .ReturnThis => {
+            let v = p.vm.exec.stack[a]
+            if !v.is_obj() {
+                // The call is over by then.
+                let caller = p.vm.exec.called().realm
+                if !v.is_undefined() { fail type_error_in(mut p, caller, "Derived constructors may only return object or undefined") }
+                v = p.vm.exec.stack[b]
+                if v == EMPTY { fail unset_this(mut p) }
+                learn_room(p.vm.objs, mut p.vm.exec.codes, p.vm.exec.called().code, v)
+            }
+            return end_call(mut p, v)?
+        }
+        .Finish => { return finish_suspended(mut p, p.vm.exec.stack[a])? }
+        .Throw => {
+            let value = p.vm.exec.stack[a]
+            p.vm.exec.threw = (value, p.vm.exec.called().code, p.vm.exec.pc)
+            fail Throw { value }
+        }
+        .Complain => {
+            fail match Complaint.at(ra.to_u64()) {
+                .NotAssignable => reference_error(mut p, "Invalid left-hand side in assignment")
+                .DeleteSuper => reference_error(mut p, "Unsupported reference to 'super'")
+                .SuperTwice => reference_error(mut p, "Super constructor may only be called once")
+            }
+        }
+        .CoerceThis => {
+            let this = p.vm.exec.stack[base + THIS_REGISTER]
+            if this.is_nullish() { p.vm.exec.stack[base + THIS_REGISTER] = p.vm.global.value() }
+            else if !this.is_obj() { p.vm.exec.stack[base + THIS_REGISTER] = to_object(mut p, this)?.value() }
+        }
+        .OwnThis => {
+            // Functions of the global object are called without one.
+            let this = p.vm.exec.stack[base + THIS_REGISTER]
+            let o = if this.is_nullish() { p.vm.global } else { this.obj_or_none() }
+            let home = if p.vm.objs[p.vm.exec.called().f.id].kind is .Function(f) { f.home } else { NO_OBJECT }
+            // Some of these classes show what is behind a Proxy.
+            if !p.vm.is_of_class(if p.vm.objs[o.id].kind is .Proxy { target, .. } { target } else { o }, home) {
+                let e = type_error(mut p, "Illegal invocation")
+                if ra == 0 { fail e }
+                let promise = new_promise(mut p.vm)
+                reject_promise(mut p, promise, e.value)
+                p.vm.exec.stack[a] = promise.value()
+                return false
+            }
+            p.vm.exec.stack[base + THIS_REGISTER] = o.value()
+            if ra != 0 { p.vm.exec.pc += 1 }
+        }
+        .Follow => p.vm.follow(p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_obj(), rc.to_u64(), next_word(mut p).to_u32())
+        .Callee => { p.vm.exec.stack[a] = p.vm.exec.called().f.value() }
+        .NewTarget => { p.vm.exec.stack[a] = if p.vm.exec.called().kind == .Construct { p.vm.exec.new_target } else { UNDEFINED } }
+        .Home => {
+            let home = if p.vm.objs[p.vm.exec.called().f.id].kind is .Function(f) { f.home } else { NO_OBJECT }
+            p.vm.exec.stack[a] = if home.is_some() { home.value() } else { UNDEFINED }
+        }
+        .Iterate => begin_iteration(mut p, a, p.vm.exec.stack[b], rc)?
+        .Step => step_iteration(mut p, ra, b, next_word(mut p))?
+        .Close => close_iteration(mut p, a, rc != 0)?
+        .StepAsync => {
+            let at = p.vm.exec.top
+            p.vm.exec.stack[at] = p.vm.exec.stack[b + 1]
+            p.vm.exec.stack[at + 1] = p.vm.exec.stack[b]
+            begin_call(mut p, at, 0, ra, .Plain)?
+        }
+        .NeedObject => { if !p.vm.exec.stack[a].is_obj() { fail not_an_iterator_result(mut p, p.vm.exec.stack[a]) } }
+        .Unpack => {
+            let more = next_word(mut p)
+            let r = p.vm.exec.stack[b]
+            if !r.is_obj() { fail not_an_iterator_result(mut p, r) }
+            let done = get_name(mut p, r.as_obj(), .Done)?
+            if p.vm.to_bool(done) { jump_away(mut p, more) } else { p.vm.exec.stack[a] = get_name(mut p, r.as_obj(), .Value)? }
+        }
+        .CloseAsync => {
+            let it = p.vm.exec.stack[b]
+            let f = get_method(mut p, it, Name.Return.key())?
+            let at = p.vm.exec.top
+            p.vm.exec.stack[at] = f
+            p.vm.exec.stack[at + 1] = it
+            if f.is_undefined() { p.vm.exec.stack[a] = EMPTY } else { begin_call(mut p, at, 0, ra, .Plain)? }
+        }
+        .Names => begin_names(mut p, a, p.vm.exec.stack[b])?
+        .NextName => next_name(mut p, a, b, next_word(mut p))?
+        .Rest => rest_of_iteration(mut p, a, b, next_word(mut p))?
+        .Generator => { return start_generator(mut p)? }
+        .Async => start_async(mut p)
+        .Yield => {
+            let _ = next_word(mut p)
+            return yield_value(mut p, p.vm.exec.stack[b], false)?
+        }
+        .Await => { return await_value(mut p, p.vm.exec.stack[b])? }
+        .Delegate => delegate(mut p, a, b, c)?
+        .YieldResult => { return yield_value(mut p, p.vm.exec.stack[b], true)? }
+        .Using => {
+            let at = p.vm.exec.top
+            p.vm.exec.stack[at] = p.vm.exec.using
+            p.vm.exec.stack[at + 1] = UNDEFINED
+            for i in 0..3u32 { p.vm.exec.stack[at + 2 + i] = p.vm.exec.stack[b + i] }
+            begin_call(mut p, at, 3, ra, .Plain)?
+        }
+        .Import => { p.vm.exec.stack[a] = import_module(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c]) }
+        .ImportMeta => { p.vm.exec.stack[a] = import_meta(mut p) }
+        _ => {}
+    }
+    false
+}
+
+/// Assigns to a variable that has to be declared by now.
+priv fn set_slot(mut p: page.Page, cell: u32, slot: u32, v: Value) fails { Throw } {
+    let i = p.vm.objs[cell].base + slot
+    if p.vm.slots[i] == EMPTY { fail unset_error(mut p) }
+    p.vm.slots[i] = v
+    p.vm.kept.note(cell)
+}
+
+pub fn Vm.new_scope(mut vm: Vm, parent: Object, slots: u32, unset: u32, names: u32) -> Object {
+    let o = vm.add_obj(NO_OBJECT, .Scope { parent, names }, 0)
+    vm.reserve_slots(o, slots.to_u64())
+    let base = vm.objs[o.id].base
+    for i in 0..slots { vm.slots[base + i] = if i < unset { UNDEFINED } else { EMPTY } }
+    o
+}
+
+priv fn Vm.copy_scope(mut vm: Vm, from: Object) -> Object {
+    let o = vm.add_obj(NO_OBJECT, vm.objs[from.id].kind, 0)
+    let n = slot_room(vm.objs[from.id].class)
+    vm.reserve_slots(o, n)
+    let (old, new) = (vm.objs[from.id].base.to_u64(), vm.objs[o.id].base.to_u64())
+    for i in 0..n { vm.slots[new + i] = vm.slots[old + i] }
+    o
+}
+
+/// Where a `switch` with a table goes for a value.
+priv fn Vm.switch_target(mut vm: Vm, table: u64, v: Value) -> Option<u32> {
+    if v.is_num() { return vm.exec.switches[table].get_cloned(Value.num(v.as_num() + 0.0).bits) }
+    if !v.is_str() { return .None }
+    let k = vm.known_key(v.as_str())
+    if k == NO_KEY { .None } else { vm.exec.switches[table].get_cloned(Value.symbol(k).bits) }
+}

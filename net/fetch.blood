@@ -1,0 +1,839 @@
+namespace hemo.net
+
+/// An answer, and where the rest of it comes from.
+struct Reply {
+    answer: Answer
+    /// For answers from memory a closed one, whose `rx` holds the body.
+    conn: Conn
+    body: Body
+    decoder: Decoder
+    space: Space
+    /// To be kept in the cache when the body is complete.
+    keep: Option<Stored> = .None
+    /// As in `Stored`, for an answer from the cache.
+    stale: i64 = 0
+    /// How long the server may be silent.
+    patience: u64 = SILENCE
+    /// The decoder has given what it holds back.
+    peeked: bool = false
+    /// How many bytes of the body came, and how: `Told`.
+    taken: u64 = 0
+    protocol: str = ""
+    from_cache: bool = false
+}
+
+/// An answer that is here already.
+fn Reply.made(kind: str, move bytes: Vec<u8>, space: Space) -> Reply {
+    let headers: Vec<(str, str)> = [("content-type", kind.clone()), ("content-length", "${bytes.len()}")]
+    Reply.memory(Answer { status: 200, reason: "OK", headers: move headers, keeps: false }, move bytes, space)
+}
+
+fn Stored.reply(move s: Stored) -> Reply {
+    let Stored { answer, body, space, stale, .. } = move s
+    Reply { from_cache: true, stale, ..Reply.memory(move answer, move body, space) }
+}
+
+fn Reply.memory(move answer: Answer, move bytes: Vec<u8>, space: Space) -> Reply {
+    Reply {
+        answer: move answer,
+        conn: Conn { line: .Closed, to: "", space, rx: std.bytes.Bytes.from_vec(move bytes) },
+        body: Body { ends: .WithConnection }, decoder: Decoder.new(""), space,
+    }
+}
+
+/// Does what `q` wants and tells the page.
+fn Net.load(n: Net, mut h: Hand, move q: Quest) needs { Outside } {
+    // The page reads its own files, which is nothing for the log.
+    if q.to.scheme == "blob" && !q.body.files.is_empty() { return if (try n.read_blob(mut h, q)) is .Err(.Failed(message)) { n.tell(mut h, .Failed { id: h.id, message: message.clone() }) ?? () } }
+    loop {
+        let e = Entry {
+            method: q.method.clone(), url: short(q.to.text()), purpose: q.purpose, sent: if q.body.is_empty() { "" } else { kept_text(header(q.headers, "content-type") ?? "text/plain", q.body.bytes) },
+            key: std.sync.next_unique_id(), begun: std.sys.Clock.now(), job: h.key, hop: q.hops,
+        }
+        n.note(h.tab, e)
+        let again = try n.hop(mut h, mut q, mut e)
+        e.time = .Some(((std.sys.Clock.now() - e.begun) / 1_000_000).to_u32())
+        if again is .Err(why) { e.error = if why is .Failed(text) { short(text) } else { "aborted" } }
+        // Whoever hears the end finds it in the log.
+        n.note(h.tab, e)
+        let told = std.mem.replace(mut h.told, .None)
+        match again {
+            .Ok(_) => if told is .Some(t) { let _ = try n.show(mut h, q, 0, .Ended(Told { decoded: e.size, ..t })) }
+            .Err(_) => {
+                // Nobody heard of one yet that didn't get as far.
+                if h.wish.is_none() { let _ = try n.show_request(mut h, q, q.all_headers(n.agent_of(q), n.languages, ""), false) }
+                let _ = try n.show(mut h, q, 0, .Failed(if e.error == "aborted" { "The request was stopped" } else { e.error.clone() }))
+            }
+        }
+        let last: page.In = match again {
+            .Ok(true) => {
+                h.steps = page.Steps { leads: q.hops, led: wall_ms() }
+                continue
+            }
+            .Ok(false) => .Body { id: h.id, data: [], done: true }
+            .Err(.Failed(message)) => {
+                if h.id == 0 && h.proxy_asking != "" { n.ask_login(h.tab, h.proxy_asking) }
+                .Failed { id: h.id, message: message.clone() }
+            }
+            .Err(.Aborted) => return
+        }
+        n.tell(mut h, last) ?? ()
+        return
+    }
+}
+
+/// One request and its answer, but for the last message to the page. Answers whether it leads to
+/// another one.
+priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs { Outside } fails { Error } {
+    let plain = n.try_https(mut q)
+    n.route(mut q)?
+    e.url = short(q.to.text())
+    let is_http = is_network(q.to)
+    let word = if is_http || q.to.scheme == "about" { Word.Go } else { n.show_request(mut h, q, [], false)? }
+    if word is .Fail { fail stopped() }
+    let made = if word is .Answer { .. } { made_up(q.to).change(n, word) } else if is_http {
+        let asked = try n.ask(mut h, mut q, plain)
+        if plain.is_some() { e.url = short(q.to.text()) }
+        asked?
+    } else { read_local(q)? }
+    let r = n.show_answer(mut h, q, move made)?
+    defer n.put_away(move r)
+    if is_http && !r.from_cache { n.be_late(mut h, q.to, q.who.user)? }
+    e.status = r.answer.status
+    e.kind = short(kind_of(r.answer))
+    e.is_cached = r.from_cache
+    n.note(h.tab, e)
+    if q.seen_as is .Cors { check_cors(q, r.answer)? }
+    let next = header(r.answer.headers, "location")
+    if http.is_redirect(r.answer.status) && (next.is_some() || !(q.redirect is .Follow)) {
+        // Nobody reads more of it than where it leads.
+        if r.keep is .Some(k) { n.store(k.clone()) }
+        let address = next ?? ""
+        match q.redirect {
+            .Error => fail .Failed("The server sends us elsewhere, which this request doesn't allow")
+            .Manual => {
+                if next.is_some() { n.note_lead(h, r.answer, address, q.to) }
+                n.tell(mut h, .Head(page.Head { id: h.id, url: q.first.clone(), redirected: false, status: 0, status_text: "", headers: [], visibility: .OpaqueRedirect }))?
+                return false
+            }
+            .Follow => {
+                q.follow(address, r.answer)?
+                // A short rest is quicker to read than a new connection is to make.
+                if r.body.left < 65536 && r.answer.keeps && !(r.body.ends is .WithConnection) {
+                    r.patience = SECOND
+                    r.decoder = Decoder.new("")
+                    let size: u64 = 0
+                    while size < 65536 {
+                        let piece = r.next(n, mut h) ?? break
+                        if piece.is_empty() { break }
+                        size += piece.len()
+                    }
+                }
+                return true
+            }
+        }
+    }
+    n.deliver(mut h, q, mut r, mut e)?
+    false
+}
+
+/// Waits for as long as somebody wants an answer from there to take, and no longer once they don't.
+fn Net.be_late(n: Net, mut h: Hand, to: url.Url, user: u32) needs { Outside } fails { Error } {
+    let from = std.sys.Clock.now()
+    while !(h.pause(n, from + (n.lateness(to, user) ?? 0).to_u64() * 1_000_000)? is .Late) {}
+}
+
+const MAX_REDIRECTS: u32 = 20
+
+/// Turns `q` to where the server sends it.
+fn Quest.follow(mut q: Quest, address: str, a: Answer) fails { Error } {
+    if q.hops == MAX_REDIRECTS { fail .Failed("Too many redirects") }
+    let to = url.parse(address, .Some(q.to)) catch { url.BadUrl { .. } => fail .Failed("The server sends us to something that is no address: ${short(address)}") }
+    if !q.rules.all({ r => r.allows(to) }) { fail .Failed("The Content-Security-Policy of the page doesn't allow ${to.origin()}, where the server sends us") }
+    if to.fragment.is_none() { to.fragment = q.to.fragment.clone() }
+    if q.mode is .Navigate {
+        q.led_by.push((q.to.origin(), header(a.headers, "timing-allow-origin") ?? "", if q.https_first { target_of(q.to) } else { "" }))
+    } else if !may_time(q, a) { q.hides_time = true }
+    let same = to.origin() == q.to.origin()
+    if !same { q.login = .None }
+    if q.streams && a.status != 303 { fail .Failed("The server sends us elsewhere, but what a stream gave can't be sent again") }
+    if q.from is .Some(from) && !(q.mode is .Navigate) {
+        let named = !to.username.is_empty() || !to.password.is_empty()
+        if named && (q.seen_as is .Cors || q.mode is .Cors && !from.owns(to)) { fail .Failed("CORS: a redirect to an address with a password in it") }
+        if !same && !from.owns(q.to) { q.lost_origin = true }
+    }
+    if a.status == 303 && q.method != "GET" && q.method != "HEAD" || (a.status == 301 || a.status == 302) && q.method == "POST" {
+        q.method = "GET"
+        q.body = Load {}
+        q.headers.retain({ x => !std.text.lower(x.0).starts_with("content-") })
+    }
+    if !same { q.headers.retain({ x => !std.text.eq_ignore_ascii_case(x.0, "authorization") }) }
+    // The next server hears no more than this one did, whatever policy this one wants.
+    q.referrer = (try url.parse(q.referer(), .None)).ok()
+    let policy = policy_of(a)
+    if policy != "" { q.policy = policy }
+    q.to = move to
+    q.hops += 1
+}
+
+/// The `Referrer-Policy` of an answer, or nothing.
+fn policy_of(a: Answer) -> str { known_policy(header(a.headers, "referrer-policy") ?? "") }
+
+/// The last one in this list that is one, or nothing.
+pub fn known_policy(text: str) -> str { page.REFERRER_POLICIES[page.referrer_policy_in(text)].clone() }
+
+/// Decides whether `q` may go where it wants, and what scripts will see of the answer.
+fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
+    if q.to.scheme != "http" && q.to.scheme != "https" {
+        if q.hops > 0 { fail .Failed("A redirect can't lead to a ${q.to.scheme}: address") }
+        // Files show each other, but don't read each other.
+        if q.to.scheme == "file" && !(q.mode is .Navigate) { q.seen_as = .Opaque }
+        return
+    }
+    let host = q.to.host ?? ""
+    if q.to.scheme == "http" {
+        // Only on the way to a whole page, or its parts could tell which hosts of a website somebody has been at before, in whatever space or window: a mark that nobody can clear.
+        let secure = q.goes() && q.frame.is_none() && n.is_strict(host)
+        if !(q.mode is .Navigate) && !is_here(host) && q.from is .Some(d) && d.url.scheme == "https" {
+            match q.purpose {
+                // Mixed Content §4.1 leaves out bare numbers and images chosen by srcset or picture.
+                .Image | .Media if !q.from_set && http.parse_ip(host).is_none() => secure = true
+                _ => fail .Failed("A page from https: can't load this over http:")
+            }
+        }
+        if secure {
+            q.to.scheme = "https"
+            if q.to.port == .Some(443) { q.to.port = .None }
+        }
+    }
+    check_port(q.to)?
+    if n.lateness(q.to, q.who.user).is_none() { fail .Failed(HINDERED) }
+    let from = q.from ?? return
+    let relation: Relation = if from.owns(q.to) { .SameOrigin } else if site(q.to) == from.site { .SameSite } else { .CrossSite }
+    if relation > q.relation { q.relation = relation }
+    if q.mode is .Navigate || from.owns(q.to) && q.seen_as is .Basic { return }
+    match q.mode {
+        .SameOrigin => fail .Failed("${q.to.origin()} is another origin, which this request doesn't allow")
+        .NoCors => {
+            if !(q.redirect is .Follow) { fail .Failed("A no-cors request to another origin has to follow redirects") }
+            q.seen_as = .Opaque
+        }
+        _ => q.seen_as = .Cors
+    }
+}
+
+/// Gets the answer from memory or from the server.
+priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .None) -> Reply from {} needs { Outside } fails { Error } {
+    if q.given is .Some(s) { return s.clone().reply() }
+    h.circle = q.circle()
+    if q.seen_as is .Cors && (q.asks || !is_simple_method(q.method) || !q.special_headers().is_empty()) { n.get_consent(mut h, q)? }
+    let now = wall_seconds()
+    let reach = q.cookie_reach()
+    let sent = q.all_headers(n.agent_of(q), n.languages, n.cookie_header(q, now))
+    if n.look_for(q) is .Some(x) { sent.push(x) }
+    for x in q.who.extras {
+        sent.retain({ y => !std.text.eq_ignore_ascii_case(x.0, y.0) })
+        sent.push(x.clone())
+    }
+    let word = n.show_request(mut h, q, sent, false)?
+    if word is .Fail { fail stopped() }
+    if word is .Answer { .. } {
+        let r = made_up(q.to).change(n, word)
+        n.take_cookies(q, r.answer, now)
+        return r
+    }
+    if q.who.is_offline { fail .Failed("There is no network, as a test suite wants it") }
+    sent = q.change(word, sent)?
+    if word is .Change { .. } {
+        h.wish = .Some(n.wish(q, sent, false))
+        n.keep_body(h.key, true, q.body.bytes)
+    }
+    let address = q.to.without_fragment()
+    let from = if q.from is .Some(d) && !q.goes() { d.clone() } else { Document.of(q.to, .Local) }
+    if q.frame is .Some(f) { from.place(f) }
+    let owner = from.owner(q.who.user)
+    let says = if q.headers.find({ x => std.text.eq_ignore_ascii_case(x.0, "cache-control") }) is .Some(x) { x.1.clone() } else { "" }
+    let forgets = directive_in(says, "no-store").is_some()
+    let bypass = q.cache is .NoStore || forgets
+    let known: Option<Stored> = .None
+    if q.method == "GET" && !bypass && !(q.cache is .Reload) && move n.stored(owner, address, sent) is .Some(s) {
+        let good = q.is_past && s.is_recent(now) || match q.cache { .ForceCache | .OnlyIfCached => true, .Default => s.will_do(says, now, from.followed) || directive_in(says, "only-if-cached").is_some(), _ => false }
+        if good { return s.reply() }
+        if header(s.answer.headers, "etag") is .Some(tag) { sent.push(("If-None-Match", move tag)) }
+        if header(s.answer.headers, "last-modified") is .Some(date) { sent.push(("If-Modified-Since", move date)) }
+        known = .Some(move s)
+    } else if q.cache is .OnlyIfCached {
+        fail .Failed("This is not in the cache")
+    } else if directive_in(says, "only-if-cached").is_some() {
+        return Reply.memory(Answer { status: 504, reason: "Gateway Timeout", headers: [], keeps: false }, [], from.space)
+    }
+    if !q.body.is_empty() || q.method == "POST" || q.method == "PUT" || q.method == "PATCH" { sent.push(("Content-Length", "${q.body.len()}")) }
+
+    // Who somebody is goes where their own cookies go, and not to who is a guest in the page of another website.
+    let knows = reach is .Some(r) && r.1 == "" && !q.sets("Authorization")
+    // Whom a script names counts instead of whoever is known, but goes out only once the server asks.
+    let named = std.mem.replace(mut q.login, .None)
+    let is_named = named.is_some()
+    let said = if knows && !is_named { n.login_for(q, .None, "") } else { "" }
+    if !said.is_empty() { sent.push(("Authorization", said.clone())) }
+    let plain = if word is .Change { .. } { Option<Relation>.None } else { plain }
+    // Whoever knows the way there can take long to say it, and that isn't the server's doing.
+    n.ask_script(mut h, q.to)?
+    if plain.is_some() { h.trying_until = std.sys.Clock.now() + 3 * SECOND }
+    let (conn, a) = n.exchange(mut h, q, from.space, sent, knows && !is_named) catch {
+        Error.Aborted => fail .Aborted
+        Error.Failed(why) => {
+            h.trying_until = FOREVER
+            // Going back to HTTP cannot answer the proxy that asked on CONNECT.
+            if h.proxy_asking != "" { fail .Failed(why) }
+            let before = plain ?? fail .Failed(why)
+            // Only before any answer. Ask anew: no secure cookies, login or cache entry goes along.
+            h.check(n)?
+            n.allow_http(q.to.host ?? "", q.who.user)
+            q.to.scheme = "http"
+            q.relation = before
+            n.route(mut q)?
+            return n.ask(mut h, mut q)?
+        }
+    }
+    h.trying_until = FOREVER
+    if knows && !is_named && a.status == 401 {
+        match move try n.sign_in(mut h, q, from.space, sent, header(a.headers, "www-authenticate") ?? "", conn.space) {
+            .Ok(.Some((c, b))) => {
+                n.hang_up(move conn)
+                conn = move c
+                a = b
+            }
+            .Ok(.None) => {}
+            .Err(why) => {
+                n.hang_up(move conn)
+                fail why
+            }
+        }
+    }
+    // A server that keeps asking, with Digest or a new nonce each time, must not keep a page waiting for ever.
+    let auth_tries: u32 = 0
+    while knows && a.status == 401 && header(a.headers, "www-authenticate") is .Some(asked) && auth_tries < 2 {
+        auth_tries += 1
+        if move std.mem.replace(mut named, .None) is .Some((name, password)) { n.set_login(q.to.origin(), name, password, q.who.user) } else if is_named { break }
+        let given = if is_named { Result<Word, Error>.Ok(.Go) } else { try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn)))) }
+        if given is .Ok(w) && w is .Answer { .. } {
+            n.hang_up(move conn)
+            let r = made_up(q.to).change(n, w)
+            n.take_cookies(q, r.answer, now)
+            return r
+        }
+        match given {
+            .Ok(.Login { name, password }) => {
+                n.set_login(q.to.origin(), name, password, q.who.user)
+                auth_tries = 0
+            }
+            .Ok(.Refuse) => break
+            .Ok(_) => {}
+            .Err(why) => {
+                n.hang_up(move conn)
+                fail why.clone()
+            }
+        }
+        let answer = n.login_for(q, .Some(asked), said)
+        if answer.is_empty() { break }
+        n.hang_up(move conn)
+        said = answer.clone()
+        sent.retain({ x => x.0 != "Authorization" })
+        sent.push(("Authorization", answer))
+        let (again, b) = n.exchange(mut h, q, from.space, sent)?
+        conn = move again
+        a = b
+    }
+    if is_named && a.status == 401 { n.forget_logins(q.to.origin(), q.who.user) }
+    // It may be the name that we carry for the others: once more, by our own.
+    if a.status == 403 && q.mode is .Navigate && q.method == "GET" && q.who.agent.is_empty() && n.agent_of(q) == n.agent && n.name_ourselves(q.to.origin(), true, q.who.user) {
+        let same = q.clone()
+        let again = try n.ask(mut h, mut same)
+        if move again is .Ok(r) {
+            if r.answer.status < 400 {
+                n.hang_up(move conn)
+                return r
+            }
+            n.put_away(move r)
+        }
+        let _ = n.name_ourselves(q.to.origin(), false, q.who.user)
+    }
+    // Who lets us in by that name doesn't mind it. What is refused later has another reason, such as a check that a person can pass.
+    if a.status < 300 && q.mode is .Navigate && n.agent_of(q) == n.agent { let _ = n.name_ourselves(q.to.origin(), false, q.who.user) }
+    n.take_cookies(q, a, now)
+    // From now on it gets what it can't do without.
+    if n.take_hints(q, a, now) && q.method == "GET" {
+        let same = q.clone()
+        let again = try n.ask(mut h, mut same)
+        if move again is .Ok(r) {
+            n.hang_up(move conn)
+            return r
+        }
+    }
+    // Cookies that came with that go, too.
+    if reach is .Some(r) && n.clear_site(q, a, owner, r.1) { bypass = true }
+    if q.to.scheme == "https" && hemo.is_ours(q.who.user) { n.take_strictness(q.to, a, now, conn.space) }
+    let space = conn.space
+    let begun = try Body.of(a, q.method)
+    let body = match begun {
+        .Ok(b) => b
+        .Err(why) => {
+            n.hang_up(move conn)
+            fail why.clone()
+        }
+    }
+    let protocol = protocol_of(conn)
+    let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? "", q.mode is .Navigate), answer: move a, conn: move conn, body, space, protocol }
+    if r.answer.status == 304 && move known is .Some(fresh) {
+        fresh.renew(r.answer, now, q.mode is .Navigate)
+        n.put_away(move r)
+        // What the server said of it now counts, and what it took back goes.
+        if has_directive(fresh.answer, "no-store") { n.forget_stored(owner, address) } else { n.store(fresh.clone()) }
+        return fresh.reply()
+    }
+    if q.method == "GET" {
+        // A request for part of a file goes past the cache, but doesn't change the file (RFC 9111, 4.4).
+        if !bypass { r.keep = Stored.of(owner, address, r.answer, sent, space, now, q.mode is .Navigate) }
+        if r.keep.is_none() && (forgets && r.answer.status < 400 || has_directive(r.answer, "no-store")) { n.forget_stored(owner, address) }
+    } else if q.method != "HEAD" && q.method != "OPTIONS" && r.answer.status < 400 {
+        n.forget_stored(owner, address)
+        // What it names as changed is stale, too, if it may say so.
+        for name in ["location", "content-location"] {
+            let at = try url.parse(header(r.answer.headers, name) ?? continue, .Some(q.to))
+            if at is .Ok(u) && u.origin() == q.to.origin() { n.forget_stored(owner, u.without_fragment()) }
+        }
+    }
+    r
+}
+
+/// Asks the server whether it takes a request that no form could send.
+priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails { Error } {
+    let now = wall_seconds()
+    if n.known_consent(q, now) is .Some(c) && (try c.check(q)).is_ok() { return }
+    let from = q.from ?? return
+    let e = Entry { method: "OPTIONS", url: short(q.to.text()), purpose: .Other, key: std.sync.next_unique_id(), begun: std.sys.Clock.now() }
+    let result: Result<(), Error> = try {
+        let headers: Vec<(str, str)> = [("Access-Control-Request-Method", q.method.clone())]
+        let special = q.special_headers()
+        if !special.is_empty() { headers.push(("Access-Control-Request-Headers", std.text.join(special, ","))) }
+        let p = Quest { method: "OPTIONS", headers: move headers, body: Load {}, cache: .Default, ..q.clone() }
+        let _ = n.show_request(mut h, p, p.all_headers(n.agent_of(p), n.languages, ""), true)?
+        let (conn, a) = n.exchange(mut h, p, from.space, p.all_headers(n.agent_of(p), n.languages, ""))?
+        e.status = a.status
+        let told = Told.of(p, a, protocol_of(conn))
+        let _ = try n.show(mut h, p, 0, .Answered(told.clone()))
+        let _ = try n.show(mut h, p, 0, .Ended(told))
+        let body = Body.of(a, "OPTIONS") ?? Body { ends: .WithConnection }
+        n.put_away(Reply { answer: a.clone(), space: conn.space, conn: move conn, body, decoder: Decoder.new("") })
+        let c = Consent.of(q, a, now)?
+        c.check(q)?
+        n.store_consent(move c, now)
+    }
+    e.time = .Some(((std.sys.Clock.now() - e.begun) / 1_000_000).to_u32())
+    if result is .Err(why) {
+        e.error = if why is .Failed(text) { short(text) } else { "aborted" }
+        if h.wish is .Some(w) && w.is_preflight { let _ = try n.show(mut h, q, 0, .Failed(e.error.clone())) }
+        h.wish = .None
+    }
+    n.note(h.tab, e)
+    result?
+}
+
+/// A page or a resumed download can wait for a route. A player may give up on its own clock instead.
+fn Quest.may_redial(q: Quest) -> bool { q.purpose is .Document && q.method == "GET" && q.body.is_empty() }
+
+/// So often a request goes out once more at the most.
+const MOST_TRIES: u32 = 3
+
+/// Whether it goes out once more when its connection ended before anything of an answer, after so many `tries`. A server that closes a new one at the first request
+/// would do so again. Where nobody said a word, not even that, a router or the line was at fault: a GET has one more try then.
+fn Quest.goes_again(q: Quest, why: Error, was_used: bool, tries: u32) -> bool {
+    q.may_repeat() && tries < MOST_TRIES && why is .Failed(text) && (was_used || tries == 0 && q.method == "GET" && fell_silent(text))
+}
+
+/// By our own ping, or by the system, which waits for acknowledgements: `Conn.bound`.
+priv fn fell_silent(why: str) -> bool { why == LOST || why.ends_with(lower_first(std.sys.IoKind.TimedOut.message())) }
+
+/// Milliseconds without an acknowledgement. What doesn't go out again takes its time on a new connection. Over HTTP/2: `Traffic.watch_acks`.
+fn Quest.unheard(q: Quest, goes_again: bool, was_used: bool) -> i32 {
+    if !q.body.is_empty() { 0 } else if goes_again { REPEAT_TIME } else if was_used { OLD_CONN_TIME } else { 0 }
+}
+
+/// Sends a request and reads the start of the answer. `knows`: whether the server may know who this is, also by the connection.
+priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)], knows: bool = false) -> (Conn, Answer) from {}
+    needs { Outside } fails { Error } {
+    n.ask_script(mut h, q.to)?
+    let repeatable = q.may_repeat()
+    let fresh = false
+    let tries: u32 = 0
+    loop {
+        h.steps = page.Steps { leads: h.steps.leads, led: h.steps.led }
+        // Servers close idle connections after a few seconds. What must not arrive twice only goes
+        // over one that was in use just now.
+        let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { JUST_NOW }
+        let c = match move n.best_conn(q, from, age, knows) {
+            .Some(c) => c
+            .None => match move n.idle_conn(q, from, age, h.key) {
+                .Some(c) => c
+                .None => {
+                    h.spare_dial = !fresh && q.may_redial()
+                    let c = n.request_line(mut h, q.to, from)?
+                    h.steps.linked = wall_ms()
+                    c
+                }
+            }
+        }
+        let has_more = q.goes_again(.Failed(LOST), c.used, tries)
+        c.bound(q.unheard(has_more, c.used))
+        h.steps.sent = wall_ms()
+        let lost: Option<Error> = .None
+        let early: Option<Answer> = .None
+        let sending: Result<(), Error> = try {
+            if c.line is .Stream(s, trunk) {
+                n.send_on(h.key, s, trunk, q, sent, has_more)
+            } else {
+                let head = n.head_of(h.tab, c.forward, q.method, q.to, sent)
+                c.send(n, mut h, head.view_of())?
+                lost = c.send_load(n, mut h, q.body, q.asks, mut early)?
+            }
+        }
+        // A file is lost or the answer couldn't be read.
+        if lost is .Some(why) {
+            n.hang_up(move c)
+            fail why.clone()
+        }
+        // A server may refuse a long body before it has all of it, so listen even then.
+        let answer: Result<Answer, Error> = if sending is .Err(.Aborted) { .Err(.Aborted) }
+            else if move early is .Some(a) { .Ok(a) }
+            else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
+        match answer {
+            .Ok(a) => {
+                if a.status == 407 && c.forward is .Some(p) {
+                    let (p, asked) = (p.clone(), header(a.headers, "proxy-authenticate") ?? "")
+                    let by_windows = n.hears_windows(p, asked) || n.way_at(p.gate()) != ""
+                    if by_windows || takes_names(asked) {
+                        n.hang_up(move c)
+                        if by_windows && move n.sign_in_there(mut h, p, q, from, sent)? is .Some(x) { return x }
+                        h.proxy_asking = p.gate()
+                        fail .Failed("The proxy ${h.proxy_asking} $WANTS_LOGIN")
+                    }
+                }
+                h.steps.came = wall_ms()
+                // An answer that has begun can't go out again.
+                c.bound(0)
+                return (c, a)
+            }
+            .Err(why) => {
+                // Silence doesn't tell us whether the server acted on a POST (RFC 9110, 9.2.2).
+                // Nor should an upload start over by itself on a new network, even a PUT.
+                let again = q.goes_again(why, c.used, tries) && c.rx.is_empty() && (q.body.is_empty() || c.is_current(n))
+                if c.line is .Stream(s, _) {
+                    // It has gone out for sure, but for one that the server refused.
+                    let refused = std.sync.Shared.with_mutex(s, { mut x => x.end is .Refused(_) })
+                    again = again || refused && tries < MOST_TRIES
+                }
+                tries += 1
+                n.hang_up(move c)
+                if !again {
+                    if sending is .Err(first) { fail first.clone() }
+                    fail why.clone()
+                }
+                fresh = true
+            }
+        }
+    }
+}
+
+/// The connection on which this user is signed in already, if the server may know them, or else one for many requests.
+priv fn Net.best_conn(n: Net, q: Quest, from: Space, age: u64, knows: bool) -> Option<Conn> from {} needs { Outside } {
+    if knows && move n.idle_conn(q, from, age, 0, signed_by(q.who.user)) is .Some(c) { return .Some(c) }
+    n.join_trunk(n.destination(q.to, q.circle()), from, false)
+}
+
+/// Sends the body, listening for a refusal meanwhile (RFC 9112, 9.5).
+fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, load: Load, asks: bool, mut early: Option<Answer>) -> Option<Error> needs { Outside } fails { Error } {
+    let (at, size, seen) = (0u64, load.len(), 0u64)
+    while at < size {
+        let (piece, done) = (load.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
+        let clear = true
+        while done < piece.len() || !clear {
+            h.check(n)?
+            if early.is_none() {
+                if c.collect(n)? is .End { return .None }
+                early = c.received(mut h, mut seen) catch { why => return .Some(why) }
+                // Even with Connection: close a server that says 200 may still want the whole body.
+                if early is .Some(a) && a.status >= 400 && !a.keeps { return .None }
+            }
+            // Whoever shows on a slow line how much has left wants small steps.
+            let end = std.num.min(done + 64 * 1024, piece.len())
+            let (took, drained) = c.offer(piece[done..end])?
+            done += took
+            clear = drained
+            if !clear {
+                let want = std.sys.Interest.of(.Writable)
+                if c.wait(n, mut h, if early.is_none() { want.with(.Readable) } else { want }, std.sys.Clock.now() + SILENCE)? is .Late {
+                    fail .Failed("The server doesn't take the request")
+                }
+            } else if asks { n.say_sent(mut h, at + done, size)? }
+        }
+        at += piece.len()
+    }
+    .None
+}
+
+/// Tells the page how much of a body is on its way, but not more often than anybody can see.
+priv fn Net.say_sent(n: Net, mut h: Hand, sent: u64, size: u64) needs { Outside } fails { Error } {
+    let now = std.sys.Clock.now()
+    if sent < size && now < h.said_sent + SENT_TIME { return }
+    h.said_sent = now
+    n.tell(mut h, .Sent { id: h.id, sent })?
+}
+
+/// `1xx` only announces the answer, except for a change of protocol.
+priv fn Conn.received(mut c: Conn, mut h: Hand, mut seen: u64) -> Option<Answer> needs { Outside } fails { Error } {
+    while !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
+        if a.status >= 200 || a.status == 101 { return .Some(a) }
+        if h.steps.told == 0.0 { h.steps.told = wall_ms() }
+    }
+    .None
+}
+
+/// Reads the start of the answer. On a trunk the body still goes out meanwhile, and `size` is how large it is if the page wants to know how that gets on.
+fn Conn.answer(mut c: Conn, n: Net, mut h: Hand, size: u64 = 0) -> Answer needs { Outside } fails { Error } {
+    let until = std.sys.Clock.now() + SILENCE
+    let (seen, sent) = (0u64, 0u64)
+    let is_stream = c.line is .Stream(_, _)
+    loop {
+        if !is_stream && c.received(mut h, mut seen)? is .Some(a) { return a }
+        let got = try c.receive(n, mut h, until)
+        if is_stream {
+            let (answer, so_far) = c.take_answer()
+            if so_far > sent {
+                sent = so_far
+                until = std.sys.Clock.now() + SILENCE
+                if size != 0 { n.say_sent(mut h, sent, size)? }
+                if answer.is_none() && got is .Ok(.Late) { continue }
+            }
+            if move answer is .Some(a) { return a }
+        }
+        match got? {
+            .Bytes | .Called => {}
+            .End => {
+                // Small devices leave out the empty line when nothing follows. Where nobody could have cut the answer short, it is an error.
+                if c.line is .Plain(_) && !c.rx.is_empty() {
+                    c.rx.push_str(if c.rx.view_of()[c.rx.len() - 1] == '\n' { "\n" } else { "\n\n" })
+                    if read_answer(mut c.rx, mut seen)? is .Some(a) && a.status >= 200 { return a }
+                }
+                fail .Failed("The server closed the connection without an answer")
+            }
+            .Late => fail .Failed("The server doesn't answer")
+        }
+    }
+}
+
+/// The next bytes of the body, decoded. Nothing means that this was all.
+fn Reply.next(mut r: Reply, n: Net, mut h: Hand) -> Vec<u8> needs { Outside } fails { Error } {
+    // The cache already holds the whole decoded body. Don't copy it through the decoder again.
+    if r.from_cache {
+        r.body.done = true
+        r.taken += r.conn.rx.len()
+        return std.mem.replace(mut r.conn.rx, std.bytes.Bytes.new()).into_vec()
+    }
+    let out: Vec<u8> = []
+    loop {
+        // First what the decoder still has.
+        r.decoder.push([], mut out)?
+        if !out.is_empty() { return out }
+        if r.body.done {
+            if r.decoder.coding is .Brotli && !r.decoder.in_steps { n.wait_turn(mut h)? }
+            r.decoder.finish(mut out)?
+            return out
+        }
+        let raw = std.bytes.Bytes.new()
+        r.body.take(mut r.conn.rx, mut raw)?
+        if !raw.is_empty() {
+            r.taken += raw.len()
+            r.peeked = false
+            r.decoder.push(raw, mut out)?
+            if r.decoder.coding is .Brotli { n.gather(h.key, r.decoder.held.len() + r.decoder.brotli.past.len())? }
+            if !out.is_empty() { return out }
+            continue
+        }
+        if r.body.done { continue }
+        // After a short pause the decoder has to give what it holds back.
+        let short_wait = !(r.decoder.coding is .Plain) && !r.peeked
+        let wait = if short_wait { SECOND / 50 } else { r.patience }
+        let until = if wait == FOREVER { FOREVER } else { std.sys.Clock.now() + wait }
+        match r.conn.receive(n, mut h, until)? {
+            .Bytes | .Called => {}
+            .End => r.body.end()?
+            .Late => {
+                if !short_wait { fail .Failed("The server stopped in the middle of the answer") }
+                r.peeked = true
+                r.decoder.peek(mut out)
+                if !out.is_empty() { return out }
+            }
+        }
+    }
+}
+
+/// Where a part of a file begins, and the size of all, or 0: `bytes 100-199/5000`.
+priv fn part_of(range: str) -> Option<(u64, u64)> {
+    if !range.starts_with("bytes ") { return .None }
+    let dash = range.find("-") ?? return .None
+    let slash = range.find("/") ?? return .None
+    .Some((std.num.parse_u64(range[6..dash]) ?? return .None, std.num.parse_u64(range[slash + 1..]) ?? 0))
+}
+
+test "the place of a part is read from its header" {
+    for (text, want) in [
+        ("bytes 100-199/5000", Option<(u64, u64)>.Some((100, 5000))), ("bytes 0-9/*", .Some((0, 0))), ("bytes */5000", .None), ("", .None), ("bytes 7", .None), ("bytes x-1/2", .None),
+    ] { assert part_of(text) == want }
+}
+
+const MAX_CHECKED: u64 = 128 * 1024 * 1024
+
+/// Whether scripts may know how the answer came: `Timing-Allow-Origin` lets those of other websites. So did each server that led there.
+priv fn may_time(q: Quest, a: Answer) -> bool {
+    if q.hides_time { return false }
+    let origin = if q.lost_origin { "null" } else if q.from is .Some(d) { d.origin.clone() } else { "" }
+    q.seen_as is .Basic || lets_time(header(a.headers, "timing-allow-origin") ?? "", origin)
+}
+
+/// How `performance` calls what `Content-Encoding` says.
+priv fn coding_name(said: str) -> str {
+    let name = said.trim().ascii_lower_str()
+    if name.contains(",") { "multiple" } else if name is "" | "gzip" | "deflate" | "br" | "zstd" | "dcb" | "dcz" { name } else { "@unknown" }
+}
+
+priv fn lets_time(said: str, origin: str) -> bool { said.split(",").any { x => x.trim() == "*" || x.trim() == origin } }
+
+/// How the answer came, for the page that wanted it. A document hears of redirects only from servers that let its own website know.
+priv fn Quest.timed(q: Quest, r: Reply, steps: page.Steps) -> Option<page.Timed> {
+    if !may_time(q, r.answer) { return .None }
+    let origin = q.to.origin()
+    let knows = q.led_by.all { x => x.0 == origin || lets_time(x.1, origin) }
+    let server = std.text.join([h.1.clone() for h in r.answer.headers if h.0 == "server-timing"], ",")
+    .Some(page.Timed { protocol: r.protocol.clone(), from_cache: r.from_cache, server, is_open: knows, steps: if knows { steps } else { page.Steps { leads: 0, led: 0.0, ..steps } } })
+}
+
+/// Hands the answer to the page, as far as it may have it.
+priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) needs { Outside } fails { Error } {
+    let a = r.answer.clone()
+    check_kind(q, a)?
+    if q.purpose is .Script && !(r.keep is .Some(k) && k.will_do("", wall_seconds(), q.from is .Some(d) && d.followed)) { n.not_kept(h.key) }
+    let start: Vec<u8> = []
+    let head = page.Head {
+        id: h.id, url: if q.mode is .Navigate || q.is_worker { q.to.text() } else { q.to.without_fragment() }, redirected: q.hops > 0, is_direct: q.hops == 0 || q.relation is .SameOrigin, status: a.status,
+        status_text: a.reason.clone(), headers: visible_headers(q, a), visibility: q.seen_as,
+        part: if q.purpose is .Media && a.status == 206 { part_of(header(a.headers, "content-range") ?? "") } else { .None },
+        lasts: if q.purpose is .Style { std.num.clamp(if r.keep is .Some(k) { k.stale } else { r.stale } - wall_seconds(), 0, YEAR).to_u32() } else { 0 },
+        coding: if q.seen_as is .Opaque { "" } else { coding_name(header(a.headers, "content-encoding") ?? "") }, timed: q.timed(r, h.steps), referrer: if q.mode is .Navigate { .Some(q.referer()) } else { .None },
+    }
+    let ended = false
+    if q.seen_as is .Opaque {
+        check_resource_policy(q, a)?
+        if !q.integrity.is_empty() { fail .Failed("Only a CORS request can check the integrity of something from another origin") }
+        // Where the redirects led to and what the server said is none of the page's business, except for the encoding of
+        // text that it gets, where the pictures of a camera end, and where addresses in a stylesheet start from.
+        let good = a.status >= 200 && a.status < 300
+        let headers: Vec<(str, str)> = if q.purpose is .Script | .Style { [("content-type", header(a.headers, "content-type") ?? ""), ("referrer-policy", header(a.headers, "referrer-policy") ?? "")] } else if e.kind == page.MIXED { [("content-type", header(a.headers, "content-type") ?? "")] } else { [] }
+        head = page.Head { url: if q.purpose is .Style { head.url } else { q.first.clone() }, redirected: false, status: if good { 200 } else { 404 }, status_text: "", headers, ..head }
+        if q.purpose is .Fetch | .Other {
+            // Scripts can't read a byte of it.
+            if q.passes_on { n.keep_unseen(mut h, mut r)? }
+            n.tell(mut h, .Head(page.Head { status: 0, ..head }))?
+            return
+        }
+        while start.len() < 1024 && !ended {
+            let piece = r.next(n, mut h)?
+            ended = piece.is_empty()
+            start.push_bytes(piece)
+        }
+        // How a later part of a film begins says nothing: what was before it does.
+        let is_later = q.purpose is .Media && a.status == 206 && !(head.part is .Some((0, _)))
+        let address = q.to.without_fragment()
+        let is_known = is_later && q.from is .Some(d) && d.films.contains(address)
+        let begins: Vec<u8> = if is_later { [0] } else { start.clone() }
+        if !is_known && is_data(a, begins, q.purpose) { fail .Failed("This is data of ${q.to.origin()}, not ${article(q.purpose)}") }
+        if q.purpose is .Media && !is_later { n.note_given(h.tab, address, true) }
+    }
+    if !q.integrity.is_empty() {
+        while !ended {
+            let piece = r.next(n, mut h)?
+            ended = piece.is_empty()
+            start.push_bytes(piece)
+            if start.len() > MAX_CHECKED { fail .Failed("This is too large for an integrity check") }
+            n.gather(h.key, start.len())?
+        }
+        if !matches_integrity(start, q.integrity) { fail .Failed("This is not what the page expects (integrity)") }
+    }
+    if e.kind == "text/event-stream" || e.kind == page.MIXED {
+        r.patience = FOREVER
+        n.is_lasting(h.key)
+    }
+    if q.mode is .Navigate {
+        if q.frame is .Some(f) && !f.lets_show(q.to, a.headers) { fail .Failed("${q.to.origin()} doesn't let other websites show this page") }
+        let space = if q.from is .Some(d) && !is_network(q.to) && q.to.scheme != "data" { d.space } else { r.space }
+        let d = Document.of(q.to, space)
+        d.followed = q.from.is_some() && q.frame.is_none() && q.by_user && q.cache is .Default
+        if q.frame is .Some(f) { d.place(f) }
+        d.policy = policy_of(a)
+        n.set_document(h.tab, d)
+    }
+    if q.is_worker && q.from is .Some(d) { n.set_document(h.tab, Document { url: q.to.clone(), first: .None, policy: policy_of(a), ..d.clone() }) }
+    if q.purpose is .Style || q.purpose is .Script && q.mode is .Cors { n.note_given(h.tab, head.url, false) }
+    n.tell(mut h, .Head(move head))?
+    let kept: Vec<u8> = []
+    // For the log: what scripts got, and why something failed.
+    let first: Vec<u8> = []
+    let is_told = q.purpose is .Fetch || a.status >= 400
+    // For whoever watches.
+    let most = n.keeps_answers()
+    let copy: Vec<u8> = []
+    loop {
+        let piece = if !start.is_empty() { std.mem.take(mut start) } else if ended { [] } else { r.next(n, mut h)? }
+        if piece.is_empty() { break }
+        e.size += piece.len()
+        if is_told && first.len() <= MAX_KEPT { first.push_bytes(piece[..std.num.min(piece.len(), MAX_KEPT + 1)]) }
+        if r.keep.is_some() {
+            if n.keeps_more(h.key, kept.len(), kept.len() + piece.len()) { kept.push_bytes(piece) } else {
+                r.keep = .None
+                kept = []
+                if q.purpose is .Script { n.not_kept(h.key) }
+            }
+        }
+        if most != 0 { if copy.len() + piece.len() <= most { copy.push_bytes(piece) } else { most = 0 } }
+        let at: u64 = 0
+        while at < piece.len() {
+            let end = std.num.min(at + STEP, piece.len())
+            n.tell(mut h, .Body { id: h.id, data: piece[at..end].to_vec(), done: false })?
+            at = end
+        }
+    }
+    e.got = kept_text(e.kind, first)
+    if h.told is .Some(t) { h.told = .Some(Told { size: r.taken, ..t.clone() }) }
+    if most != 0 { n.keep_body(h.key, false, copy) }
+    let keep = std.mem.replace(mut r.keep, .None)
+    if keep is .Some(k) {
+        let s = k.clone()
+        s.body = move kept
+        n.store(move s)
+    }
+    if q.purpose is .Script && !q.is_worker && q.hops == 0 && e.size >= LEAST_FORESEEN && e.size <= MOST_FORESEEN && q.from is .Some(d) && d.above.is_empty() { n.learn(q, d, e.size) }
+}
+
+fn is_network(u: url.Url) -> bool { u.scheme == "http" || u.scheme == "https" }
+
+priv fn article(p: page.Purpose) -> str {
+    match p { .Script => "a script", .Style => "a stylesheet", .Image => "an image", .Font => "a font", .Media => "a video", _ => "for this" }
+}
+
+/// Keeps the connection for the next request if that is possible.
+fn Net.put_away(n: Net, move r: Reply) needs { Outside } {
+    let Reply { conn, body, answer, .. } = move r
+    if body.done && answer.keeps && !(conn.line is .Closed) { n.keep_conn(move conn) } else { n.hang_up(move conn) }
+}
+
+fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

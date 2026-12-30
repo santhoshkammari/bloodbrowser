@@ -1,0 +1,1275 @@
+namespace hemo.window
+
+/// A message of the server: zeros, and words at these places.
+priv fn message(code: u8, detail: u8, size: u64, words: [(u64, u32)]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.zeroed(size)
+    m.set(0, code)
+    m.set(1, detail)
+    if size > 32 { m.put_u32_le(4, ((size - 32) / 4).to_u32()) }
+    for (at, word) in words { m.put_u32_le(at, word) }
+    m
+}
+
+/// What the display makes of these messages.
+priv fn hear(mut d: Display, messages: [std.bytes.Bytes]) -> Vec<Event> {
+    let events: Vec<Event> = []
+    for m in messages { d.inbox.push_bytes(m) }
+    digest(mut d, mut events)
+    events
+}
+
+/// A display with one window, number 7, and no server.
+priv fn stage() -> Display {
+    let d = Display.new(-1)
+    let number: u32 = 100
+    for name in ATOMS {
+        d.atoms.insert(name.clone(), number)
+        number += 1
+    }
+    d.extensions.insert("MIT-SHM", Extension { opcode: 130, first_event: 65 })
+    d.extensions.insert("XInputExtension", Extension { opcode: 131, first_event: 66 })
+    d.extensions.insert("XKEYBOARD", Extension { opcode: 135, first_event: 85 })
+    d.extensions.insert("RENDER", Extension { opcode: 140, first_event: 0 })
+    d.extensions.insert("RANDR", Extension { opcode: 141, first_event: 89 })
+    d.extensions.insert("Present", Extension { opcode: 148, first_event: 0 })
+    d.screen = Screen { id_base: 0x40_0000, id_mask: 0x1F_FFFF, depth: 24, ..Screen.blank() }
+    d.windows.push(Shown { id: 7, width: 640, height: 400, scale: 1.0, rate: 60.0 })
+    d.keyboard.map = parse_keymap(keymap([]))
+    d
+}
+
+const LEVEL3_BIT: u32 = 0x80
+const NUM_BIT: u32 = 0x10
+
+/// An answer to XkbGetMap for a small keyboard. `extra` adds keys from code 60 on, with one group
+/// of two levels.
+priv fn keymap(extra: [(u32, u32)]) -> std.bytes.Bytes {
+    let types = std.bytes.Bytes.new()
+    // One level. Two with Shift. Two with Shift or Lock. Two with NumLock. Four with Shift and AltGr,
+    // where Lock makes capitals on the first two.
+    types.push_bytes([0, 0, 0, 0, 1, 0, 0, 0])
+    types.push_bytes([1, 1, 0, 0, 2, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0])
+    types.push_bytes([3, 3, 0, 0, 2, 2, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 2, 1, 2, 0, 0, 0, 0])
+    types.push_bytes([0x10, 0x10, 0, 0, 2, 1, 0, 0, 1, 0x10, 1, 0x10, 0, 0, 0, 0])
+    types.push_bytes([0x83, 0x83, 0, 0, 4, 4, 1, 0])
+    types.push_bytes([1, 1, 1, 1, 0, 0, 0, 0, 1, 0x80, 2, 0x80, 0, 0, 0, 0, 1, 0x81, 3, 0x81, 0, 0, 0, 0])
+    types.push_bytes([1, 0x82, 2, 0x82, 0, 0, 0, 0])
+    types.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0])
+
+    let keys = std.bytes.Bytes.new()
+    let count: u8 = 0
+    let clamp: u8 = 0x40
+    // Types of up to two groups, how many groups, and the symbols.
+    let all: [([u8; 2], u8, Vec<u32>); 12] = [
+        ([2, 1], 2, [0x61, 0x41, 0x06C6, 0x06E6]), // 50: a, and in the second group a Cyrillic letter
+        ([4, 4], 1, [0x71, 0x51, 0x40, 0x07D9]), // 51: q, @ and Greek
+        ([1, 1], 1, [0x32, 0x40]), // 52: 2
+        ([3, 3], 1, [0xFF9C, 0xFFB1]), // 53: End and 1 on the number pad
+        ([1, 1], 1, [0xFE51, 0xFE50]), // 54: dead acute and grave
+        ([0, 0], 1, [0xFF20]), // 55: Compose
+        ([0, 0], 1, [0xFFE1]), // 56: Shift
+        ([0, 0], 1, [0xFFE3]), // 57: Control
+        ([1, 1], 1, [0xFFE9, 0xFFE7]), // 58: Alt
+        ([0, 0], 1, [0xFFEB]), // 59: Super
+        ([0, 0], 1 | clamp, [0x20]), // 60: space
+        ([1, 1], 1, [0x2D, 0x2E]), // 61: hyphen, and full stop
+    ]
+    for (kinds, groups, syms) in all {
+        let width = syms.len() / (groups & 0x0F).to_u64()
+        keys.push_bytes([kinds[0], kinds[1], 0, 0, groups, width.to_u8()])
+        keys.push_u16_le(syms.len().to_u16())
+        for s in syms { keys.push_u32_le(s) }
+        count += 1
+    }
+    for (low, high) in extra {
+        keys.push_bytes([1, 0, 0, 0, 1, 2, 2, 0])
+        keys.push_u32_le(low)
+        keys.push_u32_le(high)
+        count += 1
+    }
+    let mods: [u8; 8] = [56, 1, 57, 4, 58, 8, 59, 64]
+    let size = 40 + types.len() + keys.len() + mods.len()
+    let m = message(1, 3, 40, [(4, ((size - 32) / 4).to_u32())])
+    m.set(15, 5)
+    m.set(17, 50)
+    m.set(20, count)
+    m.set(33, 4)
+    m.push_bytes(types)
+    m.push_bytes(keys)
+    m.push_bytes(mods)
+    m
+}
+
+/// Presses and releases keys, and answers what they typed.
+priv fn typed(mut k: Keyboard, keys: [(u8, u32)]) -> str {
+    let out: str = ""
+    for (code, state) in keys {
+        out.push(k.turn(code, state, true).text)
+        let _ = k.turn(code, state, false)
+    }
+    out
+}
+
+test "display names" {
+    assert parse_name(":0")? == (0, 0)
+    assert parse_name(":10.2")? == (10, 2)
+    assert parse_name("unix:7")? == (7, 0)
+    for bad in ["", "0", ":", ":x", ":0.x", "far.example:0", "localhost:10.0", ":99999999999999999999999"] {
+        assert (try parse_name(bad)).is_err()
+    }
+}
+
+priv fn authority(family: u16, parts: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(family)
+    for p in parts {
+        out.push_u16_be(p.len().to_u16())
+        out.push_str(p)
+    }
+    out
+}
+
+const COOKIE: str = "MIT-MAGIC-COOKIE-1"
+
+test "the secret comes from the entry that fits best" {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(authority(256, ["here", "1", COOKIE, "other display"]))
+    file.push_bytes(authority(256, ["there", "0", COOKIE, "other host"]))
+    file.push_bytes(authority(65535, ["", "", COOKIE, "any"]))
+    file.push_bytes(authority(256, ["here", "0", "XDM-AUTHORIZATION-1", "other kind"]))
+    assert parse_cookie(file, "here", 0) == std.bytes.of_str("any")
+    file.push_bytes(authority(256, ["here", "0", COOKIE, "exact"]))
+    assert parse_cookie(file, "here", 0) == std.bytes.of_str("exact")
+    assert parse_cookie(file, "here", 1) == std.bytes.of_str("other display")
+    // A file that was cut off gives what is whole.
+    for n in 0..file.len() { assert parse_cookie(file.view_range(0, n), "here", 0).len() <= 10 }
+}
+
+test "the greeting is padded" {
+    assert greeting([]).len() == 12
+    let g = greeting([1, 2, 3, 4, 5])
+    assert g.len() == 12 + 20 + 8 && g.byte(0) == 'l' && g.byte(6) == 18 && g.byte(8) == 5 && g.byte(32) == 1
+}
+
+/// The server's first message, with a screen of 16-bit colour that also has a 24-bit visual.
+priv fn setup() -> std.bytes.Bytes {
+    let m = message(1, 0, 40, [(12, 0x20_0000), (16, 0x1F_FFFF), (24, pair(5, 0xFFFF)), (28, 0x0201)])
+    m.push_bytes(b"maker\0\0\0")
+    m.push_bytes([16, 16, 32, 0, 0, 0, 0, 0, 24, 32, 32, 0, 0, 0, 0, 0])
+    let screen: [u32; 10] = [0x21F, 0x20, 0, 0, 0, pair(1920, 1080), pair(508, 286), 0, 0x33, 0x0210_0000]
+    m.push_bytes(to_bytes(screen))
+    m.push_bytes(to_bytes([pair(16, 1), 0, 0x33, 0x0604, 0xF800, 0x7E0, 0x1F, 0]))
+    m.push_bytes(to_bytes([pair(24, 1), 0, 0x44, 0x0804, 0xFF_0000, 0xFF00, 0xFF, 0]))
+    m
+}
+
+test "the setup gives a visual with 24 bits of colour" {
+    let s = parse_setup(setup(), 0)?
+    assert s.root == 0x21F && s.visual == 0x44 && s.depth == 24 && s.width == 1920 && s.width_mm == 508
+    // It isn't the screen's own, so it needs its own colormap.
+    assert s.colormap == 0 && s.max_request == 262_140
+    assert (try parse_setup(setup(), 1)).is_err()
+    // The last word is unused.
+    for n in 0..setup().len() - 4 { assert (try parse_setup(setup().view_range(0, n), 0)).is_err() }
+}
+
+test "scale" {
+    assert choose_scale("", 1920, 508) == 1.0
+    assert choose_scale("", 3840, 344) == 3.0
+    assert choose_scale("", 1920, 0) == 1.0
+    assert choose_scale("*foo: 1\nXft.dpi:\t144\n", 1920, 508) == 1.5
+    assert choose_scale("Xft.dpi: 120", 0, 0) == 1.25
+    assert choose_scale("Xft.dpi: 48", 0, 0) == 1.0
+    assert choose_scale("Xft.dpi: lots", 1920, 508) == 1.0
+}
+
+test "another scale while the browser runs" {
+    let d = stage()
+    let news = message(28, 0, 32, [(4, d.screen.root), (8, atom(d, "RESOURCE_MANAGER"))])
+    assert hear(mut d, [news.clone()]).is_empty() && d.asked.len() == 1
+    let events = hear(mut d, [property(d, atom(d, "STRING"), 8, 0, "Xcursor.theme:\tnice\nXcursor.size:\t48\nXft.dpi:\t192\n")])
+    assert events.len() == 1 && events[0].kind is .Rescaled && d.scale == 2.0 && d.theme == "nice" && d.pointer_size == 48
+    // Something else changed.
+    let _ = hear(mut d, [news])
+    assert hear(mut d, [property(d, atom(d, "STRING"), 8, 0, "Xft.dpi:\t192\n")]).is_empty()
+}
+
+test "the fastest screen that is on says how many pictures there are" {
+    let d = stage()
+    // Two screens and one that is off, three outputs, and three ways to set them.
+    let ways: [(u32, u32, u32, u32); 3] = [(70, 148_500_000, pair(2200, 0), 1125), (71, 586_592_000, pair(2720, 0), 1498), (72, 74_250_000, pair(2200, 0), pair(1125, 0))]
+    let words: Vec<(u64, u32)> = [(12, 9), (16, pair(3, 3)), (20, 3), (32, 60), (36, 61), (40, 62)]
+    for k in 0..3u64 {
+        let at = 56 + k * 32
+        words.append_move([(at, ways[k].0), (at + 8, ways[k].1), (at + 16, ways[k].2), (at + 24, ways[k].3), (at + 28, if k == 2 { 0x10 } else { 0 })])
+    }
+    assert hear(mut d, [message(89, 0, 32, [])]).is_empty() && d.asked.len() == 1
+    assert hear(mut d, [answer(d, message(1, 0, 152, words))]).is_empty() && d.asked.len() == 3
+    assert d.modes.len() == 3 && d.modes[0] == (70, 60.0) && (d.modes[1].1 - 143.96).abs() < 0.01 && d.modes[2].1 == 60.0
+    for (mode, left, wide) in [(70u32, 0u16, 5120u16), (71, 5120, 1920)] { assert hear(mut d, [answer(d, message(1, 0, 32, [(12, pair(left, 0)), (16, pair(wide, 1080)), (20, mode)]))]).is_empty() }
+    let events = hear(mut d, [answer(d, message(1, 0, 32, []))])
+    assert events.len() == 1 && events[0].kind is .Rescaled && d.rate == d.modes[1].1
+    assert d.screens == [hemo.ui.Part.of(0, 0, 5120, 1080), hemo.ui.Part.of(5120, 0, 1920, 1080)]
+}
+
+test "on X11 a window's screen is the monitor that it is on" {
+    let d = stage()
+    d.screen = Screen { width: 7040, height: 2160, ..d.screen }
+    d.screens = [hemo.ui.Part.of(0, 0, 5120, 2160), hemo.ui.Part.of(5120, 0, 1920, 1080)]
+    let w = Window { id: 7 }
+    assert d.screen_size(w) == (5120, 2160)
+    d.windows[0].left = 5300
+    assert d.screen_size(w) == (1920, 1080)
+    d.windows[0].left = 10000
+    assert d.screen_size(w) == (1920, 1080)
+    assert d.screen_size(Window { id: 8 }) == (7040, 2160)
+    d.screens = []
+    assert d.screen_size(w) == (7040, 2160)
+}
+
+test "when the screen begins with another picture" {
+    let d = stage()
+    assert d.next_beat(Window { id: 7 }) && d.outbox.view_of()[0..4] == [148, 2, 10, 0] && word_at(d.outbox, 24) == 1
+    let events = hear(mut d, [message(35, 148, 40, [(8, pair(1, 1)), (16, 7), (24, 5), (28, 1)]), message(35, 148, 40, [(8, pair(1, 0)), (16, 7)]), message(35, 148, 40, [(8, pair(1, 1)), (16, 8)])])
+    assert events.len() == 1 && events[0].kind is .Beat(at) && at == 4_294_967_301_000
+}
+
+@target(os: "linux")
+test "what slid since the window got a hole took that along" {
+    let d = stage()
+    d.sequence = 70_000
+    provide { hemo.Paper, std.os.Libc, Memory } { assert d.slide(Window { id: 7 }, 0, -30, [(0, 45, 640, 300)]).is_empty() }
+    let sent = d.outbox.view_of()
+    assert sent[0..4] == [SET_CLIP, 0, 5, 0] && word_at(sent, 12) == pair(0, 45) && word_at(sent, 16) == pair(640, 300)
+    assert sent[20] == COPY_AREA && word_at(sent, 24) == 7 && word_at(sent, 40) == 0xFFE2_0000 && word_at(sent, 44) == pair(640, 400)
+    // From before that, from it, and from after it.
+    let holes = hear(mut d, [message(12, 0, 32, [(0, 12 | (70_001 % 65536) << 16), (4, 7), (8, pair(1, 2)), (12, pair(3, 4))])])
+    assert holes.len() == 1 && holes[0].kind is .Exposed { x, y, width, height } && x == 0 && y == 0 && width == 0xFFFF && height == 0xFFFF
+    for (code, since) in [(13u32, 70_002u32), (12, 70_010)] {
+        let holes = hear(mut d, [message(code.to_u8(), 0, 32, [(0, code | (since % 65536) << 16), (4, 7), (8, pair(1, 2)), (12, pair(3, 4))])])
+        assert holes.len() == 1 && holes[0].kind is .Exposed { x, y, width, height } && x == 1 && y == 2 && width == 3 && height == 4
+    }
+}
+
+test "requests carry their length, long ones in a word of its own" {
+    let d = stage()
+    request(mut d, 16, 1, [6], "cursor")
+    assert d.outbox.view_of() == [16, 1, 4, 0, 6, 0, 0, 0, 'c', 'u', 'r', 's', 'o', 'r', 0, 0]
+    d.outbox.clear()
+    request(mut d, 18, 0, [], Vec.zeroed_u8(0xFFFF * 4))
+    assert word_at(d.outbox, 0) == 18 && word_at(d.outbox, 4) == 0x10001 && d.outbox.len() == 0x10001 * 4
+    assert d.sequence == 2
+}
+
+test "a long property goes in pieces" {
+    let d = stage()
+    d.max_request = 128
+    put_property(mut d, 7, 1, 2, 8, Vec.zeroed_u8(250))
+    let modes: Vec<u8> = []
+    let sizes: Vec<u32> = []
+    let at: u64 = 0
+    while at < d.outbox.len() {
+        modes.push(byte_at(d.outbox, at + 1))
+        sizes.push(word_at(d.outbox, at + 20))
+        at += half_at(d.outbox, at + 2).to_u64() * 4
+    }
+    assert modes == [0, 2, 2] && sizes == [100, 100, 50]
+}
+
+test "numbers for new things stay in our range" {
+    let d = stage()
+    d.screen.id_base = 0x0060_0000
+    d.screen.id_mask = 0x001F_FFE0
+    assert new_id(mut d) == 0x0060_0020 && new_id(mut d) == 0x0060_0040
+}
+
+test "symbols to characters" {
+    let samples: [(u32, str); 20] = [
+        (0x61, "a"), (0xE9, "é"), (0x01B1, "ą"), (0x02BB, "ğ"), (0x03FE, "ū"), (0x04B1, "ア"), (0x05C1, "ء"),
+        (0x06C1, "а"), (0x07E1, "α"), (0x08FB, "←"), (0x0AA9, "—"), (0x0CE0, "א"), (0x0DA1, "ก"), (0x13BD, "œ"),
+        (0x20AC, "€"), (0x0100_20AC, "€"), (0x0101_F600, "😀"), (0xFFB7, "7"), (0xFFAE, "."), (0xFFBD, "="),
+    ]
+    for (sym, want) in samples { assert character(sym) is .Some(c) && text_of(c) == want }
+    let others: [u32; 7] = [0, 0x01A4, 0x0100_D800, 0x0111_0000, 0xFF0D, 0xFE51, 0xFFFF_FFFF]
+    for sym in others { assert character(sym).is_none() }
+    assert name_of(0xFFBE) == .Some("F1") && name_of(0xFFD5) == .Some("F24") && name_of(0xFF52) == .Some("ArrowUp")
+    assert place_of(9) == "Escape" && place_of(38) == "KeyA" && place_of(225) == "BrowserSearch"
+    assert place_of(8) == "Unidentified" && place_of(92) == "Unidentified" && place_of(255) == "Unidentified"
+}
+
+test "modifiers and layouts pick the symbol" {
+    let k = Keyboard { map: parse_keymap(keymap([])), ..Keyboard.new() }
+    let second_group: u32 = 1 << 13
+    assert typed(mut k, [(50, 0), (50, SHIFT_BIT), (50, LOCK_BIT), (50, LOCK_BIT | SHIFT_BIT)]) == "aAAa"
+    assert typed(mut k, [(50, second_group), (50, second_group | SHIFT_BIT)]) == "фФ"
+    // Lock isn't part of this key's type in the second group, but still makes a capital.
+    assert typed(mut k, [(50, second_group | LOCK_BIT)]) == "Ф"
+    assert typed(mut k, [(51, 0), (51, LEVEL3_BIT), (51, LEVEL3_BIT | SHIFT_BIT)]) == "q@Ω"
+    assert typed(mut k, [(52, LOCK_BIT), (53, NUM_BIT)]) == "21"
+    // A key with fewer layouts than the keyboard.
+    assert typed(mut k, [(60, second_group), (51, second_group * 3)]) == " q"
+    let end = k.turn(53, 0, true)
+    assert end.key == "End" && end.text == "" && end.code == "ShiftRight" || end.key == "End"
+}
+
+test "keys have the numbers that Windows gives them, whatever is held with them" {
+    let k = Keyboard { map: parse_keymap(keymap([])), ..Keyboard.new() }
+    assert [k.turn(50, state, true).number for state in [0u32, SHIFT_BIT, LOCK_BIT, CONTROL_BIT, 1 << 13]] == [65, 65, 65, 65, 0]
+    // German, Swedish, French, Hungarian, Russian and Dvorak. 0 is what a US keyboard has there.
+    for (sign, place, want) in [
+        ("z", "KeyY", 90u8), ("y", "KeyZ", 89), ("ü", "BracketLeft", 221), ("+", "BracketRight", 187), ("ß", "Minus", 219), ("", "Equal", 221), ("-", "Slash", 189), ("<", "IntlBackslash", 226), ("1", "Digit1", 49), ("+", "NumpadAdd", 0),
+        ("å", "BracketLeft", 221), ("ö", "Semicolon", 192), ("ä", "Quote", 222), ("'", "Backslash", 191), ("§", "Backquote", 220), ("+", "Minus", 187), ("a", "KeyQ", 65), (",", "KeyM", 188), (";", "Comma", 190), ("&", "Digit1", 0),
+        ("0", "Backquote", 48), ("я", "KeyZ", 0), ("ж", "Semicolon", 0), ("ю", "Period", 0), (";", "KeyZ", 186), ("s", "Semicolon", 83), ("/", "BracketLeft", 191), (";", "Semicolon", 0), ("'", "Quote", 0), ("", "ArrowLeft", 0),
+    ] { assert number_of(sign, place) == want }
+}
+
+test "modifiers count in their own event" {
+    let k = Keyboard { map: parse_keymap(keymap([])), ..Keyboard.new() }
+    let shift = k.turn(56, 0, true)
+    assert shift.key == "Shift" && shift.mods == page.SHIFT && !shift.repeat
+    let a = k.turn(50, SHIFT_BIT, true)
+    assert a.key == "A" && a.mods == page.SHIFT && a.text == "A"
+    assert k.turn(50, SHIFT_BIT, true).repeat
+    assert k.turn(50, SHIFT_BIT, false).mods == page.SHIFT
+    assert k.turn(56, SHIFT_BIT, false).mods == 0
+    let copy = k.turn(50, CONTROL_BIT, true)
+    assert copy.key == "a" && copy.mods == page.CONTROL && copy.text == ""
+    assert k.turn(58, 0, true).mods == page.ALT && k.turn(59, 0, true).mods == page.META
+    assert k.turn(50, LOCK_BIT, true).caps && !k.turn(50, SHIFT_BIT, true).caps
+}
+
+test "dead keys" {
+    let k = Keyboard { map: parse_keymap(keymap([(0x65, 0x74)])), ..Keyboard.new() }
+    let dead: (u8, u32) = (54, 0)
+    let dead_grave: (u8, u32) = (54, SHIFT_BIT)
+    let e: (u8, u32) = (62, 0)
+    let t: (u8, u32) = (62, SHIFT_BIT)
+    let space: (u8, u32) = (60, 0)
+    assert typed(mut k, [dead, e, e]) == "ée"
+    assert typed(mut k, [dead, (50, SHIFT_BIT)]) == "Á"
+    assert typed(mut k, [dead, space, dead, t]) == "''t"
+    assert typed(mut k, [dead, dead, dead, dead_grave, e]) == "''è"
+    // Shift comes between, and Control cancels nothing it shouldn't.
+    let first = k.turn(54, 0, true)
+    assert first.key == "Dead" && first.text == ""
+    let _ = k.turn(56, 0, true)
+    let both = k.turn(50, SHIFT_BIT, true)
+    assert both.key == "Á" && both.text == "Á"
+}
+
+test "the Compose key" {
+    let k = Keyboard { map: parse_keymap(keymap([(0x65, 0x27), (0x6F, 0x63), (0x3D, 0x73)])), ..Keyboard.new() }
+    let compose: (u8, u32) = (55, 0)
+    let hyphen: (u8, u32) = (61, 0)
+    let dot: (u8, u32) = (61, SHIFT_BIT)
+    let e: (u8, u32) = (62, 0)
+    let quote: (u8, u32) = (62, SHIFT_BIT)
+    let o: (u8, u32) = (63, 0)
+    let c: (u8, u32) = (63, SHIFT_BIT)
+    let s: (u8, u32) = (64, SHIFT_BIT)
+    assert typed(mut k, [compose, quote, e, compose, e, quote]) == "éé"
+    assert typed(mut k, [compose, o, c, compose, s, s]) == "©ß"
+    assert typed(mut k, [compose, hyphen, hyphen, hyphen, compose, hyphen, hyphen, dot]) == "—–"
+    // Nothing comes of these two; then it is over.
+    assert typed(mut k, [compose, dot, s, s]) == "ṡs"
+    assert typed(mut k, [compose, (52, 0), s, s]) == "s"
+}
+
+/// A letter with the accent of a dead key, or nothing.
+priv fn accented(sym: u32, letter: str) -> str {
+    let c = std.text.decode_char(letter, 0).c
+    if put_accent(accent_of(sym) ?? 0, c) is .Some(both) { text_of(both) } else { "" }
+}
+
+test "accents" {
+    for (_, alone, signs, letters) in ACCENTS {
+        assert alone.char_count() == 1 && signs.char_count() > 0 && letters.char_count() % 2 == 0
+    }
+    assert accented(0xFE57, "u") == "ü" && accented(0xFE57, "U") == "Ü" && accented(0xFE57, "x") == "ẍ"
+    // The dot goes away or comes on top; a J has no caron, and a Q no accent at all.
+    assert accented(0xFE56, "i") == "ı" && accented(0xFE56, "I") == "İ"
+    assert accented(0xFE5A, "j") == "ǰ" && accented(0xFE5A, "J") == "" && accented(0xFE51, "Q") == ""
+}
+
+test "clicks count up in one place and in time" {
+    let c = Clicks.new()
+    let spot = Spot { window: 7, x: 10.0, y: 10.0, time: std.u32.MAX - 100, state: 0 }
+    c.press(0, spot)
+    assert c.count == 1
+    // The server's clock wraps around.
+    c.press(0, Spot { time: 200, x: 12.0, ..spot })
+    assert c.count == 2
+    c.press(0, Spot { time: 400, ..spot })
+    assert c.count == 3
+    // And so do they.
+    for want in [1u8, 2, 3, 1] {
+        c.press(0, Spot { time: 450, ..spot })
+        assert c.count == want
+    }
+    c.press(2, Spot { time: 500, ..spot })
+    assert c.count == 1
+    c.press(2, Spot { time: 1001, ..spot })
+    assert c.count == 1
+    c.press(2, Spot { time: 1100, x: 20.0, ..spot })
+    assert c.count == 1
+}
+
+priv fn core_mouse(code: u8, detail: u8, time: u32, x: u16, y: u16, state: u16) -> std.bytes.Bytes {
+    message(code, detail, 32, [(4, time), (12, 7), (24, pair(x, y)), (28, state.to_u32())])
+}
+
+test "the mouse, as every server reports it" {
+    let d = stage()
+    d.scale = 2.0
+    let events = hear(mut d, [
+        core_mouse(6, 0, 1, 20, 40, 0), core_mouse(6, 0, 2, 30, 50, 0), core_mouse(4, 1, 3, 30, 50, 5),
+        core_mouse(5, 1, 4, 30, 50, 0x105), core_mouse(4, 9, 5, 30, 50, 0), core_mouse(4, 5, 6, 30, 50, 0),
+        core_mouse(5, 5, 7, 30, 50, 0), core_mouse(4, 5, 8, 30, 50, 0), core_mouse(4, 6, 9, 30, 50, 0),
+    ])
+    assert events.len() == 5
+    assert events[0].kind is .Mouse(m) && m.kind == .Move && m.x == 15.0 && m.y == 25.0 && events[0].window.id == 7
+    assert events[1].kind is .Mouse(m) && m.kind == .Down && m.button == 0 && m.buttons == 1 && m.clicks == 1
+    assert events[1].kind is .Mouse(m) && m.mods == page.SHIFT | page.CONTROL
+    assert events[2].kind is .Mouse(m) && m.kind == .Up && m.buttons == 0
+    assert events[3].kind is .Mouse(m) && m.button == 4
+    assert events[4].kind is .Wheel { dx, dy, .. } && dx == -120.0 && dy == 240.0
+}
+
+/// An event of XInput2 with the value of one axis.
+priv fn input(kind: u16, number: u32, flags: u32, axis: u32, value: i32, half: bool) -> std.bytes.Bytes {
+    message(35, 131, 96, [
+        (8, pair(kind, 2)), (12, 50), (16, number), (24, 7), (40, 0x000A_8000), (44, 0x0014_0000), (48, pair(1, 1)),
+        (56, flags), (72, 4), (80, 0), (84, 1 << axis), (88, value.to_u32()), (92, if half { 0x8000_0000 } else { 0 }),
+    ])
+}
+
+/// A device's answer or news about its axes: number 3 scrolls down, at 100 now, 15 for a click.
+priv fn axes(kind: u16) -> std.bytes.Bytes {
+    let m = if kind == 1 {
+        message(35, 131, 32, [(8, pair(1, 2)), (16, 2)])
+    } else {
+        message(1, 0, 32, [(8, 1)])
+    }
+    if kind != 1 {
+        m.push_bytes(to_bytes([pair(2, 1), pair(3, 2), 5]))
+        m.push_bytes(b"mouse\0\0\0")
+    }
+    m.push_bytes(to_bytes([pair(2, 11), pair(9, 3), 0, 0, 0, 0, 0, 100, 0, 0, 0]))
+    m.push_bytes(to_bytes([pair(3, 6), pair(9, 3), 1, 0, 15, 0]))
+    m.put_u32_le(4, ((m.len() - 32) / 4).to_u32())
+    m
+}
+
+test "smooth scrolling" {
+    let d = stage()
+    d.smooth = true
+    // Half a click down, one up. The press of button 5 only repeats that for old programs.
+    let events = hear(mut d, [axes(1), input(6, 0, 0, 3, 107, true)])
+    assert events.len() == 1
+    // Half a step comes from a touchpad.
+    assert events[0].kind is .Wheel { x, y, dx, dy, mods, .. } && x == 10.5 && y == 20.0 && dx == 0.0 && dy == 60.0
+        && mods == page.CONTROL
+    let events = hear(mut d, [input(4, 5, 0x1_0000, 0, 0, false), input(6, 0, 0, 3, 92, true)])
+    assert events.len() == 1 && events[0].kind is .Wheel { dy, mods, .. } && dy == -120.0 && mods == page.CONTROL | page.NOTCH
+    // A wheel without such an axis presses a button.
+    let events = hear(mut d, [input(4, 5, 0, 0, 0, false), input(4, 1, 0, 0, 0, false)])
+    assert events.len() == 2 && events[0].kind is .Wheel { dy, .. } && dy == 120.0 && events[1].kind is .Mouse(_)
+}
+
+test "fingers that pinch turn the wheel with Ctrl where the server tells of them" {
+    let (d, turned) = (stage(), 0.0f32)
+    // GesturePinchBegin, some GesturePinchUpdate, whose ninth number from byte 32 on is how far apart they are, and GesturePinchEnd.
+    for (kind, apart) in [(27u16, 1.0f32), (28, 1.5), (28, 2.0), (28, 0.0), (28, 1.0), (29, 1.0)] {
+        let events = hear(mut d, [message(35, 131, 100, [(8, pair(kind, 2)), (12, 50), (16, 2), (24, 7), (40, 0x000A_8000), (44, 0x0014_0000), (64, (apart * 65536.0).to_u32())])])
+        assert events.len() == if kind == 28 { 1 } else { 0 }
+        if kind == 28 && events[0].kind is .Wheel { x, y, dx, dy, mods } {
+            assert (x, y, dx, mods) == (10.5, 20.0, 0.0, page.CONTROL | page.PINCH)
+            turned += dy
+        }
+    }
+    assert turned.abs() < 0.01
+}
+
+test "fingers on the screen, and no mouse that does the same" {
+    let d = stage()
+    d.smooth = true
+    // The server also moves the mouse along, and presses its button, for those who know no fingers.
+    let (as_mouse, pointer) = (0x1_0000u32, 0x2_0000u32)
+    let events = hear(mut d, [
+        input(6, 0, as_mouse, 0, 0, false), input(18, 700, pointer, 0, 0, false), input(4, 1, as_mouse, 0, 0, false), input(18, 701, 0, 0, 0, false),
+        input(19, 700, pointer, 0, 0, false), input(6, 0, as_mouse, 0, 0, false), input(20, 701, 0, 0, 0, false), input(20, 700, pointer, 0, 0, false), input(5, 1, as_mouse, 0, 0, false),
+    ])
+    assert by_fingers(events) == "1 down 10.5 20.0 1 1, 2 down 10.5 20.0 1 2, 1 move 10.5 20.0 1 2, 2 up 10.5 20.0 0 2, 1 up 10.5 20.0 0 2"
+    assert events[0].kind is .Mouse(m) && m.mods == page.CONTROL
+    // An old wheel is turned into fractions of a click, and those count.
+    let _ = hear(mut d, [axes(1)])
+    let events = hear(mut d, [input(6, 0, as_mouse, 3, 115, false), input(4, 5, as_mouse, 0, 0, false)])
+    assert events.len() == 1 && events[0].kind is .Wheel { dy, .. } && dy == 120.0
+}
+
+/// An answer about one device, which can touch in this way: 1 is a screen, 2 a touchpad.
+priv fn touches(d: Display, way: u32) -> std.bytes.Bytes {
+    let m = message(1, 0, 32, [(8, 1)])
+    m.push_bytes(to_bytes([pair(9, 3), pair(2, 1), pair(4, 1)]))
+    m.push_bytes(b"skin")
+    m.push_bytes(to_bytes([pair(8, 2), 9 | way << 16 | 10 << 24]))
+    m.put_u32_le(4, ((m.len() - 32) / 4).to_u32())
+    m.put_u16_le(2, d.sequence.to_u16())
+    m
+}
+
+test "a screen that takes fingers is known before anybody touches it" {
+    let d = stage()
+    for (way, want) in [(2u32, false), (1, true), (2, false)] {
+        ask_axes(mut d)
+        let had = d.has_touch()
+        let events = hear(mut d, [touches(d, way)])
+        assert d.has_touch() == want && events.len() == if had == want { 0 } else { 1 } && events.all({ e => e.kind is .Rescaled })
+    }
+}
+
+/// What a device says of the pen: a move, or its tip, by the buttons that were held before, and how hard it is pressed.
+priv fn pen_says(kind: u16, source: u32, held: u32, value: u32) -> std.bytes.Bytes {
+    message(35, 131, 96, [(8, pair(kind, 2)), (12, 50), (16, if kind == 6 { 0 } else { 1 }), (24, 7), (40, 0x000A_8000), (48, pair(1, 1)), (52, source), (80, held), (84, 1 << 2), (88, value)])
+}
+
+test "a pen says how hard it is pressed and how it leans, and which end of it that is" {
+    let d = stage()
+    // XIQueryDevice: the pointer, which is the pen now, and the pen's rubber, whose name says so. An axis: its number, what it is, the most that it says, and what it says.
+    let name = "Wacom Pen eraser"
+    let classes: Vec<u32> = []
+    for (number, label, most, value) in [(2u16, "Abs Pressure", 1000u32, 0i32), (3, "Abs Tilt X", 63, 20), (4, "Abs Tilt Y", 63, -10)] { classes.append_move([pair(2, 11), pair(9, number), atom(d, label), 0, 0, most, 0, value.cast_unsigned(), 0, 0, 0]) }
+    let m = message(1, 0, 32, [(8, 2)])
+    m.push_bytes(to_bytes([pair(2, 1), pair(3, 3), pair(0, 1)]))
+    m.push_bytes(to_bytes(classes))
+    m.push_bytes(to_bytes([pair(9, 3), pair(2, 0), pair(name.len().to_u16(), 1)]))
+    m.push_str(name)
+    m.put_u32_le(4, ((m.len() - 32) / 4).to_u32())
+    ask_axes(mut d)
+    m.put_u16_le(2, d.sequence.to_u16())
+    let _ = hear(mut d, [m])
+    assert by_pen(hear(mut d, [pen_says(6, 8, 0, 0), pen_says(4, 8, 0, 250), pen_says(6, 8, 2, 500), pen_says(5, 8, 2, 0), pen_says(4, 9, 0, 250), pen_says(6, 9, 2, 500), pen_says(5, 9, 2, 0)]))
+        == "move 10.5 0 0 pen 0.0 20.0 -10.0, down 10.5 0 1 pen 0.25 20.0 -10.0, move 10.5 0 1 pen 0.5 20.0 -10.0, up 10.5 0 0 pen 0.0 20.0 -10.0, down 10.5 5 32 pen 0.25 20.0 -10.0, move 10.5 0 32 pen 0.5 20.0 -10.0, up 10.5 5 0 pen 0.0 20.0 -10.0"
+}
+
+test "what scrolled elsewhere doesn't count" {
+    let d = stage()
+    d.smooth = true
+    let _ = hear(mut d, [axes(1)])
+    let enter = message(7, 0, 32, [(12, 7)])
+    let events = hear(mut d, [enter, input(6, 0, 0, 3, 5000, false), input(6, 0, 0, 3, 5015, false)])
+    assert events.len() == 2 && events[0].kind is .Mouse(_) && events[1].kind is .Wheel { dy, .. } && dy == 120.0
+    // The answer brings where it is now.
+    let answer = axes(0)
+    answer.put_u16_le(2, d.sequence.to_u16())
+    let events = hear(mut d, [answer, input(6, 0, 0, 3, 115, false)])
+    assert events.len() == 1 && events[0].kind is .Wheel { dy, .. } && dy == 120.0
+}
+
+test "windows: size, exposure, focus, closing" {
+    let d = stage()
+    let size = message(22, 0, 32, [(4, 7), (8, 7), (20, pair(800, 600))])
+    let bigger = message(22, 0, 32, [(4, 7), (8, 7), (20, pair(900, 600))])
+    let unknown = message(12, 0, 32, [(4, 8), (12, pair(5, 5))])
+    let exposed = message(12, 0, 32, [(4, 7), (8, pair(1, 2)), (12, pair(3, 4))])
+    let grabbed = message(9, 0, 32, [(4, 7), (8, 1)])
+    let focus = message(9, 0, 32, [(4, 7), (8, 0)])
+    let close = message(33, 32, 32, [(4, 7), (8, atom(d, "WM_PROTOCOLS")), (12, atom(d, "WM_DELETE_WINDOW"))])
+    let events = hear(mut d, [size, bigger.clone(), bigger, unknown, exposed, grabbed, focus.clone(), focus, close])
+    assert events.len() == 4
+    assert events[0].kind is .Resized { width, height } && width == 900 && height == 600
+    assert events[1].kind is .Exposed { x, y, width, height } && x == 1 && y == 2 && width == 3 && height == 4
+    assert events[2].kind is .Focused(on) && on
+    assert events[3].kind is .Close
+}
+
+@target(os: "linux")
+test "X: a page can rest under another window and until the desktop brings it back" {
+    let d = stage()
+    let w = d.new_window("Page", 400, 300)
+    assert word_at(d.outbox.view_of(), 44) & 0x1_0000 != 0
+    let part = message(15, 0, 32, [(4, w.id), (8, 1)])
+    let covered = message(15, 0, 32, [(4, w.id), (8, 2)])
+    let away = message(18, 0, 32, [(8, w.id)])
+    let all = hear(mut d, [part.clone(), covered, part.clone(), away])
+    assert all.len() == 3 && all[0].kind is .Seen(false) && all[1].kind is .Seen(true) && all[2].kind is .Seen(false) && d.is_hidden(w)
+    let news = message(28, 0, 32, [(4, w.id), (8, atom(d, "_NET_WM_STATE"))])
+    let _ = hear(mut d, [news.clone()])
+    let hidden = property(d, atom(d, "ATOM"), 32, 0, to_bytes([atom(d, "_NET_WM_STATE_HIDDEN")]))
+    assert hear(mut d, [hidden, part, news]).is_empty() && d.is_hidden(w)
+    let back = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, [])])
+    assert back.len() == 1 && back[0].kind is .Seen(true) && !d.is_hidden(w)
+}
+
+@target(os: "linux")
+test "X: the desktop may put away only the frame around a window" {
+    for (window, name) in [(1u32, "_NET_CURRENT_DESKTOP"), (7u32, "_NET_WM_DESKTOP")] {
+        let d = stage()
+        d.screen.root = 1
+        let frame = message(21, 0, 32, [(8, 7), (12, 77)])
+        let news = message(28, 0, 32, [(4, window), (8, atom(d, name))])
+        let visible = message(15, 0, 32, [(4, 7)])
+        let _ = hear(mut d, [frame, news.clone()])
+        // GetWindowAttributes: the window is mapped but its frame isn't. X says nothing to the window until it comes back.
+        let hidden = hear(mut d, [message(1, 0, 44, [(0, pair(1, d.sequence.to_u16())), (24, 1 << 16)])])
+        assert hidden.len() == 1 && hidden[0].kind is .Seen(false)
+        let back = hear(mut d, [visible, news])
+        assert back.len() == 1 && back[0].kind is .Seen(true)
+        // A window on every desktop can still be covered by another.
+        let covered = message(15, 0, 32, [(4, 7), (8, 2)])
+        let all = hear(mut d, [covered, message(1, 0, 44, [(0, pair(1, d.sequence.to_u16())), (24, 2 << 16)])])
+        assert all.len() == 1 && all[0].kind is .Seen(false)
+    }
+}
+
+test "windows: how they are on the screen" {
+    let d = stage()
+    let w = Window { id: 7 }
+    d.set_large(w, true)
+    d.put_away(w)
+    d.move_window(w, -5, 20, 800, 600)
+    d.raise(w, "")
+    let sent = d.outbox.view_of()
+    let (first, second, third) = (0u64, 44u64, 88u64)
+    assert byte_at(sent, first) == SEND_EVENT && word_at(sent, first + 20) == atom(d, "_NET_WM_STATE") && word_at(sent, first + 24) == 1 && word_at(sent, first + 28) == atom(d, "_NET_WM_STATE_MAXIMIZED_VERT")
+    assert byte_at(sent, second) == SEND_EVENT && word_at(sent, second + 20) == atom(d, "WM_CHANGE_STATE") && word_at(sent, second + 24) == 3
+    assert byte_at(sent, third) == CONFIGURE_WINDOW && word_at(sent, third + 12) == 0xFFFF_FFFB && word_at(sent, third + 20) == 800
+    let last = third + 28
+    assert byte_at(sent, last) == SEND_EVENT && word_at(sent, last + 20) == atom(d, "_NET_ACTIVE_WINDOW") && word_at(sent, last + 24) == 2 && sent.len() == last + 44
+    // Whoever started us by a name hears that we are there, in pieces of 20 bytes.
+    d.outbox.clear()
+    d.raise(w, "a\"b_TIME12")
+    let sent = d.outbox.view_of()
+    assert sent.len() == 132 && byte_at(sent, 57) == 8 && word_at(sent, 64) == atom(d, "_NET_STARTUP_INFO_BEGIN") && word_at(sent, 108) == atom(d, "_NET_STARTUP_INFO")
+    assert std.bytes.eq(sent[68..88], "remove: ID=\"a\\\"b_TIM") && std.bytes.eq(sent[112..115], "E12") && byte_at(sent, 115) == '"' && byte_at(sent, 116) == 0
+}
+
+@target(os: "linux")
+test "windows: several of them, each in its place, until one is closed" {
+    provide { hemo.Paper, std.os.Libc } {
+        let d = stage()
+        d.screen.root = 1
+        d.windows.push(Shown { id: 8, width: 300, height: 200, scale: 1.0, rate: 60.0 })
+        // The first is in a frame: only what the desktop itself says of its place counts.
+        let moved = message(22, 0, 32, [(4, 7), (8, 7), (16, pair(5, 25)), (20, pair(640, 400))])
+        let told = message(22 | 0x80, 0, 32, [(4, 7), (8, 7), (16, pair(105, 125)), (20, pair(640, 400))])
+        let other = message(22, 0, 32, [(4, 8), (8, 8), (16, pair(900, 60)), (20, pair(300, 200))])
+        let key = message(2, 30, 32, [(4, 9), (12, 8)])
+        let events = hear(mut d, [message(21, 0, 32, [(4, 7), (8, 7), (12, 77)]), told, moved, other, message(9, 0, 32, [(4, 8), (8, 0)]), key.clone()])
+        assert d.place_of(Window { id: 7 }) == (105, 125) && d.place_of(Window { id: 8 }) == (900, 60)
+        // What the server says about it asks for the place, as with another size it may have moved without a word.
+        let answer = message(1, 0, 32, [(12, pair(0xFFF6, 40))])
+        answer.put_u16_le(2, d.sequence.to_u16())
+        assert hear(mut d, [answer]).is_empty() && d.place_of(Window { id: 7 }) == (-10, 40)
+        assert events.len() == 2 && events[0].window.id == 8 && events[0].kind is .Focused(true) && events[1].window.id == 8 && events[1].kind is .Key { .. }
+        d.outbox.clear()
+        d.close_window(Window { id: 8 })
+        assert byte_at(d.outbox, 0) == DESTROY_WINDOW && word_at(d.outbox, 4) == 8 && d.windows.len() == 1 && hear(mut d, [key]).is_empty()
+    }
+}
+
+/// The requests that wait to be sent: each with its number, the byte after that, and its words.
+priv fn requests(mut d: Display) -> Vec<(u8, u8, Vec<u32>)> {
+    let (out, all, at) = (std.mem.take(mut d.outbox), Vec.new<(u8, u8, Vec<u32>)>(), 0u64)
+    while at < out.len() {
+        let size = half_at(out, at + 2).to_u64() * 4
+        all.push((byte_at(out, at), byte_at(out, at + 1), [word_at(out, at + k * 4) for k in 1..size / 4]))
+        at += size
+    }
+    all
+}
+
+/// The window manager says that it knows these, or that somebody puts the windows together.
+priv fn tell_known(mut d: Display, names: [str]) -> Vec<Event> {
+    ask_known(mut d)
+    let m = property(d, atom(d, "ATOM"), 32, 0, to_bytes([atom(d, x) for x in names]))
+    // It counts words here.
+    m.put_u32_le(16, names.len().to_u32())
+    hear(mut d, [m])
+}
+
+/// A desktop like most: it leaves the frame to us, and the shadow. The server has 1600 x 1000 pixels.
+priv fn stage_with_manager() -> Display {
+    let d = stage()
+    d.extensions.insert("SHAPE", Extension { opcode: 150, first_event: 0 })
+    d.extensions.insert("XFIXES", Extension { opcode: 151, first_event: 87 })
+    d.screen.clear = 0x99
+    d.max_request = 16_000_000
+    mix_ink(mut d)
+    d.windows.clear()
+    let _ = tell_known(mut d, ["_NET_WM_MOVERESIZE", "_NET_WM_ACTION_MINIMIZE", "_GTK_SHOW_WINDOW_MENU", "_GTK_FRAME_EXTENTS", "_NET_WM_OPAQUE_REGION"])
+    let _ = hear(mut d, [message(87, 0, 32, [(8, 0x500)])])
+    d
+}
+
+/// The window has this size now, with all around it, at this place.
+priv fn sized(w: Window, x: u16, y: u16, width: u16, height: u16) -> std.bytes.Bytes { message(22, 0, 32, [(8, w.id), (16, pair(x, y)), (20, pair(width, height))]) }
+
+/// The window manager says that it is in these states.
+priv fn tell_state(mut d: Display, w: Window, names: [str]) -> Vec<Event> {
+    if d.asked.is_empty() { ask_state(mut d, w.id) }
+    let m = property(d, atom(d, "ATOM"), 32, 0, to_bytes([atom(d, "_NET_WM_STATE_$x") for x in names]))
+    m.put_u32_le(16, names.len().to_u32())
+    hear(mut d, [m])
+}
+
+const GROWN: [str; 2] = ["MAXIMIZED_VERT", "MAXIMIZED_HORZ"]
+
+test "windows: we draw the frame where a desktop moves windows for us and can put them away, and not where it lays them out" {
+    let cases: Vec<(Vec<str>, bool)> = [(["_NET_WM_MOVERESIZE"], false), (["_NET_WM_ACTION_MINIMIZE"], false), ([], false), (["_NET_WM_ACTION_MINIMIZE", "_NET_WM_MOVERESIZE"], true)]
+    for (knows, want) in cases {
+        let d = stage()
+        let events = tell_known(mut d, knows)
+        assert d.frame(Window { id: 0 }) == (want, false) && d.frame(Window { id: 7 }) == (want, false) && events.len() == if want { 1 } else { 0 }
+        // It says so to the one that is there already, and to the next.
+        let hints = [x.2.view_of()[5..].to_vec() for x in requests(mut d) if x.0 == CHANGE_PROPERTY && x.2[1] == atom(d, "_MOTIF_WM_HINTS")]
+        assert hints.len() == if want { 1 } else { 0 } && hints.all({ x => x == [2, 0, 0, 0, 0] })
+        let _ = d.new_window("Two", 300, 200)
+        assert requests(mut d).any({ x => x.0 == CHANGE_PROPERTY && x.2[1] == atom(d, "_MOTIF_WM_HINTS") }) == want
+    }
+}
+
+test "windows: around the content is its shadow, which nobody sees around a large one, and nothing when it fills the screen" {
+    let d = stage_with_manager()
+    let _ = requests(mut d)
+    let w = d.new_window("One", 800, 500)
+    let (all, extents) = (requests(mut d), atom(d, "_GTK_FRAME_EXTENTS"))
+    let plate = d.windows[0].plate
+    // Both can let something through, and the content lies 32 pixels within the other.
+    let made = [x.clone() for x in all if x.0 == CREATE_WINDOW]
+    assert made.len() == 2 && made[0].1 == 32 && made[0].2.view_of()[..4] == [w.id, d.screen.root, 0, pair(864, 564)] && made[1].1 == 32 && made[1].2.view_of()[..4] == [plate, w.id, pair(32, 32), pair(800, 500)]
+    assert all.any({ x => x.0 == CHANGE_PROPERTY && x.2[1] == extents && x.2.view_of()[5..] == [32, 32, 32, 32] })
+    // The mouse is heard 12 pixels far, and what is opaque leaves out the corners.
+    assert all.any({ x => x.0 == 150 && x.2 == [0x200, w.id, 0, pair(20, 20), pair(824, 524)] }) && all.any({ x => x.0 == CHANGE_PROPERTY && x.2[1] == atom(d, "_NET_WM_OPAQUE_REGION") && x.2.view_of()[5..9] == [32, 42, 800, 480] })
+    assert d.free_edges(w) == 15
+    let events = hear(mut d, [sized(w, 100, 80, 964, 664)])
+    assert events.len() == 1 && events[0].kind is .Resized { width, height } && (width, height) == (900, 600) && d.place_of(w) == (132, 112)
+    assert requests(mut d).any({ x => x.0 == CONFIGURE_WINDOW && x.2 == [plate, PLACE_AND_SIZE, 32, 32, 900, 600] })
+    // Large it has the size of the screen, and the shadow lies beyond that.
+    let events = hear(mut d, [sized(w, 0xFFE0, 0xFFE0, 1664, 1064)])
+    assert events.len() == 1 && events[0].kind is .Resized { width, height } && (width, height) == (1600, 1000) && d.place_of(w) == (0, 0)
+    let events = tell_state(mut d, w, GROWN)
+    let all = requests(mut d)
+    assert events.len() == 1 && events[0].kind is .Framed && d.frame(w) == (true, true) && d.free_edges(w) == 0 && d.shape_of(w) == (900.0, 600.0, true)
+    assert all.any({ x => x.0 == 150 && x.2.view_of()[3..] == [pair(32, 32), pair(1600, 1000)] }) && all.any({ x => x.0 == CLEAR_AREA }) && !all.any({ x => x.0 == PUT_IMAGE })
+    // In half of the screen it goes on at the sides.
+    let _ = tell_state(mut d, w, ["MAXIMIZED_VERT"])
+    assert d.free_edges(w) == 12 && requests(mut d).count({ x => x.0 == PUT_IMAGE }) == 2
+    // The window manager hears that there is no shadow before the window shall fill the screen, and that there is one again before it no longer shall.
+    let _ = tell_state(mut d, w, [])
+    let _ = hear(mut d, [sized(w, 100, 80, 964, 664)])
+    for (on, rim, size, inner) in [(true, 0u32, (1600u16, 1000u16), (1600u32, 1000u32)), (false, 32, (964, 664), (900, 600))] {
+        let _ = requests(mut d)
+        d.set_full_screen(w, on)
+        let all = requests(mut d)
+        assert all.len() == 2 && all[0].2[1] == extents && all[0].2.view_of()[5..] == [rim, rim, rim, rim] && all[1].0 == SEND_EVENT
+        let events = hear(mut d, [sized(w, 0, 0, size.0, size.1)])
+        assert events.len() == 1 && events[0].kind is .Resized { width, height } && (width, height) == inner
+        let states: Vec<str> = if on { ["FULLSCREEN"] } else { [] }
+        let _ = tell_state(mut d, w, states)
+        assert (d.windows[0].width, d.windows[0].height) == inner && d.free_edges(w) == if on { 0 } else { 15 }
+    }
+    // Somebody ends what puts the windows together: a plain edge takes the place of the shadow, and the content stays where it is.
+    let _ = requests(mut d)
+    let events = hear(mut d, [message(87, 0, 32, [(8, 0)])])
+    assert events.len() == 1 && events[0].kind is .Framed && d.free_edges(w) == 0
+    assert requests(mut d).any({ x => x.0 == CONFIGURE_WINDOW && x.2 == [w.id, PLACE_AND_SIZE, 28, 28, 908, 608] })
+}
+
+test "windows: a plain edge goes when the window is large, whatever the desktop says first" {
+    let d = stage()
+    let _ = tell_known(mut d, ["_NET_WM_MOVERESIZE", "_NET_WM_ACTION_MINIMIZE"])
+    let w = d.new_window("One", 800, 500)
+    assert d.windows[1].outer == [808, 508] && d.free_edges(w) == 0
+    let cases: Vec<((u16, u16), Vec<str>, (u32, u32))> = [((1600, 1000), ["MAXIMIZED_VERT", "MAXIMIZED_HORZ"], (1600, 1000)), ((708, 408), [], (700, 400)), ((800, 1000), ["MAXIMIZED_VERT"], (800, 1000))]
+    for (outer, states, want) in cases {
+        // The new size counts once the window says how it is.
+        assert hear(mut d, [sized(w, 0, 0, outer.0, outer.1)]).is_empty()
+        let events = tell_state(mut d, w, states)
+        assert events[0].kind is .Resized { width, height } && (width, height) == want
+    }
+    // It is gray at its end, and has the colour of the bar.
+    let _ = tell_state(mut d, w, [])
+    let _ = requests(mut d)
+    d.set_ground(w, 0xFF11_2233)
+    d.set_ground(w, 0xFF11_2233)
+    let all = [x.clone() for x in requests(mut d) if x.0 == PUT_IMAGE]
+    assert all.len() == 4 && all[0].2.view_of()[2..4] == [pair(800, 4), 0] && all[0].2[5 + 3 * 800] == 0xFF80_8080 && all[0].2[5 + 3 * 800 + 1] == 0xFF11_2233
+    // A desktop that gives a window no room at all does no harm.
+    let _ = hear(mut d, [sized(w, 0, 0, 1, 1)])
+    let _ = tell_state(mut d, w, [])
+    let _ = hear(mut d, [message(12, 0, 32, [(4, w.id)])])
+    assert (d.windows[1].width, d.windows[1].height) == (1, 1)
+}
+
+/// The mouse at a place in the window with this number, which lies at 100, 100 on the screen.
+priv fn mouse_on(code: u8, detail: u8, on: u32, x: u16, y: u16) -> std.bytes.Bytes { message(code, detail, 32, [(4, 70), (12, on), (20, pair(x + 100, y + 100)), (24, pair(x, y))]) }
+
+@target(os: "linux")
+test "windows: the mouse on the shadow makes it larger, and on the bar takes it along" {
+    let d = stage_with_manager()
+    let w = d.new_window("One", 800, 500)
+    let (plate, _) = (d.windows[0].plate, requests(mut d))
+    for (x, y, direction, pointer) in [(22u16, 22u16, 0u32, css.Cursor.NwseResize), (400, 30, 1, .NsResize), (840, 25, 2, .NeswResize), (836, 300, 3, .EwResize), (838, 538, 4, .NwseResize), (400, 540, 5, .NsResize), (25, 536, 6, .NeswResize), (28, 300, 7, .EwResize)] {
+        assert hear(mut d, [mouse_on(6, 0, w.id, x, y)]).is_empty() && edge_pointer(d.windows[0].edge) == pointer && requests(mut d).is_empty()
+        assert hear(mut d, [mouse_on(4, 1, w.id, x, y)]).is_empty()
+        let all = requests(mut d)
+        assert all.len() == 2 && all[0].0 == UNGRAB_POINTER && all[1].2[4] == atom(d, "_NET_WM_MOVERESIZE") && all[1].2.view_of()[5..8] == [x.to_u32() + 100, y.to_u32() + 100, direction]
+    }
+    // On its way to the content it comes by the window around that, and then it has the pointer of the page.
+    assert hear(mut d, [mouse_on(7, 1, w.id, 40, 40)]).is_empty() && d.windows[0].edge == 0
+    let events = hear(mut d, [mouse_on(7, 0, plate, 8, 9), mouse_on(4, 1, plate, 8, 9)])
+    assert events.len() == 2 && events[1].window == w && events[1].kind is .Mouse(m) && m.kind == .Down && (m.x, m.y) == (8.0, 9.0)
+    d.drag_window(w)
+    d.open_menu(w, 8.0, 9.0)
+    let all = requests(mut d)
+    assert all.len() == 4 && all[1].2.view_of()[4..8] == [atom(d, "_NET_WM_MOVERESIZE"), 108, 109, 8] && all[3].2.view_of()[4..8] == [atom(d, "_GTK_SHOW_WINDOW_MENU"), 2, 108, 109]
+}
+
+@target(os: "linux")
+test "windows: the shadow goes on below round corners" {
+    let d = stage_with_manager()
+    let w = d.new_window("One", 800, 500)
+    let _ = requests(mut d)
+    provide { std.os.Libc, std.Unsafe, Memory, hemo.Paper } {
+        d.shared.refused = true
+        d.begin(w, 0, 0, 3, 2)
+        for _ in 0..2 { d.put([0, 0x8080_8080, 0xFF12_3456]) }
+    }
+    let row = requests(mut d)[0].2.view_of()[5..8].to_vec()
+    // As dark as the shadow is there, half as much, and nothing where the window is opaque.
+    let (one, two) = (shade_of(soft_within(32.5, 864.0) * soft_within(28.5, 564.0)) >> 24, shade_of(soft_within(33.5, 864.0) * soft_within(28.5, 564.0)) >> 24)
+    assert one > 20 && row == [one << 24, 0x8080_8080 + (two * 127 / 255 << 24), 0xFF12_3456]
+}
+
+test "windows: the size that one has without all the room of the screen" {
+    let d = stage()
+    let w = d.new_window("Large", 500, 300, true)
+    let sent = d.outbox.view_of()
+    // Told before the window comes to the screen.
+    let map = sent.len() - 8
+    assert byte_at(sent, map) == MAP_WINDOW && word_at(sent, map - 8) == atom(d, "_NET_WM_STATE_MAXIMIZED_VERT") && word_at(sent, map - 4) == atom(d, "_NET_WM_STATE_MAXIMIZED_HORZ")
+    let sized = [message(22, 0, 32, [(8, w.id), (20, pair(x, y))]) for (x, y) in [(1900u16, 1000u16), (640, 480), (700, 500)]]
+    let news = message(28, 0, 32, [(4, w.id), (8, atom(d, "_NET_WM_STATE"))])
+    let (both, one) = (to_bytes([atom(d, "_NET_WM_STATE_MAXIMIZED_VERT"), atom(d, "_NET_WM_STATE_MAXIMIZED_HORZ")]), to_bytes([atom(d, "_NET_WM_STATE_MAXIMIZED_VERT")]))
+    assert hear(mut d, [sized[0].clone(), news.clone()]).len() == 1 && d.asked.len() == 1
+    let events = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, both)])
+    assert events.len() == 1 && events[0].kind is .Framed && d.shape_of(w) == (500.0, 300.0, true)
+    let _ = hear(mut d, [sized[1].clone(), news.clone()])
+    let _ = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, one)])
+    assert !d.shape_of(w).2
+    let _ = hear(mut d, [sized[2].clone()])
+    assert d.shape_of(w) == (700.0, 500.0, false)
+}
+
+@target(os: "linux")
+test "windows: whose they are, and their icon in all sizes" {
+    let d = stage()
+    let w = Window { id: 7 }
+    d.set_owner(w, 1234, "here")
+    provide { hemo.Paper, std.os.Libc } { d.set_icon(w, [1, 1, 0xFF00_0000, 2, 1, 5, 6]) }
+    let sent = d.outbox.view_of()
+    let (first, second, third) = (0u64, 28u64, 56u64)
+    assert word_at(sent, first + 8) == atom(d, "_NET_WM_PID") && word_at(sent, first + 20) == 1 && word_at(sent, first + 24) == 1234
+    assert word_at(sent, second + 8) == atom(d, "WM_CLIENT_MACHINE") && sent[second + 24..second + 28] == b"here"
+    assert word_at(sent, third + 8) == atom(d, "_NET_WM_ICON") && word_at(sent, third + 20) == 7 && word_at(sent, third + 36) == 2 && word_at(sent, third + 48) == 6
+}
+
+/// The numbers in the last property of this name that the server got.
+priv fn last_told(d: Display, name: str) -> Vec<u32> {
+    let (sent, at, out) = (d.outbox.view_of(), 0u64, Vec<u32>.new())
+    while at < sent.len() {
+        if byte_at(sent, at) == CHANGE_PROPERTY && word_at(sent, at + 8) == atom(d, name) { out = [word_at(sent, at + 24 + 4 * i) for i in 0..word_at(sent, at + 20).to_u64()] }
+        at += std.bytes.load_u16_le(sent, at + 2).to_u64() * 4
+    }
+    out
+}
+
+@target(os: "linux")
+test "windows: the small one stands in its corner, above all others, and keeps its shape" {
+    let d = stage()
+    ask_free(mut d)
+    let _ = hear(mut d, [property(d, atom(d, "CARDINAL"), 32, 0, to_bytes([0, 40, 1900, 1040]))])
+    // Beside the panels, or where it was, but never off the screen.
+    d.screens = [hemo.ui.Part.of(0, 0, 1920, 1080)]
+    let room = d.room_at(9.0, 50.0)
+    assert d.corner(room, .None, 400, 300) == .Some((1484, 764)) && d.corner(room, .Some((-50, 2000)), 400, 300) == .Some((0, 780)) && d.corner(room, .Some((9, 50)), 4000, 300) == .Some((0, 50))
+    // Of two screens it takes the one with that place, and the nearest where that has none any more. Below the smaller one is nothing.
+    d.screens = [hemo.ui.Part.of(0, 0, 5120, 2160), hemo.ui.Part.of(5120, 0, 1920, 1080)]
+    d.free = [0, 40, 7040, 2120]
+    d.windows[0].left = 5300
+    let (x, y) = d.middle_of(Window { id: 7 }, 0)
+    for ((x, y), at) in [((900.0f32, 900.0f32), (4704i32, 1844i32)), ((x, y), (6624, 764)), ((7000.0, 2000.0), (6624, 764))] { assert d.corner(d.room_at(x, y), .None, 400, 300) == .Some(at) }
+    let w = d.new_window("Small", 400, 300, false, .Some(Above { at: .Some((1484, 764)), is_bare: true }))
+    let states = last_told(d, "_NET_WM_STATE")
+    assert states.contains(atom(d, "_NET_WM_STATE_ABOVE")) && states.contains(atom(d, "_NET_WM_STATE_STICKY")) && last_told(d, "_MOTIF_WM_HINTS") == [2, 0, 0, 0, 0]
+    d.outbox.clear()
+    d.keep_shape(w, 1.6)
+    let hints = last_told(d, "WM_NORMAL_HINTS")
+    let resized = d.outbox.len() - 16
+    assert hints[11..15] == [1600, 1000, 1600, 1000] && hints[0] & 128 != 0 && byte_at(d.outbox, resized) == CONFIGURE_WINDOW && word_at(d.outbox, resized + 12) == 250
+    // The window manager goes on with the mouse from where it went down.
+    d.pressed = [1500, 800]
+    for (edge, what) in [(0u32, 8u32), (10, 4), (5, 0)] {
+        d.outbox.clear()
+        if edge == 0 { d.drag_window(w) } else { d.pull_edge(w, edge) }
+        assert byte_at(d.outbox, 0) == UNGRAB_POINTER && word_at(d.outbox, 8 + 20) == atom(d, "_NET_WM_MOVERESIZE") && [word_at(d.outbox, 8 + 24 + 4 * i) for i in 0..4] == [1500, 800, what, 1]
+    }
+    // Whoever manages the windows, nothing of the frame that the others have comes around it.
+    let events: Vec<Event> = []
+    turn_manager(mut d, mut events, Manager { leaves_frames: true, knows_rims: true, composes: true })
+    assert !events.any({ e => e.window == w }) && d.frame(w) == (false, false) && d.windows.any({ x => x.id == w.id && rim_of(d, x) == 0 })
+    // A click in there may bring another window of ours to the front, once the desktop has heard of a start at that time.
+    d.outbox.clear()
+    d.time = 4321
+    d.announce(w)
+    let sent = d.outbox.view_of()
+    assert word_at(sent, 20) == atom(d, "_NET_STARTUP_INFO_BEGIN") && std.bytes.eq(sent[24..44], "new: ID=hemo-${w.id}"[..20])
+    let events = hear(mut d, [property(d, 0, 0, 0, [])])
+    assert events.len() == 1 && events[0].window.id == w.id && events[0].kind is .Right(token) && token == "hemo-${w.id}_TIME4321"
+}
+
+/// A file of a theme: a picture of one pixel for each of these sizes, which has the size as its colour.
+priv fn pointer_file(sizes: [u32]) -> std.bytes.Bytes {
+    let picture: u32 = 0xFFFD_0002
+    let out = std.bytes.Bytes.new()
+    out.push_str("Xcur")
+    for word in [16u32, 0x1_0000, sizes.len().to_u32()] { out.push_u32_le(word) }
+    for i in 0..sizes.len() { for word in [picture, sizes[i], (16 + sizes.len() * 12 + i * 40).to_u32()] { out.push_u32_le(word) } }
+    for size in sizes { for word in [36u32, picture, size, 1, 1, 1, 9, 0, 0, size] { out.push_u32_le(word) } }
+    out
+}
+
+test "pointers: the picture that comes closest, and nothing from a broken file" {
+    let file = pointer_file([24, 32, 48])
+    for (size, want) in [(0u64, 24u32), (30, 32), (44, 48), (500, 48)] { assert parse_pointer(file, size) is .Some(p) && p.pixels == [want] && p.x == 0 }
+    for n in 0..file.len() { assert parse_pointer(file.view_range(0, n), 48).is_none() }
+    // Wider than anything, with more pixels than there are numbers.
+    let width = 16 + 3 * 12 + 2 * 40 + 16
+    for size in [0u32, 193, std.u32.MAX] {
+        file.put_u32_le(width, size)
+        file.put_u32_le(width + 4, size)
+        assert parse_pointer(file, 48).is_none()
+    }
+}
+
+priv fn found(name: str, also: str) -> str needs { std.sys.Fs, std.sys.Env } { std.text.from_utf8_lossy(find_pointer("mine", [name.clone(), also.clone()])) }
+
+test "pointers: from the user's theme, or one that it builds on" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("XCURSOR_PATH", "/a:/b")
+        for (path, text) in [
+            ("/a/mine/index.theme", "[Icon Theme]\nInherits = more;mine, old\n"), ("/b/more/cursors/text", "more text"), ("/a/old/cursors/hand2", "old hand"),
+            ("/a/old/index.theme", "Inherits=mine"), ("/b/default/cursors/pointer", "default pointer"), ("/b/default/cursors/help", "default help"),
+        ] { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.Fs.write(path, std.bytes.of_str(text))? }
+        assert found("text", "xterm") == "more text" && found("pointer", "hand2") == "old hand" && found("help", "question_arrow") == "default help" && found("wait", "watch") == ""
+    }
+}
+
+/// One of the formats in the answer to RenderQueryPictFormats, at this place.
+priv fn format(at: u64, id: u32, depth: u32, opaque: u32) -> Vec<(u64, u32)> {
+    [(at, id), (at + 4, 1 | (depth << 8)), (at + 8, pair(16, 0xFF)), (at + 12, pair(8, 0xFF)), (at + 16, pair(0, 0xFF)), (at + 20, opaque)]
+}
+
+test "pointers: what the server gets" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let d = stage()
+        let w = Window { id: 7 }
+        // One without transparency, and the right one.
+        let words = format(32, 5, 24, 0)
+        words.append_move(format(60, 6, 32, pair(24, 0xFF)))
+        words.push((8, 2))
+        d.see_through = find_format(message(1, 0, 88, words))
+        assert d.see_through == 6
+        std.sys.Env.TestControl.set("XCURSOR_PATH", "/a")
+        std.sys.Fs.make_dir_all("/a/mine/cursors")?
+        std.sys.Fs.write("/a/mine/cursors/pointer", std.bytes.Bytes.into_vec(pointer_file([24])))?
+        d.theme = "mine"
+        d.set_cursor(w, .Pointer)
+        d.set_cursor(w, .Pointer)
+        d.set_cursor(w, .Wait)
+        d.set_cursor(w, .Default)
+        d.set_cursor(w, .Pointer)
+        let kinds: Vec<u8> = []
+        let set: Vec<u32> = []
+        let at: u64 = 0
+        while at < d.outbox.len() {
+            let kind = byte_at(d.outbox, at)
+            kinds.push(kind)
+            if kind == CHANGE_WINDOW { set.push(word_at(d.outbox, at + 12)) }
+            at += half_at(d.outbox, at + 2).to_u64() * 4
+        }
+        // The first is made of a picture, the second of the old font, and the last is there already.
+        assert kinds == [CREATE_PIXMAP, CREATE_GC, PUT_IMAGE, 140, 140, 140, FREE_GC, FREE_PIXMAP, CHANGE_WINDOW, CREATE_GLYPH_CURSOR, CHANGE_WINDOW, CHANGE_WINDOW, CHANGE_WINDOW]
+        assert set.len() == 4 && set[0] != 0 && set[1] != set[0] && set[2] == 0 && set[3] == set[0]
+    }
+}
+
+/// What was sent to the server from this place on.
+priv fn kinds_from(d: Display, from: u64) -> Vec<u8> {
+    let (kinds, at): (Vec<u8>, u64) = ([], from)
+    while at < d.outbox.len() {
+        kinds.push(byte_at(d.outbox, at))
+        at += half_at(d.outbox, at + 2).to_u64() * 4
+    }
+    kinds
+}
+
+// Elsewhere the picture goes to the desk.
+@target(os: "linux")
+test "pointers: the picture of a page" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let d = stage()
+        let (w, look) = (Window { id: 7 }, hemo.Look { name: .Move, across: 2, pixels: [1, 2, 3, 4], x: 1 })
+        // Without transparency only the name counts.
+        d.set_pointer(w, look)
+        assert d.windows[0].cursor == .Some(.Move) && d.windows[0].pointer == 0
+        d.see_through = 6
+        for (look, want) in [(look.clone(), true), (look.clone(), false), (hemo.Look { x: 0, y: 1, ..look }, true)] {
+            let from = d.outbox.len()
+            d.set_pointer(w, look)
+            assert kinds_from(d, from) == if want { [CREATE_PIXMAP, CREATE_GC, PUT_IMAGE, 140, 140, 140, FREE_GC, FREE_PIXMAP, CHANGE_WINDOW, FREE_CURSOR] } else { [] }
+        }
+        // The name that it had meanwhile is there again.
+        let from = d.outbox.len()
+        d.set_cursor(w, .Move)
+        assert kinds_from(d, from).contains(CHANGE_WINDOW) && d.windows[0].pointer == 0
+    }
+}
+
+test "keys wait for a keymap that is on its way" {
+    let d = stage()
+    let news = message(85, 1, 32, [])
+    let press = message(2, 62, 32, [(12, 7)])
+    let answer = keymap([(0x65, 0x45)])
+    let second = keymap([(0x01FC, 0x01DC)])
+    let events = hear(mut d, [news.clone(), press.clone(), news, press])
+    // Asked at once, each time.
+    assert events.is_empty() && d.asked.len() == 2
+    answer.put_u16_le(2, d.sequence.to_u16() - 1)
+    second.put_u16_le(2, d.sequence.to_u16())
+    let events = hear(mut d, [answer])
+    assert events.len() == 1 && events[0].kind is .Key { press: k, .. } && k.key == "e"
+    let events = hear(mut d, [second])
+    assert events.len() == 1 && events[0].kind is .Key { press: k, .. } && k.key == "Unidentified" && d.inbox.is_empty()
+}
+
+/// The answer to the question asked last: a property.
+priv fn property(d: Display, kind: u32, format: u8, left: u32, value: [u8]) -> std.bytes.Bytes {
+    let size = 32 + padded(value.len())
+    let m = message(1, format, size, [(8, kind), (12, left), (16, value.len().to_u32())])
+    m.put_u16_le(2, d.sequence.to_u16())
+    m.copy_from_slice(32, value, 0, value.len())
+    m
+}
+
+test "a paste in pieces" {
+    let d = stage()
+    let incr = atom(d, "INCR")
+    let into = atom(d, "HEMO_PASTE")
+    let clipboard = atom(d, "CLIPBOARD")
+    let piece = message(28, 0, 32, [(8, into)])
+    for has_html in [true, false] {
+        d.paste(Window { id: 7 }, .Clipboard)
+        assert hear(mut d, [message(31, 0, 32, [(12, clipboard), (20, into)])]).is_empty()
+        assert hear(mut d, [property(d, incr, 32, 0, [9, 0, 0, 0])]).is_empty()
+        let bytes = std.bytes.of_str("dé!")
+        for part in [bytes[..2], bytes[2..]] {
+            assert hear(mut d, [piece.clone()]).is_empty()
+            assert hear(mut d, [property(d, 1, 8, 0, part)]).is_empty()
+        }
+        let _ = hear(mut d, [piece.clone()])
+        // Then its HTML, if the other program has some.
+        d.outbox.clear()
+        assert hear(mut d, [property(d, 1, 8, 0, [])]).is_empty() && word_at(d.outbox.view_of(), 12) == atom(d, "text/html")
+        let events = hear(mut d, [message(31, 0, 32, [(12, clipboard), (20, if has_html { into } else { 0 })])])
+        if has_html { events = hear(mut d, [property(d, 1, 8, 0, "<html><!--StartFragment--><b>dé!</b><!--EndFragment--></html>")]) }
+        assert events.len() == 1 && events[0].kind is .Pasted(clip) && clip.text == "dé!" && clip.html == if has_html { "<html><!--StartFragment--><b>dé!</b><!--EndFragment--></html>" } else { "" }
+        assert d.pasting.is_none()
+    }
+    // Where there is no text there may be a picture.
+    d.paste(Window { id: 7 }, .Clipboard)
+    for kind in ["STRING", "image/png"] {
+        d.outbox.clear()
+        assert hear(mut d, [message(31, 0, 32, [(12, clipboard), (20, 0)])]).is_empty() && word_at(d.outbox.view_of(), 12) == atom(d, kind)
+    }
+    assert hear(mut d, [message(31, 0, 32, [(12, clipboard), (20, into)])]).is_empty()
+    let events = hear(mut d, [property(d, 1, 8, 0, "PNG")])
+    assert events.len() == 1 && events[0].kind is .Pasted(clip) && clip.text == "" && clip.image == b"PNG" && d.pasting.is_none()
+    // Some programs answer even the first request for text with a picture.
+    for from in [Selection.Clipboard, Selection.Primary] {
+        d.paste(Window { id: 7 }, from)
+        assert hear(mut d, [message(31, 0, 32, [(12, selection_atom(d, from)), (20, into)])]).is_empty()
+        let events = hear(mut d, [property(d, atom(d, "image/png"), 8, 0, "PNG")])
+        assert events.len() == 1 && events[0].kind is .Pasted(clip) && clip.text == "" && d.pasting.is_none()
+        assert events[0].kind is .Pasted(clip) && (if from == .Clipboard { clip.image == b"PNG" } else { clip.image.is_empty() })
+    }
+    // A picture in place of the HTML mustn't replace the text that came first.
+    d.paste(Window { id: 7 }, .Clipboard)
+    let reply = message(31, 0, 32, [(12, clipboard), (20, into)])
+    let _ = hear(mut d, [reply.clone()])
+    let _ = hear(mut d, [property(d, atom(d, "UTF8_STRING"), 8, 0, "hello")])
+    let _ = hear(mut d, [reply])
+    let events = hear(mut d, [property(d, atom(d, "image/png"), 8, 0, "PNG")])
+    assert events.len() == 1 && events[0].kind is .Pasted(clip) && clip.text == "hello" && clip.html == "" && clip.image.is_empty()
+}
+
+test "files that a file manager copied" {
+    let d = stage()
+    let (clipboard, into, list) = (atom(d, "CLIPBOARD"), atom(d, "HEMO_PASTE"), atom(d, "text/uri-list"))
+    let answered = message(31, 0, 32, [(12, clipboard), (20, into)])
+    // A text that says where something is may be one of a terminal: then nobody has a list.
+    for has_list in [true, false] {
+        d.paste(Window { id: 7 }, .Clipboard)
+        let _ = hear(mut d, [answered.clone()])
+        d.outbox.clear()
+        assert hear(mut d, [property(d, atom(d, "UTF8_STRING"), 8, 0, "/home/me/a b.txt\n/home/me/ö")]).is_empty() && word_at(d.outbox.view_of(), 12) == list
+        d.outbox.clear()
+        let events = hear(mut d, [message(31, 0, 32, [(12, clipboard), (20, if has_list { into } else { 0 })])])
+        if has_list {
+            events = hear(mut d, [property(d, list, 8, 0, "file:///home/me/a%20b.txt\r\nfile:///home/me/%C3%B6\r\n")])
+            assert events.len() == 1 && events[0].kind is .PastedFiles { paths, clip } && paths == ["/home/me/a b.txt", "/home/me/ö"] && clip.text.starts_with("/home/me/a b.txt")
+        } else {
+            assert events.is_empty() && word_at(d.outbox.view_of(), 12) == atom(d, "text/html")
+            let events = hear(mut d, [message(31, 0, 32, [(12, clipboard), (20, 0)])])
+            assert events.len() == 1 && events[0].kind is .Pasted(clip) && clip.text.ends_with("ö")
+        }
+        assert d.pasting.is_none()
+    }
+}
+
+/// What the window 90 of a file manager says about a drag over ours.
+priv fn drag_news(d: Display, what: str, words: [u32; 4]) -> std.bytes.Bytes {
+    message(33, 32, 32, [(4, 7), (8, atom(d, what)), (12, 90), (16, words[0]), (20, words[1]), (24, words[2]), (28, words[3])])
+}
+
+/// The answer to the oldest question.
+priv fn answer(d: Display, move m: std.bytes.Bytes) -> std.bytes.Bytes {
+    if d.asked.front() is .Some(a) { m.put_u16_le(2, a.sequence) }
+    m
+}
+
+/// The other program has the files, and says which.
+priv fn bring_files(mut d: Display) -> Vec<Event> {
+    let _ = hear(mut d, [message(31, 0, 32, [(12, atom(d, "XdndSelection")), (20, atom(d, "HEMO_DROP"))])])
+    hear(mut d, [property(d, atom(d, "text/uri-list"), 8, 0, "# two\r\nfile:///home/me/a%20b.txt\r\nfile://here/c.png\r\nhttps://a.example/\r\n")])
+}
+
+test "files from a file manager" {
+    let d = stage()
+    d.scale = 2.0
+    let list = atom(d, "text/uri-list")
+    let enter = drag_news(d, "XdndEnter", [5 << 24, 1, list, 0])
+    let position = drag_news(d, "XdndPosition", [0, (300 << 16) | 200, 5, 0])
+    let place = message(1, 1, 32, [(12, pair(40, 20))])
+    assert hear(mut d, [enter.clone(), position.clone()]).is_empty() && d.asked.len() == 1
+    // Nobody knows the files yet.
+    assert hear(mut d, [answer(d, place.clone())]).is_empty() && bring_files(mut d).is_empty()
+    let _ = hear(mut d, [position.clone()])
+    let events = hear(mut d, [answer(d, place.clone())])
+    assert events.len() == 1 && events[0].kind is .Files { x, y, paths, dropped, .. } && x == 20.0 && y == 10.0 && !dropped && paths == ["/home/me/a b.txt", "/c.png"]
+    d.outbox.clear()
+    // The file manager releases the mouse just before it tells us of the drop.
+    assert hear(mut d, [message(7, 3, 32, [(12, 7), (24, pair(40, 20))])]).is_empty()
+    // With our own frame, the drag is over 7 but the pointer returns to its content.
+    d.windows[0].plate = 8
+    let back = message(7, 3, 32, [(12, 8), (24, pair(40, 20))])
+    assert hear(mut d, [back.clone()]).is_empty()
+    let events = hear(mut d, [drag_news(d, "XdndDrop", [0, 6, 0, 0])])
+    assert events.len() == 1 && events[0].kind is .Files { paths, dropped, .. } && dropped && paths.len() == 2 && d.drag.is_none()
+    let sent = d.outbox.view_of()
+    assert byte_at(sent, 0) == SEND_EVENT && word_at(sent, 4) == 90 && word_at(sent, 20) == atom(d, "XdndFinished") && word_at(sent, 28) == 1
+    assert hear(mut d, [back]).len() == 1
+    // Let go before anybody knew what they are, taken elsewhere, and something that isn't files.
+    assert hear(mut d, [enter.clone(), position.clone(), answer(d, place), drag_news(d, "XdndDrop", [0, 6, 0, 0])]).is_empty()
+    let _ = d.asked.pop_front()
+    let events = bring_files(mut d)
+    assert events.len() == 1 && events[0].kind is .Files { dropped, .. } && dropped
+    let events = hear(mut d, [enter, position.clone(), drag_news(d, "XdndLeave", [0, 0, 0, 0])])
+    assert events.len() == 1 && events[0].kind is .MouseLeft
+    let _ = hear(mut d, [drag_news(d, "XdndEnter", [5 << 24, 1, 2, 3]), position])
+    assert d.drag.is_none()
+}
+
+test "a text from another program" {
+    let d = stage()
+    let text = atom(d, "UTF8_STRING")
+    let position = drag_news(d, "XdndPosition", [0, 0, 5, 0])
+    let refusal = message(31, 0, 32, [(12, atom(d, "XdndSelection"))])
+    let _ = hear(mut d, [drag_news(d, "XdndEnter", [5 << 24, 1, 2, text]), position.clone()])
+    let _ = hear(mut d, [answer(d, message(1, 1, 32, []))])
+    d.outbox.clear()
+    // It has no files, so we ask for the text.
+    assert hear(mut d, [refusal.clone()]).is_empty()
+    let sent = d.outbox.view_of()
+    assert byte_at(sent, 0) == CONVERT_SELECTION && word_at(sent, 12) == text && word_at(sent, 20) == 5
+    let bring = message(31, 0, 32, [(12, atom(d, "XdndSelection")), (20, atom(d, "HEMO_DROP"))])
+    let _ = hear(mut d, [bring.clone()])
+    let _ = hear(mut d, [property(d, text, 8, 0, "file:///etc/hosts"), position.clone()])
+    let events = hear(mut d, [answer(d, message(1, 1, 32, []))])
+    assert events.len() == 1 && events[0].kind is .Files { paths, text, dropped, .. } && paths.is_empty() && text == "" && !dropped
+    let events = hear(mut d, [drag_news(d, "XdndDrop", [0, 6, 0, 0])])
+    assert events.len() == 1 && events[0].kind is .Files { paths, text, dropped, .. } && paths.is_empty() && text == "file:///etc/hosts" && dropped
+    // One that comes in pieces, and something that is neither.
+    for (kind, value) in [(atom(d, "INCR"), "1234"), (text, "")] {
+        let _ = hear(mut d, [drag_news(d, "XdndEnter", [5 << 24, 1, 2, text]), drag_news(d, "XdndDrop", [0, 6, 0, 0]), refusal.clone(), bring.clone()])
+        assert hear(mut d, [property(d, kind, 8, 0, value)]).is_empty() && d.drag.is_none()
+    }
+}
+
+test "errors are reported, and an answer that never came is forgotten" {
+    let d = stage()
+    ask(mut d, .Paste, 20, 0, [], [])
+    let events = hear(mut d, [message(0, 3, 32, [(0, 0x0001_0300), (4, 99), (8, 0x0014_0000)])])
+    assert events.len() == 1 && events[0].kind is .Refused(why) && why == "X error Window in request 20.0, about 99"
+    assert d.asked.is_empty()
+    // The server doesn't share memory with us. Nobody needs to know.
+    assert hear(mut d, [message(0, 10, 32, [(8, 0x0082_0001)])]).is_empty() && d.shared.refused
+}
+
+test "whatever the server sends, nothing traps" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let d = stage()
+    d.smooth = seed % 2 == 0
+    for _ in 0..400 {
+        // Mostly messages that make sense at first sight, with an answer to something now and then.
+        let kinds: [u8; 26] = [
+            0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 22, 28, 29, 30, 31, 33, 35, 35, 35, 65, 85, 89,
+        ]
+        let kind = kinds[r.below(kinds.len())]
+        let long = if kind == 1 || kind == 35 { r.below(40) } else { 0 }
+        let m = std.bytes.Bytes.new()
+        for _ in 0..8 + long {
+            let pick = r.below(8)
+            let word = if pick == 0 { 7 } else if pick == 1 { 100 + r.below(ATOMS.len()) } else if pick < 5 { r.below(4) } else { r.next() }
+            m.push_u32_le(word.to_u32())
+        }
+        m.set(0, kind)
+        if kind == 35 { m.set(1, if r.below(4) == 0 { 148 } else { 131 }) }
+        if kind <= 1 { m.put_u16_le(2, d.sequence.to_u16()) }
+        if long > 0 || kind == 1 || kind == 35 { m.put_u32_le(4, long.to_u32()) }
+        match r.below(12) {
+            0 => ask_keymap(mut d)
+            1 => ask_axes(mut d)
+            2 => ask(mut d, .Paste, 20, 0, [], [])
+            3 => ask(mut d, .MaxRequest, 20, 0, [], [])
+            4 => ask(mut d, .Resources, 20, 0, [], [])
+            5 => d.paste(Window { id: 7 }, .Primary)
+            6 => ask(mut d, .Formats, 20, 0, [], [])
+            7 => ask_screens(mut d)
+            8 => ask(mut d, .Screen(true), 20, 0, [], [])
+            9 => { let _ = give_x(mut d, Window { id: 7 }, desk.Load { text: "a" }, NO_SPOT, 1, [7]) }
+            _ => {}
+        }
+        let _ = hear(mut d, [m])
+        // The window is still there for the next round.
+        assert d.windows.len() == 1
+        d.max_request = 262_140
+    }
+}
+
+test "the system's colour for selected text looks as it should over white, and over black in the dark, and half of what is below shows through" {
+    assert half_of(0xB3_D7FF, 255) == 0x67AF_FF80 && half_of(0x3F_6340, 0) == 0x7EC6_8080
+    // No colour is so dark that half of it over white looks like this.
+    assert half_of(0x0000_00FF, 255) == 0x0000_FF80
+}

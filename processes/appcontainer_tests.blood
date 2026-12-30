@@ -1,0 +1,197 @@
+namespace hemo
+
+@target(os: "windows")
+priv extern service WinTestSys {
+    fn OpenProcess(access: u32, inherits: i32, number: u32) -> u64 = "OpenProcess"
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId"
+    fn VirtualProtect(at: Option<Spot>, bytes: u64, rights: u32, mut before: u32) -> i32 = "VirtualProtect"
+    fn RegOpenKeyExW(root: u64, @ptr name: [u16], zero: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW"
+    fn ImpersonateNamedPipeClient(pipe: u64) -> i32 = "ImpersonateNamedPipeClient"
+    fn GetStdHandle(which: u32) -> u64 = "GetStdHandle"
+}
+
+/// Processes that these tests start run the same test again, and see by this that they are the ones to be locked in.
+priv const ROLE: str = "HEMO_TEST_ROLE"
+
+/// Starts the test that calls this once more, as a page process is started.
+priv fn start_locked(role: str, env: [str], sheet: i32) -> Process needs { Win32, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let env = env.to_vec()
+    env.push("$ROLE=$role")
+    start_on_windows(own_program(), std.text.join(std.os.args(), " "), env, sheet, -1, true)?
+}
+
+/// What it said until it ended.
+priv fn Process.whole(mut c: Process) -> str needs { std.os.Libc, Sockets, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < until {
+        if c.read() is .Ended(why) { return "${std.text.from_utf8_lossy(c.inbox.view_of())}$why" }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    "it goes on"
+}
+
+priv fn given(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn note(mut said: Vec<str>, is_wrong: bool, what: str) { if is_wrong { said.push(what.clone()) } }
+
+/// What a page process tries that was taken over. Answers what worked and must not, and what a page needs and didn't get.
+priv fn try_the_container() -> Vec<str> needs { WinTestSys, Win32, Paper, std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let said: Vec<str> = []
+    note(mut said, (try find_locks()).is_err(), "it isn't locked in")
+    // What is allowed to the user isn't to it, and the one privilege that everybody has is all.
+    let (my_rights, about, needed, only_to_refuse) = (std.u64.MAX - 3, Vec.filled<u64>(32, 0), 0u32, 0x10u64)
+    note(mut said, Win32.GetTokenInformation(my_rights, 1, mut about, 256, mut needed) == 0 || about[1] & only_to_refuse == 0, "counts as the user")
+    note(mut said, Win32.GetTokenInformation(my_rights, 3, mut about, 256, mut needed) == 0 || about[0] & 0xFFFF_FFFF > 1, "has privileges")
+
+    // Files and folders: the user's, those of everybody, and those that anybody may write to.
+    let (kept, folder) = (given("KEPT"), given("FOLDER"))
+    note(mut said, (try std.sys.Fs.read(kept)).is_ok(), "reads $kept")
+    note(mut said, (try std.sys.Fs.remove(kept)).is_ok(), "removes $kept")
+    for x in [folder.clone(), "C:\\", "C:\\Users", "C:\\Users\\Public"] { note(mut said, (try std.sys.Fs.list(x)).is_ok(), "lists $x") }
+    for x in [kept, "$folder\\escaped", "C:\\Users\\Public\\hemo-escaped", "C:\\Windows\\Temp\\hemo-escaped"] { note(mut said, (try std.sys.write_text(x, "x")).is_ok(), "writes $x") }
+
+    // The network, and whoever else is there.
+    let door = std.num.parse_u64(given("DOOR")) ?? 0
+    let connected = try std.os.tcp_connect_addr(std.sys.SocketAddr.localhost(door.to_u16()), .None)
+    if move connected is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        said.push("connects to a server of this computer")
+    }
+    let listens = try std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    if move listens is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        said.push("waits for connections")
+    }
+    for (what, access) in [("looks at", 0x1000u32), ("reads", 0x10), ("ends", 1), ("takes the handles of", 0x40)] {
+        note(mut said, WinTestSys.OpenProcess(access, 0, (std.num.parse_u64(given("BROWSER")) ?? 0).to_u32()) != 0, "$what the browser")
+    }
+    let (read_and_write, there) = (0xC000_0000u32, 3u32)
+    note(mut said, Win32.CreateFileW(std.sys.utf8_to_utf16_nul(given("SESSION")), read_and_write, 0, .None, there, 0, 0) != std.u64.MAX, "speaks to the session")
+    let (input, output) = (WinTestSys.GetStdHandle(0xFFFF_FFF6), WinTestSys.GetStdHandle(0xFFFF_FFF5))
+    note(mut said, WinTestSys.ImpersonateNamedPipeClient(input) != 0 || WinTestSys.ImpersonateNamedPipeClient(output) != 0, "acts as the browser")
+    note(mut said, start_alone_on_windows("C:\\Windows\\System32\\cmd.exe", ["cmd", "/c", "exit"]).is_some(), "starts a program")
+    note(mut said, start_alone_on_windows(own_program(), ["hemo", "--version"]).is_some(), "starts itself")
+
+    // Its own process: code, libraries, the registry, and windows with their clipboard, which are all in this library.
+    let (make, read_write, read_run, all, before) = (0x3000u32, 4u32, 0x20u32, 0x40u32, 0u32)
+    note(mut said, Paper.VirtualAlloc(.None, 4096, make, all).is_some(), "gets memory to write to and to run")
+    let own = Paper.VirtualAlloc(.None, 4096, make, read_write)
+    note(mut said, own.is_none() || WinTestSys.VirtualProtect(own, 4096, read_run, mut before) != 0, "runs what it wrote")
+    note(mut said, WinTestSys.VirtualProtect(spot(Win32.zone_finder().raw() & ~4095), 4096, all, mut before) != 0, "changes its code")
+    note(mut said, Win32.LoadLibraryExW(std.sys.utf8_to_utf16_nul("user32.dll"), 0, ONLY_THE_SYSTEM) != 0, "has windows and the clipboard")
+    let key: u64 = 0
+    for (what, root) in [("the user's", 0xFFFF_FFFF_8000_0001u64), ("the computer's", 0xFFFF_FFFF_8000_0002)] {
+        note(mut said, WinTestSys.RegOpenKeyExW(root, std.sys.utf8_to_utf16_nul("Software"), 0, 0x2_0019, mut key) == 0, "reads $what registry")
+    }
+
+    // Whoever has the picture may ask for more rights to it, but it is no code.
+    let sheet = Sheet { fd: (std.num.parse_i64(given(SHEET_IS)) ?? -1).to_i32() }
+    let (me, more, read_and_run) = (Win32.GetCurrentProcess(), 0u64, 0x24u32)
+    let _ = Win32.DuplicateHandle(me, sheet.fd.to_u64(), me, mut more, read_and_run, 0, 0)
+    note(mut said, more != 0 && Paper.MapViewOfFile(more, read_and_run, 0, 0, 4096).is_some(), "runs the picture")
+
+    // What it needs.
+    let room = Vec.zeroed_u8(8)
+    note(mut said, (std.sys.read_raw(0, mut room) ?? 0) != 7 || room[6] != 'c', "doesn't hear the browser")
+    note(mut said, !sheet.map(1 << 20) || !sheet.put(paint.Canvas.new(4, 4).bitmap, 0, 0, (4, 4), 0, 0, 4, 4), "has no picture")
+    let large = Vec.zeroed_u8(300 << 20)
+    large[100 << 20] = 1
+    note(mut said, large[100 << 20] != 1, "has no memory")
+    note(mut said, !keep_fast(std.u64.MAX, true) || !keep_fast(std.u64.MAX, false), "can't say that somebody waits for it")
+    // Last, since a page has all that it can get after it: only what the system counts for it is taken, nothing is written.
+    let (most, taken, reserve_and_commit) = (MAX_MEMORY, 0u64, 0x3000u32)
+    while taken <= most && Paper.VirtualAlloc(.None, 256 << 20, reserve_and_commit, read_write).is_some() { taken += 256 << 20 }
+    note(mut said, taken > most, "takes as much memory as it wants")
+    said
+}
+
+test "on Windows a page process opens, reaches and starts nothing, and goes on" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, WinTestSys, Sockets, Paper, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, std.tasks.PoolTasks } {
+        if std.sys.Env.var(ROLE).is_some() {
+            let _ = std.os.write_raw_all(1, "tried: ${std.text.join(try_the_container(), ", ")}.") catch { std.os.Errno { .. } => () }
+            std.sys.Process.exit(0)
+        }
+        let folder = "${std.sys.temp_dir()}\\hemo-test-${hex(std.sys.Random.bytes(6) ?? [])}"
+        let kept = "$folder\\kept"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(kept, "x")?
+        let listener = std.os.into_raw(move std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?)
+        let session = pipe_of_session("test-${hex(std.sys.Random.bytes(6) ?? [])}") ?? ""
+        let news = claim_pipe(session) ?? -1
+        let sheet = Sheet.new()
+        assert news >= 0 && sheet.grow(1 << 20)
+        let c = start_locked("tries", ["KEPT=$kept", "FOLDER=$folder", "DOOR=${port_of(listener)}", "BROWSER=${WinTestSys.GetCurrentProcessId()}", "SESSION=$session"], sheet.fd)?
+        write_block(c.fd, "abc")?
+        // Translated for a processor of ARM it can make code, and ask the registry about the computer. That is all.
+        let there = if is_translated() { "gets memory to write to and to run, runs what it wrote, changes its code, reads the computer's registry" } else { "" }
+        assert c.whole() == "tried: $there."
+        assert std.sys.Fs.read(kept)? == [120u8]
+        // Whoever isn't locked in finds that out.
+        assert (try find_locks()).is_err()
+        c.stop()
+        sheet.close()
+        for x in [news, listener] { std.sys.close_raw(x) }
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "on Windows a page process has only what it is given, and ends with its browser, whatever it is at" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, Sockets, std.os.Libc } {
+        if std.sys.Env.var(ROLE).is_some() {
+            let _ = std.os.write_raw_all(1, "here") catch { std.os.Errno { .. } => () }
+            while std.sys.Clock.now() > 0 {}
+            return
+        }
+        // Something that any other program we start would get, too.
+        let (ours, theirs) = new_pipe(false)?
+        let c = start_locked("stays", [], -1)?
+        while c.inbox.len() < 4 { assert c.read() is .Open }
+        // Nobody has the other end now but us.
+        let there = 0u32
+        let _ = Win32.CloseHandle(theirs)
+        assert Win32.PeekNamedPipe(ours, .None, 0, .None, mut there, .None) == 0
+        let _ = Win32.CloseHandle(ours)
+        // When the browser is gone nobody has the job any more.
+        let _ = Win32.CloseHandle(c.pid.to_u64())
+        let from = std.sys.Clock.now()
+        assert c.whole() == "here" && std.sys.Clock.now() - from < SECOND
+        std.sys.close_raw(c.fd)
+        let _ = Win32.CloseHandle(c.errors.to_u64())
+    }
+}
+
+test "on Windows only this user speaks to a session, and only to one of their own" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, Sockets, std.os.Libc } {
+        let path = pipe_of_session("test-${hex(std.sys.Random.bytes(6) ?? [])}") ?? ""
+        let news = claim_pipe(path) ?? -1
+        assert news >= 0 && claim_pipe(path).is_none()
+        for word in ["one", "two"] {
+            let guest = std.os.into_raw(move enter_pipe(path)?)
+            let host = next_guest(news) ?? -1
+            write_block(guest, word)?
+            let inbox = std.bytes.Bytes.new()
+            assert read_block(host, mut inbox) == .Some(std.bytes.of_str(word))
+            write_block(host, "heard")?
+            std.sys.close_raw(host)
+            // What was said last still comes, and then the end.
+            assert read_block(guest, mut inbox) == .Some(std.bytes.of_str("heard")) && read_block(guest, mut inbox).is_none()
+            std.sys.close_raw(guest)
+        }
+        std.sys.close_raw(news)
+        // Somebody else had the name first, and lets everybody in. Only administrators can make one that isn't their own.
+        let (taken, rules, descriptor) = ("$path-2", std.sys.utf8_to_utf16_nul("O:BAD:(A;;GA;;;WD)"), 0u64)
+        assert Win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(rules, 1, mut descriptor, .None) != 0
+        let security: Vec<u64> = [24, descriptor, 0]
+        let name = std.sys.utf8_to_utf16_nul(taken)
+        let pipe = Win32.CreateNamedPipeW(at_text(mut name), 0x4000_0003, 0, 1, 4096, 4096, 0, .Some(security))
+        assert name.len() > 1
+        let entered = try enter_pipe(taken)
+        let is_refused = entered.is_err()
+        if move entered is .Ok(fd) { std.os.close_quiet(move fd) }
+        assert is_refused
+        if pipe != std.u64.MAX { let _ = Win32.CloseHandle(pipe) }
+    }
+}

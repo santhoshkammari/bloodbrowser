@@ -1,0 +1,154 @@
+namespace css
+
+// Lists, counters and generated content.
+
+/// Reads the name of a counter style, or `symbols()`.
+priv fn Reader.counter_style(mut r: Reader, mut c: Css) -> str fails { Bad } {
+    if r.function(c) == "symbols" { return r.symbols(mut c)? }
+    if !names_other(c, r.peek()) { fail Bad {} }
+    style_name(c.words, r.name(c)?)
+}
+
+/// Reads `list-style-type`.
+pub fn Reader.list_style_type(mut r: Reader, mut c: Css, mut s: Style) fails { Bad } {
+    let t = r.peek()
+    if t.kind == .String {
+        r.next()
+        s.list_style = .Text
+        s.list_text = c.string(t.word)
+        return
+    }
+    let name = if r.eat(c, "none") { "none" } else { r.counter_style(mut c)? }
+    let known = keyword<ListStyle>(name) ?? .Named
+    s.list_style = if known == .Text { .Named } else { known }
+    s.list_text = if s.list_style == .Named { intern(mut c.strings, mut c.known, 1, move name) } else { 0 }
+}
+
+/// `list-style-type` as scripts read it.
+pub fn Css.list_type_text(c: Css, s: Style) -> str {
+    if s.list_style == .Text { quoted(c.strings[s.list_text]) } else { c.style_name_text(c.list_name(s)) }
+}
+
+fn Css.style_name_text(c: Css, name: str) -> str { if c.symbol_styles.contains_str(name) { name.clone() } else { name_text(name) } }
+
+/// Reads `list-style`. One `none` is for the type or the image, whichever has nothing else.
+pub fn Reader.list_style(mut r: Reader, mut c: Css, mut x: Cx) fails { Bad } {
+    let parts: [Prop; 3] = [.ListStylePosition, .ListStyleImage, .ListStyleType]
+    let initial = x.initial()
+    for p in parts { copy_prop(p, initial, mut x.s) }
+    let seen = [false; 3]
+    let nones: u64 = 0
+    while !r.done() || !seen[0] && !seen[1] && !seen[2] && nones == 0 {
+        if r.eat(c, "none") {
+            nones += 1
+            continue
+        }
+        let hit = false
+        for i in 0..3 {
+            if !hit && !seen[i] && r.try_put(mut c, mut x, parts[i]) {
+                hit = true
+                seen[i] = true
+            }
+        }
+        if !hit { fail Bad {} }
+    }
+    if nones + if seen[1] { 1 } else { 0 } + if seen[2] { 1 } else { 0 } > 2 { fail Bad {} }
+    if nones > 0 && !seen[2] { x.s.list_style = .None }
+}
+
+/// Counters that one property may change.
+priv const MAX_COUNTERS: u64 = 100
+
+/// Reads `counter-reset`, `-set` or `-increment`, and puts it next to what the other two say.
+pub fn Reader.counters(mut r: Reader, mut c: Css, mut x: Cx, kind: CounterKind) fails { Bad } {
+    let mine: Vec<CounterChange> = []
+    if !r.eat(c, "none") {
+        loop {
+            if r.word(c) == "none" { fail Bad {} }
+            let name = c.words.text(r.name(c)?).to_owned()
+            let value = if r.at_number(c) { r.integer(mut c, ANY)? } else if kind == .Increment { 1 } else { 0 }
+            if mine.len() < MAX_COUNTERS { mine.push(CounterChange { name: move name, value, kind }) }
+            if r.done() { break }
+        }
+    }
+    let out: Vec<CounterChange> = []
+    // They take effect in this order.
+    for k in [CounterKind.Reset, .Increment, .Set] {
+        if k == kind {
+            out.append_cloned(mine)
+        } else {
+            for change in c.counters[x.s.counters] { if change.kind == k { out.push(change.clone()) } }
+        }
+    }
+    x.s.counters = intern(mut c.counters, mut c.known, 8, move out)
+}
+
+/// Reads `content` and answers its number in `Css.contents`. `none` and `normal` are both no content, as
+/// they are for `::before` and its like.
+pub fn Reader.content(mut r: Reader, mut c: Css) -> Option<u32> fails { Bad } {
+    if r.eat(c, "normal") || r.eat(c, "none") { return .None }
+    let out: Vec<Content> = []
+    r.pieces(mut c, mut out)?
+    if r.slash() {
+        let said = out.len() + 1
+        out.push(.Said)
+        r.pieces(mut c, mut out)?
+        for i in said..out.len() { if !(out[i] is .Text(_) | .Attr(_) | .Counter { .. } | .Counters { .. }) { fail Bad {} } }
+    }
+    // `""` alone is nothing to show, but still content.
+    if out.len() == 1 && out[0] == .Text("") { out.clear() }
+    .Some(intern(mut c.contents, mut c.known, 9, move out))
+}
+
+/// The same `content` with what the attributes of `n` say in the place of `attr()`.
+pub fn Css.quote_attributes(mut c: Css, d: dom.Dom, n: dom.NodeId, i: u32) -> u32 {
+    let all = [if x is .Attr(name) { Content.Text(d.quoted_attr(n, name)) } else { x.clone() } for x in c.contents[i]]
+    intern(mut c.contents, mut c.known, 9, move all)
+}
+
+priv fn Reader.pieces(mut r: Reader, mut c: Css, mut out: Vec<Content>) fails { Bad } {
+    let start = r.i
+    while !r.done() && !r.peek().is_delim('/') {
+        let t = r.peek()
+        if t.kind == .String {
+            r.next()
+            out.push(.Text(c.words.text(t.word).to_owned()))
+        } else if t.kind == .Name {
+            match r.word(c) {
+                "open-quote" => out.push(.OpenQuote)
+                "close-quote" => out.push(.CloseQuote)
+                "no-open-quote" => out.push(.NoOpenQuote)
+                "no-close-quote" => out.push(.NoCloseQuote)
+                _ => { fail Bad {} }
+            }
+            r.next()
+        } else if r.at_image(c) {
+            out.push(.Image(r.image(mut c)?))
+        } else {
+            let function = r.function(c)
+            let outer = r.enter()?
+            let name = c.words.text(r.name(c)?).to_owned()
+            match function {
+                "attr" => {
+                    let _ = c.shows.insert(name.ascii_lower_str())
+                    let _ = c.shows.insert(name.clone())
+                    out.push(.Attr(move name))
+                }
+                "counter" => {
+                    let style = if r.comma() { r.counter_style(mut c)? } else { "decimal" }
+                    out.push(.Counter { name: move name, style })
+                }
+                "counters" => {
+                    if !r.comma() || r.peek().kind != .String { fail Bad {} }
+                    let between = c.words.text(r.peek().word).to_owned()
+                    r.next()
+                    let style = if r.comma() { r.counter_style(mut c)? } else { "decimal" }
+                    out.push(.Counters { name: move name, between: move between, style })
+                }
+                _ => { fail Bad {} }
+            }
+            r.leave(outer)?
+        }
+    }
+    if r.i == start { fail Bad {} }
+}

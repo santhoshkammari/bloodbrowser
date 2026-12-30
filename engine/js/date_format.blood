@@ -1,0 +1,1011 @@
+/// `Intl.DateTimeFormat`, and `toLocaleString` of dates.
+namespace js
+
+@derive(Copy, Eq, js.Builtins)
+pub enum DateStyle { Full, Long, Medium, Short }
+
+@derive(Copy, Eq, js.Builtins)
+pub enum NumberWidth {
+    Numeric
+    @js.Builtins(name: "2-digit") TwoDigit
+}
+
+@derive(Copy, Eq, js.Builtins)
+pub enum MonthWidth {
+    Numeric
+    @js.Builtins(name: "2-digit") TwoDigit
+    Short, Long, Narrow
+}
+
+@derive(Copy, Eq, js.Builtins)
+pub enum ZoneNameStyle { Short, Long, ShortOffset, LongOffset, ShortGeneric, LongGeneric }
+
+@derive(Copy, js.Builtins)
+pub enum FormatMatcher {
+    Basic
+    @js.Builtins(name: "best fit") BestFit
+}
+
+/// What a formatter must show, and what it shows when a script asks for nothing: `Any` for the
+/// first means that anything goes, and for the second both date and time.
+@derive(Copy, Eq)
+pub enum DateNeed { Date, Time, Any }
+
+/// What says when something is: a class of Temporal, in the order of script/temporal.blood, or a Date or a number.
+@derive(Copy, Eq, js.Builtins)
+pub enum DateKind { PlainDate, PlainTime, PlainDateTime, ZonedDateTime, Instant, PlainYearMonth, PlainMonthDay, Date }
+
+/// The time to show, which can be no number, and for what has a date in Temporal the calendar of that.
+pub struct DateShown {
+    pub kind: DateKind
+    pub t: f64
+    pub calendar: str
+}
+
+/// The shape of everything `format` prints is in `pattern`, in the letters of CLDR: `MMM d, y`.
+/// Letters between quotes stand for themselves.
+pub struct DateFormat {
+    pub tag: str
+    pub calendar: str
+    pub numbering: str
+    pub zone: Zone
+    pub cycle: HourCycle
+    pub pattern: str
+    /// The script asked for no part of a date or a time.
+    pub is_usual: bool
+    pub date_style: Option<DateStyle>
+    pub time_style: Option<DateStyle>
+    pub locale: LocaleStyle
+    /// What months and eras of the calendar are called, if not in the words of the locale: in English.
+    names: Option<Language>
+}
+
+/// The fields a script asks for, as pattern letters. Empty for those it doesn't.
+@derive(Default)
+priv struct DateFields {
+    weekday: str = ""
+    era: str = ""
+    year: str = ""
+    month: str = ""
+    day: str = ""
+    period: str = ""
+    hour: str = ""
+    minute: str = ""
+    second: str = ""
+    fraction: str = ""
+    zone: str = ""
+}
+
+@derive(Copy)
+pub enum DateFormatFn {
+    /// The getter `format`, and the function it gives.
+    Format
+    FormatBound
+    FormatToParts
+    FormatRange
+    FormatRangeToParts
+    ResolvedOptions
+    /// The three `toLocale...String` of Date.
+    DateText
+    DayText
+    TimeText
+}
+
+priv fn init_date_format(mut p: page.Page) {
+    let proto = p.vm.proto(.IntlDateTimeFormat)
+    define_method(mut p, proto, "resolvedOptions", 0, .Intl(.DateFormat(.ResolvedOptions)))
+    define_method(mut p, proto, "formatToParts", 1, .Intl(.DateFormat(.FormatToParts)))
+    define_getter(mut p, proto, "format", .Intl(.DateFormat(.Format)))
+    define_method(mut p, proto, "formatRange", 2, .Intl(.DateFormat(.FormatRange)))
+    define_method(mut p, proto, "formatRangeToParts", 2, .Intl(.DateFormat(.FormatRangeToParts)))
+}
+
+// --- Options ------------------------------------------------------------------------------------
+
+/// `own_zone`: the one of what will be shown, so that the options can't have another.
+priv fn date_format_new(
+    mut p: page.Page, locales: Value, options: Value, needs: DateNeed, usual: DateNeed, own_zone: Option<Zone>,
+) -> DateFormat fails { Throw } {
+    let (asked, o) = intl_start(mut p, locales, options, .DateTimeFormat)?
+    let calendar = option_type(mut p, o, "calendar")?
+    let numbering = option_type(mut p, o, "numberingSystem")?
+    let hour12 = option_bool(mut p, o, "hour12")?
+    let cycle = option_choice<HourCycle>(mut p, o, "hourCycle")?
+    let t = p.vm.pick_locale(asked, ["ca", "hc", "nu"])
+    let home = t.calendar()
+    let ca = t.settle("ca", calendar, { c => CALENDARS.any({ x => x == c }) }) ?? home
+    let nu = t.settle("nu", numbering, { n => numbering_zero(n) != 0 }) ?? t.numbering()
+    let cycle_name: Option<str> = .None
+    if cycle is .Some(c) { cycle_name = .Some(HourCycle.name(HourCycle.index(c))) }
+    if hour12.is_some() { cycle_name = .Some("") }
+    let hc = t.settle("hc", cycle_name, { h => h is "h11" | "h12" | "h23" | "h24" })
+    let locale = locale_style(t, nu)
+    let names: Option<Language> = .None
+    if ca != home {
+        let (own, english, adds_era) = calendar_words(t, ca, locale)
+        locale.words = own
+        locale.adds_era = adds_era
+        names = english
+    }
+    locale.is_iso = ca == "iso8601"
+    let own: HourCycle = if locale.has_noon() { .H12 } else { .H23 }
+    for i in 0..HourCycle.count() { if hc == .Some(HourCycle.name(i)) { own = HourCycle.at(i) } }
+    if hour12 is .Some(twelve) {
+        own = if twelve { .H12 } else { .H23 }
+        t.keywords.retain({ k => k.0 != "hc" })
+    }
+    let asked_zone = option_value(mut p, o, "timeZone")?
+    if own_zone.is_some() && !asked_zone.is_undefined() { fail type_error(mut p, "Invalid option : timeZone") }
+    let zone = if own_zone is .Some(z) { z.clone() } else { date_zone(mut p, asked_zone)? }
+    let f = DateFields {}
+    if option_choice<TextWidth>(mut p, o, "weekday")? is .Some(w) { f.weekday = match w { .Short => "EEE", .Long => "EEEE", .Narrow => "EEEEE" } }
+    if option_choice<TextWidth>(mut p, o, "era")? is .Some(w) { f.era = match w { .Short => "G", .Long => "GGGG", .Narrow => "GGGGG" } }
+    if option_choice<NumberWidth>(mut p, o, "year")? is .Some(w) { f.year = if w == .Numeric { "y" } else { "yy" } }
+    if option_choice<MonthWidth>(mut p, o, "month")? is .Some(w) { f.month = "MMMMM"[..MonthWidth.index(w) + 1].clone() }
+    if option_choice<NumberWidth>(mut p, o, "day")? is .Some(w) { f.day = if w == .Numeric { "d" } else { "dd" } }
+    if option_choice<TextWidth>(mut p, o, "dayPeriod")? is .Some(w) { f.period = match w { .Short => "B", .Long => "BBBB", .Narrow => "BBBBB" } }
+    if option_choice<NumberWidth>(mut p, o, "hour")? is .Some(w) { f.hour = if w == .Numeric { "h" } else { "hh" } }
+    if option_choice<NumberWidth>(mut p, o, "minute")? is .Some(w) { f.minute = if w == .Numeric { "m" } else { "mm" } }
+    if option_choice<NumberWidth>(mut p, o, "second")? is .Some(w) { f.second = if w == .Numeric { "s" } else { "ss" } }
+    let digits = option_value(mut p, o, "fractionalSecondDigits")?
+    if option_whole(mut p, digits, "fractionalSecondDigits", 1, 3)? is .Some(n) { f.fraction = "SSS"[..n].clone() }
+    if option_choice<ZoneNameStyle>(mut p, o, "timeZoneName")? is .Some(w) {
+        f.zone = match w { .Short => "z", .Long => "zzzz", .ShortOffset => "O", .LongOffset => "OOOO", .ShortGeneric => "v", .LongGeneric => "vvvv" }
+    }
+    let _ = option_choice<FormatMatcher>(mut p, o, "formatMatcher")?
+    let date_style = option_choice<DateStyle>(mut p, o, "dateStyle")?
+    let time_style = option_choice<DateStyle>(mut p, o, "timeStyle")?
+    let has_date = "${f.weekday}${f.year}${f.month}${f.day}" != ""
+    let has_time = "${f.period}${f.hour}${f.minute}${f.second}${f.fraction}" != ""
+    let is_styled = date_style.is_some() || time_style.is_some()
+    let pattern = ""
+    if is_styled {
+        if has_date || has_time || f.era != "" || f.zone != "" {
+            fail type_error(mut p, "Can't set individual options when dateStyle or timeStyle is used")
+        }
+        if needs == .Date && time_style.is_some() { fail type_error(mut p, "Invalid option : timeStyle") }
+        if needs == .Time && date_style.is_some() { fail type_error(mut p, "Invalid option : dateStyle") }
+        pattern = locale.styled(date_style, time_style, own)
+    } else {
+        if !(has_date && needs != .Time) && !(has_time && needs != .Date) {
+            if usual != .Time {
+                f.year = "y"
+                f.month = "M"
+                f.day = "d"
+            }
+            if usual != .Date {
+                f.hour = "h"
+                f.minute = "m"
+                f.second = "s"
+            }
+        }
+        if locale.adds_era && f.year != "" && f.era == "" { f.era = "G" }
+        pattern = locale.fitted(f, own)
+    }
+    DateFormat { tag: t.text(), calendar: ca, numbering: nu, zone, cycle: own, pattern, is_usual: !is_styled && !has_date && !has_time, date_style, time_style, locale, names }
+}
+
+/// The words for dates in a calendar that isn't the usual one of the language, those for its months and eras if the language has none for them,
+/// and whether the first ones don't know that a year needs its era.
+priv fn calendar_words(t: LocaleTag, calendar: str, s: LocaleStyle) -> (Option<Language>, Option<Language>, bool) {
+    let usual = if t.calendar() == "gregory" { s.words } else { language_row("${t.language}-gregory") }
+    if calendar is "gregory" | "iso8601" { return (usual, .None, false) }
+    let kind: str = if calendar.starts_with("islamic") { "islamic" } else if calendar == "ethioaa" { "ethiopic" } else { calendar.clone() }
+    let is_traditional = t.language == "zh" && locale_maximize(t.language, t.script, t.territory).1 == "Hant"
+    let own: str = if is_traditional { "zh-Hant" } else if t.language == "en" && s.md.starts_with("d") { "en-GB" } else { t.language.clone() }
+    if language_row("$own-$kind") is .Some(l) { return (.Some(l), .None, false) }
+    let english = language_row("en-$kind")
+    let has_moon_years = kind is "chinese" | "dangi"
+    if own == "en" || t.language == "en" && (has_moon_years || kind == "hebrew") { return (english, .None, false) }
+    // British dates and those with other months are written as the Hijri ones, only the names differ.
+    if !has_moon_years && (own == "en-GB" || !has_usual_months(calendar)) && language_row("$own-islamic") is .Some(l) { return (.Some(l), english, false) }
+    (usual, english, !has_moon_years)
+}
+
+/// `pattern` with an era behind the year.
+priv fn with_era(pattern: str) -> str {
+    let out = ""
+    for (letter, n, text) in pattern_parts(pattern) {
+        if letter != 0 { out.push(std.text.from_scalar(letter.to_u32()).repeat(n)) } else { out.push(if std.bytes.of_str(text).any({ c => std.text.is_ascii_alpha(c) }) { "'$text'" } else { text }) }
+        if letter == 'y' { out.push(" G") }
+    }
+    out
+}
+
+/// The same format for something of Temporal: only with the parts that has, and only with a zone if it stands for a moment. Nothing if
+/// the script asked for other parts alone.
+priv fn DateFormat.for_kind(f: DateFormat, kind: DateKind) -> Option<DateFormat> {
+    let out = f.clone()
+    let is_plain = !(kind is .Date | .Instant | .ZonedDateTime)
+    if kind is .Date || !is_plain && !f.is_usual { return .Some(out) }
+    if is_plain { out.zone = Zone.fixed(0) }
+    let has_date = !(kind is .PlainTime)
+    let has_time = !(kind is .PlainDate | .PlainYearMonth | .PlainMonthDay)
+    if f.date_style.is_some() || f.time_style.is_some() {
+        let date: Option<DateStyle> = if has_date { f.date_style } else { .None }
+        let time: Option<DateStyle> = if has_time { f.time_style } else { .None }
+        if date.is_none() && time.is_none() { return .None }
+        // The two longest name the zone.
+        if time is .Some(.Long | .Full) { time = .Some(.Medium) }
+        out.pattern = f.locale.styled(date, time, f.cycle)
+    }
+    let w = pattern_fields(pattern_parts(out.pattern))
+    let before = w.text()
+    if f.is_usual {
+        w.year = "y"
+        w.month = "M"
+        w.day = "d"
+        w.hour = "h"
+        w.minute = "m"
+        w.second = "s"
+        if kind is .ZonedDateTime && w.zone == "" { w.zone = "z" }
+    }
+    let has_year = has_date && !(kind is .PlainMonthDay)
+    let has_day = has_date && !(kind is .PlainYearMonth)
+    if !has_date { w.month = "" }
+    if !has_day { w.day = "" }
+    if !has_day || !has_year { w.weekday = "" }
+    if !has_year {
+        w.era = ""
+        w.year = ""
+    }
+    if !has_time {
+        w.period = ""
+        w.hour = ""
+        w.minute = ""
+        w.second = ""
+        w.fraction = ""
+    }
+    if is_plain { w.zone = "" }
+    let now = w.text()
+    w.era = ""
+    if w.text().replace(" ", "") == "" { return .None }
+    if now != before { out.pattern = f.locale.fitted(pattern_fields(pattern_parts(now)), f.cycle) }
+    .Some(out)
+}
+
+/// All fields after each other, as a pattern.
+priv fn DateFields.text(f: DateFields) -> str {
+    "${f.weekday} ${f.era} ${f.year} ${f.month} ${f.day} ${f.period} ${f.hour} ${f.minute} ${f.second} ${f.fraction} ${f.zone}"
+}
+
+/// The zone a script asks for: an IANA name or `+05:30`. The user's own when it doesn't.
+priv fn date_zone(mut p: page.Page, v: Value) -> Zone fails { Throw } {
+    if v.is_undefined() { return p.vm.home_zone().to_owned() }
+    let text = to_text(mut p, v)?
+    if !p.vm.find_zone(text) { fail range_error(mut p, "Invalid time zone specified: $text") }
+    p.vm.found_zone.clone()
+}
+
+// --- Patterns -----------------------------------------------------------------------------------
+
+/// Whether months with a name come before the day.
+priv fn LocaleStyle.is_month_first(s: LocaleStyle) -> bool { s.md.starts_with("M") && s.english != "ZA" }
+
+/// Whether days have two digits also beside the name of a month, except in the longest dates.
+priv fn LocaleStyle.has_long_day(s: LocaleStyle, f: DateFields) -> bool {
+    match s.english {
+        "BW" | "BZ" | "ZA" | "ZW" => f.month != "MMMM" || f.weekday != "" && (f.year == "" || f.weekday != "EEEE")
+        "MT" => f.month != "MMMM" && (f.weekday == "" || f.year != "")
+        _ => false
+    }
+}
+
+priv fn hour_letter(c: HourCycle) -> str { match c { .H11 => "K", .H12 => "h", .H23 => "H", .H24 => "k" } }
+
+pub fn HourCycle.has_noon(c: HourCycle) -> bool { c is .H11 | .H12 }
+
+/// The pattern for `dateStyle` and `timeStyle`.
+priv fn LocaleStyle.styled(s: LocaleStyle, date: Option<DateStyle>, time: Option<DateStyle>, cycle: HourCycle) -> str {
+    if s.is_iso && date is .Some(d) {
+        let days = match d { .Full => "y MMMM d, EEEE", .Long => "y MMMM d", .Medium => "y MMM d", .Short => "y-MM-dd" }
+        if time.is_none() { return days }
+        let clock = s.styled(.None, time, cycle)
+        if s.words is .Some(l) { return l.text("at${DateStyle.index(d)}").replace("1", days).replace("0", clock) }
+        return "$days${if d is .Full | .Long { " 'at' " } else { "'${s.join}'" }}$clock"
+    }
+    if s.words is .Some(l) {
+        let out = l.styled(date, time, cycle, s.decimal)
+        return if s.adds_era { with_era(out) } else { out }
+    }
+    let out = ""
+    if date is .Some(d) {
+        let f = DateFields { year: "y", month: if d is .Medium { "MMM" } else { "MMMM" }, day: if s.english is "BW" | "BZ" | "ZA" | "ZW" || s.english == "MT" && d is .Long { "dd" } else { "d" } }
+        if d is .Full { out.push(if s.english is "IE" | "MV" { "EEEE " } else { "EEEE, " }) }
+        out.push(if d is .Short { s.short.clone() } else if d is .Medium && s.medium != "" { s.medium.clone() } else { s.fitted_date(f) })
+        if time.is_some() { out.push(if d is .Full | .Long { " 'at' " } else { "'${s.join}'" }) }
+    }
+    if time is .Some(t) {
+        let hour = hour_letter(cycle)
+        // The width of the hour stays the same when a script wants another clock, but not from 12 to 24.
+        out.push(hour)
+        if s.time.starts_with("HH") || s.time.starts_with("h") && !cycle.has_noon() { out.push(hour) }
+        out.push(s.clock_mark())
+        out.push("mm")
+        if t != .Short {
+            out.push(s.clock_mark())
+            out.push("ss")
+        }
+        if cycle.has_noon() { out.push(" a") }
+        if t == .Long { out.push(" z") }
+        if t == .Full { out.push(" zzzz") }
+    }
+    out
+}
+
+/// How fields show dates and times: the parts in order, each with what stands in front of it.
+pub fn LocaleStyle.moments(s: LocaleStyle) -> Vec<(dom.MomentPart, str)> {
+    let (out, before): (Vec<(dom.MomentPart, str)>, str) = ([], "")
+    for (letter, _, text) in pattern_parts(s.styled(.Some(.Short), .Some(.Short), if s.has_noon() { .H12 } else { .H23 })) {
+        before.push(text)
+        let part: dom.MomentPart = match letter { 'y' => .Year, 'M' => .Month, 'd' => .Day, 'h' | 'H' => .Hour, 'm' => .Minute, 'a' | 'B' => .Half, _ => { continue } }
+        let between = std.mem.take(mut before)
+        // The space between a time and PM is a narrow one in fields.
+        out.push((part, if part == .Half && out.any({ x => x.0 == .Minute }) { between.replace(" ", "\u{202F}") } else { between.clone() }))
+        if part == .Minute {
+            out.push((.Second, move between))
+            out.push((.Milli, s.decimal.clone()))
+        }
+    }
+    out
+}
+
+/// What stands between hours and minutes.
+priv fn LocaleStyle.clock_mark(s: LocaleStyle) -> str { if s.time.contains(".mm") { "." } else { ":" } }
+
+/// The pattern for single fields.
+priv fn LocaleStyle.fitted(s: LocaleStyle, f: DateFields, cycle: HourCycle) -> str {
+    if s.words is .Some(l) && !s.is_iso { return l.fitted(f, cycle, s.decimal) }
+    let date = s.fitted_date(f)
+    let time = s.fitted_time(f, cycle)
+    if date == "" || time == "" { return "$date$time" }
+    if s.words is .Some(l) { return l.joined(f, date, time) }
+    if f.month == "MMMM" { return "$date 'at' $time" }
+    // `Thu 3 PM`, but `Thu, 15`.
+    let is_close = f.has_only_weekday() && f.hour != "" && f.zone == "" && if f.minute == "" { cycle.has_noon() } else { s.english != "IN" }
+    "$date${if is_close { " " } else { "'${s.join}'" }}$time"
+}
+
+priv fn DateFields.has_only_weekday(f: DateFields) -> bool { f.weekday != "" && "${f.era}${f.year}${f.month}${f.day}" == "" }
+
+/// The calendar `iso8601` has the same order everywhere: `2024-03-09` and `2024 March 9, Saturday`.
+priv fn DateFields.iso(f: DateFields) -> str {
+    let parts = [x.clone() for x in [f.year.clone(), f.month.clone(), f.day.clone()] if x != ""]
+    let has_name = f.month.len() > 2
+    if !has_name && parts.len() > 1 { parts = [if x.starts_with("y") { x.clone() } else { "$x$x"[..2].clone() } for x in parts] }
+    let out = std.text.join(parts, if has_name { " " } else { "-" })
+    if f.weekday != "" { out = if out == "" { f.weekday.clone() } else { "$out, ${f.weekday}" } }
+    "${f.era} $out".trim()
+}
+
+priv fn LocaleStyle.fitted_date(s: LocaleStyle, f: DateFields) -> str {
+    if s.is_iso { return f.iso() }
+    if s.words is .Some(l) {
+        let date = DateFields { weekday: f.weekday.clone(), era: f.era.clone(), year: f.year.clone(), month: f.month.clone(), day: f.day.clone() }
+        return l.fitted(date, .H23, "")
+    }
+    let out = ""
+    let has_name = f.month.len() > 2
+    if has_name {
+        let day = if f.day != "" && s.has_long_day(f) { "dd" } else { f.day.clone() }
+        out = if s.is_month_first() { "${f.month} $day" } else { "$day ${f.month}" }
+        let has_comma = s.is_month_first() || f.month != "MMMM" && (s.english == "ZW" || s.english == "IN" && f.weekday != "" && f.weekday != "EEEE")
+        out = "${out.trim()}${if has_comma && day != "" && f.year != "" { "," } else { "" }} ${f.year}".trim()
+        // Who asks for just that gets the `medium` date.
+        if f.day == "dd" && f.year == "y" && f.weekday == "" && s.medium.contains(f.month) { out = s.medium.clone() }
+    } else if f.month != "" && (f.day != "" || f.year != "") {
+        let is_short = f.year == "yy" && f.day != "" && !s.short.contains("MM")
+        out = if is_short { s.short.clone() } else if f.year == "" { s.md.clone() } else if f.day == "" { s.ym.clone() } else { s.ymd.clone() }
+        // The locale's own widths hold unless the script asks for two digits somewhere.
+        let usual: view str = if f.year == "" { s.md } else { s.short }
+        let is_free = f.day != "" && f.weekday == "" && usual.contains("MM") && (s.english != "ZA" || f.year != "") && (f.month == "MM" || f.day == "dd")
+        if f.month == "MM" || is_free { out = with_width(out, 'M', f.month) }
+        if f.day == "dd" || is_free { out = with_width(out, 'd', f.day) }
+        if f.year == "yy" { out = with_width(out, 'y', "yy") }
+    } else if f.year == "" || f.day == "" {
+        out = "${f.year}${f.month}${f.day}"
+    } else {
+        out = f.year.clone()
+    }
+    if f.weekday != "" {
+        if f.month != "" && f.day != "" {
+            let is_plain = match s.english {
+                "GB" => f.year == ""
+                "AU" => has_name && (f.weekday == "EEEE" || f.month == "MMMM")
+                "IE" => has_name && f.year != ""
+                _ => false
+            }
+            out = "${f.weekday}${if is_plain { "" } else { "," }} $out"
+        } else if f.month != "" && f.year == "" {
+            out = "${f.weekday} ('month': $out)"
+        } else if f.day != "" && f.year == "" && !(s.is_month_first() && s.english == "") {
+            out = "${f.weekday} $out"
+        } else {
+            out = "$out ${f.weekday}".trim()
+        }
+    }
+    if f.era != "" { out = "$out ${f.era}".trim() }
+    if f.year != "" && f.month == "" && f.day != "" { out = "$out ('day': ${f.day})" }
+    out
+}
+
+/// `pattern` with the run of `letter` replaced.
+priv fn with_width(pattern: str, letter: u8, run: str) -> str {
+    let b: [u8] = pattern
+    let from = b.find_index({ c => c == letter }) ?? 0
+    let to = from
+    while to < b.len() && b[to] == letter { to += 1 }
+    "${pattern[..from]}$run${pattern[to..]}"
+}
+
+priv fn LocaleStyle.fitted_time(s: LocaleStyle, f: DateFields, cycle: HourCycle) -> str {
+    if s.words is .Some(l) {
+        let time = DateFields { period: f.period.clone(), hour: f.hour.clone(), minute: f.minute.clone(), second: f.second.clone(), fraction: f.fraction.clone(), zone: f.zone.clone() }
+        return l.fitted(time, cycle, s.decimal)
+    }
+    let out = ""
+    let mark = s.clock_mark()
+    if f.hour != "" {
+        let letter = hour_letter(cycle)
+        out.push(letter)
+        // On 24 hours, the locale's own two digits hold unless the script asks for two of something else.
+        let is_exact = if f.zone != "" { f.second == "" } else { f.minute != "mm" || f.has_only_weekday() }
+        let is_usual = s.time.starts_with("h") || s.time.starts_with("HH") && is_exact || s.time == "H.mm" && f.minute == ""
+        if f.hour == "hh" || !cycle.has_noon() && is_usual { out.push(letter) }
+        if f.minute != "" {
+            out.push(mark)
+            out.push("mm")
+        }
+    } else if f.minute != "" {
+        // `04:09`, but a minute alone is `4`.
+        out.push(if f.second != "" { "mm" } else { "m" })
+    }
+    if f.second != "" {
+        if out != "" { out.push(mark) }
+        out.push(if f.minute == "" { "s" } else { "ss" })
+    }
+    if f.fraction != "" {
+        if f.second != "" { out.push(s.decimal) }
+        out.push(f.fraction)
+    }
+    if f.hour != "" && cycle.has_noon() { out.push(if f.period != "" { " ${f.period}" } else { " a" }) }
+    if f.hour == "" && f.period != "" { out = "$out ${f.period}".trim() }
+    if f.zone != "" { out = "$out ${f.zone}".trim() }
+    out
+}
+
+/// Splits a pattern: the letter of a field and how often it stands there, or 0 and text.
+priv fn pattern_parts(pattern: str) -> Vec<(u8, u64, str)> {
+    let out: Vec<(u8, u64, str)> = []
+    let b: [u8] = pattern
+    let at: u64 = 0
+    while at < b.len() {
+        let from = at
+        let c = b[at]
+        if std.text.is_ascii_alpha(c) {
+            while at < b.len() && b[at] == c { at += 1 }
+            out.push((c, at - from, ""))
+            continue
+        }
+        let text = ""
+        while at < b.len() && !std.text.is_ascii_alpha(b[at]) {
+            if b[at] == '\'' {
+                let end = std.bytes.find_byte(b, at + 1, b.len(), '\'')
+                text.push(pattern[(at + 1)..end])
+                at = std.num.min(end + 1, b.len())
+                continue
+            }
+            let start = at
+            while at < b.len() && b[at] != '\'' && !std.text.is_ascii_alpha(b[at]) { at += 1 }
+            text.push(pattern[start..at])
+        }
+        out.push((0, 0, text))
+    }
+    out
+}
+
+// --- Formatting ---------------------------------------------------------------------------------
+
+pub fn DateFormat.format(f: DateFormat, t: f64) -> Pieces {
+    let out = Pieces.new()
+    f.push_parts(mut out, pattern_parts(f.pattern), t)
+    out
+}
+
+priv fn DateFormat.push_parts(f: DateFormat, mut out: Pieces, parts: Vec<(u8, u64, str)>, t: f64) {
+    let (offset, summer) = f.zone.offset_at(t)
+    let c = f.civil(t)
+    for part in parts {
+        let (letter, n, text) = part
+        if letter == 0 {
+            out.add(.Literal, text)
+            continue
+        }
+        if letter is 'G' | 'y' | 'r' | 'U' | 'M' | 'L' | 'd' && !(f.calendar is "gregory" | "iso8601") {
+            let (kind, shown) = f.other_part(letter, n, c)
+            out.add(kind, shown)
+            continue
+        }
+        let years = if c.year > 0 { c.year } else { 1 - c.year }
+        if f.locale.words is .Some(l) && letter is 'G' | 'M' | 'L' | 'E' | 'c' | 'a' | 'B' && (n > 2 || !(letter is 'M' | 'L')) {
+            let (kind, name) = f.name_in(l, letter, n, c)
+            out.add(kind, name)
+            continue
+        }
+        let (kind, shown): (PieceKind, str) = match letter {
+            'G' => (.Era, era_name(c.year > 0, n))
+            'y' => (.Year, f.digits(if n == 2 { years % 100 } else { years }, if n == 2 { 2 } else { 1 }))
+            'M' if n > 2 => (.Month, f.month_name(c.month.to_u64(), n))
+            'M' | 'L' => (.Month, f.digits(c.month + 1, n))
+            'd' => (.Day, f.digits(c.day, n))
+            'E' => (.Weekday, cut_name(DATE_WEEKDAYS[c.weekday.to_u64()], n, 3))
+            'a' => (.DayPeriod, if c.hour < 12 { f.locale.noon.clone() } else { f.locale.noon.replace("a", "p").replace("A", "P") })
+            'B' => (.DayPeriod, day_period_name(c.hour, if f.pattern.contains("m") { c.minute } else { 0 }, n))
+            'h' => (.Hour, f.digits((c.hour + 11) % 12 + 1, n))
+            'K' => (.Hour, f.digits(c.hour % 12, n))
+            'H' => (.Hour, f.digits(c.hour, n))
+            'k' => (.Hour, f.digits((c.hour + 23) % 24 + 1, n))
+            'm' => (.Minute, f.digits(c.minute, n))
+            's' => (.Second, f.digits(c.second, n))
+            'S' => (.FractionalSecond, f.digits(c.ms / [100i64, 10, 1][n - 1], n))
+            _ => (.TimeZoneName, f.local_offset(f.zone_name(letter, n, offset, summer)))
+        }
+        out.add(kind, shown)
+    }
+}
+
+/// The time `t` in the time zone and the calendar of the format.
+priv fn DateFormat.civil(f: DateFormat, t: f64) -> Civil {
+    let local = t + f.zone.offset_at(t).0.to_f64() * 1000.0
+    let c = civil(local)
+    if f.calendar is "gregory" | "iso8601" { return c }
+    let k = calendar_day(f.calendar, local.to_i64().div_floor(DAY_MS))
+    Civil { year: k.year, month: k.month.to_i64(), day: k.day, leap: k.leap, ..c }
+}
+
+/// A part of a date in another calendar than the usual one.
+priv fn DateFormat.other_part(f: DateFormat, letter: u8, n: u64, c: Civil) -> (PieceKind, str) {
+    let .Some(own) = f.locale.words else { return (.Literal, "") }
+    let l = f.names ?? own
+    let (era, year) = era_of(f.calendar, c)
+    let key = std.text.from_scalar(letter.to_u32()).repeat(if letter == 'G' && n < 4 { 1 } else { n })
+    match letter {
+        'G' => (.Era, if era is .Some(i) { l.name(key, i) } else if language_row(f.tag.split("-")[0]) is .Some(usual) { usual.name("G", if c.year > 0 { 1 } else { 0 }) } else { era_name(c.year > 0, n) })
+        'r' => (.RelatedYear, f.signed(c.year, 1))
+        'U' => {
+            let halves = l.text("U").split(";")
+            let i = (c.year - 1984).rem_floor(60).to_u64()
+            (.YearName, "${halves[0].split(",")[i % 10]}${halves[2]}${halves[1].split(",")[i % 12]}")
+        }
+        // Three letters stand for a number as the calendar itself writes it.
+        'y' if n == 3 => (.Year, if f.calendar == "hebrew" { hebrew_number(year % 1000) } else if year == 1 { "元" } else { f.signed(year, 1) })
+        'y' if f.names.is_some() && f.calendar is "chinese" | "dangi" => (.RelatedYear, f.signed(c.year, 1))
+        'y' => (.Year, if n == 2 { f.digits(year.abs() % 100, 2) } else { f.signed(year, 1) })
+        'd' => (.Day, if n < 3 { f.digits(c.day, n) } else if f.calendar == "hebrew" { hebrew_number(c.day) } else { moon_day(c.day) })
+        _ => {
+            let (number, place, is_leap) = month_of(f.calendar, c)
+            // Months of the usual calendar have their names in every language.
+            let shown = if n < 3 { f.digits(number, n) } else if has_usual_months(f.calendar) && f.locale.adds_era { own.name(key, place) } else { l.name(key, place) }
+            (.Month, if is_leap { l.text("leap").replace("0", shown) } else { shown })
+        }
+    }
+}
+
+/// Which era of its calendar a year is in, by the place of its name, and its number there. Before the eras of Japan counts the usual one.
+priv fn era_of(calendar: str, c: Civil) -> (Option<u64>, i64) {
+    match calendar {
+        "roc" | "coptic" => if c.year > 0 { (.Some(1), c.year) } else { (.Some(0), 1 - c.year) }
+        "ethiopic" => if c.year > 0 { (.Some(1), c.year) } else { (.Some(0), c.year + 5500) }
+        "japanese" => {
+            let day = date_month_start(c.year * 12 + c.month) + c.day - 1
+            let i = JAPANESE_ERAS.partition_point({ x => x.0 <= day })
+            if i == 0 { (.None, c.year) } else { (.Some(i - 1), c.year - JAPANESE_ERAS[i - 1].1 + 1) }
+        }
+        "chinese" | "dangi" => (.Some(0), (c.year - 1984).rem_floor(60) + 1)
+        _ => (.Some(0), c.year)
+    }
+}
+
+/// The number of a month, the place of its name, and whether it is the second one with that.
+priv fn month_of(calendar: str, c: Civil) -> (i64, u64, bool) {
+    let at = c.month.to_u64()
+    if calendar == "hebrew" {
+        // Adar comes after the first Adar in the list of names, and that of leap years at its end.
+        return (c.month + 1, if c.leap.is_none() { if at < 5 { at } else { at + 1 } } else if at == 6 { 13 } else { at }, false)
+    }
+    if c.leap is .Some(leap) && at >= leap { return (c.month, at - 1, at == leap) }
+    (c.month + 1, at, false)
+}
+
+/// A day of a month of the moon in Chinese: 初一, 十五, 廿九.
+priv fn moon_day(day: i64) -> str {
+    let digits = ["十", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+    match day { 10 => "初十", 20 => "二十", 30 => "三十", _ => "${["初", "十", "廿"][(day / 10).to_u64()]}${digits[(day % 10).to_u64()]}" }
+}
+
+/// A number below 1000 in Hebrew letters: ט״ו.
+priv fn hebrew_number(x: i64) -> str {
+    let (out, rest) = ("", x)
+    for (value, letter) in [(400i64, "ת"), (300, "ש"), (200, "ר"), (100, "ק"), (90, "צ"), (80, "פ"), (70, "ע"), (60, "ס"), (50, "נ"), (40, "מ"), (30, "ל"), (20, "כ"), (16, "טז"), (15, "טו"),
+        (10, "י"), (9, "ט"), (8, "ח"), (7, "ז"), (6, "ו"), (5, "ה"), (4, "ד"), (3, "ג"), (2, "ב"), (1, "א")] {
+        // 15 and 16 are 9 and 6 or 7, for what 10 and 5 or 6 would spell.
+        while rest >= value && (!(value is 15 | 16) || rest == value) {
+            out.push(letter)
+            rest -= value
+        }
+    }
+    // Every letter has two bytes. A sign stands before the last one, or behind a single one.
+    if out.len() < 4 { "$out׳" } else { "${out[..out.len() - 2]}״${out[out.len() - 2..]}" }
+}
+
+priv fn DateFormat.signed(f: DateFormat, x: i64, width: u64) -> str { "${if x < 0 { "-" } else { "" }}${f.digits(x.abs(), width)}" }
+
+/// The name of an era, a month, a weekday or a part of the day in another language than English.
+priv fn DateFormat.name_in(f: DateFormat, l: Language, letter: u8, n: u64, c: Civil) -> (PieceKind, str) {
+    let width: u64 = if letter is 'G' | 'B' && n < 4 { 1 } else { std.num.max(n, 3) }
+    let key = std.text.from_scalar(letter.to_u32()).repeat(width)
+    match letter {
+        'G' => (.Era, l.name(key, if c.year > 0 { 1 } else { 0 }))
+        'M' | 'L' => (.Month, l.name(key, c.month.to_u64()))
+        'E' | 'c' => (.Weekday, l.name(key, c.weekday.to_u64()))
+        'a' => (.DayPeriod, l.name("a", if c.hour < 12 { 0 } else { 1 }))
+        _ => {
+            let starts = l.text("hours").split(",")
+            let at: u64 = 0
+            for i in 0..starts.len() { if (std.num.parse_i64(starts[i]) ?? 0) <= c.hour { at = i } }
+            // The name behind those of the hours is the one for noon.
+            if c.hour == 12 && (c.minute == 0 || !f.pattern.contains("m")) && l.text(key).split(",").len() > starts.len() { at = starts.len() }
+            (.DayPeriod, l.name(key, at))
+        }
+    }
+}
+
+priv fn DateFormat.digits(f: DateFormat, x: i64, width: u64) -> str {
+    let out = ""
+    date_push(mut out, x, width)
+    if f.numbering == "latn" { out } else { numbering_text(out, f.numbering) }
+}
+
+/// A name in full, only its start, or only its first letter.
+priv fn cut_name(name: str, n: u64, short: u64) -> str {
+    match n {
+        4 => name.clone()
+        5 => name[..1].clone()
+        _ => name[..short].clone()
+    }
+}
+
+priv fn era_name(is_ad: bool, n: u64) -> str {
+    match n {
+        4 => if is_ad { "Anno Domini" } else { "Before Christ" }
+        5 => if is_ad { "A" } else { "B" }
+        _ => if is_ad { "AD" } else { "BC" }
+    }
+}
+
+priv fn DateFormat.month_name(f: DateFormat, month: u64, n: u64) -> str {
+    let english: view str = f.locale.english
+    if n == 3 && month == 8 && !(english is "" | "CA") { return "Sept" }
+    cut_name(DATE_MONTHS[month], n, if english == "AU" && month is 5 | 6 && f.pattern != "MMM" { 4 } else { 3 })
+}
+
+priv fn day_period_name(hour: i64, minute: i64, n: u64) -> str {
+    if hour == 12 && minute == 0 { return if n == 5 { "n" } else { "noon" } }
+    if hour < 12 { "in the morning" } else if hour < 18 { "in the afternoon" } else if hour < 21 { "in the evening" } else { "at night" }
+}
+
+/// A distance from UTC, `GMT-5`, as the language writes it: `UTC−5`. Names stay as they are.
+priv fn DateFormat.local_offset(f: DateFormat, name: str) -> str {
+    let own = if f.locale.words is .Some(l) { l.text("gmt") } else { "" }
+    if own == "" || !name.starts_with("GMT") || name == "GMT" { return name.clone() }
+    let shapes = own.split(";")
+    let side: u64 = if name.byte(3) == '-' { 2 } else { 1 }
+    let shape: view str = shapes[side]
+    let hours = std.text.find_byte_in(shape, 0, shape.len(), 'H')
+    let minutes = std.text.find_byte_in(shape, 0, shape.len(), 'm')
+    let time = name[4..].clone().replace(":", shape[(minutes - 1)..minutes].clone())
+    shapes[0].replace("0", "${shape[..hours]}${numbering_text(time, f.numbering)}${shape[(minutes + 2)..]}")
+}
+
+/// The time zone, as the pattern letters `z`, `O` and `v` show it.
+priv fn DateFormat.zone_name(f: DateFormat, letter: u8, n: u64, offset: i32, summer: bool) -> str {
+    let time: ZoneTime = if letter == 'v' && f.zone.has_summer() { .Generic } else if summer { .Daylight } else { .Standard }
+    if letter == 'O' { return "GMT${offset_text(offset, n == 4)}" }
+    let is_utc = f.zone.name is "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT"
+    if is_utc && letter == 'v' { return "GMT${offset_text(0, n == 4)}" }
+    if n == 4 {
+        let name = if is_utc { "Coordinated Universal Time" } else { f.zone.long_name(offset, time) }
+        let own = (if f.locale.words is .Some(l) { l.call(if is_utc { name } else { f.zone.label[1..] }) } else { "" }).split(";")
+        let i: u64 = match time { .Standard => 0, .Daylight => 1, .Generic => 2 }
+        return if own[0] == "" { name } else { own[if i < own.len() { i } else { 0 }].clone() }
+    }
+    if is_utc { return "UTC" }
+    f.zone.short_name(f.tag, if f.locale.words is .Some(l) { "-,${l.text("zones")}" } else { "" }, offset, time)
+}
+
+// --- Ranges -------------------------------------------------------------------------------------
+
+/// How large a step of a field is: a range shows once what is larger than the first difference.
+priv fn field_size(letter: u8) -> u64 {
+    match letter {
+        'G' => 9
+        'y' | 'r' | 'U' => 8
+        'M' | 'L' => 7
+        'd' | 'E' | 'c' => 6
+        'a' | 'B' => 5
+        'h' | 'H' | 'K' | 'k' => 4
+        'm' => 3
+        's' => 2
+        'S' => 1
+        _ => 0
+    }
+}
+
+/// The fields in a pattern. The hour has the usual width of the locale, as ranges want it.
+priv fn pattern_fields(parts: Vec<(u8, u64, str)>) -> DateFields {
+    let f = DateFields {}
+    for part in parts {
+        let run = std.text.from_scalar(part.0.to_u32()).repeat(part.1)
+        match part.0 {
+            'E' | 'c' => { f.weekday = "E".repeat(std.num.max(part.1, 3)) }
+            'G' => { f.era = run }
+            'y' => { f.year = run }
+            'r' => { f.year = "y" }
+            'M' | 'L' => { f.month = "M".repeat(part.1) }
+            'd' => { f.day = run }
+            'B' => { f.period = run }
+            'h' | 'H' | 'K' | 'k' => { f.hour = "h" }
+            'm' => { f.minute = "m" }
+            's' => { f.second = "s" }
+            'S' => { f.fraction = run }
+            'z' | 'O' | 'v' => { f.zone = run }
+            _ => {}
+        }
+    }
+    f
+}
+
+pub fn DateFormat.format_range(f: DateFormat, from: f64, to: f64) -> Pieces {
+    let a = f.civil(from)
+    let b = f.civil(to)
+    // The largest thing that differs.
+    let step: u64 = if (a.year > 0) != (b.year > 0) { 9 } else if a.year != b.year { 8 } else if a.month != b.month { 7 }
+        else if a.day != b.day { 6 } else if (a.hour < 12) != (b.hour < 12) { 5 } else if a.hour != b.hour { 4 }
+        else if a.minute != b.minute { 3 } else if a.second != b.second { 2 } else { 1 }
+    let own = pattern_parts(f.pattern)
+    let least: u64 = 10
+    for part in own { if field_size(part.0) > 0 { least = std.num.min(least, field_size(part.0)) } }
+    let out = Pieces.new()
+    if step < least {
+        f.push_parts(mut out, own, from)
+        return out
+    }
+    let w = pattern_fields(own)
+    let has_date = "${w.weekday}${w.era}${w.year}${w.month}${w.day}" != ""
+    let has_time = "${w.hour}${w.minute}${w.second}${w.fraction}${w.period}${w.zone}" != ""
+    // Both ends show the day and what else tells them apart, unless they are nothing but weekdays or months.
+    if step >= 6 && (has_time || w.day != "" && (w.month != "" || w.weekday == "")) {
+        if w.day == "" { w.day = "d" }
+        if w.month == "" && (step >= 7 || !has_date) { w.month = "M" }
+        if w.year == "" && (step >= 8 || !has_date) { w.year = "y" }
+    }
+    if step >= 6 && has_time {
+        let whole = pattern_parts(f.locale.fitted(w, f.cycle))
+        f.push_ends(mut out, whole, 0, whole.len(), if f.locale.words is .Some(l) { l.text("dash2") } else { f.dash(false) }, from, to)
+        return out
+    }
+    if w.month == "MM" && "${w.day}${w.year}" != "" { w.month = "M" }
+    if w.day == "dd" { w.day = "d" }
+    if step >= 6 {
+        // Dates of numbers stand there whole; in others, what follows the last difference counts for both.
+        let date = f.locale.fitted_date(w)
+        let parts = pattern_parts(if f.locale.english == "GB" { date.replace("EEEE,", "EEEE") } else { date })
+        let limit = if w.month == "M" && "${w.day}${w.year}" != "" { 8 } else if w.weekday != "" && f.locale.words.is_none() { std.num.max(step, 7) } else { step }
+        let (first, last) = range_place(parts, limit)
+        let is_tight = f.locale.english != "GB" && last == first + 1 && (parts[first].0 == 'd' || parts[first].0 == 'y' || f.locale.words.is_some() && w.year != "")
+        if f.locale.words.is_some() && last < parts.len() {
+            // What belongs to the last field is there twice as well: `5.–7. mars`, `5日～7日`.
+            let text = parts[last].2.clone()
+            let end = text.find_byte_from(0, { c => c is ' ' | ',' | '/' | '-' }) ?? text.len()
+            let rest = parts.slice(last + 1, parts.len())
+            parts.truncate(last)
+            parts.push((0, 0, text[..end].clone()))
+            parts.push((0, 0, text[end..].clone()))
+            parts.append_move(move rest)
+            last += 1
+        }
+        f.push_ends(mut out, parts, first, last, f.dash(is_tight), from, to)
+        return out
+    }
+    let has_seconds = w.second != "" || w.fraction != ""
+    if w.zone == "zzzz" && (has_date || !has_seconds) { w.zone = "z" }
+    let behind: Vec<(u8, u64, str)> = []
+    if has_date {
+        let date = pattern_parts(f.locale.fitted_date(w))
+        let glue = if f.locale.words is .Some(l) { l.text("join") } else { "1${f.locale.join}" }
+        let halves = glue.split("1")
+        if halves[0] == "" {
+            f.push_parts(mut out, date, from)
+            out.add(.Literal, halves[1].replace("0", ""))
+        } else {
+            // In Vietnamese the time comes first.
+            let around = halves[0].split("0")
+            out.add(.Literal, around[0])
+            behind.push((0, 0, around[around.len() - 1].clone()))
+            behind.append_move(move date)
+        }
+        w.weekday = ""
+    }
+    let parts = pattern_parts(f.locale.fitted_time(w, f.cycle))
+    if has_seconds || w.hour == "" {
+        f.push_ends(mut out, parts, 0, parts.len(), f.dash(false), from, to)
+    } else {
+        let (first, last) = range_place(parts, std.num.max(step, 4))
+        let has_noon = f.cycle.has_noon()
+        let dash = f.dash(!has_noon || f.locale.english != "GB" && last == first + 1)
+        if (step < 5 || !has_noon) && f.locale.words is .Some(l) {
+            let own = l.text("dash3").split(";")
+            dash = own[0].clone()
+            if own.len() > 1 && !has_noon && w.minute != "" { parts.insert(last, (0, 0, own[1].clone())) ?? () }
+        }
+        f.push_ends(mut out, parts, first, last, dash, from, to)
+    }
+    f.push_parts(mut out, behind, from)
+    out
+}
+
+/// What stands between the ends of a range. Outside of the United States, short ones stand close together.
+priv fn DateFormat.dash(f: DateFormat, is_short: bool) -> str {
+    if f.locale.words is .Some(l) { return l.text(if is_short { "dash0" } else { "dash1" }) }
+    let is_close = f.locale.english == "CA" || is_short && (f.locale.english != "" || !f.tag.starts_with("en"))
+    if is_close { "–" } else { " – " }
+}
+
+/// The part of a pattern that both ends of a range show: from the first to the last field of up to this size.
+priv fn range_place(parts: Vec<(u8, u64, str)>, limit: u64) -> (u64, u64) {
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..parts.len() {
+        let size = field_size(parts[i].0)
+        if size == 0 || size > limit { continue }
+        if first.is_none() { first = .Some(i) }
+        last = i + 1
+    }
+    (first ?? 0, last)
+}
+
+/// Writes both ends of a range, and what comes before and after them once.
+priv fn DateFormat.push_ends(f: DateFormat, mut out: Pieces, parts: Vec<(u8, u64, str)>, first: u64, last: u64, dash: str, from: f64, to: f64) {
+    f.push_parts(mut out, parts.slice(0, first), from)
+    out.source = 1
+    f.push_parts(mut out, parts.slice(first, last), from)
+    out.source = 0
+    out.add(.Literal, dash)
+    out.source = 2
+    f.push_parts(mut out, parts.slice(first, last), to)
+    out.source = 0
+    f.push_parts(mut out, parts.slice(last, parts.len()), from)
+}
+
+// --- What scripts call --------------------------------------------------------------------------
+
+/// What to format: something of Temporal, `v` as a Date takes it, or now.
+priv fn date_to_show(mut p: page.Page, v: Value) -> DateShown fails { Throw } {
+    if v.is_undefined() { return DateShown { kind: .Date, t: p.vm.today().floor(), calendar: "" } }
+    if web.temporal_shown(mut p, v)? is .Some(x) {
+        if x.kind is .ZonedDateTime { fail type_error(mut p, "Use Temporal.ZonedDateTime.prototype.toLocaleString() instead") }
+        return x
+    }
+    let t = if v.is_obj() && p.vm.objs[v.index()].kind is .Date(t) { t } else { to_number(mut p, v)? }
+    DateShown { kind: .Date, t: date_clip(t), calendar: "" }
+}
+
+/// The same in the format that `id` stands for in `intls`.
+priv fn date_pieces_of(mut p: page.Page, id: u32, from: DateShown, to: DateShown) -> Pieces fails { Throw } {
+    let .Date(f) = p.vm.intls.cells[id].data else { return Pieces.new() }
+    let own = f.clone()
+    date_pieces(mut p, own, from, to)?
+}
+
+/// `from`, or the range up to `to`, in a format.
+priv fn date_pieces(mut p: page.Page, f: DateFormat, from: DateShown, to: DateShown) -> Pieces fails { Throw } {
+    if from.kind != to.kind { fail type_error(mut p, "startDate and endDate must be of the same kind") }
+    if from.t != from.t || to.t != to.t { fail range_error(mut p, "Invalid time value") }
+    let is_part = from.kind is .PlainYearMonth | .PlainMonthDay
+    for x in [from.calendar.clone(), to.calendar.clone()] {
+        if x != "" && x != f.calendar && (is_part || x != "iso8601") { fail range_error(mut p, "The calendar $x is not the one of the format, ${f.calendar}") }
+    }
+    let own = f.for_kind(from.kind) ?? fail type_error(mut p, "The format shows no part of this")
+    if from.t == to.t { own.format(from.t) } else { own.format_range(from.t, to.t) }
+}
+
+/// `toLocaleString` of something of Temporal. `zone`: the one that it has.
+pub fn date_text(mut p: page.Page, x: DateShown, zone: Option<str>, locales: Value, options: Value) -> str fails { Throw } {
+    let own_zone: Option<Zone> = if zone is .Some(name) && p.vm.find_zone(name) { .Some(p.vm.found_zone.clone()) } else { .None }
+    let f = date_format_new(mut p, locales, options, .Any, .Any, own_zone)?
+    let is_wrong = match x.kind { .PlainTime => f.date_style.is_some(), .PlainDate | .PlainYearMonth | .PlainMonthDay => f.time_style.is_some(), _ => false }
+    if is_wrong { fail type_error(mut p, "Invalid option : ${if x.kind is .PlainTime { "dateStyle" } else { "timeStyle" }}") }
+    date_pieces(mut p, f, x, x)?.text
+}
+
+priv fn date_format_call(mut p: page.Page, f: DateFormatFn, this: Value, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .DateText | .DayText | .TimeText => {
+            let t = date_value(mut p, this)?
+            let need: DateNeed = match f { .DateText => .Any, .DayText => .Date, _ => .Time }
+            let format = date_format_new(mut p, x, p.vm.arg(a, 1), need, need, .None)?
+            let text = if t != t { "Invalid Date" } else { format.format(t).text }
+            p.vm.new_str(move text).value()
+        }
+        .Format => {
+            let id = intl_this(mut p, this, .DateTimeFormat, "format")?
+            p.vm.bound_method(id, this, 1, .Intl(.DateFormat(.FormatBound)))
+        }
+        .FormatBound => {
+            let shown = date_to_show(mut p, x)?
+            let id = intl_this(mut p, a.data, .DateTimeFormat, "format")?
+            let pieces = date_pieces_of(mut p, id, shown, shown)?
+            p.vm.new_str(pieces.text).value()
+        }
+        .FormatToParts => {
+            let id = intl_this(mut p, this, .DateTimeFormat, "formatToParts")?
+            let shown = date_to_show(mut p, x)?
+            let pieces = date_pieces_of(mut p, id, shown, shown)?
+            p.vm.pieces_value(pieces, false)
+        }
+        .FormatRange | .FormatRangeToParts => {
+            let id = intl_this(mut p, this, .DateTimeFormat, "formatRange")?
+            let y = p.vm.arg(a, 1)
+            if x.is_undefined() || y.is_undefined() { fail type_error(mut p, "startDate or endDate cannot be undefined") }
+            let from = date_to_show(mut p, x)?
+            let to = date_to_show(mut p, y)?
+            let pieces = date_pieces_of(mut p, id, from, to)?
+            if f is .FormatRange { p.vm.new_str(pieces.text).value() } else { p.vm.pieces_value(pieces, true) }
+        }
+        .ResolvedOptions => {
+            let id = intl_this(mut p, this, .DateTimeFormat, "resolvedOptions")?
+            let .Date(own) = p.vm.intls.cells[id].data else { return UNDEFINED }
+            let format = own.clone()
+            p.vm.date_options(format).value()
+        }
+    }
+}
+
+/// What `resolvedOptions` answers: the pattern tells what the formatter shows.
+priv fn Vm.date_options(mut vm: Vm, f: DateFormat) -> Object {
+    let o = vm.text_object([
+        ("locale", f.tag.clone()), ("calendar", f.calendar.clone()), ("numberingSystem", f.numbering.clone()),
+        ("timeZone", f.zone.name.clone()),
+    ])
+    let parts = pattern_parts(f.pattern)
+    if (parts.any { x => field_size(x.0) == 4 }) {
+        vm.put_text(o, "hourCycle", HourCycle.name(HourCycle.index(f.cycle)))
+        vm.put(o, "hour12", Value.bool(f.cycle.has_noon()))
+    }
+    if f.date_style.is_none() && f.time_style.is_none() {
+        for (name, letters) in [
+            ("weekday", "Ec"), ("era", "G"), ("year", "y"), ("month", "ML"), ("day", "d"), ("dayPeriod", "B"), ("hour", "hHKk"),
+            ("minute", "m"), ("second", "s"), ("fractionalSecondDigits", "S"), ("timeZoneName", "zOv"),
+        ] {
+            for part in parts {
+                if part.0 == 0 || !letters.contains(std.text.from_scalar(part.0.to_u32())) { continue }
+                if part.0 == 'S' { vm.put(o, name, Value.int(part.1)) } else { vm.put_text(o, name, field_width_name(part.0, part.1)) }
+            }
+        }
+    }
+    if f.date_style is .Some(s) { vm.put_text(o, "dateStyle", DateStyle.name(DateStyle.index(s))) }
+    if f.time_style is .Some(s) { vm.put_text(o, "timeStyle", DateStyle.name(DateStyle.index(s))) }
+    o
+}
+
+/// The option that gives a field of this width.
+priv fn field_width_name(letter: u8, n: u64) -> str {
+    match letter {
+        'z' => if n == 4 { "long" } else { "short" }
+        'O' => if n == 4 { "longOffset" } else { "shortOffset" }
+        'v' => if n == 4 { "longGeneric" } else { "shortGeneric" }
+        'E' | 'c' | 'G' | 'B' => match n { 4 => "long", 5 => "narrow", _ => "short" }
+        _ => match n { 1 => "numeric", 2 => "2-digit", 3 => "short", 4 => "long", _ => "narrow" }
+    }
+}

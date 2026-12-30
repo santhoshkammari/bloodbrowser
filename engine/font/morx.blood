@@ -1,0 +1,181 @@
+/// Shaping as Apple does it: fonts of macOS have the table `morx` where others have `GSUB`. Small machines go over a run, remember in their state
+/// what they saw, and swap, join, reorder or add glyphs.
+/// https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6morx.html
+namespace font
+
+/// The number of a glyph that became a part of another one. It goes once all is done.
+priv const GONE: u32 = 0xFFFF
+/// What every machine knows besides the classes of its font: the end of the run, a glyph without a class, and one that is gone.
+priv const AT_END: u64 = 0
+priv const UNKNOWN: u64 = 1
+priv const IS_GONE: u64 = 2
+priv const NO_TABLE: u64 = 0xFFFF
+
+/// What the kinds of `morx` call themselves.
+priv const REORDER: u64 = 0
+priv const SWAP: u64 = 1
+priv const JOIN: u64 = 2
+priv const SWAP_ALL: u64 = 4
+priv const ADD: u64 = 5
+
+/// How many glyphs in front go to the end, in the other order if that is so, and how many at the end to the front: for each way to reorder.
+priv const ORDERS: [(u64, bool, u64, bool); 16] = [
+    (0, false, 0, false), (1, false, 0, false), (0, false, 1, false), (1, false, 1, false), (2, false, 0, false), (2, true, 0, false), (0, false, 2, false), (0, false, 2, true),
+    (1, false, 2, false), (1, false, 2, true), (2, false, 1, false), (2, true, 1, false), (2, false, 2, false), (2, true, 2, false), (2, false, 2, true), (2, true, 2, true),
+]
+
+/// Goes over a run with all that the font wants of it. `joins`: whether letters may join only because that looks better.
+priv fn transform(d: [u8], joins: bool, down: bool, mut r: Run) {
+    let chain: u64 = 8
+    for _ in 0..std.num.min(u32_at(d, 4), 64) {
+        let (wanted, features) = (u32_at(d, chain), std.num.min(u32_at(d, chain + 8), 1000))
+        for i in 0..features {
+            let at = chain + 16 + 12 * i
+            let (ligatures, common_off) = (1u64, 3u64)
+            if !joins && u16_at(d, at) == ligatures && u16_at(d, at + 2) == common_off { wanted = wanted & u32_at(d, at + 8) | u32_at(d, at + 4) }
+        }
+        let part_ = chain + 16 + 12 * features
+        for _ in 0..std.num.min(u32_at(d, chain + 12), 1000) {
+            let (kind, only) = (u32_at(d, part_ + 4), u32_at(d, part_ + 8))
+            let (is_down, backwards, any_way, by_reading) = (kind & 0x8000_0000 != 0, kind & 0x4000_0000 != 0, kind & 0x2000_0000 != 0, kind & 0x1000_0000 != 0)
+            if wanted & only != 0 && (any_way || is_down == down) {
+                // The run is in the order of reading, and most of these count from left to right.
+                let turns = if by_reading { backwards } else { backwards != r.back }
+                if turns { r.pieces.reverse() }
+                run_machine(d, part_ + 12, kind & 0xFF, mut r)
+                if turns { r.pieces.reverse() }
+            }
+            part_ += u32_at(d, part_)
+        }
+        chain += u32_at(d, chain + 4)
+    }
+    r.pieces.retain { p => p.id != GONE }
+}
+
+/// Runs one machine, whose tables begin at `at`.
+priv fn run_machine(d: [u8], at: u64, kind: u64, mut r: Run) {
+    if kind == SWAP_ALL {
+        if r.steps < r.pieces.len() { return }
+        r.steps -= r.pieces.len().to_u32()
+        for p in mut r.pieces { p.id = swapped(d, at, p.id) }
+        return
+    }
+    let size: u64 = match kind { REORDER => 4, JOIN => 6, SWAP | ADD => 8, _ => return }
+    let (width, classes, rows, entries, more) = (u32_at(d, at), at + u32_at(d, at + 4), at + u32_at(d, at + 8), at + u32_at(d, at + 12), at + u32_at(d, at + 16))
+    let (state, i, first, last) = (0u64, 0u64, 0u64, 0u64)
+    let marked: Option<u64> = .None
+    let stack: Vec<u64> = []
+    while r.steps > 0 {
+        r.steps -= 1
+        let ends = i >= r.pieces.len()
+        let class = if ends { AT_END } else if r.pieces[i].id == GONE { IS_GONE } else { value_of(d, classes, r.pieces[i].id.to_u64()) ?? UNKNOWN }
+        let entry = entries + size * u16_at(d, rows + 2 * (state * width + if class < width { class } else { UNKNOWN }))
+        let (flags, one, two) = (u16_at(d, entry + 2), u16_at(d, entry + 4), u16_at(d, entry + 6))
+        let marks = flags & 0x8000 != 0
+        match kind {
+            REORDER => {
+                if marks { first = i }
+                if flags & 0x2000 != 0 { last = std.num.min(i + 1, r.pieces.len()) }
+                reorder(flags & 15, first, last, mut r)
+            }
+            SWAP => {
+                if one != NO_TABLE && marked is .Some(m) { r.pieces[m].id = swapped(d, more + u32_at(d, more + 4 * one), r.pieces[m].id) }
+                if two != NO_TABLE && !ends { r.pieces[i].id = swapped(d, more + u32_at(d, more + 4 * two), r.pieces[i].id) }
+                if marks && !ends { marked = .Some(i) }
+            }
+            JOIN => {
+                if marks && !ends && (stack.is_empty() || stack[stack.len() - 1] != i) { stack.push(i) }
+                if flags & 0x2000 != 0 { join(d, at, one, mut stack, mut r) }
+            }
+            _ => {
+                let (here, there) = (flags >> 5 & 31, flags & 31)
+                let old = i
+                if two != NO_TABLE && marked is .Some(m) { i += add_glyphs(d, more + 2 * two, there, if flags & 0x400 != 0 { m } else { m + 1 }, m, mut r) }
+                if one != NO_TABLE && !ends {
+                    let n = add_glyphs(d, more + 2 * one, here, if flags & 0x800 != 0 { i } else { i + 1 }, i, mut r)
+                    // What was added isn't looked at, unless the machine stays where it is.
+                    if flags & 0x800 != 0 || flags & 0x4000 == 0 { i += n }
+                }
+                if marks && !ends { marked = .Some(old) }
+            }
+        }
+        if ends { return }
+        state = u16_at(d, entry)
+        if flags & 0x4000 == 0 { i += 1 }
+    }
+}
+
+/// Moves some of the glyphs from `first` to before `last`, in one of the ways of `ORDERS`.
+priv fn reorder(way: u64, first: u64, last: u64, mut r: Run) {
+    let (front, front_turns, back, back_turns) = ORDERS[way]
+    if way == 0 || last < first + front + back { return }
+    r.steps = r.steps.saturating_sub((last - first).to_u32())
+    let all = r.pieces.slice(first, last)
+    let n = all.len()
+    let new: Vec<Piece> = []
+    for k in 0..back { new.push(all[if back_turns { n - 1 - k } else { n - back + k }]) }
+    for k in front..n - back { new.push(all[k]) }
+    for k in 0..front { new.push(all[if front_turns { front - 1 - k } else { k }]) }
+    for k in 0..n { r.pieces[first + k] = new[k] }
+}
+
+/// Makes one glyph of those on the stack, the last one first, as the action with number `action` and those after it say.
+priv fn join(d: [u8], at: u64, action: u64, mut stack: Vec<u64>, mut r: Run) {
+    let (actions, parts, whole) = (at + u32_at(d, at + 16) + 4 * action, at + u32_at(d, at + 20), at + u32_at(d, at + 24))
+    let (sum, k) = (0u64, 0u64)
+    // The glyphs that go into the next one.
+    let used: Vec<u64> = []
+    while stack.len() > 0 && k < MAX_INPUT {
+        let does = u32_at(d, actions + 4 * k)
+        k += 1
+        let i = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        // 30 bits with a sign.
+        let away = does.to_i64() << 34 >> 34
+        sum += u16_at(d, parts + 2 * std.num.max(r.pieces[i].id.to_i64() + away, 0).to_u64())
+        if does & 0xC000_0000 == 0 {
+            used.push(i)
+            continue
+        }
+        r.pieces[i].id = u16_at(d, whole + 2 * sum).to_u32()
+        for u in used {
+            r.pieces[i].at = std.num.min(r.pieces[i].at, r.pieces[u].at)
+            r.pieces[u].id = GONE
+        }
+        used.clear()
+        stack.push(i)
+        if does & 0x8000_0000 != 0 { return }
+    }
+}
+
+/// Puts `n` glyphs from a list into the run in front of the one at `to`. They belong to the character of the one at `of`. Answers how many there were.
+priv fn add_glyphs(d: [u8], list: u64, n: u64, to: u64, of: u64, mut r: Run) -> u64 {
+    if of >= r.pieces.len() || r.pieces.len() + n > MAX_PIECES { return 0 }
+    let like = r.pieces[of]
+    for k in 0..n { r.pieces.insert(to + k, Piece { id: u16_at(d, list + 2 * k).to_u32(), ..like }) catch { NotFound {} => return k } }
+    n
+}
+
+priv fn swapped(d: [u8], at: u64, id: u32) -> u32 {
+    let other = value_of(d, at, id.to_u64()) ?? 0
+    if other == 0 { id } else { other.to_u32() }
+}
+
+/// What a table of values has for a glyph. In each kind they are laid out in another way.
+priv fn value_of(d: [u8], at: u64, glyph: u64) -> Option<u64> {
+    if glyph > 0xFFFF { return .None }
+    let (kind, size, n) = (u16_at(d, at), u16_at(d, at + 2), u16_at(d, at + 4))
+    match kind {
+        0 => .Some(u16_at(d, at + 2 + 2 * glyph))
+        2 | 4 | 6 => {
+            // Each part has its last glyph, its first one and the value, or where the values are, or only a glyph and its value.
+            let part_ = at + 12 + size * first_where(n, { i => u16_at(d, at + 12 + size * i) >= glyph })
+            if part_ >= at + 12 + size * n { return .None }
+            if kind == 6 { return if u16_at(d, part_) == glyph { .Some(u16_at(d, part_ + 2)) } else { .None } }
+            let first = u16_at(d, part_ + 2)
+            if first > glyph { .None } else { .Some(u16_at(d, if kind == 2 { part_ + 4 } else { at + u16_at(d, part_ + 4) + 2 * (glyph - first) })) }
+        }
+        8 => if glyph >= size && glyph < size + n { .Some(u16_at(d, at + 6 + 2 * (glyph - size))) } else { .None }
+        _ => .None
+    }
+}
