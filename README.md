@@ -1,10 +1,50 @@
 # bloodbrowser
 
-The goal is the fastest and smallest browser there is, with every core part written in [Blood](https://blood-lang.org). [`PLAN.md`](PLAN.md) has the targets, today's numbers next to Chrome and the way there.
+**A small, fast browser for everyday use, written in [Blood](https://blood-lang.org).** It opens at once, blocks ads by itself, YouTube's too, and stays out of your way.
 
-It starts from **[Hemoglobin](https://github.com/G-man3207/Hemoglobin) 0.7.3** by Gustaf Ekfeldt, commit `37f513d38859b735dd3e3e11ad94754115b35386` of 30 December 2026. All of its code came in on that day, unchanged. The Git history here says what was changed since. [`HEMOGLOBIN.md`](HEMOGLOBIN.md) is its own README: what it can do, and what it can't yet. The program is still called `hemo`, but counts its versions anew, from 0.1.0 on.
+<img src="docs/assets/bloodbrowser-light.webp" width="49%" alt="The window by day: one slim bar with the address in the middle, and three tabs below it"> <img src="docs/assets/bloodbrowser-dark.webp" width="49%" alt="The same window by night">
 
-The code that bloodbrowser had before is on the branch `old-main`, and its fuller window, tabs and layout on `desktop` and `layout`.
+## Beside Chrome
+
+<!-- numbers -->
+| | bloodbrowser 0.3.0 | Chrome 159.0.8154.112 |
+|---|--:|--:|
+| Open the browser, empty tab ready | **16 ms** | 249 ms |
+| Open it with a page | **34 ms** | 291 ms |
+| Memory, one page | **46 MB** | 420 MB |
+| Memory, 100 tabs | **826 MB** | 1,478 MB |
+| Open it with Google's front page (1) | **189 ms** | 550 ms |
+| Google results after Enter, as installed (1) | 186 ms | **108 ms** |
+| The same with "Offer words while I type" on (1, 2) | **45 ms** | 108 ms |
+| Speedometer 3.1, scripts and pages, more is better | 11.9 | **23.6** |
+| Size of the program | **38 MB** | 433 MB |
+
+Measured on 2026-12-30 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
+<!-- end of numbers -->
+
+1. On a simulated Google with 40 ms there and back and 100 ms for a search, as that computer can't reach the real one.
+2. This setting is off when you install it, as Google then hears what you type before Enter. Chrome has it on, and was measured like that in both rows.
+
+Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
+
+| | bloodbrowser | Chrome |
+|---|---|---|
+| Ads and trackers | Blocked from the start, with a switch for each website | Extensions can |
+| Ads in YouTube's films | Blocked, without an extension. Shorts may still show some | Extensions can |
+| What you type in the address bar | Stays with you until Enter | Goes to Google as you type, unless you turn that off |
+| Window | One slim bar, tabs below it, everything else behind one button. Light, dark, or dark for all websites | Tabs, toolbar and side panel |
+| Search | Google | Any engine |
+| Private windows, passwords, passkeys, history, bookmarks, downloads, find, print, PDF | Yes | Yes |
+| Bookmarks and passwords from another browser | Can be taken over from a file or another browser | Yes |
+| Each website in a locked process of its own | Yes | Yes |
+| Machine code made by websites' scripts | Never: safer, but slower for heavy web apps | Yes, faster |
+| Extensions, sync between devices, translation | No | Yes |
+| Films with copy protection, as on Netflix | No | Yes |
+| Updates | By hand, with each new package | By itself |
+
+**Left out on purpose**, as everyday browsing does without: developer tools, tabs at the side, spaces, pinned tabs, a bar of bookmarks, pages side by side.
+
+**It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
 ## Install
 
@@ -22,6 +62,8 @@ It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line wit
 
 [`docs/releasing.md`](docs/releasing.md) says how a version is made and published, and [`CHANGELOG.md`](CHANGELOG.md) what is new.
 
+## Measure it yourself
+
 Next to your Chrome, with searches on the real Google. It needs `xvfb` and `xdotool`:
 
     sudo apt install xvfb xdotool
@@ -37,7 +79,13 @@ Needs 64-bit Linux, Git, `curl`, Clang 16 or newer and [Blood](https://github.co
 
 The last line prints `Hello`. `./hemo` by itself opens a window. Leave out `--lto thin` for a quicker build and a slower browser. Releases are built with `python3 tools/pack.py out`, which needs clang 20, lld 20, `dpkg-dev` and `squashfs-tools`: it goes by a profile of what runs most, so they are faster.
 
-## Different from Hemoglobin
+## Where it comes from
+
+It starts from **[Hemoglobin](https://github.com/G-man3207/Hemoglobin) 0.7.3** by Gustaf Ekfeldt, commit `37f513d38859b735dd3e3e11ad94754115b35386` of 30 December 2026. All of its code came in on that day, unchanged. The Git history here says what was changed since. [`HEMOGLOBIN.md`](HEMOGLOBIN.md) is its own README: what it can do, and what it can't yet. The program is still called `hemo`, but counts its versions anew, from 0.1.0 on.
+
+The code that bloodbrowser had before is on the branch `old-main`, and its fuller window, tabs and layout on `desktop` and `layout`.
+
+### Different from Hemoglobin
 
 - The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button.
 - There are no developer tools.
