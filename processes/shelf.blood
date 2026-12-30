@@ -1,0 +1,88 @@
+/// The font files of the system that pages show, once for all of them, on Linux. The browser puts each into memory that every page process has a descriptor of, for reading only. A page takes
+/// the file out of there, and what it holds of it is that same memory. No page may write there, and none finds more in there than it could have asked for by name.
+namespace hemo
+
+/// Which descriptor of a page process it is.
+const SHELF: i32 = 5
+/// Smaller files come over the socket, and so do those that don't fit.
+priv const LEAST_SHELVED: u64 = 32 * 1024
+priv const MOST_SHELVED: u64 = 64 * 1024 * 1024
+/// `mmap` goes by pages of that size, and a large piece from `malloc` begins so far into one.
+priv const PIECE: u64 = 4096
+priv const INTO: u64 = 16
+/// More than the heap has free at its end, so that a piece doesn't come from there. Nobody ever writes to it, so it takes no memory.
+priv const BEYOND_HEAP: u64 = 16 * 1024 * 1024
+
+struct Shelf {
+    /// To write, and what pages get.
+    own: i32 = -1
+    lent: i32 = -1
+    size: u64 = 0
+    /// Which files lie there: the path, the time, the part, where, how many bytes, and whether it is a lean one.
+    has: Vec<(str, i64, Option<u32>, u64, u64, bool)> = []
+}
+
+fn Shelf.new() -> Shelf needs { Paper, std.os.Libc } {
+    if !(std.os.target() is .Linux) || Paper.getpagesize().to_u64() != PIECE { return Shelf {} }
+    let own = new_memory() catch { std.os.Errno { .. } => return Shelf {} }
+    let dup_cloexec = 1030i32
+    // Another descriptor of the same can't write if it was opened for that. It must not be one of those that pages know theirs by.
+    let lent = try {
+        let fd = std.os.open("/proc/self/fd/$own", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        let raw = std.os.into_raw(move fd)
+        defer std.sys.close_raw(raw)
+        std.os.Libc.fcntl(raw, dup_cloexec, SHELF + 1)?
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.close_raw(own)
+            return Shelf {}
+        }
+    }
+    Shelf { own, lent }
+}
+
+/// Where a file lies and how large it is, and whether it is a lean one.
+fn Shelf.find(s: Shelf, f: FontFile) -> Option<(u64, u64, bool)> {
+    let i = s.has.find_index({ x => x.0 == f.path && x.1 == f.modified && x.2 == f.part }) ?? return .None
+    .Some((s.has[i].3, s.has[i].4, s.has[i].5))
+}
+
+/// Puts a file there, and answers where, if there is room.
+fn Shelf.put(mut s: Shelf, f: FontFile, data: [u8], is_lean: bool) -> Option<u64> needs { std.os.Libc } {
+    let from = (s.size + PIECE - 1) / PIECE * PIECE + INTO
+    if s.own < 0 || data.len() < LEAST_SHELVED || from + data.len() > MOST_SHELVED { return .None }
+    let done = try {
+        std.os.write_raw_all(s.own, Vec.filled<u8>(from - s.size, 0))?
+        std.os.write_raw_all(s.own, data)?
+    }
+    if done is .Err(_) {
+        // Nobody knows how much came.
+        s.size = MOST_SHELVED
+        return .None
+    }
+    s.size = from + data.len()
+    s.has.push((f.path.clone(), f.modified, f.part, from, data.len(), is_lean))
+    .Some(from)
+}
+
+/// In a page: a file from there. Its whole pieces are the memory of the shelf itself. Should somebody write to it, or give it back, it is like any other memory.
+fn take_shelved(from: u64, size: u64, threads: bool, fd: i32 = SHELF) -> Vec<u8> needs { Paper, Jail } {
+    let (only_read, read_and_write, shared, private_and_there) = (1i32, 3i32, 1i32, 0x12i32)
+    let all = Paper.mmap(0, from + size, only_read, shared, fd, 0)
+    if all == std.u64.MAX { return [] }
+    let (data, some) = (by_itself(threads, { => Vec.with_capacity<u8>(size + BEYOND_HEAP) }), Vec.filled<u8>(1 << 16, 0))
+    while data.len() < size {
+        let n = std.num.min(size - data.len(), some.len())
+        let _ = Paper.load(mut some, all + from + data.len(), n)
+        data.push_bytes(some[..n])
+    }
+    let _ = Paper.munmap(all, from + size)
+    let at = Paper.load(mut data, all, 0)
+    // The C library notes in front of a piece whether it lies by itself. In the heap others would get that memory after us, and `rest_heap` takes it for empty.
+    let _ = Paper.load(mut some, at - 8, 1)
+    let whole = (from % PIECE + size) / PIECE * PIECE
+    if some[0] & 2 != 0 && at % PIECE == from % PIECE && whole > PIECE {
+        let _ = Paper.mmap(at - at % PIECE + PIECE, whole - PIECE, read_and_write, private_and_there, fd, (from / PIECE * PIECE + PIECE).to_i64())
+    }
+    data
+}
