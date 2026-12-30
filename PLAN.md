@@ -121,8 +121,9 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | 7 | Always there | A small process without a window waits and opens one at once. The user can switch it off | 1 MB of its own while it waits, `drawn` in 5 ms |
 | 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays unless a way with machine code is judged no less safe | Speedometer 3.1: 20 |
 | 9 (looked at, 0.3.0) | Others' Blood code | "chekc for blood based anyone did for us". See below: no engine comes in. The time goes to other places than the loop that they make faster | |
-| 10 (done on stand-in pages, 0.3.0) | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's. The real test is on a laptop |
+| 10 (done, 0.3.0) | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's, and none on the real one on Santhosh's laptop (31 December 2026) |
 | 11 | Only what everyday browsing needs | Features that nobody misses leave, those first that cost start time or memory. Gone with 0.3.0: the toolbar as a website, the developer tools | Numbers with each version in `CHANGELOG.md` |
+| 12 (after the memory work of 0.4.0) | Faster paths for scripts | From [pull request 826 of blood-browser](https://github.com/context-dot-dev/blood-browser/pull/826), another browser in Blood. See "Faster paths for scripts" below | Speedometer 3.1: more than 11.9, with each path measured by itself |
 
 ## Script engines in Blood by others
 
@@ -145,6 +146,16 @@ Looked at on 30 December 2026. Times are over the 28 small programs that bloodjs
 - It would help less than it seems. In Speedometer 3.1 the loop of the interpreter takes 28% of the time, everything of the script engine together 51%, memory 12%, styles 7%, painting 6% and layout 6%. If that loop took no time at all the score would go from 10.8 to 15. Six times as fast makes it 14.
 
 **So the time is better spent on the other 72%:** memory for short-lived objects, the collector, and the copies of whole pages when a script goes from one frame to another (`turn_to`, 2.4%).
+
+## Faster paths for scripts
+
+Santhosh sent [pull request 826 of blood-browser](https://github.com/context-dot-dev/blood-browser/pull/826): "Might help. Keep in plan". It was read, commit `e00b25f`, and not run yet. It is under the MIT License, which lets its parts come in with credit.
+
+1. **First what needs no machine code**, as that leaves the sandbox of a page as it is: its paths for JSON, regular expressions and chains of array methods, for the width of an inline box in CSS, and for reads of `offsetWidth`. Each is measured on Speedometer and on scripts of real pages, and only what wins comes in. Its commits also mend wrong results in these paths, so its tests come along.
+2. **Then its machine code**, against the reason why bloodjs stayed out: `processes/sandbox.blood` ends a page that asks for memory which can run. This one is narrower. Only hot loops with numbers and callbacks of arrays are compiled, from a fixed list of at most 56 operations that is checked first, and memory is written once and then only read and run. Its own notes say that this "does not make untrusted content safe".
+   - If it needs the sandbox loosened, it stays out, and the reason is written here.
+   - One way to look at: another process, as locked in as the page, makes the code, and the page only gets it to read and run. The kernel would have to let a page map such memory, but still never write to it. What that costs in memory and start time is to be measured, and Santhosh hears of it before it ships.
+   - The part that writes the machine code is 1,860 lines of C there. Here it would be written in Blood.
 
 ## Only Blood
 
