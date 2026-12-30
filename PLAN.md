@@ -120,9 +120,31 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | 6 | Pages that start ready | A page process is a copy of one that has set itself up already, and shares its memory | A page in 20 ms, a simple awake one in 5 MB |
 | 7 | Always there | A small process without a window waits and opens one at once. The user can switch it off | 1 MB of its own while it waits, `drawn` in 5 ms |
 | 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays unless a way with machine code is judged no less safe | Speedometer 3.1: 20 |
-| 9 | Others' Blood code | "chekc for blood based anyone did for us". JavaScript engines and other parts written in Blood by others: each is measured here against ours, with its licence and how safe it is. Only what wins on real pages and passes the tests comes in, with credit | Beside our own number for each, in this file |
+| 9 (looked at, 0.3.0) | Others' Blood code | "chekc for blood based anyone did for us". See below: no engine comes in. The time goes to other places than the loop that they make faster | |
 | 10 (done on stand-in pages, 0.3.0) | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's. The real test is on a laptop |
 | 11 | Only what everyday browsing needs | Features that nobody misses leave, those first that cost start time or memory. Gone with 0.3.0: the toolbar as a website, the developer tools | Numbers with each version in `CHANGELOG.md` |
+
+## Script engines in Blood by others
+
+Looked at on 30 December 2026. Times are over the 28 small programs that bloodjs brings along, next to ours on the same computer, less is better. `bench/results/scripts-2026-12-30`.
+
+| | License | Time, ours = 1 | What it says of itself |
+|---|---|--:|---|
+| Ours, an interpreter | GPL-3.0 | **1.00** | |
+| [bloodjs](https://github.com/bona-sh/bloodjs) `b97ce149`, interpreter | MIT | 0.97 | 74.6% of Test262. "Use the portable VM for untrusted code" |
+| bloodjs, machine code | MIT | **0.15** | Its makers don't want it to run scripts that nobody trusts |
+| [v8-blood](https://github.com/yvescomputer/v8-blood) `4ea6687`, machine code | BSD-3-Clause | not measured here | A port of V8, on a level with Node in small programs, 1.5 to 2 times slower in real libraries. No `Intl`, no WebAssembly. "Don't give it code you don't trust" |
+| [ichor](https://github.com/terror/ichor) `7e2d45b`, machine code | CC0-1.0 | not measured here | All of Test262. For Blood 0.0.19 |
+| Node 24 | | 0.21 | |
+| Node 24 without machine code | | 1.16 | |
+
+**None of them comes in.**
+
+- As an interpreter ours is as fast as theirs, and as fast as V8's.
+- Machine code would need what the kernel forbids to a page today: memory that is written and then runs. `processes/sandbox.blood` ends a page that asks for it. To allow that is less safe than now, and all of these say that they aren't made for scripts of strangers.
+- It would help less than it seems. In Speedometer 3.1 the loop of the interpreter takes 28% of the time, everything of the script engine together 51%, memory 12%, styles 7%, painting 6% and layout 6%. If that loop took no time at all the score would go from 10.8 to 15. Six times as fast makes it 14.
+
+**So the time is better spent on the other 72%:** memory for short-lived objects, the collector, and the copies of whole pages when a script goes from one frame to another (`turn_to`, 2.4%).
 
 ## Only Blood
 
