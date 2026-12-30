@@ -75,11 +75,11 @@ From Enter until the results have painted, typed at 90 ms for each key with 300 
 | Another search | 193 ms (187 to 219) | like 0.1.0, not raced | **44 ms** (38 to 46) | 73 ms (69 to 78) |
 | Start with Google's front page | 187 ms (179 to 200) | like 0.1.0, not raced | | 489 ms (471 to 516) |
 
-With that setting off, Google hears nothing before Enter, and 140 of the 204 ms are waiting for its answer. Chrome has it on unless told otherwise. An earlier race had Chrome slower, as the page it got then wasn't Google to it.
+With that setting off, Google hears nothing before Enter, and 140 of the 204 ms are waiting for its answer. It is on from the start since 0.4.0, as in Chrome. An earlier race had Chrome slower, as the page it got then wasn't Google to it.
 
 On your computer, with the real one:
 
-    sudo python3 bench/race.py --user $USER --only search --settle 6 --guess --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
+    sudo python3 bench/race.py --user $USER --only search --settle 6 --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
 
 ### Stages
 

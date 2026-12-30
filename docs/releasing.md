@@ -15,8 +15,8 @@ In one pull request:
        sudo python3 bench/race.py --user $USER --out $O --only start,memory,tabs --runs 12 $B
        sudo python3 bench/race.py --user $USER --out $O --only scripts --iterations 5 --speedometer FOLDER $B
        G="--user $USER --only search --runs 8 --gap 0.2 --settle 6 --front 2277cc --settings $(cat KEY-HASH)"
-       sudo python3 bench/race.py $G --out $O/search-off --searches front,new,again $B
-       sudo python3 bench/race.py $G --out $O/search-on --searches new,again --guess $B
+       sudo python3 bench/race.py $G --out $O/search-off --searches front,new,again --guess off $B
+       sudo python3 bench/race.py $G --out $O/search-on --searches new,again --guess on $B
        python3 bench/table.py
 
    The two about searches need the simulated Google: the first lines of `bench/searchlike.mjs` say how to start it, and
