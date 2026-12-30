@@ -1,0 +1,111 @@
+/// One page of a website packs the next (RFC 9842, Compression Dictionary Transport). Two pages of results have their styles and scripts in common, so the second one comes as what is
+/// new in it. A server says which pages a page may stand for, and packs what follows with Brotli as if that had been in front.
+///
+/// Only pages that a tab goes to take part, over `https:`, and each only for its own website and user. They are in memory alone, and go with everything else that is kept of a website:
+/// that somebody has one would let its server know them again.
+namespace hemo.net
+
+priv struct OlderPage {
+    /// `Document.owner`, and the origin that it came from.
+    owner: str
+    origin: str
+    /// The addresses that it is for: `path_fits`.
+    fits: str
+    /// What its server calls it.
+    id: str
+    /// Seconds since 1970, and how the server knows it: its hash.
+    until: i64
+    hash: Vec<u8>
+    page: Vec<u8>
+}
+
+/// All together are held for as long as the browser runs, so there are few.
+priv const MOST_OLDER: u64 = 3
+priv const MAX_OLDER: u64 = 1024 * 1024
+/// `dcb`: four bytes, the hash of the older page, and Brotli.
+const DCB: [u8; 4] = [0xFF, 0x44, 0x43, 0x42]
+
+/// Whether a request is one of those that such pages are for.
+fn Quest.may_have_older(q: Quest) -> bool { q.opens_safely() && q.method == "GET" && !q.sets("Range") }
+
+/// What the request says of the page that we have, if any fits, and the page.
+fn Net.older_for(n: Net, q: Quest, owner: str, now: i64) -> Option<(Vec<(str, str)>, Vec<u8>, Vec<u8>)> {
+    if !q.may_have_older() { return .None }
+    let (origin, goal) = (q.to.origin(), target_of(q.to))
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache.older.retain({ x => x.until > now })
+        let best: Option<u64> = .None
+        for i in 0..s.cache.older.len() {
+            let x: view OlderPage = s.cache.older[i]
+            // The longest one is for just these, and of two alike the later one is the better.
+            if x.owner == owner && x.origin == origin && path_fits(x.fits, goal) && (best is .None || best is .Some(b) && x.fits.len() >= s.cache.older[b].fits.len()) { best = .Some(i) }
+        }
+        let x: view OlderPage = s.cache.older[best ?? return .None]
+        let says: Vec<(str, str)> = [("Available-Dictionary", ":${std.enc.base64_str(x.hash, .Standard)}:")]
+        if x.id != "" { says.push(("Dictionary-ID", "\"${x.id}\"")) }
+        .Some((says, x.hash.clone(), x.page.clone()))
+    })
+}
+
+/// The addresses that this answer may stand for, and its name, if its server wants that and we can.
+fn stands_for(q: Quest, a: Answer, now: i64) -> Option<(str, str, i64)> {
+    if !q.may_have_older() || a.status != 200 || has_directive(a, "no-store") { return .None }
+    let said = header(a.headers, "use-as-dictionary") ?? return .None
+    let fits = said_as(said, "match") ?? return .None
+    let kinds = list_as(said, "match-dest")
+    if !kinds.is_empty() && !kinds.contains("document") { return .None }
+    if type_of(said) != "raw" { return .None }
+    let long = std.num.parse_u64(directive(a, "max-age") ?? "") ?? return .None
+    // Rules with names and groups are for scripts. None of these may have any by the standard.
+    if long == 0 || !fits.starts_with("/") || ["(", ")", "{", "}", ":", "+", "\\"].any({ c => fits.contains(c) }) { return .None }
+    .Some((fits, said_as(said, "id") ?? "", now + std.num.min(long, YEAR.to_u64()).to_i64()))
+}
+
+fn Net.keep_older(n: Net, owner: str, origin: str, how: (str, str, i64), move page: Vec<u8>) {
+    if page.is_empty() || page.len() > MAX_OLDER { return }
+    let new = OlderPage { owner: owner.clone(), origin: origin.clone(), fits: how.0.clone(), id: how.1.clone(), until: how.2, hash: std.crypto.sha256(page).to_vec(), page: move page }
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache.older.retain({ x => !(x.owner == new.owner && x.origin == new.origin && x.fits == new.fits) })
+        while s.cache.older.len() >= MOST_OLDER { let _ = s.cache.older.try_remove(0) }
+        s.cache.older.push(move new)
+    })
+}
+
+/// Whether an address is one of those: `*` stands for anything. Without a question mark of its own it doesn't matter what is asked there.
+priv fn path_fits(fits: str, goal: str) -> bool { is_like(if fits.contains("?") { goal.clone() } else { goal.split("?")[0].clone() }, fits) }
+
+/// The members of a dictionary of Structured Fields (RFC 9651), each as it stands there.
+priv fn members(said: str) -> Vec<(str, str)> {
+    let (out, quoted, from): (Vec<(str, str)>, bool, u64) = ([], false, 0)
+    let text = "$said,"
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' && (i == 0 || text.byte(i - 1) != '\\') { quoted = !quoted }
+        if c != ',' || quoted { continue }
+        let (name, value) = (text[from..i].trim(), "")
+        if (try name.find("=")) is .Ok(k) { value = name[k + 1..].trim(); name = name[..k].trim() }
+        out.push((std.text.lower(name), value))
+        from = i + 1
+    }
+    out
+}
+
+/// A member that is a text.
+priv fn said_as(said: str, name: str) -> Option<str> {
+    for (key, value) in members(said) {
+        if key == name && value.len() >= 2 && value.starts_with("\"") { return .Some(value.split("\"")[1].clone()) }
+    }
+    .None
+}
+
+/// One that is a list of texts: `("document" "frame")`.
+priv fn list_as(said: str, name: str) -> Vec<str> {
+    for (key, value) in members(said) { if key == name { return [x.replace("\"", "") for x in value.replace("(", "").replace(")", "").split_whitespace()] } }
+    []
+}
+
+/// `type=raw`, which it is without a word.
+priv fn type_of(said: str) -> str {
+    for (key, value) in members(said) { if key == "type" { return value.clone() } }
+    "raw"
+}

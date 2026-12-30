@@ -2,6 +2,10 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.4.0, 2027-01-01
+
+- A second search on Google takes a third fewer bytes: the results before it stand for what both have in common, as in Chrome. That helps most on a slow line.
+
 ## 0.3.0, 2026-12-31
 
 - A new window: one calm bar with a rounded address field in the middle, and tabs below it once there are two. All else is behind one button. It is light or dark as your system is. The browser draws it itself, in Blood; before, it was a website with a process of its own.
