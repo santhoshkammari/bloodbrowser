@@ -1,0 +1,130 @@
+/// Page processes that start ready, on Linux. A page that nobody has asked for anything yet is the same each time: it takes 12 ms to make and 3 MB to keep. So one process, the mother, makes it once
+/// and then only waits. For a new page she makes a copy of herself. All of them have that memory together, until one writes to a piece of it. She reads only what the browser says, and nothing of any
+/// website, and the copy locks itself in before it reads anything at all.
+namespace hemo
+
+/// How she is started.
+const MOTHER: str = "--pages"
+/// What there is of what a page gets besides its socket and the pipe for its last words.
+priv const HAS: [(u8, i32); 3] = [(1, SHEET), (2, TRAYS), (4, SHELF)]
+/// Where in the block the parts of a message with descriptors are, and how large it is.
+priv const ENDS_AT: u64 = 128
+priv const NOTE_AT: u64 = 512
+priv const BLOCK: u64 = 4096
+
+/// Memory for `pass` and `take_passed`.
+fn new_block() -> u64 needs { Paper } {
+    let (read_and_write, private_and_empty) = (3i32, 0x22i32)
+    Paper.mmap(0, BLOCK, read_and_write, private_and_empty, -1, 0)
+}
+
+/// Fills in what the kernel reads of a message with one byte and room for so many descriptors.
+priv fn lay_out(block: u64, count: u64) needs { Paper } {
+    let head = std.bytes.Bytes.new()
+    for x in [0u64, 0, block + 64, 1, block + ENDS_AT, (16 + count * 4 + 7) / 8 * 8, 0, 0, block + NOTE_AT, 1] { head.push_u64_le(x) }
+    let _ = Paper.put_bytes(block, head.view_of(), head.len())
+}
+
+/// Sends a byte and descriptors that go with it.
+priv fn pass(fd: i32, block: u64, note: u8, ends: [i32]) -> bool needs { Paper } {
+    lay_out(block, ends.len())
+    let beside = std.bytes.Bytes.new()
+    beside.push_u64_le(16 + ends.len() * 4)
+    for x in [1u32, 1] { beside.push_u32_le(x) }
+    for x in ends { beside.push_u32_le(x.cast_unsigned()) }
+    let _ = Paper.put_bytes(block + ENDS_AT, beside.view_of(), beside.len())
+    let _ = Paper.put_bytes(block + NOTE_AT, [note], 1)
+    let no_signal = 0x4000i32
+    (try Paper.sendmsg(fd, block, no_signal)) is .Ok(1)
+}
+
+/// Waits for that. Nothing when the other one is gone.
+priv fn take_passed(fd: i32, block: u64) -> Option<(u8, Vec<i32>)> needs { Paper } {
+    let most = 2 + HAS.len()
+    lay_out(block, most)
+    let close_on_exec = 0x4000_0000i32
+    while true {
+        let n = Paper.recvmsg(fd, block, close_on_exec) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if n != 1 { return .None }
+        break
+    }
+    let all = Vec.filled<u8>(NOTE_AT + 1, 0)
+    let _ = Paper.load(mut all, block, NOTE_AT + 1)
+    let size = std.bytes.load_u64_le(all, ENDS_AT)
+    if std.bytes.load_u64_le(all, 40) < 16 || size < 16 || size > 16 + most * 4 { return .None }
+    .Some((all[NOTE_AT], [std.bytes.load_u32_le(all, ENDS_AT + 16 + i * 4).cast_signed() for i in 0..(size - 16) / 4]))
+}
+
+/// The process that `Browser.start_mother` starts. Answers the exit status, of a copy too.
+fn mother_main() -> u8 needs { Jail, Seatbelt, Win32, Com, Paper, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+    let (block, made) = (new_block(), BlankPage.new())
+    while take_passed(0, block) is .Some((has, ends)) {
+        // As if the browser had started it itself, which also hears how it ends.
+        let (clone, as_a_sister) = (here((56, 220)).to_i64(), 0x8000u64 | 17)
+        let child = Jail.syscall(clone, as_a_sister, 0, 0, 0, 0)
+        if child == 0 {
+            take_places(has, ends)
+            be_first_to_go()
+            return page_main("", "", .Some(move made))
+        }
+        for x in ends { std.sys.close_raw(x) }
+        let said = std.bytes.Bytes.new()
+        said.push_u32_le(std.num.max(child, 0).to_u32())
+        if (try std.os.write_raw_all(0, said.view_of())) is .Err(_) { break }
+    }
+    0
+}
+
+/// Puts the descriptors where a page looks for them. First out of the way, as each can have the number of another.
+priv fn take_places(has: u8, ends: Vec<i32>) needs { Jail, std.os.Libc } {
+    let dup = 0i32
+    let places: Vec<i32> = [1, 2]
+    for (bit, place) in HAS { if has & bit != 0 { places.push(place) } }
+    let away: Vec<i32> = [std.os.Libc.fcntl(x, dup, 16) catch { std.os.Errno { .. } => -1 } for x in ends]
+    for x in ends { std.sys.close_raw(x) }
+    for i in 0..std.num.min(away.len(), places.len()) { let _ = Jail.dup2(away[i], places[i]) }
+    let _ = Jail.dup2(1, 0)
+    for x in away { std.sys.close_raw(x) }
+}
+
+/// Has the mother make a page process. Nothing if she can't: then nobody needs her any more.
+fn Process.bear(c: Process, block: u64, sheet: i32, trays: i32, shelf: i32) -> Option<Process> needs { std.os.Libc, std.sys.ProcSys, Sockets, Paper } {
+    let (fd, child_fd) = new_line() catch { std.os.Errno { .. } => return .None }
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let pid = try {
+        let _ = std.sys.ProcSys.pipe(mut pipe)?
+        for end in [pipe.read, pipe.write] { std.sys.close_on_exec(end)? }
+        for end in [fd, pipe.read, pipe.write] { set_nonblocking(end)? }
+        let has = 0u8
+        let ends: Vec<i32> = [child_fd, pipe.write]
+        for (x, (bit, _)) in [(sheet, HAS[0]), (trays, HAS[1]), (shelf, HAS[2])] {
+            if x >= 0 {
+                has |= bit
+                ends.push(x)
+            }
+        }
+        if !pass(c.fd, block, has, ends) { fail std.os.Errno { code: std.os.EPIPE } }
+        let said = std.bytes.Bytes.new()
+        let some = [0u8; 4]
+        while said.len() < 4 {
+            // She is at it for a millisecond, or 20 if she has just been started. The window must not wait for one who never answers.
+            let batch = std.os.poll_batch(c.fd, std.os.POLLIN)
+            let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 2000) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+            if ready < 1 { fail std.os.Errno { code: std.os.EPIPE } }
+            let n = std.sys.read_raw(c.fd, mut some[..])?
+            if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+            said.push_bytes(some[..n])
+        }
+        std.bytes.load_u32_le(said.view_of(), 0).to_i32()
+    } catch {
+        std.os.Errno { .. } => 0
+    }
+    std.sys.close_raw(child_fd)
+    if pipe.write >= 0 { std.sys.close_raw(pipe.write) }
+    if pid <= 0 {
+        std.sys.close_raw(fd)
+        if pipe.read >= 0 { std.sys.close_raw(pipe.read) }
+        return .None
+    }
+    .Some(Process { pid, fd, errors: pipe.read, inbox: std.bytes.Bytes.new(), outbox: std.buf.new<u8>(), sent: 0 })
+}
