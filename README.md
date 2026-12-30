@@ -8,18 +8,24 @@ The code that bloodbrowser had before is on the branch `old-main`, and its fulle
 
 ## Install
 
-For Linux on x86-64 with glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35 and newer) and a processor with AVX2. Get the newest `bloodbrowser-linux-x86_64.tar.gz` from the [releases](https://github.com/santhoshkammari/bloodbrowser/releases) while signed in to GitHub, as this repository is private. Then:
+For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the files from the [releases](https://github.com/santhoshkammari/bloodbrowser/releases) while signed in to GitHub, as this repository is private.
 
-    mkdir -p ~/.local
-    tar -xzf bloodbrowser-linux-x86_64.tar.gz -C ~/.local
-    ~/.local/bin/hemo
+**Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-Desktops find it as "bloodbrowser" after the next sign-in. A newer one goes over it with the same lines; your profile stays. Or take `bloodbrowser-x86_64.AppImage`, one file that runs as it is after `chmod +x`. To take it away: `rm ~/.local/bin/hemo ~/.local/share/applications/hemoglobin.desktop`.
+    sudo apt install ./bloodbrowser_0.3.0_amd64.deb
+
+It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
+
+    rm ~/.local/bin/hemo ~/.local/share/applications/hemoglobin.desktop
+
+**Any other Linux:** `tar -xzf bloodbrowser-linux-x86_64.tar.gz -C ~/.local`, then `~/.local/bin/hemo`. Or `bloodbrowser-x86_64.AppImage`, one file that runs as it is after `chmod +x`.
+
+[`docs/releasing.md`](docs/releasing.md) says how a version is made and published, and [`CHANGELOG.md`](CHANGELOG.md) what is new.
 
 Next to your Chrome, with searches on the real Google. It needs `xvfb` and `xdotool`:
 
     sudo apt install xvfb xdotool
-    sudo python3 ~/.local/share/doc/hemoglobin/race.py --user $USER --only start,search --settle 6 --guess --out race hemo=$HOME/.local/bin/hemo chrome=/usr/bin/google-chrome
+    sudo python3 /usr/share/doc/bloodbrowser/race.py --user $USER --only start,search --settle 6 --guess --out race hemo=/usr/bin/hemo chrome=/usr/bin/google-chrome
 
 ## Build
 
@@ -29,11 +35,14 @@ Needs 64-bit Linux, Git, `curl`, Clang 16 or newer and [Blood](https://github.co
     blood build hemo.main --lto thin -o ./hemo
     ./hemo --once open "data:text/html,Hello"
 
-The last line prints `Hello`. `./hemo` by itself opens a window. Leave out `--lto thin` for a quicker build and a slower browser. Releases are built with `python3 tools/pack.py out`, which needs clang 20, lld 20 and `squashfs-tools`: it goes by a profile of what runs most, so they are faster.
+The last line prints `Hello`. `./hemo` by itself opens a window. Leave out `--lto thin` for a quicker build and a slower browser. Releases are built with `python3 tools/pack.py out`, which needs clang 20, lld 20, `dpkg-dev` and `squashfs-tools`: it goes by a profile of what runs most, so they are faster.
 
 ## Different from Hemoglobin
 
-- Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push.
+- The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button.
+- There are no developer tools.
+- Films on YouTube come without ads: `adblock/films.blood`. Its answers name the ads of a film in a few fields of JSON, and those get another name on their way to the page. The [lists of uBlock Origin](https://github.com/uBlockOrigin/uAssets), which Brave builds on, showed which ones; no code or list of theirs is in here.
+- Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push. The one that makes releases runs only for a tag or when somebody presses its button.
 - It never offers an update, and asks nobody for one. Hemoglobin's own releases would have taken the place of this program. Once bloodbrowser has releases, `RELEASES` and `RELEASE_KEYS` in `browser/newer.blood` say where they are and who signs them.
 - Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Nothing you type goes there before Enter, unless you turn on "Offer words while I type" in the settings: then Google hears what you type, as in Chrome, and when what you typed is a likely search, its results are there before you press Enter. A private window connects only when you search.
 - "Report" on a page that crashed opens the issues of bloodbrowser, not those of Hemoglobin.

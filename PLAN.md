@@ -30,6 +30,21 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.3.0
+
+The window is drawn in Blood. The same computer on the same evening, the middle of 12 starts (8 beside Chrome), 3 runs for memory, one for the tabs and for Speedometer: `bench/results/0.3.0`.
+
+| | 0.3.0 | 0.2.0 | Chrome |
+|---|--:|--:|--:|
+| Empty tab with its bar, later start | **17 ms** | 63 ms | 337 ms |
+| Page on the screen, later start | **37 ms** | 43 ms | 332 ms |
+| First pixel of the window, later start with a page | 13 ms | 14 ms | 233 ms |
+| Memory, empty tab | **45 MB** | 58 MB | 454 MB |
+| Memory, one page | **46 MB** | 62 MB | 419 MB |
+| 100 tabs, all awake | **831 MB** | 1,047 MB | 1,482 MB |
+| 100 tabs, 99 asleep | **53 MB** | 68 MB | 1,488 MB |
+| Speedometer 3.1, 5 rounds, more is better | 10.8 | 10.7 | not run again |
+
 ## Google first
 
 "get to the chores of how chrome aka chromium all rednre up the google faster. ( we for now support google only defaut enginer). build deeply core level blood to that ." So this comes before the stages 2 to 8 below.
@@ -81,15 +96,14 @@ On your computer, with the real one:
 
 | Target | Today | Can it hold as worded? | The closest that can, and how we measure it |
 |---|---|---|---|
-| Opens in 5 ms | 13 ms to the first pixel, 42 ms to a page | The window yes, or nearly: an empty one takes 6.5 ms. A page from the internet no, as one answer from a server takes 10 to 100 ms | The window with its toolbar in 8 ms, and in 5 ms with stage 7. A page from this computer in 20 ms. `window`, `drawn` and `page` in `bench/race.py` |
-| 1 MB of memory | 68 MB | Not with a window: a picture of 1280 x 860 with 4 bytes a pixel is 4.4 MB by itself, and 1920 x 1080 is 8.3 MB. Even the empty `window` takes 9 MB, nearly all of it two such pictures | 1 MB of its own while no window is open. With an empty tab 10 MB, pictures included |
-| 100 tabs in 5 MB | 1,068 MB awake. Asleep the 99 others cost **4.7 MB together** | Awake no: that would be 50 KB for each, less than the text and styles of most pages. Asleep **yes, today**, but only after a new start | Any 99 tabs that nobody looks at cost 5 MB together. The one in front costs what its page needs |
+| Opens in 5 ms | 13 ms to the first pixel, 17 ms to an empty tab, 37 ms to a page | The window yes, or nearly: an empty one takes 6.5 ms. A page from the internet no, as one answer from a server takes 10 to 100 ms | The window with its toolbar in 8 ms, and in 5 ms with stage 7. A page from this computer in 20 ms. `window`, `drawn` and `page` in `bench/race.py` |
+| 1 MB of memory | 45 MB | Not with a window: a picture of 1280 x 860 with 4 bytes a pixel is 4.4 MB by itself, and 1920 x 1080 is 8.3 MB. Even the empty `window` takes 9 MB, nearly all of it two such pictures | 1 MB of its own while no window is open. With an empty tab 10 MB, pictures included |
+| 100 tabs in 5 MB | 831 MB awake. Asleep the 99 others cost **4.7 MB together** | Awake no: that would be 50 KB for each, less than the text and styles of most pages. Asleep **yes, today**, but only after a new start | Any 99 tabs that nobody looks at cost 5 MB together. The one in front costs what its page needs |
 
 ## Where the time and the memory go
 
-- **The toolbar and the empty tab are a website.** `ui/interface.blood` is 266 KB of HTML, CSS and JavaScript in one text. A page process reads it, runs its scripts and lays it out before anything of it shows. Of the 55 ms until an empty tab, about 40 are waiting for that process (measured with `strace`, which makes all of it slower but keeps the shares).
-- **Four processes for one tab:** the browser with 17 MB, and three page processes with 51 to 57 MB: the toolbar, the page, and a spare one for the next tab (`keep_spare` in `browser/browser.blood`).
-- **Tabs behind the front one keep their picture:** about 340 of the 1,068 MB, 3.4 MB for each tab, for something that nobody sees.
+- **Three processes for one tab:** the browser with about 20 MB, the page, and a spare one for the next tab (`keep_spare` in `browser/browser.blood`). An empty tab has a page process too, though the browser draws it.
+- **Tabs behind the front one keep their picture** as it is for 30 seconds, and the last ones up to 74 MB together, so that going back to them takes no time. After that it is packed: `browser/packed.blood`.
 - **Tabs fall asleep only when the computer runs out of memory**, and only after ten minutes (`browser/room.blood`). The way to sleep and wake is there already.
 
 ## Stages
@@ -99,19 +113,21 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | | Stage | What | Number to hit |
 |---|---|---|---|
 | 1 (done) | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
-| 2 | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
+| 2 (done, 0.3.0) | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
 | 3 | Tabs that sleep | Hidden tabs give back their picture right away. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
-| 4 | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
+| 4 (done, 0.3.0) | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
 | 5 | Nothing in advance | No spare page until there was time for it, and nothing read or asked before the first picture that it doesn't need | `window` in 8 ms, an empty tab in 25 MB |
 | 6 | Pages that start ready | A page process is a copy of one that has set itself up already, and shares its memory | A page in 20 ms, a simple awake one in 5 MB |
 | 7 | Always there | A small process without a window waits and opens one at once. The user can switch it off | 1 MB of its own while it waits, `drawn` in 5 ms |
-| 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays | Speedometer 3.1: 20 |
+| 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays unless a way with machine code is judged no less safe | Speedometer 3.1: 20 |
+| 9 | Others' Blood code | "chekc for blood based anyone did for us". JavaScript engines and other parts written in Blood by others: each is measured here against ours, with its licence and how safe it is. Only what wins on real pages and passes the tests comes in, with credit | Beside our own number for each, in this file |
+| 10 (done on stand-in pages, 0.3.0) | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's. The real test is on a laptop |
+| 11 | Only what everyday browsing needs | Features that nobody misses leave, those first that cost start time or memory. Gone with 0.3.0: the toolbar as a website, the developer tools | Numbers with each version in `CHANGELOG.md` |
 
 ## Only Blood
 
 | Not Blood today | Where | What to do |
 |---|---|---|
-| HTML, CSS and JavaScript of the toolbar, menus and settings | `ui/interface.blood`, `ui/tools.blood` | Stages 2 and 4 |
 | `stack.c`, two lines for the linker of Windows | `package.blood`, Windows only | Not in the Linux program. Goes when Blood has words for it, or with Windows |
 | The C library of the system, called by name | the list `ffi` in `package.blood` | It stays the door to Linux. Those that only copy memory or start threads can go. Whether Blood can do without it entirely is still to be looked up |
 | Scripts for making tables, packing and testing: Python, shell, JavaScript, Swift | `tools/`, `.github/`, `bench/` | Not part of the program. Port those that we use |

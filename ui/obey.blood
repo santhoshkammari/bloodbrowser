@@ -1,0 +1,1435 @@
+/// What the user does with our own parts of the window, and what comes of that. `Shell.refresh` draws them.
+namespace hemo.ui
+
+/// Stands for our own part where others have the number of a page. No page has it.
+const OURS: u32 = hemo.access.SHELL
+/// A click so soon after a question can't be the answer. It comes where somebody clicks, and could take the other half of a double click for one.
+const EARLY: u64 = 500_000_000
+/// The search engine hears of what somebody types when they pause for so long.
+const PAUSE: u64 = 50_000_000
+/// A tab over which somebody holds a file comes to the front after so long.
+const HOLDING: u64 = 700_000_000
+/// How often the line below the address goes on, and what is so quick that it needs none.
+const STEP: u64 = 60_000_000
+const QUICK: u64 = 200_000_000
+
+/// What a question over the page is about.
+enum Topic { Nothing, Crash, Stuck, Key(hemo.KeySheet), Dialog, Offer }
+
+// --- What there is to see -----------------------------------------------------------------------
+
+/// Draws our parts anew where they are different from the last time.
+fn Shell.refresh(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    if !s.ui.is_stale || s.little.is_some() { return }
+    s.ui.is_stale = false
+    let (v, active) = (s.view(d), b.active_in(s.id))
+    let t = b.tab(active) ?? return
+    if s.ui.scale != v.scale {
+        s.ui.scale = v.scale
+        s.ui.layers = []
+        s.ui.ink.grid = paint.Grid { scale: v.scale, sharp: v.sharp, stripes: v.stripes, strength: v.strength }
+    }
+    let tones = if b.is_private() { HIDDEN } else if s.look.dark { NIGHT } else { DAY }
+    if s.ui.tones != tones { s.ui.tones = tones; s.ui.layers = [] }
+    s.ui.width = v.width
+    s.ui.height = v.height
+    s.ui.is_typing = s.is_typing && (s.is_focused || b.is_driven)
+    s.ui.caret = .None
+    let is_full = s.lacks_place() || s.page_full
+    let (is_framed, is_large) = d.display.frame(s.w)
+    let round = Round { buttons: if is_framed { s.buttons(d) } else { "" }, is_large, is_active: s.is_focused || b.is_driven, is_full }
+    let (plans, top): (Vec<Plan>, f32) = ([], s.top)
+    if s.is_empty { plans.push(if b.tabs[t].is_settings() { s.ui.plan_settings(setup(d, b), top) } else { s.ui.plan_start(b.is_private(), top) }) }
+    if !is_full { plans.push(s.ui.plan_bar(b, s.id, round)) }
+    if s.ui.plan_notice(top) is .Some(p) { plans.push(p) }
+    if s.ui.plan_find(top) is .Some(p) { plans.push(p) }
+    if b.tabs[t].print.is_some() { plans.push(s.ui.plan_print(top)) }
+    if s.ask_now(b) is .Some((key, topic, k)) {
+        if key != s.ui.asked { s.begin_question(mut d, mut b, key, topic, k) }
+        plans.push(s.ui.plan_question(k, top))
+    } else if s.ui.asked != "" {
+        s.ui.asked = ""
+        s.ui.topic = .Nothing
+        if s.ui.slot is .Some(.One) | .Some(.Two) { s.ui.slot = .None }
+        if s.is_typing && s.ui.slot.is_none() && s.ui.open is .Nothing { s.focus(mut d, mut b, false) }
+    }
+    if s.plan_open(mut b, top) is .Some(p) { plans.push(p) }
+    if s.ui.slot == .Some(.Address) && !is_full { if s.ui.plan_offers(s.ui.address_place) is .Some(p) { plans.push(p) } }
+    if s.ui.plan_swipe(top) is .Some(p) { plans.push(p) }
+    if s.ui.plan_tip(if b.tabs[t].is_drawn() || !(s.ui.open is .Nothing) { "" } else { b.tabs[t].link.clone() }) is .Some(p) { plans.push(p) }
+    s.lay_out(move plans)
+    s.tell_ours(mut b)
+    s.tell_caret(mut d, mut b)
+}
+
+/// What is open, as it looks.
+fn Shell.plan_open(mut s: Shell, mut b: hemo.Browser, top: f32) -> Option<Plan> needs { Desk } {
+    let field = s.ui.address_place
+    match s.ui.open {
+        .Nothing => .None
+        .Menu(m) => .Some(s.ui.plan_menu(m))
+        .Site => .Some(s.ui.plan_site(s.facts(mut b), field))
+        .Loads => .Some(s.ui.plan_loads(files_of(b), s.ui.width - 10.0))
+        .Star(x) => { let c = x.clone(); .Some(s.ui.plan_star(c, field)) }
+        .Places(x) => .Some(s.ui.plan_places(x))
+        .Clear(x) => .Some(s.ui.plan_clear(x))
+        .Passwords(x) => .Some(s.ui.plan_vault(x))
+        .Choose(x) => { let c = x.clone(); .Some(s.ui.plan_choice(c, top)) }
+        .Logins(x) => .Some(s.ui.plan_names(x, top))
+        .Files(x) => .Some(s.ui.plan_files(x))
+        .Caret => .Some(s.ui.plan_caret())
+    }
+}
+
+/// Puts these plans in the place of those that are there, each of which knows what changed in it.
+fn Shell.lay_out(mut s: Shell, move plans: Vec<Plan>) {
+    let (scale, old, next): (f32, Vec<Layer>, Vec<Layer>) = (s.ui.scale, std.mem.take(mut s.ui.layers), [])
+    for p in move plans {
+        let part = pixels(p.r, scale, s.width, s.height)
+        if part.x0 >= part.x1 || part.y0 >= part.y1 { continue }
+        let same = old.find_index({ l => l.place == p.place && l.part == part })
+        let (l, is_new) = if same is .Some(i) && move old.try_remove(i) is .Some(there) { (there, false) } else { (Layer.new(p, part), true) }
+        l.r = p.r
+        l.solid = p.solid
+        let marks = p.marks.clone()
+        if l.show(mut s.ui.ink, marks, scale, is_new) is .Some(x) { s.soil(if is_new { part } else { x }) }
+        l.hits = p.hits.clone()
+        next.push(move l)
+    }
+    for l in old { s.soil(l.part) }
+    s.ui.layers = move next
+    s.covered = [l.solid for l in s.ui.layers if l.solid.w > 0.0 && l.solid.h > 0.0]
+    s.ui.is_new = true
+}
+
+/// The rows of the window that ours lie over the page in, for pages that slide below.
+fn Shell.ours_over(s: Shell, sheet: Part) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for l in s.ui.layers { if l.part.of_both(sheet) is .Some(p) { out.push(p) } }
+    out
+}
+
+fn setup(d: Desktop, b: hemo.Browser) -> Setup needs { Desk } {
+    if b.is_private() { return Setup { is_private: true, version: hemo.VERSION } }
+    let ((guesses, can_guess), quiet) = (b.guesses(), b.quiet())
+    Setup {
+        dark: d.dark, night: d.night, zoom: b.profile.default_zoom, places: b.profile.lists_places, guess: if can_guess { .Some(guesses) } else { .None }, quiet: if quiet == "" { .None } else { .Some(quiet == "on") },
+        allowed: b.profile.quiet.but.clone(), grants: b.all_grants(), ask_save: b.profile.ask_save, usual: b.is_usual(d.usual), version: hemo.VERSION,
+    }
+}
+
+const SAFE: [str; 5] = [
+    "The connection is encrypted. Nobody on the way can read or change what you see.",
+    "The connection is encrypted, but nobody can say whether this is really your device. You let its certificate in.",
+    "The connection is encrypted, but in an old way, as this server knows no better one: whoever records it could read it if they ever got hold of the key of the server.",
+    "The connection isn't encrypted. Others on the way can read and change what you see.",
+    "This comes from your own computer.",
+]
+
+fn Shell.facts(s: Shell, mut b: hemo.Browser) -> SiteFacts needs { Desk } {
+    let (active, site) = (b.active_in(s.id), s.site(b))
+    let t = b.tab(active) ?? return SiteFacts {}
+    let (cookies, bytes) = b.kept_for(site)
+    let kept: Vec<str> = []
+    if cookies > 0 { kept.push("$cookies ${if cookies == 1 { "cookie" } else { "cookies" }}") }
+    if bytes > 0 { kept.push("${hemo.bytes_text(bytes)} of data") }
+    let safety = b.tabs[t].safety
+    SiteFacts {
+        host: site_name(b.tabs[t].url), says: if b.tabs[t].is_failed() { "No page came from there." } else { SAFE[match safety { .Https => 0, .LetIn => 1, .Rusty => 2, .Http => 3, .Local => 4 }].clone() }, warns: !is_secure(b.tabs[t]) && !b.tabs[t].is_failed(),
+        cookies: std.text.join(kept, " and "), quiet: if b.quiet_here(active) is .Some((on, count)) { .Some((on, count, "")) } else { .None },
+        grants: [(if who == "" { "It" } else { who.clone() }, what.clone(), said == "granted") for (who, what, said) in b.grants_in(active)], is_dark: b.looks_dark(active),
+    }
+}
+
+/// The user's files from the newest to the oldest.
+fn files_of(b: hemo.Browser) -> Vec<FileLine> needs { std.sys.Clock } {
+    let out: Vec<FileLine> = []
+    for i in 0..b.downloads.len() {
+        let x: view hemo.Download = b.downloads[b.downloads.len() - 1 - i]
+        if !x.is_users() { continue }
+        let of = if x.size is .Some(n) { " of ${hemo.bytes_text(n)}" } else { "" }
+        let says = if x.is_running() { if x.ready { if x.choosing() { "Choose where to save" } else { "Saving" } } else { "${hemo.bytes_text(x.got)}$of${time_left(x)}" } } else if x.done { hemo.bytes_text(x.got) } else { sentence(x.error) }
+        let part = if x.size is .Some(n) && n > 0 { (x.got.to_f64() / n.to_f64()).min(1.0).to_f32() } else { 0.0f32 }
+        out.push(FileLine { id: x.id, name: x.title(), says, part, is_running: x.is_running() && !x.ready, is_done: x.done, act: if x.is_running() { "stop" } else if x.can_retry() { "again" } else if x.done { "show" } else { "" }, is_moving: x.moving() })
+    }
+    out
+}
+
+// --- Questions ----------------------------------------------------------------------------------
+
+/// The one that the tab in front has for the user now, with a word that is another for each.
+fn Shell.ask_now(s: Shell, b: hemo.Browser) -> Option<(str, Topic, Question)> needs { Desk } {
+    let id = b.active_in(s.id)
+    let t: view hemo.Tab = b.tabs[b.tab(id)?]
+    if t.crashed != "" {
+        let says = if t.crashed.contains("computer") { "This computer had no memory left for it." } else if t.crashed.contains("memory") { "It used up all the memory that a page may have." } else { "Something went wrong in bloodbrowser. Your other tabs go on." }
+        return .Some(("$id crash ${t.crashed}", .Crash, Question { title: "This page crashed", says, yes: "Reload", no: "Close the tab", more: if t.crashed.contains("memory") { "" } else { "Report" } }))
+    }
+    if t.is_stuck { return .Some(("$id stuck", .Stuck, Question { title: "This page doesn't answer", says: "It is busy with something, and may still come back.", yes: "Reload", no: "Close the tab", is_calm: true })) }
+    if b.key_sheet(id) is .Some(x) {
+        let says: Vec<str> = []
+        if x.name != "" { says.push("For the account “${x.name}”.") }
+        if x.asker != "" { says.push("${x.asker} asks for it, which is a part of this page.") }
+        if x.tells { says.push("The website hears which make of key it is.") }
+        if x.say != "" { says.push(x.say.clone()) }
+        let has_own = x.saves || x.is_own
+        let key = "$id key ${x.id} ${x.asks_pin} ${x.trouble} ${std.text.join(x.names, ",")} ${x.saves} ${x.is_stuck}"
+        let k = Question {
+            title: "${if x.is_new { "New passkey for" } else { "Sign in to" }} ${x.rp}", says: std.text.join(says, " "), warns: x.trouble.clone(), one: if x.asks_pin { .Some("PIN") } else { .None }, two: if x.asks_pin && x.is_new_pin { .Some("Once more") } else { .None },
+            names: x.names.clone(), yes: if x.saves { "Save" } else if x.is_stuck && !has_own { "Try again" } else if x.asks_pin { "Next" } else { "" }, no: "Cancel", more: if x.is_stuck && has_own { "Try again" } else { "" },
+        }
+        return .Some((key, .Key(x), k))
+    }
+    let host = site_name(t.url)
+    let k: Option<Question> = if t.dialog is .Some(x) {
+        let who = if host == "" { "This page says" } else { "$host says" }
+        .Some(match x.kind {
+            .Alert => Question { title: who, says: x.message.clone() }
+            .Confirm => Question { title: who, says: x.message.clone(), no: "Cancel" }
+            .Prompt => Question { title: who, says: x.message.clone(), one: .Some(""), no: "Cancel" }
+            .Leave => Question { title: "Leave this page?", says: "What you have changed here may be lost.", yes: "Leave", no: "Stay" }
+        })
+    } else if t.login is .Some(realm) {
+        .Some(Question { title: if t.login_proxy != "" { "Proxy ${t.login_proxy} wants you to sign in" } else { "$host wants to know who you are" }, says: realm.clone(), one: .Some("Name"), two: .Some("Password"), yes: "Sign in", no: "Cancel" })
+    } else if t.outside is .Some(x) {
+        .Some(Question { title: "${if x.who == "" { "This page" } else { x.who.clone() }} wants to open ${if x.program == "" { "another program" } else { x.program.clone() }}", says: start_shown(x.address), yes: "Open", no: "Cancel", is_calm: x.is_calm })
+    } else if t.wish is .Some(x) {
+        .Some(Question { title: x.who(), says: "May this site ${wish_text(x.what)}?", yes: "Allow", no: if x.is_final { "Never" } else { "Not now" }, is_calm: true })
+    } else { .None }
+    if k is .Some(k) { return .Some(("$id ${t.question()} ${k.title}", .Dialog, k)) }
+    if t.offer is .Some(o) && o.is_shown {
+        return .Some(("$id offer ${o.host()} ${o.name()}", .Offer, Question { title: "Save the ${if o.is_other { "new " } else { "" }}password for ${o.host()}?", says: o.name(), yes: "Save", no: "Not now", more: "Never", is_calm: true }))
+    }
+    .None
+}
+
+fn Shell.begin_question(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, key: str, topic: Topic, k: Question) needs { Desk } {
+    s.ui.asked = key.clone()
+    s.ui.asked_at = std.sys.Clock.now()
+    s.ui.topic = topic.clone()
+    if k.one.is_some() {
+        let first = if b.tab(b.active_in(s.id)) is .Some(t) && b.tabs[t].dialog is .Some(x) { x.initial.clone() } else { "" }
+        s.ui.one = Edit { is_secret: topic is .Key(_), ..Edit.of(first) }
+        s.ui.one.select_all()
+        s.ui.two = Edit { is_secret: true }
+    }
+    // Whoever types where the page goes on meanwhile goes on with that.
+    if k.is_calm || topic is .Key(x) && !x.by_user { return }
+    s.close_open(mut b)
+    s.ui.slot = if k.one.is_some() { .Some(.One) } else { .None }
+    s.ui.focus = if k.one.is_none() && k.yes != "" { .Some(.Say("ok")) } else { .None }
+    s.ui.is_marked = false
+    s.focus(mut d, mut b, true)
+    s.ui.is_typing = s.is_focused || b.is_driven
+}
+
+/// What the user said to it: `ok`, `cancel`, `more`, or `take 2` for one of the names in it.
+fn Shell.answer(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs { Desk } {
+    let (id, now, topic) = (b.active_in(s.id), std.sys.Clock.now(), std.mem.replace(mut s.ui.topic, .Nothing))
+    let t = b.tab(id) ?? return
+    let is_plain = topic is .Dialog && b.tabs[t].outside.is_none() && b.tabs[t].wish.is_none()
+    if !is_plain && now < s.ui.asked_at + EARLY {
+        // Whoever goes on clicking plays a game.
+        s.ui.asked_at = now
+        s.ui.topic = topic
+        return
+    }
+    let (one, two) = (s.ui.one.text.clone(), s.ui.two.text.clone())
+    match topic {
+        .Nothing => return
+        .Crash if what == "more" => {
+            let why = b.tabs[t].crashed.clone()
+            let title = coded("A page crashed: ${why[..why.floor_char_boundary(std.num.min(why.len(), 100))]}")
+            let body = coded("bloodbrowser ${hemo.VERSION}: $why\n\nWhich website, and what you did there: ")
+            let _ = b.open_tab("${place_of("report")}/new?title=$title&body=$body", true)
+        }
+        .Crash | .Stuck => if what == "ok" { b.reload(id) } else { b.ask_to_close(id) }
+        .Offer => b.keep_login(id, match what { "ok" => "save", "more" => "never", _ => "" })
+        .Dialog => {
+            let text: Option<str> = if b.tabs[t].wish is .Some(w) { if what == "ok" { .Some("granted") } else if what == "cancel" && w.is_final { .Some("denied") } else { .None } } else if what == "ok" { .Some(one) } else { .None }
+            b.answer(id, text, two)
+        }
+        .Key(x) => {
+            let trouble = if what == "ok" && x.asks_pin && !x.saves && !x.is_stuck { if one.char_count() < x.least.to_u64() { "It has at least ${x.least} letters or digits." } else if x.is_new_pin && one != two { "The two are not the same." } else { "" } } else { "" }
+            if trouble != "" {
+                s.ui.topic = .Key(x)
+                return s.say(trouble)
+            }
+            let (does, text) = if what.starts_with("take ") { (if x.is_own { "own" } else { "take" }, what[5..].clone()) } else if what == "ok" { if x.saves { ("save", "") } else if x.is_stuck { ("again", "") } else { ("pin", one) } } else if what == "more" { ("again", "") } else { ("close", "") }
+            b.answer_key(id, does, text)
+        }
+    }
+    s.ui.one = Edit {}
+    s.ui.two = Edit {}
+    s.to_page(mut d, mut b)
+}
+
+fn coded(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+// --- What opens ---------------------------------------------------------------------------------
+
+/// A word from the browser. Without any the last one goes.
+fn Shell.say(mut s: Shell, text: str, button: str = "", deed: Deed = .Nothing) needs { std.sys.Clock } {
+    s.ui.notice = Notice { text: text.clone(), until: if text == "" { 0 } else { std.sys.Clock.now() + SAYS_FOR }, button: button.clone(), deed: deed.clone() }
+    s.ui.is_stale = true
+}
+
+/// Opens something over the page, which gets the keyboard.
+fn Shell.open_up(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move o: Open, slot: Option<Slot> = .None) needs { Desk } {
+    let field = if o is .Menu(_) && s.is_typing { s.ui.slot } else { Option<Slot>.None }
+    s.close_open(mut b)
+    s.ui.open = move o
+    s.ui.before = field
+    s.ui.slot = slot
+    s.ui.focus = .None
+    s.ui.is_marked = false
+    s.ui.lit = -1
+    s.ui.scroll = 0.0
+    s.ui.is_stale = true
+    s.focus(mut d, mut b, true)
+}
+
+/// Closes that again. Whoever waits for something from it hears that nothing comes.
+fn Shell.close_open(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
+    let was = std.mem.replace(mut s.ui.open, .Nothing)
+    s.ui.offers = []
+    s.ui.chosen = -1
+    s.ui.is_stale = true
+    if was is .Files(_) { s.give_files(mut b, []) }
+    if was is .Choose(_) { b.send(s.choosing, .Chosen { value: "", done: true }) }
+    if was is .Choose(_) | .Logins(_) { s.choosing = 0 }
+    if s.ui.slot is .Some(.One) | .Some(.Two) { s.ui.slot = .None }
+}
+
+/// The same, and the keyboard goes back to where it was.
+fn Shell.shut(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    let before = std.mem.replace(mut s.ui.before, .None)
+    s.close_open(mut b)
+    if before is .Some(slot) { s.ui.slot = .Some(slot) } else { s.to_page(mut d, mut b) }
+}
+
+/// Gives the keyboard to the page, or to the address where there is none.
+fn Shell.to_page(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    s.ui.focus = .None
+    s.ui.offers = []
+    s.ui.is_stale = true
+    if s.is_empty && b.tab(b.active_in(s.id)) is .Some(t) && b.tabs[t].is_fresh() { return s.edit_address(mut d, mut b) }
+    s.ui.slot = .None
+    s.focus(mut d, mut b, false)
+}
+
+/// The user wants to say where to go.
+fn Shell.edit_address(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    let id = b.active_in(s.id)
+    let t = b.tab(id) ?? return
+    s.close_open(mut b)
+    let draft = s.ui.drafts.get_cloned(id)
+    let there = if short(b.tabs[t].goal) != "" { b.tabs[t].goal.clone() } else if b.tabs[t].is_drawn() || b.tabs[t].print.is_some() { "" } else { b.tabs[t].url.clone() }
+    s.ui.address = Edit.of(draft ?? there)
+    s.ui.address.select_all()
+    s.ui.typed = draft ?? ""
+    s.ui.whole = ""
+    s.ui.slot = .Some(.Address)
+    s.ui.focus = .None
+    s.ui.is_stale = true
+    b.expect_search()
+    s.focus(mut d, mut b, true)
+    if s.ui.typed != "" { s.look(b) }
+}
+
+/// Finds what fits to what is typed.
+fn Shell.look(mut s: Shell, b: hemo.Browser) needs { Desk } {
+    let (typed, text, active) = (s.ui.typed.clone(), s.ui.typed.trim(), b.active_in(s.id))
+    s.ui.is_stale = true
+    s.ui.whole = ""
+    s.ui.chosen = -1
+    s.ui.offers = []
+    if text == "" { return }
+    let (address, is_search) = lead(text, b.search())
+    let known: Vec<Offer> = []
+    for x in move b.suggest(text, MOST_OFFERS) {
+        let at_it = short(x.url)
+        let (title, more) = if x.title == "" { (at_it, "") } else { (x.title, at_it) }
+        known.push(Offer { kind: .Known, title, more, url: x.url, tab: if x.tab == active { 0 } else { x.tab }, icon: x.icon, starred: x.starred, folder: x.folder })
+    }
+    let first = Offer { kind: if is_search { .Search } else { .Typed }, url: address, title: text.clone(), more: if is_search { "Search Google" } else { "" } }
+    s.ui.chosen = 0
+    if b.complete(text) is .Some((more, to)) && more != "" {
+        s.ui.whole = "$typed$more"
+        if s.ui.may_complete && !typed.ends_with(" ") {
+            let same = known.find_index({ x => x.url == to })
+            let its = if same is .Some(i) { known.try_remove(i) ?? Offer { kind: .Whole } } else { Offer { kind: .Whole } }
+            s.ui.offers.push(Offer { kind: .Whole, url: to, more: its.title.clone(), title: s.ui.whole.clone(), ..its })
+            // The rest of it stands behind what is typed, and the next key takes its place.
+            s.ui.address = Edit { text: s.ui.whole.clone(), caret: s.ui.whole.len(), anchor: typed.len(), ..s.ui.address.clone() }
+        }
+    }
+    s.ui.offers.push(first)
+    s.ui.offers.append_move(known)
+}
+
+/// The text in one of our fields is another one now.
+fn Shell.typed_in(mut s: Shell, mut b: hemo.Browser, slot: Slot, is_more: bool) needs { Desk } {
+    s.ui.is_stale = true
+    match slot {
+        .Address => {
+            s.ui.typed = s.ui.address.text.clone()
+            s.ui.may_complete = is_more && s.ui.address.caret == s.ui.address.text.len()
+            s.ui.drafts.insert(b.active_in(s.id), s.ui.typed.clone())
+            s.ui.guess_at = std.sys.Clock.now() + PAUSE
+            s.look(b)
+        }
+        .Words => s.find(mut b, false)
+        .One => {
+            s.ui.lit = -1
+            s.ui.scroll = 0.0
+            if s.ui.open is .Places(x) { s.ui.open = .Places(s.places(b, x.is_stars)) }
+            if s.ui.open is .Passwords(_) { s.ui.open = .Passwords(s.vault(mut b)) }
+            if s.ui.open is .Choose(c) && s.ui.asked == "" {
+                let text = s.ui.one.text.trim().lower()
+                let value = if c.kind == .Color { if read_hex(text).is_some() { text } else { "" } } else if text.len() == 5 && text.byte(2) == ':' { if c.kind == .Time { text } else { "${if c.value.len() > 10 { c.value[..10].clone() } else { date_text(c.today) }}T$text" } } else { "" }
+                if value != "" { s.choose(mut b, Choice { value: value.clone(), hsv: if read_hex(text) is .Some(x) { to_hsv(x) } else { c.hsv }, ..c.clone() }) }
+            }
+        }
+        .Two => {}
+    }
+}
+
+/// Goes to one of the offers, or in a new tab.
+fn Shell.take_offer(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, i: u64, apart: bool) needs { Desk } {
+    let o = s.ui.offers.get_cloned(i) ?? return
+    let id = b.active_in(s.id)
+    let _ = s.ui.drafts.remove(id)
+    if o.tab != 0 && !apart {
+        s.leave_address(mut d, mut b)
+        if s.is_empty { b.close_tab(id) }
+        return b.select(o.tab)
+    }
+    s.go(mut d, mut b, if o.kind is .Typed | .Search { s.ui.typed.clone() } else { o.url }, apart)
+}
+
+/// Goes where a text from the user says.
+fn Shell.go(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, typed: str, apart: bool) needs { Desk } {
+    let (to, is_search) = lead(typed, b.search())
+    // Nobody typed the `https:` of these.
+    let address = b.with_scheme(to, !is_search && to == "https://${typed.trim()}")
+    s.leave_address(mut d, mut b)
+    if apart { let _ = b.open_tab(address, true, 0, 0, s.id) } else { b.visit(b.active_in(s.id), address) }
+}
+
+fn Shell.leave_address(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    let _ = s.ui.drafts.remove(b.active_in(s.id))
+    s.close_open(mut b)
+    s.ui.slot = .None
+    s.ui.typed = ""
+    s.focus(mut d, mut b, false)
+}
+
+/// Opens what a page leads to, with the cookies of that page.
+fn Shell.open_lead(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, l: Lead) needs { Desk } {
+    let i = b.tab(l.kin) ?? return
+    let page = if l.page != 0 { l.page } else if b.tab_with(s.menu_by) == l.kin { s.menu_by } else { b.tabs[i].live }
+    let (user, via) = (b.tabs[i].user, b.initiator_of(page))
+    // A link may become a program argument. Only pass a parsed address, never a search or a path from the page.
+    let to = (try url.parse(l.url, .None)).ok() ?? return
+    if l.in_window || l.is_private {
+        if b.top_of(s.menu_by) != .Some((s.shown, l.kin)) || !(to.scheme is "http" | "https" | "file") { return }
+        to.username = ""
+        to.password = ""
+    }
+    let base = b.url_of_page(page)
+    let source = (try url.parse(if base != "" { base } else { b.tabs[i].url.clone() }, .None)).ok() ?? return
+    if hemo.net.keeps_out(source, to) is .Some(why) { return s.say(why) }
+    let address = to.text()
+    if l.is_private { return open_private(mut d, b, [address]) }
+    if l.in_window { return b.open_window(address, user, l.kin, via) }
+    let _ = b.open_tab(address, !l.is_behind, user, l.kin, 0, via)
+}
+
+// --- Menus --------------------------------------------------------------------------------------
+
+fn Shell.tab_now(s: Shell, b: hemo.Browser) -> u64 { b.tab(b.active_in(s.id)) ?? 0 }
+
+/// The menu of the browser.
+fn Shell.main_menu(s: Shell, b: hemo.Browser) -> Menu needs { Desk } {
+    let t: view hemo.Tab = b.tabs[s.tab_now(b)]
+    let (is_page, is_private, is_web) = (!t.is_drawn(), b.is_private(), hemo.scheme_of(t.url) is "http" | "https")
+    let zoom = "${(t.zoom * 100.0).round().to_u32()}%"
+    let all: Vec<Entry> = [
+        entry_of("New tab", "Ctrl+T", .Do("new tab")), entry_of("New window", "Ctrl+N", .Do("new window")), entry_of("New private window", "Ctrl+Shift+N", .Do("private window")),
+        entry_of("Reopen closed tab", "Ctrl+Shift+T", .Do("reopen"), !b.can_reopen()), gap(),
+        entry_of(if b.starred_tabs().contains(t.id) { "Edit bookmark" } else { "Bookmark this page" }, "Ctrl+D", .Do("bookmark"), !is_page || !is_web), entry_of("Bookmarks", "Ctrl+Shift+O", .Do("bookmarks")),
+        entry_of("History", "Ctrl+H", .Do("history"), is_private), entry_of("Downloads", "Ctrl+J", .Do("downloads")), entry_of("Passwords", "", .Do("passwords"), is_private), gap(),
+        entry_of("Find in page", "Ctrl+F", .Do("find"), !is_page), entry_of("Zoom in", "Ctrl++", .Zoom("zoom in"), !is_page), entry_of("Zoom out", "Ctrl+-", .Zoom("zoom out"), !is_page), entry_of("Actual size", zoom, .Zoom("zoom reset"), !is_page),
+        entry_of("Full screen", "F11", .Do("full screen")),
+    ]
+    if b.has_film(s.id) { all.push(entry_of("Film in the small window", "", .Do("little"))) }
+    if b.quiet_here(t.id) is .Some((on, _)) { all.push(entry_of("${if on { "Allow" } else { "Block" }} ads and trackers here", "", .Quiet(!on))) }
+    if t.captures != "" { all.push(stopping(t)) }
+    all.append_move([gap(), entry_of("Save", "Ctrl+S", .Do("save"), !is_web && !t.url.ends_with(".pdf")), entry_of("Print", "Ctrl+P", .Do("print"), !is_page), entry_of("Save a picture of the page", "Ctrl+Alt+S", .Do("picture"), !is_page), gap(), entry_of("Settings", "Ctrl+,", .Do("settings")), entry_of("Quit", "Ctrl+Q", .Do("quit"))])
+    Menu { name: "more", x: s.ui.width - 8.0, y: BAR - 2.0, all }
+}
+
+fn stopping(t: hemo.Tab) -> Entry { entry_of(match t.captures { "screen" => "Stop sharing", "location" => "Stop sharing your location", _ => "Stop the ${listed(t.captures)}" }, "", .StopCaptures(t.id)) }
+
+fn behind(url: str, kin: u32) -> Lead { Lead { url: url.clone(), kin, is_behind: true } }
+
+/// What a right click on the page offers.
+fn Shell.page_menu(s: Shell, b: hemo.Browser, m: page.Menu, x: f32, y: f32) -> Menu needs { Desk } {
+    let (t, all): (view hemo.Tab, Vec<Entry>) = (b.tabs[s.tab_now(b)], [])
+    if m.wrong != "" {
+        let better = b.suggest_words(m.wrong)
+        if better.is_empty() { all.push(entry_of("Nothing like it in the dictionary", "", .Nothing, true)) }
+        for word in better { all.push(entry_of(word.clone(), "", .Respell(word.clone()))) }
+        all.append_move([entry_of("Add to dictionary", "", .Learn(m.wrong.clone())), gap()])
+    }
+    if m.link != "" {
+        let is_place = hemo.scheme_of(m.link) is "http" | "https" | "file"
+        all.push(entry_of("Open link in new tab", "", .Open(behind(m.link, t.id))))
+        if is_place { all.append_move([entry_of("Open link in new window", "", .Open(Lead { in_window: true, ..behind(m.link, t.id) })), entry_of("Open link in private window", "", .Open(Lead { is_private: true, ..behind(m.link, t.id) }))]) }
+        all.append_move([entry_of("Save what it leads to", "", .Save(m.link.clone()), !(hemo.scheme_of(m.link) is "http" | "https")), entry_of("Copy link", "", .Copy(m.link.clone())), gap()])
+    }
+    if m.little { all.append_move([entry_of("Film in the small window", "", .Little), gap()]) }
+    if m.canvas { all.append_move([entry_of("Save image", "", .Canvas(true)), entry_of("Copy image", "", .Canvas(false)), gap()]) }
+    for (address, name) in [(m.image.clone(), "image"), (m.film.clone(), if m.is_sound { "sound" } else { "film" })] {
+        if address == "" { continue }
+        all.append_move([entry_of("Open $name in new tab", "", .Open(behind(address, t.id)), address.starts_with("blob:")), entry_of("Save $name", "", .Save(address.clone()))])
+        if name == "image" { all.push(entry_of("Copy image", "", .CopyImage(address.clone()))) }
+        all.append_move([entry_of("Copy address of $name", "", .Copy(address.clone())), gap()])
+    }
+    if m.editable { all.append_move([entry_of("Undo", "Ctrl+Z", .Do("undo")), gap(), entry_of("Cut", "Ctrl+X", .Do("cut"), m.selected == "")]) }
+    if m.editable || m.selected != "" { all.push(entry_of("Copy", "Ctrl+C", .Do("copy"), m.selected == "")) }
+    if m.editable { all.append_move([entry_of("Paste", "Ctrl+V", .Do("paste")), entry_of("Select all", "Ctrl+A", .Do("select all"))]) }
+    let words = std.text.join(m.selected.split_whitespace(), " ")
+    if words != "" && !m.editable {
+        let (address, _) = lead("?$words", b.search())
+        all.push(entry_of("Search Google for “${hemo.cut(words, 28)}${if words.len() > 28 { "…" } else { "" }}”", "", .Show(address)))
+    }
+    if all.is_empty() {
+        all.append_move([entry_of("Back", "Alt+Left", .Do("back"), !t.can_back()), entry_of("Forward", "Alt+Right", .Do("forward"), !t.can_forward()), entry_of("Reload", "Ctrl+R", .Do("reload")), gap(),
+            entry_of("Bookmark this page", "Ctrl+D", .Do("bookmark"), !(hemo.scheme_of(t.url) is "http" | "https")), entry_of("Save", "Ctrl+S", .Do("save")), entry_of("Print", "Ctrl+P", .Do("print"))])
+    } else if all[all.len() - 1].is_line { let _ = all.try_pop() }
+    Menu { name: "page", x, y, all }
+}
+
+fn Shell.tab_menu(s: Shell, b: hemo.Browser, id: u32, x: f32, y: f32) -> Menu {
+    let (t, many): (view hemo.Tab, bool) = (b.tabs[b.tab(id) ?? 0], b.strip(s.id).len() > 1)
+    let all: Vec<Entry> = [entry_of("New tab", "Ctrl+T", .Do("new tab")), entry_of("Duplicate", "", .Duplicate(id), t.is_drawn()), entry_of(if t.is_silent { "Let it be heard" } else { "Mute" }, "", .Hush(id, !t.is_silent)), entry_of("Move to a new window", "", .MoveOut(id), !many), gap(),
+        entry_of("Close", "Ctrl+W", .CloseTab(id)), entry_of("Close the others", "", .CloseOthers(id), !many), entry_of("Reopen closed tab", "Ctrl+Shift+T", .Do("reopen"), !b.can_reopen())]
+    Menu { name: "tab", x, y, all }
+}
+
+/// Where the tab was before, or went back from.
+fn Shell.trail_menu(s: Shell, b: hemo.Browser, back: bool, x: f32) -> Menu {
+    let (t, all): (view hemo.Tab, Vec<Entry>) = (b.tabs[s.tab_now(b)], [])
+    let n = if back { t.at } else { t.visits.len().saturating_sub(t.at + 1) }
+    for k in 0..std.num.min(n, 15) {
+        let i = if back { t.at - 1 - k } else { t.at + 1 + k }
+        let v: view hemo.Visit = t.visits[i]
+        if !v.passed { all.push(entry_of(hemo.cut(if v.title == "" { short(v.url) } else { v.title.clone() }, 60), "", .GoTo(i))) }
+    }
+    Menu { name: "trail", x, y: BAR - 6.0, all }
+}
+
+fn field_menu(e: Edit, slot: Slot, x: f32, y: f32) -> Menu {
+    let none = e.selected() == "" || e.is_secret
+    let all: Vec<Entry> = [entry_of("Undo", "Ctrl+Z", .Do("undo"), e.past.is_empty()), gap(), entry_of("Cut", "Ctrl+X", .Do("cut"), none), entry_of("Copy", "Ctrl+C", .Do("copy"), none), entry_of("Paste", "Ctrl+V", .Do("paste"))]
+    if slot == .Address { all.push(entry_of("Paste and go", "", .PasteAndGo)) }
+    all.append_move([gap(), entry_of("Select all", "Ctrl+A", .Do("select all"))])
+    Menu { name: "field", x, y, all }
+}
+
+/// Does what an entry of a menu says, which is closed by now.
+fn Shell.do_deed(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, x: Deed) needs { Desk } {
+    let id = b.active_in(s.id)
+    match x {
+        .Nothing => {}
+        .Do(what) | .Zoom(what) => s.act(mut d, mut b, what)
+        .Open(l) => s.open_lead(mut d, mut b, l)
+        .Save(address) => b.save_address(id, address)
+        .Copy(text) => d.display.offer(page.Clip { text: text.clone() }, .Clipboard)
+        .CopyImage(address) => b.send(s.menu_by, .CopyImage(address.clone()))
+        .Canvas(keeps) => b.send(s.menu_by, .CanvasImage(keeps))
+        .Respell(word) => b.send(s.menu_by, .Respell(word.clone()))
+        .Learn(word) => b.learn_word(s.menu_by, word)
+        .Little => b.send(s.menu_by, .Little { here: true })
+        .Tab(to) => b.select(to)
+        .Hush(tab, on) => b.hush(tab, on)
+        .Duplicate(tab) => b.duplicate(tab)
+        .MoveOut(tab) => b.move_out(tab)
+        .CloseOthers(tab) => for other in b.strip(s.id) { if other != tab { b.ask_to_close(other) } }
+        .CloseTab(tab) => b.ask_to_close(tab)
+        .StopCaptures(tab) => b.stop_captures(tab)
+        .Show(address) => { let _ = b.open_tab(address, true, 0, id) }
+        .Quiet(on) => b.set_quiet_here(id, on)
+        .AskAgain => b.ask_again(id)
+        .GoTo(to) => if b.tab(id) is .Some(t) && to < b.tabs[t].visits.len() { b.go_to(id, to) }
+        .PasteAndGo => {
+            s.ui.goes = true
+            s.paste_to = OURS
+            s.is_plain = true
+            s.is_read = false
+            d.display.paste(s.w, .Clipboard)
+        }
+    }
+    s.ui.is_stale = true
+}
+
+/// Opens or closes what a button of the bar is for.
+fn Shell.show(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs { Desk } {
+    let is_there = match s.ui.open { .Menu(m) => m.name == what, .Loads => what == "loads", .Site => what == "site", _ => false }
+    if is_there { return s.shut(mut d, mut b) }
+    match what {
+        "more" => s.open_up(mut d, mut b, .Menu(s.main_menu(b)))
+        "loads" => s.open_up(mut d, mut b, .Loads)
+        "site" => s.open_up(mut d, mut b, .Site)
+        "captures" => {
+            let all: Vec<Entry> = []
+            for t in b.tabs { if t.window == s.id && t.captures != "" { if t.id == b.active_in(s.id) { all.insert(0, stopping(t)) ?? () } else { all.push(entry_of("Go to “${hemo.cut(t.name(), 40)}”", "", .Tab(t.id))) } } }
+            s.open_up(mut d, mut b, .Menu(Menu { name: what.clone(), x: s.ui.width - 200.0, y: BAR - 2.0, all }))
+        }
+        _ => {}
+    }
+}
+
+fn Shell.places(s: Shell, b: hemo.Browser, is_stars: bool) -> Places needs { Desk } {
+    let text = s.ui.one.text.trim()
+    Places { is_stars, found: if is_stars { b.stars(text, 0, 2000) } else { b.visits(text, 0, 2000) } }
+}
+
+fn Shell.vault(s: Shell, mut b: hemo.Browser) -> Vault needs { Desk } {
+    let (text, all): (str, Vec<Secret>) = (s.ui.one.text.trim(), [])
+    let found = b.saved_logins(text)
+    if found is .Some(there) { for (origin, name) in there { all.push(Secret { origin: origin.clone(), name: name.clone() }) } }
+    for (site, name, id) in b.saved_passkeys(text) { all.push(Secret { origin: site.clone(), name: name.clone(), key: id.clone() }) }
+    Vault { is_open: found.is_some(), about: b.key_place(), all }
+}
+
+// --- What a click or a key does -----------------------------------------------------------------
+
+/// Does what something of ours is for. `place`: which part it is in.
+fn Shell.do_act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, place: Place, act: Act, apart: bool = false) needs { Desk } {
+    s.ui.is_stale = true
+    match act {
+        .Nothing | .Hold | .Field(_) => {}
+        .Do(what) => s.act(mut d, mut b, what)
+        .Frame(what) => s.do_frame(mut d, mut b, what)
+        .Tab(id) => b.select(id)
+        .CloseTab(id) => b.ask_to_close(id)
+        .Show(what) => s.show(mut d, mut b, what)
+        .Go(address) => if apart { let _ = b.open_tab(address, false, 0, b.active_in(s.id)) } else { s.go(mut d, mut b, address, false) }
+        .Set(what, to) => s.set(mut d, mut b, what, to)
+        .Item(i) => if place == .Offers { s.take_offer(mut d, mut b, i, apart) } else { s.take_line(mut d, mut b, i, apart) }
+        .Drop(i) => if place == .Offers { s.drop_offer(mut b, i) } else { s.drop_line(mut d, mut b, i) }
+        .Say(what) => match what {
+            "find next" | "find before" => s.find(mut b, what == "find before")
+            "find done" => s.end_find(mut d, mut b)
+            "notice" => s.say("")
+            "notice act" => {
+                let deed = s.ui.notice.deed.clone()
+                s.say("")
+                s.do_deed(mut d, mut b, deed)
+            }
+            _ => if place == .Dialog && !(s.ui.open is .Files(_)) { if s.ui.asked != "" { s.answer(mut d, mut b, what) } else { s.print_word(mut d, mut b, what) } } else { s.say_open(mut d, mut b, what) }
+        }
+    }
+}
+
+/// A button of the window, or what the desktop does for a click on the bar.
+fn Shell.do_frame(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs { Desk } {
+    match if std.os.linux() { deed_on_bar(what, d.wishes) } else { what.clone() } {
+        "move" => { d.display.drag_window(s.w); s.is_held = false }
+        "menu" => d.display.open_menu(s.w, s.mouse_at.0, s.mouse_at.1)
+        "minimize" => d.display.put_away(s.w)
+        "maximize" => d.display.set_large(s.w, !d.display.frame(s.w).1)
+        "lower" => d.display.lower(s.w)
+        "press" => d.display.press_bar(s.w)
+        "close" => s.leave(d, mut b)
+        _ => {}
+    }
+}
+
+/// A setting, or the sound of a tab.
+fn Shell.set(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str, to: str) needs { Desk } {
+    match what {
+        "hush" => {
+            let id = (std.num.parse_u64(to) ?? 0).to_u32()
+            if b.tab(id) is .Some(t) { b.hush(id, !b.tabs[t].is_silent) }
+        }
+        "bring" => s.import_stars(mut b, to, "")
+        "usual" => b.become_usual()
+        "zoom" => {
+            let next = next_zoom(b.profile.default_zoom, to == "more")
+            let _ = b.set_default_zoom("${(next * 100.0).round().to_u32()}")
+        }
+        _ => {
+            let _ = change_setting(mut d, mut b, what, to == "on", to)
+            if what == "quiet" { s.say(if to == "on" { "Ads and trackers are blocked from now on." } else { "Ads and trackers are allowed everywhere from now on." }) }
+        }
+    }
+}
+
+/// The user chose a line of what is open.
+fn Shell.take_line(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, i: u64, apart: bool) needs { Desk } {
+    let open = s.ui.open.clone()
+    match open {
+        .Menu(m) => {
+            let deed = m.all[i].deed.clone()
+            if deed is .Zoom(what) {
+                s.act(mut d, mut b, what)
+                // It says how large the page is.
+                if m.name == "more" { s.ui.open = .Menu(Menu { x: m.x, y: m.y, ..s.main_menu(b) }) }
+                return
+            }
+            s.shut(mut d, mut b)
+            s.do_deed(mut d, mut b, deed)
+        }
+        .Loads => {
+            let id = files_of(b)[i].id
+            s.shut(mut d, mut b)
+            s.do_file(mut d, mut b, id, "open")
+        }
+        .Star(x) => s.ui.open = .Star(Star { into: x.folders[i].clone(), ..x.clone() })
+        .Places(x) => {
+            let to = x.found[i].url.clone()
+            if apart { let _ = b.open_tab(to, false, 0, b.active_in(s.id)) } else {
+                s.shut(mut d, mut b)
+                s.go(mut d, mut b, to, false)
+            }
+        }
+        .Logins(n) => {
+            let (what, text) = (n.rows[i].what, n.rows[i].text.clone())
+            let asker = s.choosing
+            s.shut(mut d, mut b)
+            match what { .Name => b.pick_login(asker, text), .Key(row) => b.pick_passkey(asker, row), .New => b.pick_new(asker), .Card(row) => b.pick_card(asker, row, false) }
+        }
+        .Files(f) => {
+            let x: view Found = f.all[i]
+            let path = std.path.join(f.folder, x.name)
+            if x.is_folder { return s.look_in(mut b, path) }
+            if !f.many { return s.hand_over(mut d, mut b, [path]) }
+            let picked = f.picked.clone()
+            if picked.find_index({ p => p == x.name }) is .Some(k) { let _ = picked.try_remove(k) } else { picked.push(x.name.clone()) }
+            s.ui.open = .Files(Files { picked, ..f.clone() })
+        }
+        _ => {}
+    }
+}
+
+/// The user pressed the cross at the end of a line.
+fn Shell.drop_line(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, i: u64) needs { Desk } {
+    match s.ui.open {
+        .Loads => { let x = files_of(b)[i]; s.do_file(mut d, mut b, x.id, x.act) }
+        .Places(x) => {
+            let p: view hemo.Suggestion = x.found[i]
+            if x.is_stars { let _ = b.set_star(p.url, "", false, p.folder.replace(" / ", "/")) } else { b.forget(p.url) }
+            s.ui.open = .Places(s.places(b, x.is_stars))
+        }
+        .Logins(n) => {
+            if n.rows[i].what is .Card(row) { b.pick_card(s.choosing, row, true) }
+            s.shut(mut d, mut b)
+        }
+        _ => {}
+    }
+}
+
+fn Shell.drop_offer(mut s: Shell, mut b: hemo.Browser, i: u64) needs { Desk } {
+    let o = s.ui.offers.get_cloned(i) ?? return
+    if o.starred { let _ = b.set_star(o.url, "", false, o.folder.replace(" / ", "/")) } else { b.forget(o.url) }
+    s.look(b)
+}
+
+/// A button of the sheet that is open.
+fn Shell.say_open(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs { Desk } {
+    let id = b.active_in(s.id)
+    let open = s.ui.open.clone()
+    match open {
+        .Site => match what {
+            "quiet" => if b.quiet_here(id) is .Some((on, _)) { b.set_quiet_here(id, !on) }
+            "dark" => b.set_night(id, !b.looks_dark(id))
+            "ask again" => { s.shut(mut d, mut b); b.ask_again(id) }
+            _ => {
+                let site = s.site(b)
+                s.shut(mut d, mut b)
+                if site != "" { b.forget_data(.Of(site)); b.reload(id) }
+            }
+        }
+        .Loads => { b.forget_downloads(); s.shut(mut d, mut b) }
+        .Star(x) => {
+            let name = s.ui.one.text.trim()
+            s.shut(mut d, mut b)
+            if what == "remove" { let _ = b.set_star(x.url, "", false, x.folder.replace(" / ", "/")) } else { let _ = b.edit_star(x.url, name, (x.folder.clone(), x.into.clone())) }
+        }
+        .Places(_) => if what == "clear" { s.act(mut d, mut b, "clear") } else {
+            s.shut(mut d, mut b)
+            s.show_files(mut d, mut b, STARS, false, ".html,.htm,.json,.jsonlz4", false)
+        }
+        .Clear(c) => match what {
+            "places" => s.ui.open = .Clear(Clear { places: !c.places, ..c })
+            "sites" => s.ui.open = .Clear(Clear { sites: !c.sites, ..c })
+            "cancel" => s.shut(mut d, mut b)
+            "ok" => {
+                s.shut(mut d, mut b)
+                let since = std.time.wall_ns() / 1_000_000_000 - c.since
+                if c.places { b.forget_history(if c.since == 0 { 0 } else { since }) }
+                if c.sites { b.forget_data(if c.since == 0 { .All } else { .Since(since) }) }
+                if c.sites && c.since == 0 {
+                    b.forget_grants("")
+                    b.forget_zooms()
+                    b.forget_nights()
+                    b.forget_quiet()
+                }
+                s.ui.start = Start {}
+                s.say("That is forgotten now.")
+            }
+            _ => s.ui.open = .Clear(Clear { since: std.num.parse_i64(what[6..]) ?? 0, ..c })
+        }
+        .Passwords(v) => match what {
+            "import" => { s.shut(mut d, mut b); s.show_files(mut d, mut b, IMPORT, false, ".csv", false) }
+            "export" => if v.exports { s.shut(mut d, mut b); b.export_logins() } else { s.ui.open = .Passwords(Vault { exports: true, ..v.clone() }) }
+            _ => {
+                let parts = what.split(" ")
+                let i = std.num.parse_u64(parts[1]) ?? 0
+                let x = v.all.get_cloned(i) ?? return
+                match parts[0] {
+                    "show" => s.ui.open = .Passwords(Vault { shown: if v.shown is .Some((k, _)) && k == i { .None } else { .Some((i, b.password_of(x.origin, x.name))) }, sure: .None, ..v.clone() })
+                    "copy" => {
+                        d.display.offer(page.Clip { text: b.password_of(x.origin, x.name) }, .Clipboard)
+                        s.ui.open = .Passwords(Vault { copied: .Some(i), sure: .None, ..v.clone() })
+                    }
+                    _ => if v.sure != .Some(i) { s.ui.open = .Passwords(Vault { sure: .Some(i), ..v.clone() }) } else {
+                        if x.key != "" { b.forget_passkey(x.key) } else { b.forget_login(x.origin, x.name) }
+                        s.ui.open = .Passwords(s.vault(mut b))
+                    }
+                }
+            }
+        }
+        .Caret => {
+            s.shut(mut d, mut b)
+            if what == "ok" { s.act(mut d, mut b, "start caret") }
+        }
+        .Files(f) => match what {
+            "above" => s.look_in(mut b, std.path.parent(f.folder) ?? "/")
+            "cancel" => s.shut(mut d, mut b)
+            _ => if f.whole { s.hand_over(mut d, mut b, [f.folder.clone()]) } else if !f.picked.is_empty() { s.hand_over(mut d, mut b, [std.path.join(f.folder, x) for x in f.picked]) } else {
+                let (typed, found) = (s.ui.one.text.trim(), f.shown(s.ui.one.text))
+                if typed.starts_with("/") || typed.starts_with("~") { s.look_in(mut b, typed) } else if typed != "" && found.len() > 0 { s.take_line(mut d, mut b, found[0], false) }
+            }
+        }
+        .Choose(c) => s.say_choice(mut d, mut b, c, what)
+        _ => {}
+    }
+}
+
+/// A new value for a field of the page. That hears of it at once.
+fn Shell.choose(mut s: Shell, mut b: hemo.Browser, move c: Choice, done: bool = false) needs { Desk } {
+    b.send(s.choosing, .Chosen { value: c.value.clone(), done })
+    s.ui.is_stale = true
+    s.ui.open = .Choose(move c)
+}
+
+/// A time as a field of this kind has it.
+fn whole(kind: page.ChooseKind, day: str, clock: str) -> str { if kind == .Time { clock.clone() } else { "${day}T$clock" } }
+
+fn Shell.say_choice(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, c: Choice, what: str) needs { Desk } {
+    let day = if c.value.len() > 10 { c.value[..10].clone() } else { date_text(c.today) }
+    let clock = if (try c.value.find("T")) is .Ok(i) && c.kind == .DatetimeLocal { c.value[i + 1..].clone() } else if c.kind == .Time && c.value.len() >= 5 { c.value.clone() } else { "" }
+    let value: Option<str> = match what {
+        "before" | "after" => {
+            let by: i64 = if what == "before" { -1 } else { 1 }
+            let month = c.month + by
+            s.ui.open = .Choose(if c.kind == .Month { Choice { year: c.year + by, ..c.clone() } } else { Choice { year: c.year + if month < 0 { -1 } else if month > 11 { 1 } else { 0 }, month: (month + 12) % 12, ..c.clone() } })
+            return
+        }
+        "now" => .Some(match c.kind { .Month => date_text(c.today)[..7].clone(), .Week => week_text(c.today), _ => date_text(c.today) })
+        "ok" => {
+            b.send(s.choosing, .Chosen { value: c.value.clone(), done: true })
+            s.choosing = 0
+            s.ui.open = .Nothing
+            return s.to_page(mut d, mut b)
+        }
+        "shade" | "hue" => return
+        _ if what.starts_with("value ") => .Some(if c.kind == .DatetimeLocal && what.len() == 16 { "${what[6..]}T${if clock == "" { "12:00" } else { clock }}" } else { what[6..].clone() })
+        _ if what.starts_with("hour ") => .Some(whole(c.kind, day, "${what[5..]}:${if clock.len() >= 5 { clock[3..5].clone() } else { "00" }}"))
+        _ if what.starts_with("minute ") => .Some(whole(c.kind, day, "${if clock.len() >= 5 { clock[..2].clone() } else { "12" }}:${what[7..]}"))
+        _ => .None
+    }
+    let value = value ?? return
+    // One click is all that a day needs. With a time there is more to say.
+    let done = c.kind is .Date | .Month | .Week || value == ""
+    if c.kind is .Time | .DatetimeLocal { s.ui.one = Edit.of(if value.len() >= 5 { value[value.len() - 5..].clone() } else { "" }) }
+    s.choose(mut b, Choice { value, ..c.clone() }, done)
+    if done {
+        s.choosing = 0
+        s.ui.open = .Nothing
+        s.to_page(mut d, mut b)
+    }
+}
+
+/// The mouse says which colour.
+fn Shell.shade(mut s: Shell, mut b: hemo.Browser, what: str, r: paint.Rect, x: f32, y: f32) needs { Desk } {
+    let .Choose(c) = s.ui.open else { return }
+    let (across, down) = (((x - r.x) / r.w).clamp(0.0, 1.0), ((y - r.y) / r.h).clamp(0.0, 1.0))
+    let hsv = if what == "hue" { ((across * 6.0).min(5.999), c.hsv.1, c.hsv.2) } else { (c.hsv.0, across, 1.0 - down) }
+    let value = hex_of(from_hsv(hsv.0, hsv.1, hsv.2))
+    s.ui.one = Edit.of(value)
+    s.choose(mut b, Choice { value, hsv, ..c.clone() })
+}
+
+/// A button of the sheet for printing.
+fn Shell.print_word(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs { Desk } {
+    let p = s.ui.print.clone()
+    match what {
+        "wide" => p.is_wide = !p.is_wide
+        "ground" => p.has_ground = !p.has_ground
+        "double" => p.is_double = !p.is_double
+        "fewer" => p.copies = std.num.max(p.copies, 2) - 1
+        "another" => p.copies = std.num.min(p.copies + 1, 99)
+        "cancel" => { s.ui.slot = .None; return b.ask_to_close(b.active_in(s.id)) }
+        _ if what.starts_with("printer ") => p.printer = p.printers.get_cloned(std.num.parse_u64(what[8..]) ?? 0) ?? ""
+        _ => {}
+    }
+    s.ui.print = p.clone()
+    // It is on its way sheet by sheet, and stays as it is.
+    if s.on_paper.is_some() || !(what is "wide" | "ground" | "ok" | "pdf") { return }
+    let i = b.tab(b.active_in(s.id)) ?? return
+    let .Some(old) = b.tabs[i].print else { return }
+    s.copies = hemo.Copies { printer: p.printer, count: p.copies, is_double: p.is_double }
+    let new = hemo.Print { sheets: s.ui.one.text.trim(), is_wide: p.is_wide, has_ground: p.has_ground, ..old.clone() }
+    let goes = match what { "ok" => "out", "pdf" => "down", _ => "" }
+    if !new.is_fixed && (new.sheets != old.sheets || new.is_wide != old.is_wide || new.has_ground != old.has_ground || s.printing.is_some()) { return s.print(mut b, new, goes) }
+    b.tabs[i].print = .Some(new)
+    s.go_on(mut b, b.active_in(s.id), goes)
+}
+
+// --- Finding ------------------------------------------------------------------------------------
+
+fn Shell.begin_find(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, text: str = "") needs { Desk } {
+    let id = b.active_in(s.id)
+    if !s.ui.finds.contains(id) { s.ui.finds.insert(id, Search { words: Edit.of(if text != "" { text } else { s.words }) }) }
+    s.close_open(mut b)
+    s.ui.shown = (id, s.ui.shown.1)
+    let e = s.ui.edit(.Words)
+    e.select_all()
+    s.ui.set_edit(.Words, e)
+    s.ui.slot = .Some(.Words)
+    s.ui.focus = .None
+    s.focus(mut d, mut b, true)
+    if s.ui.edit(.Words).text != "" { s.find(mut b, false) }
+}
+
+fn Shell.find(mut s: Shell, mut b: hemo.Browser, back: bool) needs { Desk } {
+    s.words = s.ui.edit(.Words).text
+    s.ui.is_stale = true
+    if s.words == "" { s.found(b, 0, 0) }
+    b.find(b.active_in(s.id), s.words, back, false)
+}
+
+fn Shell.end_find(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    let id = b.active_in(s.id)
+    let _ = s.ui.finds.remove(id)
+    b.find(id, "", false, true)
+    if s.ui.slot == .Some(.Words) { s.ui.slot = .None }
+    s.to_page(mut d, mut b)
+}
+
+// --- The mouse ----------------------------------------------------------------------------------
+
+/// What is at a place: the part, and what one can do there.
+fn Calm.hit_at(u: Calm, x: f32, y: f32) -> Option<(Place, Hit)> {
+    for i in 0..u.layers.len() {
+        let l: view Layer = u.layers[u.layers.len() - 1 - i]
+        if !holds(l.solid, x, y) { continue }
+        for k in 0..l.hits.len() { if holds(l.hits[l.hits.len() - 1 - k].r, x, y) { return .Some((l.place, l.hits[l.hits.len() - 1 - k].clone())) } }
+        return .None
+    }
+    .None
+}
+
+fn Shell.point_ours(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
+    let hit = s.ui.hit_at(m.x, m.y)
+    let act = if hit is .Some((_, h)) { h.act.clone() } else { Act.Nothing }
+    let place = if hit is .Some((p, _)) { p } else { Place.Ground }
+    s.ui.mouse = .Some((m.x, m.y))
+    let over = (place, act.clone())
+    if s.ui.over != over {
+        s.ui.over = over
+        s.ui.is_stale = true
+        s.note_hint(mut b, if hit is .Some((_, h)) && m.buttons == 0 { h.tip } else { "" })
+        s.face_cursor = if act is .Field(_) { .Text } else if act is .Go(_) { .Pointer } else { .Default }
+        s.point(mut d)
+        // Its answer may be there before the click.
+        if place == .Offers && act is .Item(i) && s.ui.offers.get_cloned(i) is .Some(o) && o.kind == .Guess { b.look_ahead(o.url) }
+        if s.ui.open is .Menu(_) | .Logins(_) && place == .Sheet { s.ui.lit = if act is .Item(i) { i.to_i64() } else { -1 } }
+    }
+    match m.kind {
+        .Move => s.drag_ours(mut d, mut b, m, hit)
+        .Down => s.press_down(mut d, mut b, m, place, act, hit)
+        .Up | .Gone => {
+            if s.ui.lifted.is_some() { return s.let_tab_go(mut d, mut b, m) }
+            s.ui.grip = .None
+            let held = std.mem.replace(mut s.ui.held, .None)
+            s.ui.is_stale = true
+            // Letting go somewhere else is how people change their mind.
+            if m.kind == .Up && m.button != 2 && held is .Some(h) && h == act && !(act is .Tab(_) | .Field(_) | .Hold) { s.do_act(mut d, mut b, place, act, m.button == 1 || m.mods & COMMAND != 0) }
+        }
+    }
+}
+
+fn Shell.press_down(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: page.Mouse, place: Place, act: Act, hit: Option<(Place, Hit)>) needs { Desk } {
+    s.ui.is_marked = false
+    s.ui.is_stale = true
+    // A click beside what is open closes it, and does nothing else if it was on the button for that.
+    let is_beside = !(s.ui.open is .Nothing) && !(place is .Sheet | .Dialog | .Offers)
+    if is_beside && !(act is .Show(_)) { s.close_open(mut b); s.ui.before = .None }
+    if m.button == 2 {
+        let id = b.active_in(s.id)
+        match act {
+            .Tab(tab) => s.open_up(mut d, mut b, .Menu(s.tab_menu(b, tab, m.x, m.y)))
+            .Do(what) if what is "back" | "forward" => {
+                let menu = s.trail_menu(b, what == "back", if hit is .Some((_, h)) { h.r.x } else { m.x })
+                if !menu.all.is_empty() { s.open_up(mut d, mut b, .Menu(menu)) }
+            }
+            .Field(slot) => {
+                if s.ui.slot != .Some(slot) { if slot == .Address { s.edit_address(mut d, mut b) } else { s.ui.slot = .Some(slot) } }
+                s.open_up(mut d, mut b, .Menu(field_menu(s.ui.edit(slot), slot, m.x, m.y)))
+            }
+            .Hold => if d.display.frame(s.w).0 { s.do_frame(mut d, mut b, "menu") }
+            _ => {}
+        }
+        if act is .Tab(_) | .Field(_) { let _ = id }
+        return
+    }
+    if m.button == 1 {
+        match act {
+            .Tab(tab) => b.ask_to_close(tab)
+            .Hold => if d.display.frame(s.w).0 { s.do_frame(mut d, mut b, "middle") }
+            _ => s.ui.held = .Some(act.clone())
+        }
+        return
+    }
+    s.ui.held = .Some(act.clone())
+    match act {
+        .Tab(tab) => {
+            if hit is .Some((_, h)) { s.ui.lifted = .Some(Lifted { tab, by: m.x - h.r.x, from: m.x, x: m.x, y: m.y }) }
+            b.select(tab)
+            if s.ui.slot != .Some(.Address) || !s.is_empty { s.to_page(mut d, mut b) }
+        }
+        .Hold => if place == .Bar {
+            if m.clicks == 2 && d.display.frame(s.w).0 { s.ui.grip = .None; s.do_frame(mut d, mut b, "press") } else { s.ui.grip = .Some((m.x, m.y)) }
+            if m.clicks < 2 && s.ui.slot is .Some(_) { s.to_page(mut d, mut b) }
+        }
+        .Field(slot) => {
+            if slot == .Address && s.ui.slot != .Some(.Address) { return s.edit_address(mut d, mut b) }
+            s.ui.slot = .Some(slot)
+            s.ui.focus = .None
+            s.focus(mut d, mut b, true)
+            let e = s.ui.edit(slot)
+            let at = s.place_in(e, if hit is .Some((_, h)) { h.r.x } else { m.x }, m.x)
+            if m.clicks == 2 { e.select_word(at) } else if m.clicks > 2 { e.select_all() } else {
+                e.caret = at
+                if m.mods & page.SHIFT == 0 { e.anchor = at }
+            }
+            s.ui.set_edit(slot, e)
+        }
+        .Say(what) if what is "shade" | "hue" => if hit is .Some((_, h)) {
+            s.ui.shades = .Some((what.clone(), h.r))
+            s.shade(mut b, what, h.r, m.x, m.y)
+        }
+        _ => {}
+    }
+}
+
+/// Which place in the text of a field is below the mouse.
+fn Shell.place_in(mut s: Shell, e: Edit, left: f32, x: f32) -> u64 {
+    e.real_at(s.ui.ink.near(e.seen(), x - left - 2.0 + e.shift, TEXT))
+}
+
+fn Shell.drag_ours(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: page.Mouse, hit: Option<(Place, Hit)>) needs { Desk } {
+    if m.buttons & 1 == 0 {
+        s.ui.grip = .None
+        if s.ui.lifted.is_some() { s.let_tab_go(mut d, mut b, m) }
+        return
+    }
+    if s.ui.grip is .Some((x, y)) && (m.x - x).hypot(m.y - y) > 3.0 {
+        s.ui.grip = .None
+        s.ui.held = .None
+        if d.display.frame(s.w).0 { s.do_frame(mut d, mut b, "move") }
+        return
+    }
+    if s.ui.shades is .Some((what, r)) { return s.shade(mut b, what, r, m.x, m.y) }
+    if s.ui.lifted is .Some(l) {
+        let moves = l.moves || (m.x - l.from).abs() > 5.0
+        s.ui.lifted = .Some(Lifted { x: m.x, y: m.y, moves, ..l })
+        if moves { s.ui.is_stale = true }
+        let is_away = m.y < -12.0 || m.y > s.top + 24.0 || m.x < -12.0 || m.x > s.ui.width + 12.0
+        // Beyond the strip it is on its way to another window, or to one of its own.
+        if is_away && b.strip(s.id).len() > 1 && s.carry_tab(mut d, mut b, l) { s.ui.lifted = .None }
+        return
+    }
+    if s.ui.held is .Some(.Field(slot)) && s.ui.slot == .Some(slot) {
+        let e = s.ui.edit(slot)
+        let left = m.x
+        for l in s.ui.layers { if l.hits.find_index({ h => h.act == .Field(slot) }) is .Some(i) { left = l.hits[i].r.x } }
+        e.caret = s.place_in(e, left, m.x)
+        s.ui.set_edit(slot, e)
+        s.ui.is_stale = true
+    }
+}
+
+/// Hands a tab to the desktop, with a picture of it. Answers whether that takes it.
+fn Shell.carry_tab(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, l: Lifted) -> bool needs { Desk } {
+    let k = s.ui.layers.find_index({ x => x.place == .Bar }) ?? return false
+    let h = s.ui.layers[k].hits.find_index({ h => h.act == .Tab(l.tab) }) ?? return false
+    let (r, scale, bar) = (s.ui.layers[k].hits[h].r, s.ui.scale, s.ui.layers[k].part)
+    let part = pixels(r, scale, bar.x1, bar.y1)
+    let picture: Vec<u32> = []
+    for y in part.y0..part.y1 { for x in part.x0..part.x1 { picture.push(faded(s.ui.layers[k].canvas.bitmap.pixels[(y * bar.x1 + x).to_u64()])) } }
+    let across = part.x1 - part.x0
+    if across == 0 { return false }
+    if !d.display.give(s.w, desk.Load { is_tab: true }, desk.Spot { x: l.by, y: r.h / 2.0, width: r.w, height: r.h }, across, picture) { return false }
+    d.carried = l.tab
+    s.is_held = false
+    s.ui.held = .None
+    s.ui.is_stale = true
+    true
+}
+
+/// The user lets go of a tab that they carried along the strip.
+fn Shell.let_tab_go(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
+    let .Some(l) = std.mem.replace(mut s.ui.lifted, .None) else { return }
+    s.ui.held = .None
+    s.ui.is_stale = true
+    if !l.moves { return }
+    let strip = b.strip(s.id)
+    if m.y > s.top + 24.0 || m.y < -12.0 || m.x < -12.0 || m.x > s.ui.width + 12.0 {
+        // Another window there takes it: `drop_tab`.
+        let ((left, top), scale) = (d.display.place_of(s.w), s.scale(d))
+        d.carried = l.tab
+        d.let_go = .Some((left.to_f32() + m.x * scale, top.to_f32() + m.y * scale))
+        return
+    }
+    let (wide, _) = s.ui.spread_tabs(strip.len())
+    b.move_tab(l.tab, s.ui.place_at(m.x - l.by + wide / 2.0, strip.len()))
+}
+
+fn Shell.scroll_ours(mut s: Shell, b: hemo.Browser, x: f32, y: f32, dx: f32, dy: f32) {
+    let (place, _) = s.ui.hit_at(x, y) ?? return
+    s.ui.is_stale = true
+    match place {
+        .Bar => if y > BAR { s.ui.tabs_at += dx + dy; let _ = s.ui.spread_tabs(b.strip(s.id).len()) }
+        .Sheet | .Dialog => s.ui.scroll = (s.ui.scroll + dy).max(0.0)
+        .Ground => s.scroll_page(dy)
+        _ => {}
+    }
+}
+
+fn Shell.scroll_page(mut s: Shell, by: f32) {
+    s.ui.page_at = (s.ui.page_at + by).min(s.ui.page_high - (s.ui.height - s.top)).max(0.0)
+    s.ui.is_stale = true
+}
+
+// --- The keyboard -------------------------------------------------------------------------------
+
+/// Hands something to our part that a page would get otherwise.
+fn Shell.give_ours(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, m: page.In) needs { Desk } {
+    match m {
+        .Mouse(x) => s.point_ours(mut d, mut b, x)
+        .MouseLeft => {
+            s.ui.mouse = .None
+            s.ui.over = (.Tip, .Nothing)
+            s.ui.is_stale = true
+        }
+        .Wheel { x, y, dx, dy, .. } => s.scroll_ours(b, x, y, dx, dy)
+        .Key(k) => if k.down { s.press_ours(mut d, mut b, k) }
+        .Compose { text, done, .. } => if s.ui.slot is .Some(slot) {
+            let e = s.ui.edit(slot)
+            if done { e.put(text) } else { e.draft = text.clone() }
+            s.ui.set_edit(slot, e)
+            if done { s.typed_in(mut b, slot, true) }
+            s.ui.is_stale = true
+        }
+        .Paste(clip) => {
+            if std.mem.replace(mut s.ui.goes, false) { return if clip.text.trim() != "" { s.go(mut d, mut b, clip.text.trim(), false) } }
+            if s.ui.slot is .Some(slot) {
+                let e = s.ui.edit(slot)
+                e.put(clip.text)
+                s.ui.set_edit(slot, e)
+                s.typed_in(mut b, slot, true)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Shell.press_ours(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: page.KeyPress) needs { Desk } {
+    s.ui.is_stale = true
+    let has_shift = k.mods & page.SHIFT != 0
+    if k.key == "Escape" { return s.escape(mut d, mut b) }
+    if k.key == "Tab" && k.mods & ~page.SHIFT == 0 { return s.step_focus(mut d, mut b, has_shift) }
+    if s.ui.open is .Menu(_) | .Logins(_) { return s.step_menu(mut d, mut b, k.key) }
+    if s.ui.open is .Places(x) && s.step_list(mut d, mut b, k.key, x.found.len(), LINE) { return }
+    if s.ui.open is .Files(f) && s.ui.slot == .Some(.One) {
+        let shown = f.shown(s.ui.one.text)
+        if k.key == "Enter" && s.ui.lit >= 0 { return s.take_line(mut d, mut b, shown[s.ui.lit.to_u64()], false) }
+        if k.key is "ArrowDown" | "ArrowUp" { let _ = s.step_list(mut d, mut b, k.key, shown.len(), 30.0); return }
+    }
+    if s.ui.slot is .Some(slot) {
+        if slot == .Address && s.press_address(mut d, mut b, k) { return }
+        if k.key == "Enter" {
+            if slot == .Words { return s.find(mut b, has_shift) }
+            return s.do_act(mut d, mut b, if s.ui.asked != "" || s.ui.open is .Nothing { .Dialog } else { .Sheet }, .Say("ok"))
+        }
+        let e = s.ui.edit(slot)
+        if k.mods & COMMAND != 0 && page.shortcut_key(k.key, k.code).lower() is "c" | "x" {
+            if e.selected() == "" || e.is_secret { return }
+            // Whoever takes all of an address along gets one that works elsewhere.
+            d.display.offer(page.Clip { text: e.selected() }, .Clipboard)
+            if page.shortcut_key(k.key, k.code).lower() == "c" { return }
+            e.put("")
+            s.ui.set_edit(slot, e)
+            return s.typed_in(mut b, slot, false)
+        }
+        let had = e.text.len()
+        let (_, is_other) = e.press(k)
+        let is_more = e.text.len() > had || k.text != ""
+        s.ui.set_edit(slot, e)
+        if is_other { s.typed_in(mut b, slot, is_more) }
+        return
+    }
+    if k.key is "Enter" | " " && s.ui.focus is .Some(focus) {
+        let act = focus.clone()
+        if s.ui.layers.find_index({ l => l.hits.any({ h => h.act == act }) }) is .Some(i) { return s.do_act(mut d, mut b, s.ui.layers[i].place, act) }
+    }
+    if s.is_empty {
+        let page = s.ui.height - s.top - 60.0
+        match k.key { "ArrowDown" => s.scroll_page(50.0), "ArrowUp" => s.scroll_page(-50.0), "PageDown" | " " => s.scroll_page(page), "PageUp" => s.scroll_page(-page), "Home" => s.scroll_page(-1.0e6), "End" => s.scroll_page(1.0e6), _ => {} }
+    }
+}
+
+/// Keys that mean something else in the address bar. Answers whether this was one.
+fn Shell.press_address(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: page.KeyPress) -> bool needs { Desk } {
+    let n = s.ui.offers.len()
+    match k.key {
+        "ArrowDown" | "ArrowUp" => {
+            if n == 0 { return true }
+            s.ui.chosen = (s.ui.chosen + if k.key == "ArrowUp" { n.to_i64() - 1 } else { 1 }) % n.to_i64()
+            let o = s.ui.offers[s.ui.chosen.to_u64()].clone()
+            s.ui.address = Edit.of(match o.kind { .Typed | .Search => s.ui.typed.clone(), .Whole => s.ui.whole.clone(), .Guess => o.title, _ => o.url.clone() })
+            if o.kind == .Guess { b.look_ahead(o.url) }
+            true
+        }
+        "Enter" => {
+            let (typed, apart) = (s.ui.typed.trim(), k.mods & (page.ALT | page.META) != 0)
+            // As everywhere: `example` with Ctrl is www.example.com.
+            if k.mods & page.CONTROL != 0 && typed != "" && !typed.contains(" ") && !typed.contains(".") { s.go(mut d, mut b, "https://www.$typed.com/", apart) } else if s.ui.chosen >= 0 { s.take_offer(mut d, mut b, s.ui.chosen.to_u64(), apart) } else if s.ui.address.text.trim() != "" { s.go(mut d, mut b, s.ui.address.text.clone(), apart) }
+            true
+        }
+        "Delete" => {
+            let is_known = k.mods & page.SHIFT != 0 && s.ui.chosen >= 0 && s.ui.offers[s.ui.chosen.to_u64()].kind == .Known
+            if is_known { s.drop_offer(mut b, s.ui.chosen.to_u64()) }
+            is_known
+        }
+        _ => false
+    }
+}
+
+fn Shell.escape(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    if !(s.ui.open is .Nothing) { return s.shut(mut d, mut b) }
+    if s.ui.asked != "" && !(s.ui.topic is .Crash | .Stuck) && s.ui.slot != .Some(.Address) && s.ui.slot != .Some(.Words) { s.ui.asked_at = 0; return s.answer(mut d, mut b, if s.ui.topic is .Dialog && b.tabs[s.tab_now(b)].wish.is_some() { "later" } else { "cancel" }) }
+    if s.ui.slot == .Some(.Words) { return s.end_find(mut d, mut b) }
+    if s.ui.slot == .Some(.Address) {
+        let id = b.active_in(s.id)
+        if s.ui.typed != "" && !s.ui.offers.is_empty() && !s.is_empty {
+            // First what is offered goes, and then what is typed.
+            s.ui.offers = []
+            s.ui.chosen = -1
+            return
+        }
+        let _ = s.ui.drafts.remove(id)
+        s.ui.typed = ""
+        s.ui.address = Edit {}
+        return s.to_page(mut d, mut b)
+    }
+    if b.tabs[s.tab_now(b)].print.is_some() { return b.ask_to_close(b.active_in(s.id)) }
+    s.to_page(mut d, mut b)
+}
+
+fn Shell.step_menu(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, key: str) needs { Desk } {
+    // Which lines there are to go to, and what they say.
+    let all: Vec<(u64, str)> = if s.ui.open is .Menu(m) { [(i, m.all[i].name.lower()) for i in 0..m.all.len() if !m.all[i].is_line && !m.all[i].is_off] } else if s.ui.open is .Logins(n) { [(i, n.rows[i].text.lower()) for i in 0..n.rows.len()] } else { [] }
+    if all.is_empty() { return }
+    let (at, n) = (all.find_index({ x => x.0.to_i64() == s.ui.lit }), all.len())
+    let to = match key {
+        "ArrowDown" => if at is .Some(i) { (i + 1) % n } else { 0 }
+        "ArrowUp" => if at is .Some(i) { (i + n - 1) % n } else { n - 1 }
+        "Home" => 0
+        "End" => n - 1
+        "Enter" | " " => return if at is .Some(i) { s.take_line(mut d, mut b, all[i].0, false) }
+        "Delete" => return if at is .Some(i) { s.drop_line(mut d, mut b, all[i].0) }
+        _ => {
+            if key.char_count() != 1 { return }
+            let from = if at is .Some(i) { i + 1 } else { 0 }
+            let next = from
+            while next < from + n && !all[next % n].1.starts_with(key.lower()) { next += 1 }
+            if next == from + n { return }
+            next % n
+        }
+    }
+    s.ui.lit = all[to].0.to_i64()
+}
+
+/// Goes up or down in a long list. Answers whether the key was for that.
+fn Shell.step_list(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, key: str, n: u64, high: f32) -> bool needs { Desk } {
+    match key {
+        "ArrowDown" => s.ui.lit = std.num.min(s.ui.lit + 1, n.to_i64() - 1)
+        "ArrowUp" => s.ui.lit = std.num.max(s.ui.lit - 1, 0)
+        "Enter" => { if s.ui.lit >= 0 && s.ui.lit < n.to_i64() { s.take_line(mut d, mut b, s.ui.lit.to_u64(), false) }; return true }
+        "Delete" => { if s.ui.lit < 0 || s.ui.lit >= n.to_i64() { return false }; s.drop_line(mut d, mut b, s.ui.lit.to_u64()); return true }
+        _ => return false
+    }
+    // It stays in sight, about in the middle of the list.
+    s.ui.scroll = (s.ui.lit.to_f32() * high - 200.0).max(0.0)
+    true
+}
+
+/// The next thing that the keyboard can use, or the one before.
+fn Shell.step_focus(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, back: bool) needs { Desk } {
+    let places: Vec<Place> = if !(s.ui.open is .Nothing) { [.Sheet, .Dialog] } else if s.ui.asked != "" && s.ui.slot != .Some(.Address) { [.Dialog] } else { [.Bar, .Find, .Dialog, .Notice, .Ground] }
+    let all: Vec<Act> = []
+    for p in places { for l in s.ui.layers { if l.place == p { for h in l.hits { if !h.is_quiet && !all.contains(h.act) { all.push(h.act.clone()) } } } } }
+    if all.is_empty() { return s.to_page(mut d, mut b) }
+    let now = if s.ui.slot is .Some(slot) { all.find_index({ a => a == .Field(slot) }) } else if s.ui.focus is .Some(f) { all.find_index({ a => a == f }) } else { Option<u64>.None }
+    let n = all.len()
+    // From the last one it goes on to the page.
+    if s.ui.open is .Nothing && s.ui.asked == "" && !s.is_empty && now is .Some(i) && (if back { i == 0 } else { i + 1 == n }) { return s.to_page(mut d, mut b) }
+    let to = all[if now is .Some(i) { (i + if back { n - 1 } else { 1 }) % n } else if back { n - 1 } else { 0 }].clone()
+    s.ui.is_marked = true
+    s.ui.offers = []
+    if to is .Field(slot) {
+        if slot == .Address { return s.edit_address(mut d, mut b) }
+        s.ui.slot = .Some(slot)
+        s.ui.focus = .None
+        let e = s.ui.edit(slot)
+        e.select_all()
+        s.ui.set_edit(slot, e)
+    } else {
+        s.ui.slot = .None
+        s.ui.focus = .Some(to)
+    }
+}
+
+// --- As time goes by ----------------------------------------------------------------------------
+
+/// When something of ours looks different, whatever comes.
+fn Shell.ours_due(s: Shell) -> u64 {
+    let due = std.num.min(s.ui.guess_at, if s.ui.notice.text != "" { s.ui.notice.until } else { std.u64.MAX })
+    due = std.num.min(due, std.num.min(s.ui.tip_until, s.ui.step_at))
+    due = std.num.min(due, if s.ui.waits_at.0 != 0 { s.ui.waits_at.1 } else { std.u64.MAX })
+    if s.ui.print.tab != 0 && s.ui.print.asked_at != 0 { std.num.min(due, s.ui.print.asked_at) } else { due }
+}
+
+fn Shell.tend_ours(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, now: u64) needs { Desk } {
+    if s.ui.notice.text != "" && now >= s.ui.notice.until { s.say("") }
+    if now >= s.ui.tip_until {
+        s.ui.tip_until = std.u64.MAX
+        s.ui.tip = .None
+        s.ui.is_stale = true
+    }
+    if now >= s.ui.guess_at {
+        s.ui.guess_at = std.u64.MAX
+        if s.ui.slot == .Some(.Address) { b.guess(s.ui.typed.trim()) }
+    }
+    if s.ui.waits_at.0 != 0 && now >= s.ui.waits_at.1 { b.select(std.mem.replace(mut s.ui.waits_at, (0, 0)).0) }
+    if now >= s.ui.step_at {
+        s.ui.is_stale = true
+        s.ui.step_at = if s.ui.busy.0 != 0 { now + STEP } else { std.u64.MAX }
+    }
+    let p: Option<u32> = if b.tab(b.active_in(s.id)) is .Some(t) && b.tabs[t].print.is_some() { .Some(b.tabs[t].id) } else { .None }
+    if p is .Some(id) && s.ui.print.tab != id && b.tab(id) is .Some(t) && b.tabs[t].print is .Some(x) {
+        s.ui.print = Sheets { tab: id, is_wide: x.is_wide, has_ground: x.has_ground, is_fixed: x.is_fixed, asked_at: now }
+        s.ui.one = Edit.of(x.sheets)
+        s.ui.slot = .Some(.One)
+        s.ui.is_stale = true
+        s.focus(mut d, mut b, true)
+    } else if p.is_none() && s.ui.print.tab != 0 { s.ui.print = Sheets {} }
+    if s.ui.print.tab != 0 && s.ui.print.asked_at != 0 && now >= s.ui.print.asked_at {
+        let found = b.printers(s.ui.print.tab)
+        s.ui.print.tries += 1
+        s.ui.print.asked_at = if found.is_some() || s.ui.print.tries >= 20 { 0 } else { now + 250_000_000 }
+        if found is .Some(all) {
+            s.ui.print.printer = if all.is_empty() { "" } else { all[0].clone() }
+            s.ui.print.printers = all
+        }
+        s.ui.is_stale = true
+    }
+}
+
+/// The tab in front is another one, or its page.
+fn Shell.meet_tab(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    let id = b.active_in(s.id)
+    let t = b.tab(id) ?? return
+    let (now, is_fresh, is_busy) = ((id, b.tabs[t].is_fresh()), b.tabs[t].is_fresh(), b.tabs[t].loading)
+    if is_busy != (s.ui.busy.0 == id) {
+        s.ui.busy = if is_busy { (id, std.sys.Clock.now()) } else { (0, 0) }
+        s.ui.step_at = if is_busy { s.ui.busy.1 + QUICK } else { std.u64.MAX }
+    }
+    if s.ui.start.tab != id && is_fresh { s.fill_start(b, id) }
+    if now == s.ui.shown { return }
+    let is_other = now.0 != s.ui.shown.0
+    s.ui.shown = now
+    s.ui.page_at = 0.0
+    if is_other {
+        s.close_open(mut b)
+        s.ui.before = .None
+        if s.ui.finds.get_view(id).is_none() && s.ui.slot == .Some(.Words) { s.ui.slot = .None }
+        let strip = b.strip(s.id)
+        if strip.find_index({ x => x == id }) is .Some(k) { s.ui.show_tab(k, strip.len()) }
+        for k in s.ui.finds.keys() { if b.tab(k).is_none() { let _ = s.ui.finds.remove(k) } }
+        for k in s.ui.drafts.keys() { if b.tab(k).is_none() { let _ = s.ui.drafts.remove(k) } }
+        for k in s.ui.icons.keys() { if b.tab(k).is_none() { let _ = s.ui.icons.remove(k) } }
+    }
+    if is_fresh || is_other && s.ui.drafts.get_view(id).is_some() { s.edit_address(mut d, mut b) } else if s.ui.slot == .Some(.Address) || is_other && s.is_typing { s.ui.slot = .None; s.to_page(mut d, mut b) }
+}
+
+/// Where somebody may want to go from an empty tab.
+fn Shell.fill_start(mut s: Shell, b: hemo.Browser, id: u32) needs { Desk } {
+    s.ui.start = Start { tab: id }
+    if b.is_private() { return }
+    for x in move b.suggest("", 12) { if x.starred { if s.ui.start.stars.len() < 12 { s.ui.start.stars.push(x) } } else if s.ui.start.often.len() < 12 { s.ui.start.often.push(x) } }
+    // Only until the user goes anywhere: after that they know what they want.
+    if b.tabs.all({ t => !t.is_own() || t.is_drawn() }) { s.ui.start.last = b.last_tabs().len() }
+    if s.ui.start.stars.is_empty() && s.ui.start.often.is_empty() && b.profile.lists_places { s.ui.start.others = hemo.other_browsers() }
+}
+
+/// How often the page has what the user looks for, and at which of them they are.
+fn Shell.found(mut s: Shell, b: hemo.Browser, count: u64, at: u64) {
+    let id = b.active_in(s.id)
+    if s.ui.finds.get_view(id) is .Some(f) { s.ui.finds.insert(id, Search { words: f.words.clone(), count: if f.words.text == "" { "" } else if count == 0 { "Not found" } else { "$at of $count" } }) }
+    s.ui.is_stale = true
+}
+
+/// Words of the search engine go behind what the user knows.
+fn Shell.take_guesses(mut s: Shell, b: hemo.Browser, text: str, words: [str]) needs { Desk } {
+    if s.ui.slot != .Some(.Address) || s.ui.typed.trim() != text || s.ui.offers.is_empty() { return }
+    s.ui.offers.retain({ o => o.kind != .Guess })
+    for x in words { if s.ui.offers.len() < 9 && !s.ui.offers.any({ o => o.title == x }) { s.ui.offers.push(Offer { kind: .Guess, url: lead("?$x", b.search()).0, title: x.clone() }) } }
+    s.ui.is_stale = true
+}
+
+/// A field of the page wants a date, a time or a colour.
+fn Shell.begin_choice(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, c: page.Choose, place: paint.Rect) needs { Desk } {
+    let today = (std.time.wall_ns() / 1_000_000_000 + hemo.zone_minutes().to_i64() * 60) / 86400
+    let (year, month, _) = read_date(if c.kind == .Week { "" } else { c.value }) ?? date_of(today)
+    let asker = s.choosing
+    let fields = c.kind is .Color | .Time | .DatetimeLocal
+    s.open_up(mut d, mut b, .Nothing, if fields { .Some(.One) } else { .None })
+    s.choosing = asker
+    s.ui.one = Edit.of(if c.kind == .DatetimeLocal && c.value.len() >= 16 { c.value[11..16].clone() } else { c.value })
+    s.ui.one.select_all()
+    s.ui.open = .Choose(Choice { kind: c.kind, place, value: c.value.clone(), min: c.min.clone(), max: c.max.clone(), step: c.step, suggested: c.suggested.clone(), year, month, today, hsv: to_hsv(read_hex(c.value) ?? 0) })
+}

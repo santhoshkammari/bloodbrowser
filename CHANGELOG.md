@@ -1,0 +1,23 @@
+# Changelog
+
+What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
+
+## 0.3.0, 2026-12-31
+
+- A new window: one calm bar with a rounded address field in the middle, and tabs below it once there are two. All else is behind one button. It is light or dark as your system is. The browser draws it itself, in Blood; before, it was a website with a process of its own.
+- An empty tab shows 17 ms after the start, before 63 ms, in Chrome 337 ms. A page from the same computer shows after 37 ms, before 43 ms, in Chrome 332 ms.
+- With an empty tab it takes 45 MB of memory, before 58 MB, Chrome 454 MB. With one page 46 MB, before 62 MB, Chrome 419 MB. 100 open tabs take 831 MB, before 1,047 MB, Chrome 1,482 MB: those behind others give back the memory of their pictures sooner. All on the cloud computer that we measure on.
+- Films on YouTube come without their ads, and the places for ads in its lists stay empty. No extension: it is part of "Block ads and trackers" in the settings, and "Allow ads and trackers here" in the menu turns it off for a website. Tried on pages that work like those of YouTube, as the computer that we build on can't reach it.
+- Gone, as everyday browsing does without: the developer tools, tabs at the side with their spaces, pinned tabs and folders, the bar of bookmarks, the list of commands, and pages side by side. Your bookmarks are all still there.
+- Kept: tabs, search, sign-ins, passwords, forms, downloads, video and sound, find in page, zoom, printing, history, bookmarks, private windows, screen readers, and all that protects you.
+
+## 0.2.0, 2026-12-30
+
+- Results are there before Enter: with "Offer words while I type" on, likely results are asked for while you type. On a simulated Google they show 51 ms after Enter, in Chrome 93 ms. The setting is off at first, as Google then hears what you type.
+- There is a package for Debian and Ubuntu.
+
+## 0.1.0, 2026-12-30
+
+- The first bloodbrowser from the code of Hemoglobin 0.7.3.
+- Google is the search engine, and for now the only one. It is connected to Google before you search.
+- No update button: it would have put Hemoglobin's own release in the place of this program.

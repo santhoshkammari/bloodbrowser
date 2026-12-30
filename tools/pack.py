@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
-Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
+"""Builds the browser and packs it for others: as a package for Debian and Ubuntu, as an archive for ~/.local or /usr/local, and as an AppImage, one
+file that runs as it is, with the checksums of all of them. They run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
 Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe, for x86-64 or with --arm for ARM.
 
-    tools/pack.py [FOLDER] [--arm] [--without-profile]
+    tools/pack.py [FOLDER] [--arm] [--without-profile] [--program FILE]
 
-Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
+The version is `VERSION` in browser/browser.blood, and nowhere else. CHANGELOG.md has to begin with what is new in it.
+
+Needs blood, clang, and on Linux dpkg-deb, and mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
 is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
 """
 import argparse
 import base64
+import calendar
+import gzip
 import hashlib
 import lzma
 import os
@@ -22,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import urllib.request
 import zipfile
@@ -44,7 +49,7 @@ PROFILES = {
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
-LICENCES = [('doc/hemoglobin/LICENSE', 'LICENSE'), ('doc/hemoglobin/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'), ('doc/hemoglobin/HYPHENS-LICENSE.txt', 'HYPHENS-LICENSE.txt')]
+LICENCES = [('doc/bloodbrowser/LICENSE', 'LICENSE'), ('doc/bloodbrowser/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'), ('doc/bloodbrowser/HYPHENS-LICENSE.txt', 'HYPHENS-LICENSE.txt')]
 
 
 def runtime():
@@ -342,14 +347,15 @@ def fill(app, hemo):
         put(SHARE / path, (HERE / name).read_bytes())
     # The GNU GPL wants with the program: that it is a changed one, since when, and where its source is. That is in the README. And the race is for whoever wants to see the numbers.
     for name in 'README.md', 'HEMOGLOBIN.md', 'bench/race.py':
-        put(SHARE / 'doc/hemoglobin' / pathlib.Path(name).name, (HERE / name).read_bytes())
+        put(SHARE / 'doc/bloodbrowser' / pathlib.Path(name).name, (HERE / name).read_bytes())
     for size in 16, 24, 32, 48, 64, 128, 256, 512:
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
     for path, name in [
         ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
-        ('metainfo/io.hemoglobin.hemo.metainfo.xml', 'packaging/io.hemoglobin.hemo.metainfo.xml'),
     ]:
         put(SHARE / path, (HERE / name).read_bytes())
+    releases = ''.join(f'\n    <release version="{version}" date="{date}"/>' for version, date, _ in changes())
+    put(SHARE / 'metainfo/io.hemoglobin.hemo.metainfo.xml', (HERE / 'packaging/io.hemoglobin.hemo.metainfo.xml').read_text().replace('<releases/>', f'<releases>{releases}\n  </releases>').encode())
     # What the runtime starts, and what file managers and launchers look for.
     (app / 'AppRun').symlink_to('usr/bin/hemo')
     (app / 'hemoglobin.desktop').symlink_to(SHARE / 'applications/hemoglobin.desktop')
@@ -357,10 +363,56 @@ def fill(app, hemo):
     (app / '.DirIcon').symlink_to('hemoglobin.png')
 
 
+def version():
+    return re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
+
+
+def changes():
+    """What CHANGELOG.md says of each version, the newest first: its number, its day, and the text. It has to know the one that is built."""
+    parts = re.split(r'^## (\S+), (\d{4}-\d\d-\d\d)$', (HERE / 'CHANGELOG.md').read_text(), flags=re.M)[1:]
+    all = list(zip(parts[::3], parts[1::3], (text.strip() for text in parts[2::3])))
+    if all[0][0] != version():
+        sys.exit(f'::error::This is version {version()}, and CHANGELOG.md begins with {all[0][0]}')
+    return all
+
+
+def deb(root, usr, out):
+    """The package for Debian and Ubuntu: the same files, with the notes that apt and its tools look for. It has no scripts, as nothing has to run when it comes or goes:
+    the desktop has watchers of its own for the menu and the icons."""
+    cpu = {'x86_64': 'amd64', 'aarch64': 'arm64'}[CPU]
+    shutil.copytree(usr, root / 'usr')
+    docs = root / 'usr/share/doc/bloodbrowser'
+    # Debian has the text of the GPL already, and one file for all that is to be said about rights.
+    (docs / 'LICENSE').unlink()
+    (docs / 'copyright').write_text((HERE / 'packaging/copyright').read_text() + ''.join('\n' + (docs / name).read_text() for name in ('UNICODE-LICENSE.txt', 'HYPHENS-LICENSE.txt')))
+    for name in 'UNICODE-LICENSE.txt', 'HYPHENS-LICENSE.txt':
+        (docs / name).unlink()
+    owner = 'Santhosh Kammari <santhoshkammari@users.noreply.github.com>'
+    said, lines = '', textwrap.TextWrapper(77, initial_indent='  * ', subsequent_indent='    ')
+    for i, (v, date, text) in enumerate(changes()):
+        # Two of one day still come one after the other.
+        day = time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime(calendar.timegm(time.strptime(date, '%Y-%m-%d')) + len(changes()) - i))
+        said += f'bloodbrowser ({v}) unstable; urgency=medium\n\n' + '\n'.join(lines.fill(line.removeprefix('- ')) for line in text.splitlines() if line) + f'\n\n -- {owner}  {day}\n\n'
+    (docs / 'changelog.gz').write_bytes(gzip.compress(said.encode(), 9, mtime=0))
+    (root / 'usr/bin/bloodbrowser').symlink_to('hemo')
+    size = sum(file.stat().st_size for file in root.rglob('*') if file.is_file() and not file.is_symlink())
+    (root / 'DEBIAN').mkdir()
+    (root / 'DEBIAN/control').write_text((HERE / 'packaging/control').read_text().format(version=version(), cpu=cpu, size=size // 1024, owner=owner))
+    (root / 'DEBIAN/md5sums').write_text(''.join(f'{hashlib.md5(file.read_bytes()).hexdigest()}  {file.relative_to(root)}\n' for file in sorted((root / 'usr').rglob('*')) if file.is_file() and not file.is_symlink()))
+    for path in root.rglob('*'):
+        if not path.is_symlink():
+            path.chmod(0o755 if path.is_dir() or path.parent.name == 'bin' else 0o644)
+    root.chmod(0o755)
+    package = out / f'bloodbrowser_{version()}_{cpu}.deb'
+    subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '--build', root, package], check=True, stdout=subprocess.DEVNULL, env={**os.environ, 'SOURCE_DATE_EPOCH': str(calendar.timegm(time.strptime(changes()[0][1], '%Y-%m-%d')))})
+    return package
+
+
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
     options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
+    options.add_argument('--program', help='packs this program, built before, and builds nothing (Linux)')
     options.add_argument('--without-profile', action='store_true', help='a slower program, for a trial where the profile or a clang for it is missing')
     asked = options.parse_args()
     if asked.without_profile:
@@ -386,17 +438,21 @@ def main():
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
+    changes()
     archive, image = out / f'bloodbrowser-linux-{CPU}.tar.gz', out / f'bloodbrowser-{CPU}.AppImage'
     head = runtime()
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
         app, packed = folder / 'app', folder / 'packed'
-        fill(app, built(folder))
+        fill(app, pathlib.Path(asked.program).resolve() if asked.program else built(folder))
+        package = deb(folder / 'deb', app / 'usr', out)
         subprocess.run(['tar', '--sort=name', '--owner=0', '--group=0', '--numeric-owner', '--mtime=@0', '-I', 'gzip -9n', '-C', app / 'usr', '-cf', archive, 'bin', 'share'], check=True)
         subprocess.run(['mksquashfs', app, packed, '-root-owned', '-noappend', '-comp', 'zstd', '-Xcompression-level', '19', '-all-time', '0', '-mkfs-time', '0', '-quiet', '-no-progress'], check=True)
         image.write_bytes(head + packed.read_bytes())
     image.chmod(0o755)
-    for file in archive, image:
+    files = package, archive, image
+    (out / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n' for file in files))
+    for file in files:
         print(f'{file}: {file.stat().st_size / 1e6:.1f} MB')
 
 

@@ -1,0 +1,87 @@
+# Builds a version and publishes it. It starts only when somebody pushes a tag such as v0.3.0, or presses "Run workflow": see docs/releasing.md.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions: {}
+concurrency: release
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' browser/browser.blood)
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, and VERSION is $version"; exit 1; }
+          grep -q "^## $version, " CHANGELOG.md || { echo "::error::CHANGELOG.md says nothing of $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # The compiler takes about 12 GB, and these machines have less for private repositories. What they come with for other languages makes room for the rest on the disk.
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo swapoff -a
+          sudo fallocate -l 10G /more && sudo chmod 600 /more && sudo mkswap /more && sudo swapon /more
+          free -g; df -h /
+      - run: sh .github/blood.sh
+      # The profile in tools/pack.py is for this clang.
+      - run: sudo apt-get update && sudo apt-get install -y squashfs-tools clang-20 lld-20 libgcc-14-dev lintian && echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: python3 tools/pack.py out
+      - run: lintian --fail-on error out/*.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+  try:
+    needs: build
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files
+      - run: |
+          sha256sum -c SHA256SUMS
+          sudo apt-get update
+          sudo apt-get install -y ./bloodbrowser_*_amd64.deb
+          [ "$(hemo --version)" = "hemo ${{ needs.build.outputs.version }}" ]
+          hemo --once open "data:text/html,<button>Hello</button>" | tee /dev/stderr | grep -q 'button "Hello"'
+          sudo apt-get remove -y bloodbrowser
+          [ ! -e /usr/bin/hemo ]
+  publish:
+    needs: [build, try]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files
+          path: out
+      - run: |
+          awk -v v="$VERSION" '/^## /{on = ($2 == v ",")} on && !/^## /' CHANGELOG.md > notes
+          printf '\n**Install on Ubuntu or Debian:** `sudo apt install ./bloodbrowser_%s_amd64.deb`. More ways are in the README.\n\nLicense: GNU GPL version 3. The source of just this version is below.\n' "$VERSION" >> notes
+          gh release create "v$VERSION" out/* --target "$GITHUB_SHA" --title "bloodbrowser $VERSION" --notes-file notes
