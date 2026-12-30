@@ -127,8 +127,8 @@ exec clang "$@" {more}
 ''')
     # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
     # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more: what is hot, what a start with a window runs,
-    # what else ever ran, and the rest, each in the order that it chose. Some of these names are none for the linker, such as the seldom parts that LLVM splits off:
-    # they come last by themselves. No path that changes may stand in here, as Blood names the parts of the program after this file.
+    # what else ever ran, and the rest, each in the order that it chose. The seldom parts that LLVM splits off come behind those that they are of: each start runs some
+    # of them, once. Our own window is newer than the list, and each start runs that. No path that changes may stand in here, as Blood names the parts of the program after this file.
     if not MAC and fetched(f'hemo-linux-{CPU}.order.xz', folder / 'order'):
         clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
@@ -136,9 +136,9 @@ here=${{0%/*}}
 clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
 sed -n 's/.*:(\\.text\\.\\(.*\\))$/\\1/p' "$here/map" > "$here/names"
 awk 'NR == FNR {{ if ($0 == "") later = 1; else rank[$0] = 2 + later; next }}
-{{ name = $0; hot = sub(/^hot\\./, "", name); sub(/^unlikely\\./, "", name); plain = name; sub(/\\.llvm\\.[0-9]+$/, "", plain) }}
-{{ r = hot ? 1 : plain in rank ? rank[plain] : 4; all[r, ++n[r]] = name }}
-END {{ for (r = 1; r <= 4; r++) for (i = 1; i <= n[r]; i++) print all[r, i] }}' "$here/order" "$here/names" > "$here/all"
+{{ name = $0; cold = sub(/^split\\./, "", name); hot = sub(/^hot\\./, "", name); sub(/^unlikely\\./, "", name); plain = name; sub(/\\.llvm\\.[0-9]+$/, "", plain) }}
+{{ r = hot ? 1 : plain in rank ? rank[plain] : plain ~ /hemo_hemo\\.ui\\./ ? 2 : 4; if (cold) {{ name = name ".cold"; r = r < 3 ? 5 : r + 3 }}; all[r, ++n[r]] = name }}
+END {{ split("1 2 5 3 6 4 7", turn, " "); for (k = 1; k <= 7; k++) {{ r = turn[k]; for (i = 1; i <= n[r]; i++) print all[r, i] }} }}' "$here/order" "$here/names" > "$here/all"
 exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--no-warn-symbol-ordering -Wl,--symbol-ordering-file="$here/all"
 ''')
     clang.chmod(0o755)
