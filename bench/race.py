@@ -374,19 +374,19 @@ def key(screen, *words):
     subprocess.run(['xdotool', *words], env={'DISPLAY': screen.name, 'PATH': '/usr/bin:/bin'}, check=True)
 
 
-def shows(frame, colour, least=12):
-    """Whether so many pixels have the colour, below what could be a toolbar."""
-    return memoryview(frame).cast('I')[160 // STEP * WIDTH:].tolist().count(colour) + memoryview(frame).cast('I')[160 // STEP * WIDTH:].tolist().count(0xff000000 | colour) >= least
+# The rows that a page has for itself: below the toolbar and the list under the address bar, above what a browser says at the bottom.
+BODY = slice(460 // STEP * WIDTH * 4, 800 // STEP * WIDTH * 4)
+BELOW_BAR = slice(160 // STEP * WIDTH * 4, None)
 
 
-def until(screen, begun, colour, limit=15):
-    """The milliseconds until the screen has something new, and until it has the colour."""
-    last, frames, end = screen.look(), [], None
-    while time.perf_counter() < begun + limit and not end:
-        frame, now = screen.look(), time.perf_counter()
-        if frame != last:
-            last = frame
-            if shows(frame, colour): return (now - begun) * 1000
+def until(screen, begun, colour, before, part, limit=15):
+    """The milliseconds until the page is another one that has some pixels of the colour."""
+    pixels = (colour.to_bytes(4, 'little'), (0xff000000 | colour).to_bytes(4, 'little'))
+    last = None
+    while time.perf_counter() < begun + limit:
+        frame, now = screen.look()[part], time.perf_counter()
+        if frame != last and frame != before and sum(map(frame.count, pixels)) >= 12: return (now - begun) * 1000
+        last = frame
     return None
 
 
@@ -401,7 +401,7 @@ def race_search(browsers, screen, base, args, out):
         for i in range(-1, args.runs):
             for b in browsers:
                 home = Home(b.user)
-                if b.kind == 'hemo':
+                if b.kind == 'hemo' and args.engine != 'https://www.google.com':
                     folder = home.path + '/.local/share/hemo/default'
                     os.makedirs(folder)
                     with open(folder + '/search', 'w') as f: f.write(search + '\n')
@@ -409,22 +409,23 @@ def race_search(browsers, screen, base, args, out):
                         for x in [at, *(os.path.join(at, y) for y in files)]: os.chown(x, b.user.pw_uid, b.user.pw_gid)
                 time.sleep(args.gap)
                 begun = time.perf_counter()
-                process = launch(b, home, b.command(home.path, [] if what == 'new' else [args.engine + '/'], more.get(b.kind, [])), screen)
-                if what == 'front': took = until(screen, begun, front)
+                process = launch(b, home, b.command(home.path, {'new': [], 'front': [args.engine + '/']}.get(what, [search.replace('%s', 'river+walks')]), more.get(b.kind, [])), screen)
+                if what == 'front': took = until(screen, begun, front, None, BELOW_BAR)
                 else:
-                    # `new`: the engine wasn't visited yet. `again`: its front page is there.
+                    # `new`: the engine wasn't visited yet. `again`: the results of another search are there.
                     time.sleep(args.settle)
                     key(screen, 'mousemove', '640', '700')
                     window = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', '.'], env={'DISPLAY': screen.name, 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True).stdout.split()
                     for w in window[-1:]: key(screen, 'windowfocus', w)
                     key(screen, 'key', 'ctrl+l')
                     time.sleep(0.2)
-                    typed = 'weather today' if b.kind == 'hemo' else search.replace('%s', 'weather+today')
-                    key(screen, 'type', '--delay', '40' if b.kind == 'hemo' else '5', typed)
-                    time.sleep(0.4)
-                    begun = time.perf_counter()
+                    # As somebody types who is good at it. Chrome gets the address for an engine that isn't its own.
+                    is_known = b.kind == 'hemo' or args.engine == 'https://www.google.com'
+                    key(screen, 'type', '--delay', '90', 'weather today' if is_known else search.replace('%s', 'weather+today'))
+                    time.sleep(args.pause)
+                    before, begun = screen.look()[BODY], time.perf_counter()
                     key(screen, 'key', 'Return')
-                    took = until(screen, begun, hit)
+                    took = until(screen, begun, hit, before, BODY)
                 if i == 0: screen.picture(f'{args.out}/{b.name}-search-{what}.png')
                 end(b, home, process, screen)
                 home.close()
@@ -464,6 +465,7 @@ def main():
     p.add_argument('--settle', type=float, default=10, help='seconds before the memory is read')
     p.add_argument('--speedometer', help='its folder, for --only scripts')
     p.add_argument('--engine', default='https://www.google.com')
+    p.add_argument('--pause', type=float, default=0.3, help='seconds between the last letter of a search and Enter')
     p.add_argument('--front', default='4285f4')
     p.add_argument('--hit', default='1a0dab')
     p.add_argument('--searches', default='front,new,again')
