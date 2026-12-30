@@ -68,8 +68,8 @@ On your computer, with the real one:
 
 | | What | Number to hit, on the stand-in |
 |---|---|---|
-| G1 | Google is the search engine, and the only one | |
-| G2 | Connected already: the browser opens the connection when its window shows, when you come back to it and when you start to type. Never in a private window | First search 253 to 185 ms |
+| G1 (done) | Google is the search engine, and the only one | |
+| G2 (done) | Connected already: the browser opens the connection when its window shows, when you come back to it and when you start to type. Never in a private window | First search 253 to 185 ms |
 | G3 | The 70 ms that are ours: measure each step of the results page, then speed up the slowest in the core | Another search 181 to 150 ms |
 | G4 | Asked already: the results are fetched when you pause while typing. Google then hears what you typed before Enter, so it goes by the setting "Offer words while I type" | Another search under 60 ms |
 | G5 | Less to send: shared dictionaries (RFC 9842) for Brotli | A second search with 40% fewer bytes |
