@@ -115,6 +115,7 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | 1 (done) | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
 | 2 (done, 0.3.0) | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
 | 3 | Tabs that sleep | Hidden tabs give back their picture right away. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
+| 3b | Fonts once | Each page has a copy of the font files of the system that it shows, 1.5 MB on a simple page. The browser puts them once into memory that all pages may read and none may write. Fonts of websites stay with their page | 100 tabs awake: 100 MB less |
 | 4 (done, 0.3.0) | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
 | 5 | Nothing in advance | No spare page until there was time for it, and nothing read or asked before the first picture that it doesn't need | `window` in 8 ms, an empty tab in 25 MB |
 | 6 | Pages that start ready | A page process is a copy of one that has set itself up already, and shares its memory | A page in 20 ms, a simple awake one in 5 MB |
