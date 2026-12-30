@@ -19,7 +19,7 @@ Desktops find it as "bloodbrowser" after the next sign-in. A newer one goes over
 Next to your Chrome, with searches on the real Google. It needs `xvfb` and `xdotool`:
 
     sudo apt install xvfb xdotool
-    sudo python3 ~/.local/share/doc/hemoglobin/race.py --user $USER --only start,search --out race hemo=$HOME/.local/bin/hemo chrome=/usr/bin/google-chrome
+    sudo python3 ~/.local/share/doc/hemoglobin/race.py --user $USER --only start,search --settle 6 --guess --out race hemo=$HOME/.local/bin/hemo chrome=/usr/bin/google-chrome
 
 ## Build
 
@@ -35,7 +35,7 @@ The last line prints `Hello`. `./hemo` by itself opens a window. Leave out `--lt
 
 - Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push.
 - It never offers an update, and asks nobody for one. Hemoglobin's own releases would have taken the place of this program. Once bloodbrowser has releases, `RELEASES` and `RELEASE_KEYS` in `browser/newer.blood` say where they are and who signs them.
-- Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Nothing you type goes there before Enter, unless you turn on "Offer words while I type". A private window connects only when you search.
+- Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Nothing you type goes there before Enter, unless you turn on "Offer words while I type" in the settings: then Google hears what you type, as in Chrome, and when what you typed is a likely search, its results are there before you press Enter. A private window connects only when you search.
 - "Report" on a page that crashed opens the issues of bloodbrowser, not those of Hemoglobin.
 
 ## License
