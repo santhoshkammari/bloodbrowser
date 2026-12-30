@@ -4,8 +4,8 @@
     sudo python3 bench/race.py --user $USER --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
 
 Root is only for reading the memory of page processes, which is closed to others, and for emptying the disk cache (--cold).
-The browsers run as --user. Every run gets a profile of its own. `--only start,headless,memory,tabs` does a part, `--runs` and `--tabs` say how many.
-A program that isn't hemo or Chrome, such as window=./bloodbrowser, only gets its window timed.
+The browsers run as --user. Every run gets a profile of its own. `--only start,headless,memory,tabs,scripts` does a part, `--runs` and `--tabs` say how many.
+A program that isn't hemo or Chrome, such as window=./bloodbrowser, only gets its empty window measured.
 
 The window is on a private X server that keeps its screen in a file. We look at that file all the time, so nobody has to tell us when something shows:
   window   the first pixel of the window is on the screen, whatever it shows
@@ -13,7 +13,7 @@ The window is on a private X server that keeps its screen in a file. We look at 
   page     the page is there: the middle of the window has the colour of the page
 Memory is PSS over all processes of the browser: what several share counts once.
 """
-import argparse, collections, http.server, json, mmap, os, platform, pwd, re, shutil, signal, statistics, struct, subprocess, sys, tempfile, threading, time
+import argparse, collections, http.server, json, mimetypes, mmap, os, platform, pwd, re, shutil, signal, statistics, struct, subprocess, sys, tempfile, threading, time
 
 GREEN = 0x12c84b  # no toolbar has it
 WIDTH, HEIGHT = 1920, 1080
@@ -87,7 +87,8 @@ ARTICLE = ''.join(f'<h2>Part {i}</h2><p>' + ' '.join(f'word{(i * 37 + k * k) % 9
 class Pages(http.server.BaseHTTPRequestHandler):
     """Two pages, from this computer: /green, and /article/N with 30 KB of text, some style and a script that says when it has loaded."""
     protocol_version = 'HTTP/1.1'
-    loaded = {}
+    loaded, sleep, slept = {}, 'later', None
+    speedometer, score = None, None
 
     def do_GET(self):
         path, kind, status = self.path.split('?')[0], 'text/html; charset=utf-8', 200
@@ -100,9 +101,18 @@ class Pages(http.server.BaseHTTPRequestHandler):
         elif path.startswith('/loaded/'):
             Pages.loaded.setdefault(path.split('/')[2], time.perf_counter())
             body, kind = 'ok', 'text/plain'
-        else:
-            body, status = '', 404
-        body = body.encode()
+        elif path.startswith('/speedometer/') and Pages.speedometer:
+            file = os.path.realpath(os.path.join(Pages.speedometer, path[len('/speedometer/'):] + ('index.html' if path.endswith('/') else '')))
+            if not file.startswith(os.path.realpath(Pages.speedometer) + '/') or not os.path.isfile(file): return self.send_error(404)
+            kind = mimetypes.guess_type(file)[0] or 'application/octet-stream'
+            if file.endswith('.mjs'): kind = 'text/javascript'
+            with open(file, 'rb') as f: body = f.read()
+            if path == '/speedometer/index.html': body += b'<script>setInterval(() => { if (globalThis.benchmarkClient?._hasResults) fetch("/score/" + benchmarkClient.metrics.Score.mean) }, 1000)</script>'
+        elif path.startswith('/score/'): body, kind, Pages.score = 'ok', 'text/plain', float(path.split('/')[2])
+        elif path == '/sleep': body, kind = Pages.sleep, 'text/plain'
+        elif path.startswith('/slept/'): body, kind, Pages.slept = 'ok', 'text/plain', int(path.split('/')[2])
+        else: body, status = '', 404
+        if isinstance(body, str): body = body.encode()
         self.send_response(status)
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(len(body)))
@@ -123,7 +133,7 @@ class Browser:
     def command(self, home, addresses=(), more=()):
         if self.kind == 'chrome':
             root = ['--no-sandbox'] if self.user.pw_uid == 0 else []
-            return [self.path, f'--user-data-dir={home}/chrome', '--no-first-run', '--no-default-browser-check', '--password-store=basic', *root, *more, *addresses]
+            return [self.path, f'--user-data-dir={home}/chrome', '--no-first-run', '--no-default-browser-check', '--password-store=basic', '--window-position=0,0', '--window-size=1280,860', *root, *more, *addresses]
         return [self.path, *more, *addresses]
 
     def headless(self, home, address):
@@ -146,7 +156,7 @@ class Home:
     def env(self, screen):
         h = self.path
         return {'HOME': h, 'USER': self.user.pw_name, 'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'DISPLAY': screen.name if screen else '', 'XDG_RUNTIME_DIR': h + '/run',
-                'XDG_CONFIG_HOME': h + '/.config', 'XDG_DATA_HOME': h + '/.local/share', 'XDG_CACHE_HOME': h + '/.cache', 'HEMO_X11': '1', 'BLOODBROWSER_ONCE': '0'}
+                'XDG_CONFIG_HOME': h + '/.config', 'XDG_DATA_HOME': h + '/.local/share', 'XDG_CACHE_HOME': h + '/.cache', 'HEMO_X11': '1'}
 
     def close(self): shutil.rmtree(self.path, ignore_errors=True)
 
@@ -173,10 +183,10 @@ def family(home):
         ours |= more
 
 
-def end(browser, home, process, screen, hard=False):
-    try: os.kill(process.pid, signal.SIGKILL if hard else signal.SIGTERM)
+def end(browser, home, process, screen):
+    try: os.kill(process.pid, signal.SIGTERM)
     except ProcessLookupError: pass
-    until = time.perf_counter() + (0 if hard else 10)
+    until = time.perf_counter() + 10
     while time.perf_counter() < until and family(home): 
         process.poll()
         time.sleep(0.02)
@@ -200,6 +210,7 @@ def memory(home):
             with open(f'/proc/{pid}/cmdline', 'rb') as f: words = f.read().replace(b'\0', b' ').decode(errors='replace')
         except PermissionError: raise SystemExit('Only root may read the memory of page processes. Run this with sudo and --user')
         except OSError: continue
+        if '--extension-process' in words: continue  # `sleeper`
         kind = (re.search(r'--type=([\w-]+)', words) or re.search(r' (--(?:page|key|files|share|ways|place|serve))\b', words))
         kind = kind.group(1) if kind else 'main'
         numbers = {k: int(v) for k, v in re.findall(r'^(Pss|Pss_Anon|Pss_File|Pss_Shmem|Rss|Private_Dirty|AnonHugePages): +(\d+) kB', text, re.M)}
@@ -212,17 +223,22 @@ def memory(home):
 
 def watch(browser, home, command, screen, wants_page, limit=30.0, picture=None):
     """Starts it and answers the milliseconds until each thing was on the screen. We keep what changed and look at it afterwards, not to lose time."""
-    frames, last = [], screen.blank
+    frames, last, quiet = [], screen.blank, None
     begun = time.perf_counter()
     process = launch(browser, home, command, screen)
-    quiet = begun + limit
     while True:
         frame, now = screen.look(), time.perf_counter()
         if frame != last:
-            if len(frames) < 400: frames.append((now - begun, frame))
-            last, quiet = frame, max(now + (1.5 if not wants_page or has_page(frame) else limit), begun + 1.5)
-            quiet = min(quiet, begun + limit)
-        if now > quiet: break
+            frames.append((now - begun, frame))
+            last = frame
+            # A caret blinks for ever, so we don't wait until nothing changes any more.
+            if wants_page:
+                if quiet is None and has_page(frame): quiet = now + 0.3
+            elif quiet is None: quiet = now + 1
+        if now - begun > limit: break
+        if quiet and now > quiet:
+            if wants_page or browser.kind == 'window' or any(colours(f) >= 16 for _, f in frames): break
+            quiet = now + 1
     if picture: screen.picture(picture)
     out = {'window': None, 'drawn': None, 'page': None}
     for at, frame in frames:
@@ -296,6 +312,7 @@ def race_headless(browsers, base, args, out):
 def race_memory(browsers, screen, base, args, out):
     for what, addresses in (('empty tab', []), ('one page', [base + '/article/1'])):
         for b in browsers:
+            if b.kind == 'window' and addresses: continue
             got = []
             for _ in range(args.memory_runs):
                 home = Home(b.user)
@@ -308,25 +325,42 @@ def race_memory(browsers, screen, base, args, out):
             print(json.dumps({k: v for k, v in out[-1].items() if k != 'raw'}), flush=True)
 
 
+def sleeper(home, base):
+    """An extension that has Chrome discard all tabs but the one in front, as its memory saver does, once /sleep says so. Answers how to start Chrome with it."""
+    folder = home.path + '/sleeper'
+    os.mkdir(folder)
+    with open(folder + '/manifest.json', 'w') as f: json.dump({'manifest_version': 3, 'name': 'sleeper', 'version': '1', 'permissions': ['tabs'], 'host_permissions': ['http://127.0.0.1/*'], 'background': {'service_worker': 'work.js'}}, f)
+    with open(folder + '/work.js', 'w') as f: f.write("""(async () => {
+        while (await (await fetch('%s/sleep')).text() !== 'now') await new Promise(done => setTimeout(done, 500))
+        let n = 0
+        for (const tab of await chrome.tabs.query({ active: false })) if (await chrome.tabs.discard(tab.id).catch(() => null)) n++
+        await fetch('%s/slept/' + n)
+    })()""" % (base, base))
+    return [f'--load-extension={folder}', '--disable-features=DisableLoadExtensionCommandLineSwitch']
+
+
 def race_tabs(browsers, screen, base, args, out):
-    """Many tabs at once, awake. Then what is left when none but the one in front is loaded: Hemoglobin after a new start with its old tabs, Chrome after it discarded them."""
+    """Many tabs at once, awake, each from a website of its own. Then what is left when none but the one in front is loaded: Hemoglobin after a new start with its old tabs, Chrome after it discarded them."""
     for b in browsers:
         for _ in range(args.tab_runs):
             home, Pages.loaded = Home(b.user), {}
             begun = time.perf_counter()
-            more = ['--remote-debugging-port=0', '--remote-allow-origins=*'] if b.kind == 'chrome' else []
-            process = launch(b, home, b.command(home.path, [f'{base}/article/{n}' for n in range(args.tabs)], more), screen)
+            Pages.sleep, Pages.slept = 'later', None
+            more = sleeper(home, base) if b.kind == 'chrome' else []
+            process = launch(b, home, b.command(home.path, [f'{base}/article/{n}'.replace('127.0.0.1', f'site{n}.localhost') for n in range(args.tabs)], more), screen)
             until = begun + 180
             while len(Pages.loaded) < args.tabs and time.perf_counter() < until: time.sleep(0.05)
             row = {'test': 'tabs', 'tabs': args.tabs, 'browser': b.name, 'loaded': len(Pages.loaded), 'all loaded, ms': round((max(Pages.loaded.values()) - begun) * 1000) if Pages.loaded else None}
             time.sleep(args.settle)
             row['awake'] = memory(home)
             if b.kind == 'chrome':
-                from discard import discard
-                row['discarded'] = discard(home.path + '/chrome')
+                Pages.sleep = 'now'
+                until = time.perf_counter() + 60
+                while Pages.slept is None and time.perf_counter() < until: time.sleep(0.1)
+                row['discarded'] = Pages.slept
             else:
-                end(b, home, process, screen, hard=True)
-                process = launch(b, home, b.command(home.path, [], ['--again', '--calm']), screen)
+                end(b, home, process, screen)
+                process = launch(b, home, b.command(home.path, [], ['--again']), screen)
             time.sleep(args.settle)
             row['asleep'] = memory(home)
             screen.picture(f'{args.out}/{b.name}-asleep.png')
@@ -334,6 +368,22 @@ def race_tabs(browsers, screen, base, args, out):
             home.close()
             out.append(row)
             print(json.dumps({**row, 'awake': row['awake']['Pss'], 'asleep': row['asleep']['Pss']}), flush=True)
+
+
+def race_scripts(browsers, screen, base, args, out):
+    """Speedometer 3.1 from a folder: git clone --depth 1 -b release/3.1 https://github.com/WebKit/Speedometer"""
+    if not args.speedometer: raise SystemExit('Where is Speedometer? --speedometer FOLDER')
+    Pages.speedometer = args.speedometer
+    for b in browsers:
+        home, Pages.score = Home(b.user), None
+        process = launch(b, home, b.command(home.path, [f'{base}/speedometer/index.html?startAutomatically&iterationCount={args.iterations}']), screen)
+        until = time.perf_counter() + 900
+        while Pages.score is None and time.perf_counter() < until: time.sleep(0.5)
+        screen.picture(f'{args.out}/{b.name}-speedometer.png')
+        end(b, home, process, screen)
+        home.close()
+        out.append({'test': 'scripts', 'what': f'Speedometer 3.1, {args.iterations} rounds', 'browser': b.name, 'score': Pages.score})
+        print(json.dumps(out[-1]), flush=True)
 
 
 def main():
@@ -348,6 +398,8 @@ def main():
     p.add_argument('--tabs', type=int, default=100)
     p.add_argument('--gap', type=float, default=0.5, help='seconds of rest before each start')
     p.add_argument('--settle', type=float, default=10, help='seconds before the memory is read')
+    p.add_argument('--speedometer', help='its folder, for --only scripts')
+    p.add_argument('--iterations', type=int, default=5)
     p.add_argument('--cold', action='store_true', help='also start with an empty disk cache (root)')
     args = p.parse_args()
     user = pwd.getpwnam(args.user)
@@ -367,8 +419,9 @@ def main():
         for part in args.only.split(','):
             if part == 'start': race_starts(browsers, screen, base, args, out)
             elif part == 'headless': race_headless(real, base, args, out)
-            elif part == 'memory': race_memory(real, screen, base, args, out)
+            elif part == 'memory': race_memory(browsers, screen, base, args, out)
             elif part == 'tabs': race_tabs(real, screen, base, args, out)
+            elif part == 'scripts': race_scripts(real, screen, base, args, out)
             else: raise SystemExit(f'There is no part {part}')
             with open(f'{args.out}/{part}.json', 'w') as f: json.dump({'about': about, 'results': [r for r in out if r['test'] == part]}, f, indent=1)
     finally: screen.close()
