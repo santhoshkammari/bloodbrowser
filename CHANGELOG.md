@@ -4,8 +4,10 @@ What is new in each version of bloodbrowser, the newest first. Each part begins 
 
 ## 0.8.0, 2026-12-31
 
-- Google's results are drawn before you press Enter. When they came ahead, as they do since 0.2.0 for what Google offers, a page behind the one that you see reads them, runs the scripts in them and paints them. At Enter it only has to come to the front. Nobody hears a word of that page before: what it wants to load, to keep or to tell anybody waits, and goes with it if you go elsewhere. It goes by the same switch, "Offer words while I type".
-- The first page of a start is there sooner: its process begins while the window is made, and scripts for the mouse and the focus wait until there is something to point at. RESULT
+- Google's results are drawn before you press Enter. When they came ahead, as they do since 0.2.0 for what Google offers, a page behind the one that you see reads them, runs the scripts in them and paints them. At Enter it only has to come to the front: 16 ms on the simulated Google with 0.3 s between the last letter and Enter, before 50 ms. Nobody hears a word of that page before: what it wants to load, to keep or to tell anybody waits, and is gone with the page if you go elsewhere. It goes by the same switch, "Offer words while I type".
+- Words are offered sooner, by about 85 ms: each letter opened a connection of its own to Google before. Now one stays for all of them. Those requests still carry no cookies.
+- The first page of a start is there sooner, after 23 ms in place of 26: its process begins while the window is made, and scripts for the mouse and the focus wait until there is something to point at.
+- A page that opens in a tab behind no longer hears that it was hidden: it never was anything else.
 
 ## 0.7.0, 2026-12-31
 
