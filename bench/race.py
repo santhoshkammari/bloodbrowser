@@ -357,6 +357,9 @@ def race_tabs(browsers, screen, base, args, out):
             row = {'test': 'tabs', 'tabs': args.tabs, 'browser': b.name, 'loaded': len(Pages.loaded), 'all loaded, ms': round((max(Pages.loaded.values()) - begun) * 1000) if Pages.loaded else None}
             time.sleep(args.settle)
             row['awake'] = memory(home)
+            if args.later:
+                time.sleep(args.later)
+                row['later'] = memory(home)
             if b.kind == 'chrome':
                 Pages.sleep = 'now'
                 until = time.perf_counter() + 60
@@ -371,7 +374,7 @@ def race_tabs(browsers, screen, base, args, out):
             end(b, home, process, screen)
             home.close()
             out.append(row)
-            print(json.dumps({**row, 'awake': row['awake']['Pss'], 'asleep': row['asleep']['Pss']}), flush=True)
+            print(json.dumps({k: v['Pss'] if isinstance(v, dict) else v for k, v in row.items()}), flush=True)
 
 
 def key(screen, *words):
@@ -469,6 +472,7 @@ def main():
     p.add_argument('--memory-runs', type=int, default=3)
     p.add_argument('--tab-runs', type=int, default=1)
     p.add_argument('--tabs', type=int, default=100)
+    p.add_argument('--later', type=float, default=0, help='seconds until the memory of the tabs is looked at once more, as those sleep that nobody looks at')
     p.add_argument('--gap', type=float, default=0.5, help='seconds of rest before each start')
     p.add_argument('--settle', type=float, default=10, help='seconds before the memory is read')
     p.add_argument('--speedometer', help='its folder, for --only scripts')
@@ -487,6 +491,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     # With room for only five that wait, some of 100 tabs try again after 1, 3 or 7 seconds.
     http.server.ThreadingHTTPServer.request_queue_size = 256
+    # The loop that looks at the screen never rests, and Python lets the server have a turn only every 5 ms by itself. No browser shall wait for that.
+    sys.setswitchinterval(0.0001)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Pages)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

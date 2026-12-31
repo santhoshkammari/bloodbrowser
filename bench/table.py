@@ -29,6 +29,7 @@ lines = [
     row('Open a window again after the last one was closed (3)', found('start', case='opened again', what='empty tab'), lambda r: r['drawn']['median'], ' ms'),
     row('Memory, one page', found('memory', what='one page'), pss, ' MB'),
     row('Memory, 100 tabs', found('tabs'), lambda r: r['awake']['Pss'], ' MB'),
+    row('The same 100 tabs, ten minutes later (4)', found('tabs'), lambda r: r['later']['Pss'], ' MB'),
     row("Open it with Google's front page (1)", search('off', 'front'), ms, ' ms'),
     row('Google results after Enter (1), words offered as you type (2)', search('on', 'new'), ms, ' ms'),
     row('The same with that turned off', search('off', 'new'), ms, ' ms'),

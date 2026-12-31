@@ -9,10 +9,10 @@ In one pull request:
 1. Raise `VERSION` in `browser/browser.blood`. It is the only place with the number.
 2. Begin `CHANGELOG.md` with a part for it: `## 0.3.0, 2027-01-15` and a line for each thing that a user notices. The release, the package and the software centre show it.
 
-3. Race it against Chrome and fill the table of `README.md` with that. Build the version first (`python3 tools/pack.py out`), leave the computer alone meanwhile, and take the same Chrome for both. It takes about 20 minutes:
+3. Race it against Chrome and fill the table of `README.md` with that. Build the version first (`python3 tools/pack.py out`), leave the computer alone meanwhile, and take the same Chrome for both. It takes about 40 minutes, half of it for the tabs that fall asleep:
 
        O=bench/results/latest; B="hemo=PATH/TO/hemo chrome=PATH/TO/chrome"
-       sudo python3 bench/race.py --user $USER --out $O --only start,memory,tabs --runs 12 $B
+       sudo python3 bench/race.py --user $USER --out $O --only start,memory,tabs --runs 12 --later 620 $B
        sudo python3 bench/race.py --user $USER --out $O --only scripts --iterations 10 --speedometer FOLDER $B
        G="--user $USER --only search --runs 8 --gap 0.2 --settle 6 --front 2277cc --settings $(cat KEY-HASH)"
        sudo python3 bench/race.py $G --out $O/search-off --searches front,new,again --guess off $B

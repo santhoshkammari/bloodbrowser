@@ -26,6 +26,7 @@ Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 
 1. On a simulated Google with 40 ms there and back and 100 ms for a search, as that computer can't reach the real one.
 2. The setting "Offer words while I type". It is on from the start since 0.4.0, as in Chrome: Google then hears what you type before you press Enter. Chrome was measured with it on in both rows.
 3. A small process waits after the last window is closed. It has 1.6 MB of memory of its own, 15 MB with what the system keeps of the program, has no page of yours open, and can be turned off in the settings. Chrome ends with its last window.
+4. Tabs that nobody looks at sleep after an hour, and after 10 minutes if there are more than 10. They load again when you go there. That can be turned off in the settings. Chrome is as it is after it was installed.
 
 Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
 
@@ -90,6 +91,7 @@ The code that bloodbrowser had before is on the branch `old-main`, and its fulle
 ### Different from Hemoglobin
 
 - The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button.
+- Tabs that you don't look at sleep: `browser/room.blood`. Hemoglobin's do so only when the memory of the computer runs short.
 - There are no developer tools.
 - Films on YouTube come without ads: `adblock/films.blood`. Its answers name the ads of a film in a few fields of JSON, and those get another name on their way to the page. The [lists of uBlock Origin](https://github.com/uBlockOrigin/uAssets), which Brave builds on, showed which ones; no code or list of theirs is in here.
 - Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push. The one that makes releases runs only for a tag or when somebody presses its button.
