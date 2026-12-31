@@ -28,6 +28,8 @@ Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 
 2. The setting "Offer words while I type". It is on from the start since 0.4.0, as in Chrome: Google then hears what you type before you press Enter. Chrome was measured with it on in both rows.
 3. A small process waits after the last window is closed. It has 1.6 MB of memory of its own, 15 MB with what the system keeps of the program, has no page of yours open, and can be turned off in the settings. Chrome ends with its last window.
 4. Tabs that nobody looks at sleep after an hour, and after 10 minutes if there are more than 10. They load again when you go there. That can be turned off in the settings. Chrome is as it is after it was installed.
+5. The rest of its memory is mostly the program itself, as it is on the disk. The system can take that back whenever another program needs it.
+6. Two tabs that do nothing. That is what a browser takes from the battery while you read.
 
 Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
 
@@ -98,6 +100,7 @@ The code that bloodbrowser had before is on the branch `old-main`, and its fulle
 - Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push. The one that makes releases runs only for a tag or when somebody presses its button.
 - It never offers an update, and asks nobody for one. Hemoglobin's own releases would have taken the place of this program. Once bloodbrowser has releases, `RELEASES` and `RELEASE_KEYS` in `browser/newer.blood` say where they are and who signs them.
 - Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Google hears what you type before you press Enter, as in Chrome, and when that is a likely search, its results are not only there by then, but drawn as well, by a page that nobody hears a word of before you go there. Addresses don't go to Google. "Offer words while I type" in the settings turns that off, and a private window connects only when you search.
+- It connects to where a link leads while the mouse rests on it. A switch in the settings turns that off, and a private window never does it.
 - "Report" on a page that crashed opens the issues of bloodbrowser, not those of Hemoglobin.
 
 ## License
