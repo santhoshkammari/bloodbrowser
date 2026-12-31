@@ -38,7 +38,7 @@ A film in full HD without a graphics card, in milliseconds of work each second: 
 
 The computer was quicker than on the day of 0.9.0: Speedometer gave us 12.5 and Chrome 25.3. The memory of one page has two states, 8 and 12 MB of its own, by whether a second picture of the window has been given back yet. The median fell on the other side this time, and 0.9.0 does the same when raced again.
 
-On 1,011 pages of [web-platform-tests](https://github.com/web-platform-tests/wpt), picked at random from those that need neither https nor a driver, we pass 20,029 of the 20,322 checks that Chrome passes, 98.6 %. What is missing is spread thin: new proposals such as `Observable`, and corners of old standards.
+On 1,011 pages of [web-platform-tests](https://github.com/web-platform-tests/wpt), picked at random from those that need neither https nor a driver, we pass 20,029 of the 20,322 checks that Chrome passes, 98.6 %. What is missing is spread thin: new proposals such as `Observable`, and corners of old standards. After the release four times as many went through both: of 4,910 pages, 142,735 of 143,944, 99.2 %. Its 2,288 pages that once brought some browser down leave ours standing. So what is still slow counts for more now than what is missing.
 
 ### With 0.9.0
 

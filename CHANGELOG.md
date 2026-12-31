@@ -2,6 +2,11 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.11.0, 2026-12-31
+
+- Websites work a little more as they do in Chrome: styles that ask for something with a word that nobody knows, fields for numbers that are stepped down from nothing, distances in centimetres and inches where a script watches what comes into view, empty pages that a script loads, and addresses whose path is taken away. Found with 4,910 pages of web-platform-tests: ours passes 99.2 % of the checks that Chrome passes, and 2,288 pages made to bring browsers down left it standing.
+- Films in AV1 take a little less work again, about 4 %.
+
 ## 0.10.0, 2026-12-31
 
 - Pages full of photos take a lot less memory, and are there sooner. A large photo that shows small is kept with only as many pixels as it needs for that, and one in JPEG isn't even read with more. It gets the others as soon as you zoom in or a script asks for them. 24 photos of 1600 by 1200 pixels, six in a row: 65 MB for the whole browser, before 229 MB, and there after 186 ms, before 239 ms. More photos are read at the same time, too, on computers with four cores or more.
