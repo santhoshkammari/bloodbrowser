@@ -481,6 +481,8 @@ def main():
     user = pwd.getpwnam(args.user)
     browsers = [Browser(*x.split('=', 1), user) for x in args.browsers]
     os.makedirs(args.out, exist_ok=True)
+    # With room for only five that wait, some of 100 tabs try again after 1, 3 or 7 seconds.
+    http.server.ThreadingHTTPServer.request_queue_size = 256
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Pages)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

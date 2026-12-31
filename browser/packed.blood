@@ -1,5 +1,5 @@
-/// Pictures of pages that nobody sees right now: tabs behind others, and pages that rest until somebody goes back. In a window of 5120 x 2160 each takes 44 MB, and packed 2 MB or so,
-/// as most of a page is runs of one colour and rows like the one above. To unpack one takes some milliseconds with several threads, and 40 with one, which the system needs to find the
+/// Pictures of pages that nobody sees right now: tabs behind others, and pages that rest until somebody goes back. In a window of 5120 x 2160 each takes 44 MB, and packed half a MB or so,
+/// as most of a page is runs of one colour and rows like the one above, and letters come again and again. To unpack one takes some milliseconds with several threads, and 40 with one, which the system needs to find the
 /// memory again. So those that somebody most likely goes to next stay as they are for a while. The page doesn't hear of all this: behind others it paints nothing, or all of it anew. Only for
 /// an agent it paints parts there, too, and that has it unpacked first.
 namespace hemo
@@ -7,38 +7,40 @@ namespace hemo
 struct Packed {
     /// How it lay in the sheet, and will again.
     lies: Lies
-    /// Where each row begins in `words`. One that is like the one above begins where that does.
+    /// Where each row begins in the words. One that is like the one above begins where that does.
     rows: Vec<u32> = []
-    /// Runs: how many pixels with `ONE_COLOUR`, and which. And between them how many others there are, and those.
-    words: Vec<u32> = []
+    /// The words, deflated. Runs: how many pixels with `ONE_COLOUR`, and which. And between them how many others there are, and those.
+    words: Vec<u8> = []
 }
 
 priv const ONE_COLOUR: u32 = 1 << 31
 /// Runs that are shorter are pixels like all others.
 priv const SHORT: u64 = 3
-/// So long somebody may go to a tab before its picture is packed, and so many pixels wait for that at the most: eight windows of 1920 x 1200. With more the oldest goes before its
+/// So long somebody may go to a tab before its picture is packed, and so many pixels wait for that at the most: three windows of 1920 x 1200. With more the oldest goes before its
 /// time, but not as long as somebody goes from tab to tab.
-const PACKED_AFTER: u64 = 30 * SECOND
-const MOST_WHOLE: u64 = 8 * 1920 * 1200
+const PACKED_AFTER: u64 = 10 * SECOND
+const MOST_WHOLE: u64 = 3 * 1920 * 1200
 const CALM: u64 = 2 * SECOND
 
 /// Packs the picture, and gives its memory back.
 fn Sheet.pack(s: Sheet) -> Packed needs { Paper } {
-    let (out, w) = (Packed { lies: s.lies }, s.lies.across.to_u64())
+    let (rows, words, w) = (Vec.new<u32>(), Vec.new<u32>(), s.lies.across.to_u64())
     let (row, above) = (Vec.filled<u32>(w, 0), Vec.filled<u32>(w, 0))
     for y in 0..s.lies.high {
         let _ = s.get(0, y, mut row)
         if y > 0 && row == above {
-            out.rows.push(out.rows[y.to_u64() - 1])
+            rows.push(rows[y.to_u64() - 1])
             continue
         }
-        out.rows.push(out.words.len().to_u32())
-        pack_row(row, mut out.words)
+        rows.push(words.len().to_u32())
+        pack_row(row, mut words)
         std.mem.swap(mut row, mut above)
     }
     s.give_back(s.lies.from, s.lies.from + s.lies.size())
-    // As large as it has to be.
-    Packed { words: out.words.clone(), ..out }
+    let bytes = Vec.with_capacity<u8>(words.len() * 4)
+    for x in words { bytes.push_u32_le(x) }
+    // The lowest level: a fifth more bytes, in a fourth of the time. As a copy it is as large as it has to be.
+    Packed { lies: s.lies, rows: move rows, words: std.compress.deflate.deflate_level(bytes, 1).clone() }
 }
 
 priv fn pack_row(row: [u32], mut out: Vec<u32>) {
@@ -66,11 +68,13 @@ priv fn pack_others(some: [u32], mut out: Vec<u32>) {
 /// Puts it back, unless the page painted another one meanwhile.
 fn Sheet.unpack(s: Sheet, p: Packed) needs { Paper, std.tasks.Tasks } {
     if s.lies != p.lies || s.lies.from + s.lies.size() > s.backed { return }
+    let most = s.lies.size() * 8
+    let words = std.compress.deflate.inflate(p.words, std.compress.deflate.Options { max_out: most, max_blocks: most }) ?? return
     let (high, hands) = (p.rows.len(), std.num.clamp(p.rows.len() * s.lies.across.to_u64() / FOR_ONE, 1, 8))
     std.tasks.parallel_for(hands, { hand =>
         let (row, first) = (Vec.filled<u32>(s.lies.across.to_u64(), 0), high * hand / hands)
         for y in first..high * (hand + 1) / hands {
-            if y == first || p.rows[y] != p.rows[y - 1] { unpack_row(p.words.view_of()[p.rows[y].to_u64()..], mut row) }
+            if y == first || p.rows[y] != p.rows[y - 1] { unpack_row(words.view_of()[p.rows[y].to_u64() * 4..], mut row) }
             s.write(0, y.to_u32(), row)
         }
     })
@@ -93,16 +97,19 @@ fn Unpacker.run(u: Unpacker) needs { Paper, std.tasks.Tasks } {
     }
 }
 
-priv fn unpack_row(words: [u32], mut row: [u32]) {
+@inline(always)
+priv fn word(words: [u8], i: u64) -> u32 { std.bytes.load_u32_le(words, i * 4) }
+
+priv fn unpack_row(words: [u8], mut row: [u32]) {
     let (at, x) = (0u64, 0u64)
     while x < row.len {
-        let n = (words[at] & ~ONE_COLOUR).to_u64()
-        if words[at] & ONE_COLOUR != 0 {
-            let c = words[at + 1]
+        let n = (word(words, at) & ~ONE_COLOUR).to_u64()
+        if word(words, at) & ONE_COLOUR != 0 {
+            let c = word(words, at + 1)
             for i in x..x + n { row[i] = c }
             at += 2
         } else {
-            for i in 0..n { row[x + i] = words[at + 1 + i] }
+            for i in 0..n { row[x + i] = word(words, at + 1 + i) }
             at += n + 1
         }
         x += n
@@ -161,7 +168,7 @@ test "a packed picture comes back as it was, however it lay in the sheet, and ta
             for _ in 0..times { if down != 0 { assert s.slide(0, down, []) } }
             let was = s.part(0, 0, w, h)
             let p = s.pack()
-            assert p.words.len() < 4000 && p.rows.len() == h.to_u64()
+            assert p.words.len() < 10_000 && p.rows.len() == h.to_u64()
             // Its memory is gone meanwhile.
             if std.os.linux() { assert s.part(0, 100, 9, 1) == Vec.filled<u32>(9, 0) }
             s.unpack(p)
