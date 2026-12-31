@@ -7,16 +7,17 @@
 ## Beside Chrome
 
 <!-- numbers -->
-| | bloodbrowser 0.6.0 | Chrome 159.0.8154.112 |
+| | bloodbrowser 0.7.0 | Chrome 159.0.8154.112 |
 |---|--:|--:|
-| Open the browser, empty tab ready | **14 ms** | 219 ms |
-| Open it with a page | **33 ms** | 244 ms |
-| Memory, one page | **37 MB** | 421 MB |
-| Memory, 100 tabs | **301 MB** | 1,456 MB |
-| Open it with Google's front page (1) | **181 ms** | 466 ms |
-| Google results after Enter (1), words offered as you type (2) | **40 ms** | 91 ms |
-| The same with that turned off | 182 ms | **90 ms** |
-| Speedometer 3.1, scripts and pages, more is better | 12.4 | **24.6** |
+| Open the browser, empty tab ready | **13 ms** | 226 ms |
+| Open it with a page | **26 ms** | 244 ms |
+| Open a window again after the last one was closed (3) | **10 ms** | 229 ms |
+| Memory, one page | **36 MB** | 418 MB |
+| Memory, 100 tabs | **299 MB** | 1,505 MB |
+| Open it with Google's front page (1) | **182 ms** | 476 ms |
+| Google results after Enter (1), words offered as you type (2) | **42 ms** | 91 ms |
+| The same with that turned off | 184 ms | **91 ms** |
+| Speedometer 3.1, scripts and pages, more is better | 12.4 | **25.3** |
 | Size of the program | **38 MB** | 433 MB |
 
 Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
@@ -24,6 +25,7 @@ Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 
 
 1. On a simulated Google with 40 ms there and back and 100 ms for a search, as that computer can't reach the real one.
 2. The setting "Offer words while I type". It is on from the start since 0.4.0, as in Chrome: Google then hears what you type before you press Enter. Chrome was measured with it on in both rows.
+3. A small process waits after the last window is closed. It has 1.6 MB of memory of its own, 15 MB with what the system keeps of the program, has no page of yours open, and can be turned off in the settings. Chrome ends with its last window.
 
 Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
 
@@ -52,7 +54,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.6.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.7.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 

@@ -26,6 +26,7 @@ lines = [
     f'| | bloodbrowser {about["browsers"]["hemo"]["version"].split()[-1]} | Chrome {about["browsers"]["chrome"]["version"].split()[-1]} |', '|---|--:|--:|',
     row('Open the browser, empty tab ready', start('empty tab'), lambda r: r['drawn']['median'], ' ms'),
     row('Open it with a page', start('page'), lambda r: r['page']['median'], ' ms'),
+    row('Open a window again after the last one was closed (3)', found('start', case='opened again', what='empty tab'), lambda r: r['drawn']['median'], ' ms'),
     row('Memory, one page', found('memory', what='one page'), pss, ' MB'),
     row('Memory, 100 tabs', found('tabs'), lambda r: r['awake']['Pss'], ' MB'),
     row("Open it with Google's front page (1)", search('off', 'front'), ms, ' ms'),

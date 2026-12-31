@@ -2,6 +2,12 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.7.0, 2026-12-31
+
+- A window opens at once when you come back. After the last window is closed a small process waits, and the next start gets its window from that. It begins anew each time, so no page of yours stays open in it, and as before, whatever ends with the browser ends when you close the last window. It has 1.6 MB of memory of its own. On the cloud computer that we measure on, the window is there after 10 ms, and without the process after 13, Chrome's after 229. The switch is in the settings, under "Start", and so is one that has it wait from when you sign in to the computer. That one is off at first.
+- Every start is quicker: the first picture of the window no longer goes through a socket on X11, gets its memory at once, and the icon for the task bar comes after it. A small page is there after 26 ms, before 33.
+- Less memory while you read. On X11 the window gives back the memory in which its picture went to the screen, 4 MB, after two seconds without a new one. And the part of a page that is painted ahead for the mouse wheel, another 4 MB, goes after five seconds if you don't turn it, where it stayed for a minute. One page takes 36 MB, before 37, an empty tab 33 MB, before 35.
+
 ## 0.6.0, 2026-12-31
 
 - New tabs open their pages sooner. The style sheets of the browser and the built-in scripts that most websites use are read and compiled once for all pages, and not in each one again. A small page that uses many of them is there after 27 ms in a new tab, before 33 ms.

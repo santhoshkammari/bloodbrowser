@@ -262,7 +262,7 @@ def spread(numbers):
 
 def race_starts(browsers, screen, base, args, out):
     """Browsers take turns, so that whatever else the computer does hits all of them."""
-    cases = [('first start ever', False, False), ('later start', True, False)] + ([('later start, disk cache empty', True, True)] if args.cold else [])
+    cases = [('first start ever', False, False), ('later start', True, False), ('opened again', True, False)] + ([('later start, disk cache empty', True, True)] if args.cold else [])
     for case, warm, cold in cases:
         homes = {}
         for b in browsers:
@@ -279,9 +279,13 @@ def race_starts(browsers, screen, base, args, out):
                     home = homes[b.name] if warm else Home(b.user)
                     if cold: empty_cache()
                     time.sleep(args.gap)
+                    # Ours leaves a process that waits when its last window is closed. Chrome on Linux does so only for some extensions.
+                    waits = launch(b, home, [b.path, '--wait'], screen) if case == 'opened again' and b.kind == 'hemo' else None
+                    if waits: time.sleep(1)
                     shot = f'{args.out}/{b.name}-{what}.png'.replace(' ', '-') if i == 0 and case == 'later start' else None
                     process, times = watch(b, home, b.command(home.path, [base + '/green'] if what == 'page' else []), screen, what == 'page', picture=shot)
-                    end(b, home, process, screen)
+                    if waits: process.wait()
+                    end(b, home, waits or process, screen)
                     if not warm: home.close()
                     if i >= 0: runs[b.name].append(times)
             for b in browsers:
@@ -310,9 +314,9 @@ def race_headless(browsers, base, args, out):
 
 
 def race_memory(browsers, screen, base, args, out):
-    for what, addresses in (('empty tab', []), ('one page', [base + '/article/1'])):
+    for what, addresses in (('empty tab', []), ('one page', [base + '/article/1']), ('no window', ['--wait'])):
         for b in browsers:
-            if b.kind == 'window' and addresses: continue
+            if b.kind == 'window' and addresses or b.kind != 'hemo' and what == 'no window': continue
             got = []
             for _ in range(args.memory_runs):
                 home = Home(b.user)
@@ -321,7 +325,7 @@ def race_memory(browsers, screen, base, args, out):
                 got.append(memory(home))
                 end(b, home, process, screen)
                 home.close()
-            out.append({'test': 'memory', 'what': what, 'browser': b.name, 'raw': got, 'pss': spread([m['Pss'] for m in got]), 'rss': spread([m['Rss'] for m in got]), 'processes': got[0]['processes']})
+            out.append({'test': 'memory', 'what': what, 'browser': b.name, 'raw': got, 'pss': spread([m['Pss'] for m in got]), 'rss': spread([m['Rss'] for m in got]), 'own': spread([m['Private_Dirty'] for m in got]), 'processes': got[0]['processes']})
             print(json.dumps({k: v for k, v in out[-1].items() if k != 'raw'}), flush=True)
 
 
