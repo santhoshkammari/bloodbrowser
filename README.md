@@ -24,6 +24,7 @@ Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 
 
 1. On a simulated Google with 40 ms there and back and 100 ms for a search, as that computer can't reach the real one.
 2. The setting "Offer words while I type". It is on from the start since 0.4.0, as in Chrome: Google then hears what you type before you press Enter. Chrome was measured with it on in both rows.
+3. A small process waits after the last window is closed. It has MEMORY MB of memory of its own, keeps nothing of what you did, and can be turned off in the settings. Chrome ends with its last window.
 
 Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
 
@@ -52,7 +53,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.6.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.7.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 
