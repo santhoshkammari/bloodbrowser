@@ -30,6 +30,10 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.5.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New is the memory of 100 tabs, 451 MB, before 814. The rest is as in 0.4.0. Speedometer went from 11.7 to 13.0, but Chrome's from 21.6 to 26.4 as well: so that is mostly the computer, which had more time that night.
+
 ### With 0.4.0
 
 Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New are the memory of one page, 37 MB, before 46, and results after Enter as it is installed, 42 ms, before 186.
@@ -161,6 +165,18 @@ Santhosh sent [pull request 826 of blood-browser](https://github.com/context-dot
    - If it needs the sandbox loosened, it stays out, and the reason is written here.
    - One way to look at: another process, as locked in as the page, makes the code, and the page only gets it to read and run. The kernel would have to let a page map such memory, but still never write to it. What that costs in memory and start time is to be measured, and Santhosh hears of it before it ships.
    - The part that writes the machine code is 1,860 lines of C there. Here it would be written in Blood.
+
+Measured on 31 December 2026, 0.4.0 beside Chrome 159 on the same computer. How many times as long ours takes for the same work:
+
+| JSON.parse | JSON.stringify | Find all in a long text | Many short tests of a pattern | filter, map, reduce | Loop with numbers | Text from single letters | Building a list of elements |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1.5 | 1.2 | 1.5 | 5 | 2.3 | 19 | 5 | 1 |
+
+- **The paths without machine code have little left to give.** JSON, patterns and callbacks already run in native code or by the shortest way that the interpreter has. A callback of `map` takes 14 ns, and a test of a pattern on a short text 125 ns.
+- **Loops with numbers are the gap, and only machine code closes it.** One turn of that loop is about four instructions of the interpreter, 13 ns, and in Chrome less than 1 ns.
+- **A way that leaves the lock of a page as it is:** when a page is born, before it locks itself in, it gets a piece of shared memory that it can read and run, and never write. A helper of its own, locked in as well, has the same memory to write, but not to run. The page sends it the instructions of a hot loop, the helper checks them, writes the machine code, and answers. No page may ask the kernel for anything that it may not ask for today. What stays as a risk is a mistake in the part that writes the code. That is why it takes only numbers and its own registers, no addresses, and checks every bound.
+- **What it costs:** one more small process for each page that has a hot loop, which goes again after some seconds, and about 2,000 lines of Blood. Pages without such loops, which is most of them, pay nothing. It would help games, charts, pictures and films in scripts, and Speedometer probably by a few percent only. Nothing of this is built yet.
+- Santhosh hears of it before a version with it comes out.
 
 ## Only Blood
 

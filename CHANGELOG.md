@@ -5,6 +5,7 @@ What is new in each version of bloodbrowser, the newest first. Each part begins 
 ## 0.5.0, 2026-12-31
 
 - Many tabs take less memory. The font files of the system are there once for all pages, and not once in each. And from the second page on, a page is a copy of one that is ready, and shares with the others what is the same in all. A tab in the back also gives back what its picture and its boxes took, where up to 2 MB stayed before.
+- 100 open tabs take 451 MB, before 814 MB, Chrome 1,495 MB. One page takes 37 MB as before, Chrome 416 MB, and an empty tab 35 MB, before 37 MB, Chrome 450 MB. All on the cloud computer that we measure on.
 
 ## 0.4.0, 2026-12-31
 
