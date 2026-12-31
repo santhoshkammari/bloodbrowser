@@ -36,6 +36,10 @@ struct Desktop {
     dark: Option<bool> = .None
     night: bool = false
     looks_new: bool = false
+    /// Which size a new window gets, and how large our own window shows everything: `looks.blood`. And whether that is another one now.
+    begins: hemo.Begins = .Last
+    large: f32 = 1.0
+    size_new: bool = false
     /// The tab that the user carries to another window, and where on the screen they let go of it, in device pixels, where the display doesn't
     /// tell the window there.
     carried: u32 = 0
@@ -312,7 +316,11 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
     fails { hemo.window.NoDisplay, std.sys.IoError } {
     let (has_agents, is_private) = (!options.only_opens, options.private_of != "")
     let d = Desktop { display: hemo.window.Display.open(options.is_guest)?, wishes: move wishes, stays: std.os.macos() && !has_agents && !is_private, is_guest: options.is_guest && is_private, waits: options.waits }
-    d.display.enlarge(d.wishes.larger())
+    if !has_agents {
+        d.begins = hemo.last_begins(options)
+        d.large = hemo.last_large(options)
+    }
+    d.enlarge()
     d.display.is_private = is_private
     options.below = d.display.shows_below()
     options.mixes = !options.below && d.display.has_beat()
@@ -350,6 +358,7 @@ pub fn open(move options: hemo.Options, addresses: [str], move wishes: hemo.wind
     let ends = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let ended = try { hemo.with_browser(move options) { mut b =>
         b.shows_screens = std.os.target() is .MacOs | .Windows || d.wishes.shows_screens()
+        b.large = d.large
         for name in [font.clone(), d.wishes.font()] { b.use_font(name) }
         if private is .Some(addresses) {
             b.close_front(b.front())
@@ -434,10 +443,11 @@ priv fn go_on(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, has_a
         d.turn(false)
         for n in move b.wait(watches, .Some(due)) { if move hear(mut b, move n) is .Some(x) { pass(mut shells, mut d, mut b, move x) } }
         if std.sys.Clock.now() >= std.num.min(d.display.due, if d.beside is .Some(x) { x.due } else { std.u64.MAX }) { read(mut shells, mut d, mut b) }
-        let looks_new = std.mem.take(mut d.looks_new)
+        let (looks_new, size_new) = (std.mem.take(mut d.looks_new), std.mem.take(mut d.size_new))
         for s in mut shells {
             d.turn(s.little.is_some())
             if looks_new { s.look_again(mut d, mut b) }
+            if size_new { s.take(mut d, mut b, .Rescaled); s.follow(mut d, mut b) }
             s.work(mut d, mut b)
         }
         d.turn(false)
@@ -507,19 +517,48 @@ priv fn Desktop.size_for(d: Desktop, size: Option<(f32, f32)>) -> (u32, u32, f32
     let next = hemo.window.Window { id: 0 }
     let high_bar = BAR
     // The last size is one that the desktop gave, whatever the user says about text.
-    let ((most_width, most_height), scale) = (d.display.screen_size(next), if size.is_some() { d.display.scale_of(next) } else { d.display.scale })
-    let (wide, high) = if size is .Some((width, height)) { (width, height + high_bar) } else if d.last is .Some(x) { (x.width, x.height) } else { (1280.0f32, 860.0f32) }
+    let ((most_width, most_height), scale) = (d.display.screen_size(next), if size.is_some() { d.display.scale_of(next) / d.large } else { d.display.scale })
+    let last = d.next_shape()
+    let (wide, high) = if size is .Some((width, height)) { (width, height + high_bar * d.large) } else if last is .Some(x) { (x.width, x.height) } else { fitting(most_width.to_f32() / scale, most_height.to_f32() / scale) }
     // With room for the frame and the bars of the desktop on a small screen, unless the user had it like that.
-    let (across, down) = if size.is_none() && d.last.is_some() { (1.0f32, 1.0f32) } else { (0.95f32, 0.85f32) }
-    ((wide.max(MIN_WIDTH) * scale).min(most_width.to_f32() * across).round().to_u32(), (high.max(MIN_HEIGHT) * scale).min(most_height.to_f32() * down).round().to_u32(), scale)
+    let (across, down) = if size.is_none() && last.is_some() { (1.0f32, 1.0f32) } else { (0.95f32, 0.85f32) }
+    ((wide.max(MIN_WIDTH * d.large) * scale).min(most_width.to_f32() * across).round().to_u32(), (high.max(MIN_HEIGHT * d.large) * scale).min(most_height.to_f32() * down).round().to_u32(), scale)
+}
+
+/// Lets the displays know how large everything shows.
+priv fn Desktop.enlarge(mut d: Desktop) {
+    d.display.enlarge(d.wishes.larger(), d.large)
+    if move std.mem.take(mut d.beside) is .Some(other) {
+        other.enlarge(1.0, d.large)
+        d.beside = .Some(move other)
+    }
+}
+
+/// How the next window begins, or nothing if the screen decides.
+fn Desktop.next_shape(d: Desktop) -> Option<hemo.Shape> {
+    let at: Option<(i32, i32)> = if d.last is .Some(x) { x.at } else { .None }
+    match d.begins {
+        .Last => d.last
+        .Fits => .None
+        .Large => if d.last is .Some(x) { .Some(hemo.Shape { is_large: true, ..x }) } else { .Some(hemo.Shape { width: 1280.0, height: 800.0, is_large: true, at }) }
+        .Same(width, height) => .Some(hemo.Shape { width, height, is_large: false, at })
+    }
+}
+
+/// The size of a window for a screen of so many CSS pixels, until the user has it otherwise: nearly all of a small one, and of a large one what lines of text need.
+/// `size_for` keeps it within the screen.
+priv fn fitting(wide: f32, high: f32) -> (f32, f32) { ((wide * 0.75).max(1280.0).min(1680.0), (high * 0.85).max(400.0).min(1100.0)) }
+
+test "the first window fits the screen" {
+    assert fitting(1366.0, 768.0) == (1280.0, 652.8) && fitting(1920.0, 1080.0) == (1440.0, 918.0) && fitting(3840.0, 2160.0) == (1680.0, 1100.0) && fitting(960.0, 540.0).0 == 1280.0
 }
 
 /// Opens a window, where `size` is for its page. Without one it is as the last one was, but not over all of the screen if it `is_apart`. It has
 /// nothing in it yet.
 priv fn open_shell(mut d: Desktop, has_agents: bool, size: Option<(f32, f32)>, is_apart: bool = false) -> Shell needs { Desk } {
     let (width, height, scale) = d.size_for(size)
-    let w = d.display.new_window("bloodbrowser", width, height, size.is_none() && !is_apart && d.last is .Some(x) && x.is_large)
-    d.display.set_min_size(w, (MIN_WIDTH * scale).to_u32(), (MIN_HEIGHT * scale).to_u32())
+    let w = d.display.new_window("bloodbrowser", width, height, size.is_none() && !is_apart && d.next_shape() is .Some(x) && x.is_large)
+    d.display.set_min_size(w, (MIN_WIDTH * d.large * scale).to_u32(), (MIN_HEIGHT * d.large * scale).to_u32())
     let process = std.num.parse_u64(std.sys.Fs.read_link("/proc/self") ?? "") ?? 0
     // 0 would stand for whoever wants to end us.
     if process != 0 { d.display.set_owner(w, process.to_u32(), std.sys.Env.hostname() ?? "localhost") }
@@ -533,7 +572,10 @@ const GRIP: f32 = 6.0
 
 /// Opens the small window: where it was the last time, or in the corner of the screen with the window `by`.
 priv fn open_little(mut d: Desktop, mut b: hemo.Browser, id: u32, kind: page.Little, by: hemo.window.Window) -> Shell needs { Desk } {
-    if d.beside.is_none() { d.beside = d.display.beside() }
+    if d.beside.is_none() {
+        d.beside = d.display.beside()
+        d.enlarge()
+    }
     let (x, y) = d.display.middle_of(by, if d.beside is .Some(o) { o.screen_size(hemo.window.Window { id: 0 }).0 } else { 0 })
     d.turn(true)
     let ((wide, high), scale, is_bare) = (b.size_of(id) ?? LEAST_LITTLE, d.display.scale, kind == .Film)
@@ -632,7 +674,7 @@ fn Shell.begin(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, id: u32) needs
 fn Shell.close(move s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     s.unlock(mut d, mut b)
     if s.little == .Some(.Film) {
-        let (scale, place) = (s.scale(d), d.display.place_of(s.w))
+        let (scale, place) = (s.scale(d) / d.large, d.display.place_of(s.w))
         let before: Option<(i32, i32)> = if d.little is .Some(last) { last.at } else { .None }
         // As long as nobody moves it, it goes to the corner of the screen that the browser is on.
         let at: Option<(i32, i32)> = if d.display.keeps_last() { d.display.corner_of(s.w) } else if place == (s.began_at[0], s.began_at[1]) { before } else { .Some(place) }
@@ -720,7 +762,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: hemo.Browser, move n
                     d.wishes.close()
                 }
                 if !d.wishes.waits() { hemo.leave_no_dump() catch { std.os.Errno { .. } => {} } }
-                d.display.enlarge(d.wishes.larger())
+                d.enlarge()
                 b.shows_screens = d.wishes.shows_screens()
                 b.use_font(d.wishes.font())
                 let looks_other = was != (d.wishes.larger(), d.wishes.is_sharp(), d.wishes.stripes())
@@ -981,10 +1023,11 @@ fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: hemo.Ne
             if pose == .Away { return d.display.put_away(s.w) }
             d.display.bring_back(s.w)
             if pose != .Normal { return }
-            let scale = s.scale(d)
-            s.left = view.left
-            s.above = view.top
-            d.display.move_window(s.w, (view.left * scale).to_i32(), (view.top * scale).to_i32(), ((view.width + s.start_at + s.edge) * scale).round().to_u32(), ((view.height + s.top + s.edge) * scale).round().to_u32())
+            // Ours are larger than those of the page.
+            let (k, scale) = (d.large, s.scale(d) / d.large)
+            s.left = view.left / k
+            s.above = view.top / k
+            d.display.move_window(s.w, (view.left * scale).to_i32(), (view.top * scale).to_i32(), ((view.width + (s.start_at + s.edge) * k) * scale).round().to_u32(), ((view.height + (s.top + s.edge) * k) * scale).round().to_u32())
         }
         .Answer(a) => if a.id == s.saving { s.save(mut b, a) } else if move std.mem.replace(mut s.on_paper, .None) is .Some(x) { take_sheet(mut s, mut d, mut b, move x, a) }
         _ => {}
@@ -993,6 +1036,10 @@ fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, move n: hemo.Ne
 
 /// The tabs changed: shows the page that belongs there now, and tells the interface.
 fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
+    if s.little.is_none() {
+        b.fill_groups(s.id)
+        s.read_shelf(b)
+    }
     let active = b.active_in(s.id)
     let .Some(i) = b.tabs.find_index({ t => t.id == active }) else {
         if s.little.is_some() {
@@ -1056,7 +1103,7 @@ fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk 
         // Once that is over the note goes, too.
         s.say(if full { "${host_of(b.tabs[i].url)} fills the screen. Press Escape to leave." } else { "" })
     }
-    if s.little.is_none() && s.move_page(d, b, 0.0, high_bar(b.strip(s.id).len(), s.lacks_place() || full), 0.0) { s.take_size(d, mut b) }
+    if s.little.is_none() && s.move_page(d, b, 0.0, high_bar(b.strip(s.id).len(), s.lacks_place() || full, !s.ui.shelf.is_empty()), 0.0) { s.take_size(d, mut b) }
     if s.line_up(d, b) {
         s.whole_by = std.sys.Clock.now() + FOR_SIZE
         s.soil_all()
@@ -1211,12 +1258,24 @@ fn change_setting(mut d: Desktop, mut b: hemo.Browser, what: str, on: bool, to: 
             d.looks_new = true
         }
         "zoom" => return b.set_default_zoom(to)
+        "size" => {
+            b.set_large((std.num.parse_u64(to) ?? 100).to_f32() / 100.0)
+            d.large = b.large
+            d.enlarge()
+            d.size_new = true
+        }
+        "begins" => {
+            d.begins = match to { "fits" => .Fits, "large" => .Large, _ => .Last }
+            b.keep_begins(d.begins)
+        }
+        "everywhere" => b.set_face(what, to)
         "places" => b.list_places(on)
         "ask-save" => b.ask_to_save(on)
         "quiet" => b.set_quiet(on)
         "allowed" => b.set_quiet_at(to, true)
         "grants" => b.forget_grants(to)
         "guess" | "sleep" | "links" => b.turn(what, on)
+        "bar" => { b.turn(what, on); b.kept_at += 1; b.news.push(.Tabs) }
         "waits" => b.let_wait(on, false)
         "waits-start" => b.let_wait(true, on)
         _ => return false
@@ -1470,21 +1529,23 @@ fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs
         return s.edit_address(mut d, mut b)
     }
     let i = b.tabs.find_index({ t => t.id == tab }) ?? return
-    // Tabs of other spaces keep their places between those that show.
-    let (strip, all) = (b.strip(s.id), [t.id for t in b.tabs if t.window == s.id])
+    let strip = b.strip(s.id)
     let (at, n) = (strip.find_index({ id => id == tab }) ?? 0, strip.len())
     // Nobody wants an empty sheet.
     if s.is_empty && what is "print" | "picture" { return }
     match what {
         "private window" => open_private(mut d, b)
         "reopen" => b.reopen()
-        "bookmark" => if b.star(tab) is .Some((star, folders, added)) {
-            // Nothing in the window shows these apart from the others.
-            folders.retain({ f => ![hemo.FAVOURITES, hemo.PINNED, hemo.BAR].any({ x => x == f }) || f == star.folder })
-            s.open_up(mut d, mut b, .Star(Star { url: star.url, folder: star.folder.clone(), into: star.folder, folders, is_added: added }), .Some(.One))
-            s.ui.one = Edit.of(star.title)
-            s.ui.one.select_all()
+        // The first press on the star saves the page, and says so. The next one, and Ctrl+D, let somebody change that.
+        "star" | "bookmark" => if b.star(tab, if b.has_on("bar") { hemo.BAR } else { "" }) is .Some((star, folders, added)) {
+            if what == "bookmark" || !added { s.edit_star(mut d, mut b, star, folders, added) } else { s.say("The page is in your bookmarks.", "Change", .Do("bookmark")) }
         }
+        "bar" => s.turn_shelf(mut b, !b.has_on("bar"))
+        "groups" => if b.may_group() {
+            if s.below(.Show("groups")).is_none() && s.ui.menu_at.1 < 1.0 { s.ui.menu_at = (s.ui.width - 8.0, BAR - 2.0) }
+            s.show(mut d, mut b, "groups")
+        }
+        "import" => s.show_files(mut d, mut b, STARS, false, ".html,.htm,.json,.jsonlz4", false)
         "caret" | "start caret" => {
             let mode = b.caret_browsing()
             if mode.is_none() && what == "caret" {
@@ -1523,7 +1584,7 @@ fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs
         "last tab" => b.select(strip[n - 1])
         "tab left" | "tab right" => {
             let to = if what == "tab left" { at.saturating_sub(1) } else { std.num.min(at + 1, n - 1) }
-            b.move_tab(tab, all.find_index({ id => id == strip[to] }) ?? 0)
+            b.move_tab(tab, to)
         }
         "back" => b.step(tab, -1)
         "forward" => b.step(tab, 1)
@@ -1565,6 +1626,7 @@ fn Shell.act(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, what: str) needs
         "paste plain" => s.press(mut d, mut b, "V", "KeyV", page.SHIFT)
         "select all" => s.press(mut d, mut b, "a", "KeyA")
         // The rest of the menu bar: `entries`.
+        _ if what.starts_with("group ") => b.go_to_space(s.id, (std.num.parse_u64(what[6..]) ?? 0).to_u32())
         _ if what.starts_with("visit ") => b.visit(tab, what[6..].clone())
         _ if what.starts_with("reopen ") => b.reopen_at(what[7..])
         _ if what.starts_with("show ") => b.select((std.num.parse_u64(what[5..]) ?? 0).to_u32())
@@ -2394,7 +2456,7 @@ fn Shell.deliver(mut s: Shell, mut d: Desktop, mut b: hemo.Browser, k: page.KeyP
 }
 
 /// The page that has the keyboard.
-fn Shell.typed_into(s: Shell) -> u32 { if s.is_typing { OURS } else { s.shown } }
+fn Shell.typed_into(s: Shell) -> u32 { if s.is_typing || s.is_empty { OURS } else { s.shown } }
 
 fn Shell.hear_method(mut s: Shell, mut d: Desktop, mut b: hemo.Browser) needs { Desk } {
     let news = s.method.read() ?? return s.lose_method(mut d, mut b)
@@ -2561,7 +2623,7 @@ fn Shell.view(s: Shell, d: Desktop) -> page.View {
     let (width, height) = d.display.screen_size(s.w)
     page.View {
         width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: d.display.rate_of(s.w), dark: s.look.dark, reduced_motion: s.look.still, contrast: s.look.contrast, forced: s.look.forced, bars_rest: s.look.bars_rest, bars_jump: s.look.bars_jump, picked: s.look.picked, letter: d.letter, touch: false, fingers: d.display.has_touch(),
-        left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale, sharp: std.os.windows() || !std.os.macos() && scale < 1.5 && d.wishes.is_sharp(),
+        left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale, sharp: std.os.windows() || !std.os.macos() && scale / d.large < 1.5 && d.wishes.is_sharp(),
         stripes: if std.os.linux() { d.wishes.stripes() } else { d.display.stripes() }, strength: if std.os.linux() { paint.ON_LINUX } else { d.display.strength() },
     }
 }
@@ -2655,7 +2717,8 @@ fn Shell.zoom(s: Shell, b: hemo.Browser) -> f32 { s.zoom_of(b, 0) }
 /// That of a tab, or with 0 of the one with the keyboard.
 fn Shell.zoom_of(s: Shell, b: hemo.Browser, tab: u32) -> f32 {
     let id = if tab == 0 { b.active_in(s.id) } else { tab }
-    if b.tabs.find_index({ t => t.id == id }) is .Some(i) { b.tabs[i].zoom } else { 1.0 }
+    let zoom = if b.tabs.find_index({ t => t.id == id }) is .Some(i) { b.tabs[i].zoom } else { 1.0f32 }
+    zoom / b.large
 }
 
 /// Gives everything the size of the window.
@@ -2700,7 +2763,7 @@ fn Shell.free_edges(s: Shell, d: Desktop) -> u32 { if s.full_screen || s.page_fu
 
 /// How round its corners are, above and below. They are where the bar is, or the ground around the page, so that no page loses a pixel.
 fn Shell.round(s: Shell, d: Desktop) -> [u32; 2] {
-    let r = (hemo.window.ROUND.to_f32() * s.scale(d)).round().to_u32()
+    let r = (hemo.window.ROUND.to_f32() * s.scale(d) / d.large).round().to_u32()
     [if s.top > 0.0 { r } else { 0u32 }, if s.edge > 0.0 { r } else { 0 }]
 }
 

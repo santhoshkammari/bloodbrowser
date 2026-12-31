@@ -42,7 +42,7 @@ lines = [
     row('The same with that turned off', search('off', 'new'), ms, ' ms'),
     row('Speedometer 3.1, scripts and pages, more is better', found('scripts'), lambda r: r['score'], '', True),
     row('Size of the program', about['browsers'], lambda r: r['disk MB'], ' MB'),
-    '', f'Measured on {about["when"][:10]} on a cloud computer with Linux, {about["cores"]} cores ({about["cpu"].split("@")[-1].strip()}) and {about["memory MB"] / 1000:.0f} GB. Chrome is Chrome for Testing.',
+    '', f'Measured with version {about["browsers"]["hemo"]["version"].split()[-1]} on {about["when"][:10]} on a cloud computer with Linux, {about["cores"]} cores ({about["cpu"].split("@")[-1].strip()}) and {about["memory MB"] / 1000:.0f} GB. Chrome is Chrome for Testing.',
 ]
 readme = HERE / 'README.md'
 before, rest = readme.read_text().split('<!-- numbers -->\n')

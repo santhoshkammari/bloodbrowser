@@ -1,4 +1,5 @@
-/// Spaces: each has pinned tabs and tabs of today of its own at the side of the window, a name and a colour, and some keep their sign-ins to themselves. The file
+/// Tab groups, which are called spaces in here: sets of tabs with a name. A window shows one of them at a time, or the tabs that are in none, which is space 0. What
+/// a window with its tabs at the side does with them is in here, too: each has pinned tabs there, and some keep their sign-ins to themselves. The file
 /// `spaces` of the profile has a line for each: its number, its colour, `apart` if it does that and otherwise `shared`, and its name. The first one is always there,
 /// also without that file.
 namespace hemo
@@ -65,10 +66,10 @@ pub fn Browser.space_of(b: Browser, window: u32) -> u32 { b.fronts[b.front_at(wi
 /// Whose sign-ins the tabs of a space have.
 fn Browser.user_in(b: Browser, space: u32) -> u32 { if b.profile.spaces.find_index({ s => s.id == space }) is .Some(i) { b.profile.spaces[i].user() } else { 0 } }
 
-/// Whether a tab shows in the space that its window is in. Without the side there are none, and those of agents are in a list of their own everywhere.
+/// Whether a tab shows in the space that its window is in. Those of agents do everywhere.
 pub fn Browser.is_here(b: Browser, t: u64) -> bool {
     let (x, space) = (b.tabs[t].space, b.space_of(b.tabs[t].window))
-    !b.has_side || b.tabs[t].agent != 0 || x == space || x == EVERYWHERE && b.tabs[t].user == b.user_in(space)
+    b.tabs[t].agent != 0 || x == space || x == EVERYWHERE && b.tabs[t].user == b.user_in(space)
 }
 
 /// The tabs that a window shows, from the top down.
@@ -89,6 +90,10 @@ fn Browser.follow_space(mut b: Browser, k: u64, t: u64) {
 pub fn Browser.go_to_space(mut b: Browser, window: u32, space: u32) needs { Machine } {
     let k = b.front_at(window)
     if b.fronts[k].space == space || !b.profile.spaces.any({ s => s.id == space }) { return }
+    if b.home_of_group(space) is .Some(there) && there != window {
+        if b.space_of(there) == space { return b.select(b.active_in(there)) }
+        b.bring_group(space, there, window)
+    }
     b.fronts[k].space = space
     let to = if b.fronts[k].lasts.find_index({ x => x.0 == space }) is .Some(i) { b.fronts[k].lasts[i].1 } else { 0 }
     if !b.strip(window).contains(to) {
@@ -109,7 +114,7 @@ pub fn Browser.next_space(mut b: Browser, window: u32, back: bool) needs { Machi
 
 /// Makes a space and goes there.
 pub fn Browser.add_space(mut b: Browser, window: u32, name: str, colour: str, is_apart: bool) needs { Machine } {
-    if !b.keeps() || b.profile.spaces.len() >= MOST_SPACES { return }
+    if !b.may_keep() || b.profile.spaces.len() >= MOST_SPACES { return }
     let id = b.new_space(name, colour, is_apart)
     b.save_spaces()
     b.go_to_space(window, id)
@@ -132,7 +137,7 @@ pub fn Browser.change_space(mut b: Browser, id: u32, name: str, colour: str) nee
     b.profile.spaces[i].name = space_name(b.profile.spaces, name, id)
     if COLOURS[..].any({ c => c == colour }) { b.profile.spaces[i].colour = colour.clone() }
     let now = b.profile.spaces[i].root()
-    if was != now {
+    if was != now && b.has_side {
         for x in mut b.profile.shut { if is_within(x, was) { x = "$now${x[was.len()..]}" } }
         b.profile.read_stars()
         b.shelve_again([(if is_within(x.folder, was) { Shelved { folder: "$now${x.folder[was.len()..]}", ..x.clone() } } else { x.clone() }) for x in shelve(b.profile.stars)])
@@ -160,7 +165,7 @@ pub fn Browser.drop_space(mut b: Browser, id: u32) needs { Machine } {
 priv fn Browser.forget_space_data(b: Browser, id: u32) needs { Machine } { if b.profile.folder != "" { std.sys.Fs.remove_tree("${b.profile.folder}/space-$id") ?? () } }
 
 fn Browser.save_spaces(mut b: Browser) needs { Machine } {
-    if b.profile.own != "" && (try std.sys.Fs.write_atomic("${b.profile.own}/spaces", std.bytes.of_str(text_of_spaces(b.profile.spaces)))) is .Err(e) { b.news.push(.Notice("The spaces could not be saved: ${trouble(e.kind)}")) }
+    if b.profile.own != "" && (try std.sys.Fs.write_atomic("${b.profile.own}/spaces", std.bytes.of_str(text_of_spaces(b.profile.spaces)))) is .Err(e) { b.news.push(.Notice("The tab groups could not be saved: ${trouble(e.kind)}")) }
     b.sort_out()
 }
 
@@ -182,8 +187,77 @@ pub fn Browser.move_to_space(mut b: Browser, tab: u32, space: u32) needs { Machi
         b.close_tab(tab)
     }
     let t = b.tab(id) ?? return
+    let there = b.home_of_group(space)
     b.tabs[t].space = space
     b.tabs[t].home = home.clone()
     if home != "" { b.pin(0, home, root, "", from) }
+    if there is .Some(there) && there != window { b.bring_group(space, window, there) }
     b.sort_out()
 }
+
+// --- Groups without a side ----------------------------------------------------------------------
+
+/// Whether there can be groups: not in a private window, nor in one of agents.
+pub fn Browser.may_group(b: Browser) -> bool { b.may_keep() }
+
+/// How many tabs are in one, in whatever window.
+pub fn Browser.count_in(b: Browser, space: u32, window: u32) -> u64 { b.tabs.count({ t => t.space == space && t.agent == 0 && !t.is_fresh() && b.has_real_window(t.window) && (space != 0 || t.window == window) }) }
+
+fn Browser.has_real_window(b: Browser, id: u32) -> bool { b.fronts.any({ f => f.id == id && !f.is_behind && !f.is_closed && f.little.is_none() }) }
+
+/// The window that has the tabs of a group. They are all in one, wherever somebody wants them next. Tabs without a group are in each window by themselves.
+fn Browser.home_of_group(b: Browser, space: u32) -> Option<u32> {
+    if space == 0 || b.has_side { return .None }
+    let t = b.tabs.find_index({ t => t.space == space && t.agent == 0 && b.has_real_window(t.window) }) ?? return .None
+    .Some(b.tabs[t].window)
+}
+
+/// Takes the tabs of a group from one window to another, which doesn't show them for that.
+fn Browser.bring_group(mut b: Browser, space: u32, from: u32, to: u32) needs { Machine } {
+    if from == to || !b.has_real_window(to) { return }
+    let (k, all) = (b.front_at(from), [t.id for t in b.tabs if t.window == from && t.space == space && t.agent == 0])
+    let shown = b.fronts[k].active
+    if all.contains(shown) { b.leave_full(shown); b.fronts[k].active = 0 }
+    b.fronts[k].lasts.retain({ x => x.0 != space })
+    for t in 0..b.tabs.len() {
+        if !all.contains(b.tabs[t].id) { continue }
+        b.tabs[t].window = to
+        b.tabs[t].beside = 0
+        b.tabs[t].row = 0
+    }
+    for i in 0..b.pages.len() { if b.top_of(b.pages[i].number) is .Some((_, id)) && all.contains(id) { b.pages[i].see(b.pictures(b.pages[i].number)) } }
+    if all.contains(shown) { b.hide([shown]) }
+    b.news.push(.Tabs)
+}
+
+/// Makes a group with these tabs in it and goes there.
+pub fn Browser.start_group(mut b: Browser, window: u32, name: str, tabs: [u32]) needs { Machine } {
+    if !b.may_keep() { return }
+    if b.profile.spaces.len() >= MOST_SPACES { return b.news.push(.Notice("There are ${MOST_SPACES - 1} tab groups already")) }
+    let (id, shown) = (b.new_space(name, "", false), b.active_in(window))
+    b.save_spaces()
+    for tab in tabs { b.move_to_space(tab, id) }
+    if b.tab(shown) is .Some(t) && b.tabs[t].space == id { b.select(shown) } else { b.go_to_space(window, id) }
+}
+
+/// The groups have the tabs again that they had when the browser ended. Each loads once somebody looks at it. What was in no group waits until the user asks for
+/// it: `reopen_last`.
+pub fn Browser.fill_groups(mut b: Browser, window: u32) needs { Machine } {
+    if std.mem.replace(mut b.has_groups, true) || b.has_side || !b.may_keep() || !b.options.restart.drafts.is_empty() { return }
+    let (all, rest, is_next): (Vec<PastTab>, Vec<(PastTab, u64)>, bool) = ([], [], false)
+    for (p, at) in std.mem.take(mut b.closed) {
+        if b.is_grouped(p) { all.push(p.clone()); continue }
+        // Where nothing is left of a window, nothing ends either.
+        if p.was_open && p.visits.is_empty() { is_next = rest.any({ x => x.0.was_open }); continue }
+        if p.was_open && std.mem.replace(mut is_next, false) { rest.push((PastTab { visits: [], at: 0, was_open: true }, MAX_TABS)) }
+        rest.push((p.clone(), at))
+    }
+    b.closed = move rest
+    if all.is_empty() { return }
+    b.sorts_later = true
+    for p in all { let _ = b.open_past(p, false, 0, window) }
+    b.sorts_later = false
+    b.sort_tabs()
+}
+
+priv fn Browser.is_grouped(b: Browser, p: PastTab) -> bool { p.was_open && p.space != 0 && !p.visits.is_empty() && b.profile.spaces.any({ s => s.id == p.space }) }
