@@ -1,0 +1,45 @@
+# Changelog
+
+What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
+
+## 0.7.0, 2026-12-31
+
+- A window opens at once when you come back. After the last window is closed a small process waits, and the next start gets its window from that. It begins anew each time, so no page of yours stays open in it, and as before, whatever ends with the browser ends when you close the last window. It has 1.6 MB of memory of its own. On the cloud computer that we measure on, the window is there after 10 ms, and without the process after 13, Chrome's after 229. The switch is in the settings, under "Start", and so is one that has it wait from when you sign in to the computer. That one is off at first.
+- Every start is quicker: the first picture of the window no longer goes through a socket on X11, gets its memory at once, and the icon for the task bar comes after it. A small page is there after 26 ms, before 33.
+- Less memory while you read. On X11 the window gives back the memory in which its picture went to the screen, 4 MB, after two seconds without a new one. And the part of a page that is painted ahead for the mouse wheel, another 4 MB, goes after five seconds if you don't turn it, where it stayed for a minute. One page takes 36 MB, before 37, an empty tab 33 MB, before 35.
+
+## 0.6.0, 2026-12-31
+
+- New tabs open their pages sooner. The style sheets of the browser and the built-in scripts that most websites use are read and compiled once for all pages, and not in each one again. A small page that uses many of them is there after 27 ms in a new tab, before 33 ms.
+- Many tabs take less memory again, for the same reason. The picture of a tab in the back takes a sixth of what it did, and such a tab gives back its stack as well. 100 open tabs take 301 MB, before 451 MB, Chrome 1,456 MB. All on the cloud computer that we measure on.
+
+## 0.5.0, 2026-12-31
+
+- Many tabs take less memory. The font files of the system are there once for all pages, and not once in each. And from the second page on, a page is a copy of one that is ready, and shares with the others what is the same in all. A tab in the back also gives back what its picture and its boxes took, where up to 2 MB stayed before.
+- 100 open tabs take 451 MB, before 814 MB, Chrome 1,495 MB. One page takes 37 MB as before, Chrome 416 MB, and an empty tab 35 MB, before 37 MB, Chrome 450 MB. All on the cloud computer that we measure on.
+
+## 0.4.0, 2026-12-31
+
+- "Offer words while I type" is on from the start: Google offers words, and likely results are there before you press Enter. Google then hears what you type into the address bar before Enter, but no addresses, and nothing in a private window. If you had turned it off yourself, it stays off. The switch is in the settings, under "New tab and search".
+- A second search on Google takes a third fewer bytes: the results before it stand for what both have in common, as in Chrome. That helps most on a slow line.
+- One page takes 37 MB of memory, before 46 MB, Chrome 423 MB. An empty tab takes as much. 100 open tabs take 814 MB, before 826 MB, Chrome 1,518 MB. The parts of the program that seldom run stay on the disk more, a process for the next page waits only while you use the window, and the window's first picture is given back once it is shown.
+
+## 0.3.0, 2026-12-31
+
+- A new window: one calm bar with a rounded address field in the middle, and tabs below it once there are two. All else is behind one button. It is light or dark as your system is. The browser draws it itself, in Blood; before, it was a website with a process of its own.
+- An empty tab shows 17 ms after the start, before 63 ms, in Chrome 337 ms. A page from the same computer shows after 37 ms, before 43 ms, in Chrome 332 ms.
+- With an empty tab it takes 45 MB of memory, before 58 MB, Chrome 454 MB. With one page 46 MB, before 62 MB, Chrome 419 MB. 100 open tabs take 831 MB, before 1,047 MB, Chrome 1,482 MB: those behind others give back the memory of their pictures sooner. All on the cloud computer that we measure on.
+- Films on YouTube come without their ads, and the places for ads in its lists stay empty. No extension: it is part of "Block ads and trackers" in the settings, and "Allow ads and trackers here" in the menu turns it off for a website. It works on the real YouTube, on a laptop.
+- Gone, as everyday browsing does without: the developer tools, tabs at the side with their spaces, pinned tabs and folders, the bar of bookmarks, the list of commands, and pages side by side. Your bookmarks are all still there.
+- Kept: tabs, search, sign-ins, passwords, forms, downloads, video and sound, find in page, zoom, printing, history, bookmarks, private windows, screen readers, and all that protects you.
+
+## 0.2.0, 2026-12-30
+
+- Results are there before Enter: with "Offer words while I type" on, likely results are asked for while you type. On a simulated Google they show 51 ms after Enter, in Chrome 93 ms. The setting is off at first, as Google then hears what you type.
+- There is a package for Debian and Ubuntu.
+
+## 0.1.0, 2026-12-30
+
+- The first bloodbrowser from the code of Hemoglobin 0.7.3.
+- Google is the search engine, and for now the only one. It is connected to Google before you search.
+- No update button: it would have put Hemoglobin's own release in the place of this program.

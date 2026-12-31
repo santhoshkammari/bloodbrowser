@@ -30,6 +30,41 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.7.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New is a window from the process that waits after the last one was closed, 10 ms, and what waits for that has 1.6 MB of its own. One page takes 36 MB, before 37, and an empty tab 33, before 35. The page of the first start is there sooner, too.
+
+Where the mouse rests over a page, that is painted one view ahead for the wheel, 4 MB. Whether the page hears of a mouse that never moved depends on which of the two is there first, so the memory of one page can differ by that much from race to race. It goes after 5 seconds now, before after a minute.
+
+Speedometer again, each of its 20 parts by itself: scripts take 51% of our time, and the interpreter's own loop is half of that. Styles take 14%, layout 10%, painting 9%, copying memory 6%. No single place is slow, so small repairs won't close the gap to Chrome. A profile of our own for the build, made from those parts in place of Hemoglobin's, gave 0 to 5%, as much as the runs differ by themselves, and is left out.
+
+### With 0.6.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New are the memory of 100 tabs, 301 MB, before 451, and a page in a new tab after 27 ms, before 33. The rest is as in 0.5.0.
+
+### With 0.5.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New is the memory of 100 tabs, 451 MB, before 814. The rest is as in 0.4.0. Speedometer went from 11.7 to 13.0, but Chrome's from 21.6 to 26.4 as well: so that is mostly the computer, which had more time that night.
+
+### With 0.4.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New are the memory of one page, 37 MB, before 46, and results after Enter as it is installed, 42 ms, before 186.
+
+### With 0.3.0
+
+The window is drawn in Blood. The same computer on the same evening, the middle of 12 starts (8 beside Chrome), 3 runs for memory, one for the tabs and for Speedometer: `bench/results/0.3.0`.
+
+| | 0.3.0 | 0.2.0 | Chrome |
+|---|--:|--:|--:|
+| Empty tab with its bar, later start | **17 ms** | 63 ms | 337 ms |
+| Page on the screen, later start | **37 ms** | 43 ms | 332 ms |
+| First pixel of the window, later start with a page | 13 ms | 14 ms | 233 ms |
+| Memory, empty tab | **45 MB** | 58 MB | 454 MB |
+| Memory, one page | **46 MB** | 62 MB | 419 MB |
+| 100 tabs, all awake | **831 MB** | 1,047 MB | 1,482 MB |
+| 100 tabs, 99 asleep | **53 MB** | 68 MB | 1,488 MB |
+| Speedometer 3.1, 5 rounds, more is better | 10.8 | 10.7 | not run again |
+
 ## Google first
 
 "get to the chores of how chrome aka chromium all rednre up the google faster. ( we for now support google only defaut enginer). build deeply core level blood to that ." So this comes before the stages 2 to 8 below.
@@ -60,11 +95,11 @@ From Enter until the results have painted, typed at 90 ms for each key with 300 
 | Another search | 193 ms (187 to 219) | like 0.1.0, not raced | **44 ms** (38 to 46) | 73 ms (69 to 78) |
 | Start with Google's front page | 187 ms (179 to 200) | like 0.1.0, not raced | | 489 ms (471 to 516) |
 
-With that setting off, Google hears nothing before Enter, and 140 of the 204 ms are waiting for its answer. Chrome has it on unless told otherwise. An earlier race had Chrome slower, as the page it got then wasn't Google to it.
+With that setting off, Google hears nothing before Enter, and 140 of the 204 ms are waiting for its answer. It is on from the start since 0.4.0, as in Chrome. An earlier race had Chrome slower, as the page it got then wasn't Google to it.
 
 On your computer, with the real one:
 
-    sudo python3 bench/race.py --user $USER --only search --settle 6 --guess --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
+    sudo python3 bench/race.py --user $USER --only search --settle 6 --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
 
 ### Stages
 
@@ -73,7 +108,7 @@ On your computer, with the real one:
 | G1 (done) | Google is the search engine, and the only one | |
 | G2 (done) | Connected already: when the window shows, when you come back to it and when you type. Never in a private window | A first search as quick as another one |
 | G3 (done) | Asked already: when Google offers just what you typed, or you are at one of its offers, the results are fetched before Enter. Goes by "Offer words while I type" | Under 60 ms: it is 51 |
-| G4 | Less to send: older results as the dictionary for the next (RFC 9842) | A second search with a third fewer bytes |
+| G4 (done, 0.4.0) | Less to send: older results as the dictionary for the next (RFC 9842) | A second search with a third fewer bytes: 71 KB, before 106 KB. On the simulated line, which is as fast for few bytes as for many, it shows 43 ms after Enter, before 45 ms |
 | G5 | Read already: the page reads and lays out those results before Enter, and shows them at Enter. Its scripts wait until then | Under 25 ms |
 | G6 | The first results fetched ahead, when the page asks for it | |
 
@@ -81,15 +116,14 @@ On your computer, with the real one:
 
 | Target | Today | Can it hold as worded? | The closest that can, and how we measure it |
 |---|---|---|---|
-| Opens in 5 ms | 13 ms to the first pixel, 42 ms to a page | The window yes, or nearly: an empty one takes 6.5 ms. A page from the internet no, as one answer from a server takes 10 to 100 ms | The window with its toolbar in 8 ms, and in 5 ms with stage 7. A page from this computer in 20 ms. `window`, `drawn` and `page` in `bench/race.py` |
-| 1 MB of memory | 68 MB | Not with a window: a picture of 1280 x 860 with 4 bytes a pixel is 4.4 MB by itself, and 1920 x 1080 is 8.3 MB. Even the empty `window` takes 9 MB, nearly all of it two such pictures | 1 MB of its own while no window is open. With an empty tab 10 MB, pictures included |
-| 100 tabs in 5 MB | 1,068 MB awake. Asleep the 99 others cost **4.7 MB together** | Awake no: that would be 50 KB for each, less than the text and styles of most pages. Asleep **yes, today**, but only after a new start | Any 99 tabs that nobody looks at cost 5 MB together. The one in front costs what its page needs |
+| Opens in 5 ms | 13 ms to the first pixel, 17 ms to an empty tab, 37 ms to a page | The window yes, or nearly: an empty one takes 6.5 ms. A page from the internet no, as one answer from a server takes 10 to 100 ms | The window with its toolbar in 8 ms, and in 5 ms with stage 7. A page from this computer in 20 ms. `window`, `drawn` and `page` in `bench/race.py` |
+| 1 MB of memory | 37 MB | Not with a window: a picture of 1280 x 860 with 4 bytes a pixel is 4.4 MB by itself, and 1920 x 1080 is 8.3 MB. Even the empty `window` takes 9 MB, nearly all of it two such pictures | 1 MB of its own while no window is open. With an empty tab 10 MB, pictures included |
+| 100 tabs in 5 MB | 831 MB awake. Asleep the 99 others cost **4.7 MB together** | Awake no: that would be 50 KB for each, less than the text and styles of most pages. Asleep **yes, today**, but only after a new start | Any 99 tabs that nobody looks at cost 5 MB together. The one in front costs what its page needs |
 
 ## Where the time and the memory go
 
-- **The toolbar and the empty tab are a website.** `ui/interface.blood` is 266 KB of HTML, CSS and JavaScript in one text. A page process reads it, runs its scripts and lays it out before anything of it shows. Of the 55 ms until an empty tab, about 40 are waiting for that process (measured with `strace`, which makes all of it slower but keeps the shares).
-- **Four processes for one tab:** the browser with 17 MB, and three page processes with 51 to 57 MB: the toolbar, the page, and a spare one for the next tab (`keep_spare` in `browser/browser.blood`).
-- **Tabs behind the front one keep their picture:** about 340 of the 1,068 MB, 3.4 MB for each tab, for something that nobody sees.
+- **Three processes for one tab:** the browser with about 20 MB, the page, and a spare one for the next tab (`keep_spare` in `browser/browser.blood`). An empty tab has a page process too, though the browser draws it.
+- **Tabs behind the front one keep their picture** as it is for 30 seconds, and the last ones up to 74 MB together, so that going back to them takes no time. After that it is packed: `browser/packed.blood`.
 - **Tabs fall asleep only when the computer runs out of memory**, and only after ten minutes (`browser/room.blood`). The way to sleep and wake is there already.
 
 ## Stages
@@ -99,19 +133,67 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 | | Stage | What | Number to hit |
 |---|---|---|---|
 | 1 (done) | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
-| 2 | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
-| 3 | Tabs that sleep | Hidden tabs give back their picture right away. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
-| 4 | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
+| 2 (done, 0.3.0) | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
+| 3 (begun, 0.6.0) | Tabs that sleep | Hidden tabs give back their picture right away. Since 0.6.0 that is packed after 10 seconds and takes 100 KB, before 630, and the page gives back its stack. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
+| 3b (done, 0.5.0) | Fonts once | Each page had a copy of the font files of the system that it shows, 1.5 MB on a simple page. The browser puts them once into memory that all pages may read and none may write: `processes/shelf.blood`. Fonts of websites stay with their page | 100 tabs awake: 100 MB less. It is 127 MB: 671, before 798 |
+| 4 (done, 0.3.0) | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
 | 5 | Nothing in advance | No spare page until there was time for it, and nothing read or asked before the first picture that it doesn't need | `window` in 8 ms, an empty tab in 25 MB |
-| 6 | Pages that start ready | A page process is a copy of one that has set itself up already, and shares its memory | A page in 20 ms, a simple awake one in 5 MB |
-| 7 | Always there | A small process without a window waits and opens one at once. The user can switch it off | 1 MB of its own while it waits, `drawn` in 5 ms |
-| 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays | Speedometer 3.1: 20 |
+| 6 (begun, 0.5.0) | Pages that start ready | From the second page on, a page process is a copy of one that has set itself up already and does nothing else: `processes/ready.blood`. All of them share that memory until they write to it, 2 MB each today. The copy locks itself in as before, before it reads anything. What is weaker: memory lies at the same addresses in all of them, as in Chrome on Linux and Android, so whoever has broken into one page knows where things are in another. Since 0.6.0 she has also read the browser's own style sheets and compiled the built-in scripts that every page or most websites need, 26 of them: `Page.warm`. To come: the first page as well, and what the fonts become | 100 tabs awake: 505 MB, before 694, and 455 since a tab in the back gives back the end of its heap. With 0.6.0 301 MB, and a page in a new tab after 27 ms, before 33. A page in 20 ms, a simple awake one in 5 MB: it is 3 MB |
+| 7 (done, 0.7.0) | Always there | A small process without a window waits and opens one at once. The user can switch it off. It starts anew when the last window is closed, so that nothing of the last session is in it: `browser/waiting.blood` | 1 MB of its own while it waits, `drawn` in 5 ms. It is 1.6 MB, and 10 ms, before 14. What is left is mostly the picture itself: 4 MB that are drawn and copied once |
+| 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays unless a way with machine code is judged no less safe | Speedometer 3.1: 20 |
+| 9 (looked at, 0.3.0) | Others' Blood code | "chekc for blood based anyone did for us". See below: no engine comes in. The time goes to other places than the loop that they make faster | |
+| 10 (done, 0.3.0) | YouTube without ads | "have youtube runs without adblock". The list that leaves out ads and trackers learns to do it for the films of YouTube, as Brave does without an extension. A switch for each website | No ad on stand-in pages that work like YouTube's, and none on the real one on Santhosh's laptop (31 December 2026) |
+| 11 | Only what everyday browsing needs | Features that nobody misses leave, those first that cost start time or memory. Gone with 0.3.0: the toolbar as a website, the developer tools | Numbers with each version in `CHANGELOG.md` |
+| 12 (after the memory work of 0.4.0) | Faster paths for scripts | From [pull request 826 of blood-browser](https://github.com/context-dot-dev/blood-browser/pull/826), another browser in Blood. See "Faster paths for scripts" below | Speedometer 3.1: more than 11.7, with each path measured by itself |
+
+## Script engines in Blood by others
+
+Looked at on 30 December 2026. Times are over the 28 small programs that bloodjs brings along, next to ours on the same computer, less is better. `bench/results/scripts-2026-12-30`.
+
+| | License | Time, ours = 1 | What it says of itself |
+|---|---|--:|---|
+| Ours, an interpreter | GPL-3.0 | **1.00** | |
+| [bloodjs](https://github.com/bona-sh/bloodjs) `b97ce149`, interpreter | MIT | 0.97 | 74.6% of Test262. "Use the portable VM for untrusted code" |
+| bloodjs, machine code | MIT | **0.15** | Its makers don't want it to run scripts that nobody trusts |
+| [v8-blood](https://github.com/yvescomputer/v8-blood) `4ea6687`, machine code | BSD-3-Clause | not measured here | A port of V8, on a level with Node in small programs, 1.5 to 2 times slower in real libraries. No `Intl`, no WebAssembly. "Don't give it code you don't trust" |
+| [ichor](https://github.com/terror/ichor) `7e2d45b`, machine code | CC0-1.0 | not measured here | All of Test262. For Blood 0.0.19 |
+| Node 24 | | 0.21 | |
+| Node 24 without machine code | | 1.16 | |
+
+**None of them comes in.**
+
+- As an interpreter ours is as fast as theirs, and as fast as V8's.
+- Machine code would need what the kernel forbids to a page today: memory that is written and then runs. `processes/sandbox.blood` ends a page that asks for it. To allow that is less safe than now, and the makers of bloodjs and v8-blood themselves say not to give it scripts that nobody trusts.
+- It would help less than it seems. In Speedometer 3.1 the loop of the interpreter takes 28% of the time, everything of the script engine together 51%, memory 12%, styles 7%, painting 6% and layout 6%. If that loop took no time at all the score would go from 10.8 to 15. Six times as fast makes it 14.
+
+**So the time is better spent on the other 72%:** memory for short-lived objects, the collector, and the copies of whole pages when a script goes from one frame to another (`turn_to`, 2.4%).
+
+## Faster paths for scripts
+
+Santhosh sent [pull request 826 of blood-browser](https://github.com/context-dot-dev/blood-browser/pull/826): "Might help. Keep in plan". It was read, commit `e00b25f`, and not run yet. It is under the MIT License, which lets its parts come in with credit.
+
+1. **First what needs no machine code**, as that leaves the sandbox of a page as it is: its paths for JSON, regular expressions and chains of array methods, for the width of an inline box in CSS, and for reads of `offsetWidth`. Each is measured on Speedometer and on scripts of real pages, and only what wins comes in. Its commits also mend wrong results in these paths, so its tests come along.
+2. **Then its machine code**, against the reason why bloodjs stayed out: `processes/sandbox.blood` ends a page that asks for memory which can run. This one is narrower. Only hot loops with numbers and callbacks of arrays are compiled, from a fixed list of at most 56 operations that is checked first, and memory is written once and then only read and run. Its own notes say that this "does not make untrusted content safe".
+   - If it needs the sandbox loosened, it stays out, and the reason is written here.
+   - One way to look at: another process, as locked in as the page, makes the code, and the page only gets it to read and run. The kernel would have to let a page map such memory, but still never write to it. What that costs in memory and start time is to be measured, and Santhosh hears of it before it ships.
+   - The part that writes the machine code is 1,860 lines of C there. Here it would be written in Blood.
+
+Measured on 31 December 2026, 0.4.0 beside Chrome 159 on the same computer. How many times as long ours takes for the same work:
+
+| JSON.parse | JSON.stringify | Find all in a long text | Many short tests of a pattern | filter, map, reduce | Loop with numbers | Text from single letters | Building a list of elements |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1.5 | 1.2 | 1.5 | 5 | 2.3 | 19 | 5 | 1 |
+
+- **The paths without machine code have little left to give.** JSON, patterns and callbacks already run in native code or by the shortest way that the interpreter has. A callback of `map` takes 14 ns, and a test of a pattern on a short text 125 ns.
+- **Loops with numbers are the gap, and only machine code closes it.** One turn of that loop is about four instructions of the interpreter, 13 ns, and in Chrome less than 1 ns.
+- **A way that leaves the lock of a page as it is:** when a page is born, before it locks itself in, it gets a piece of shared memory that it can read and run, and never write. A helper of its own, locked in as well, has the same memory to write, but not to run. The page sends it the instructions of a hot loop, the helper checks them, writes the machine code, and answers. No page may ask the kernel for anything that it may not ask for today. What stays as a risk is a mistake in the part that writes the code. That is why it takes only numbers and its own registers, no addresses, and checks every bound.
+- **What it costs:** one more small process for each page that has a hot loop, which goes again after some seconds, and about 2,000 lines of Blood. Pages without such loops, which is most of them, pay nothing. It would help games, charts, pictures and films in scripts, and Speedometer probably by a few percent only. Nothing of this is built yet.
+- Santhosh hears of it before a version with it comes out.
 
 ## Only Blood
 
 | Not Blood today | Where | What to do |
 |---|---|---|
-| HTML, CSS and JavaScript of the toolbar, menus and settings | `ui/interface.blood`, `ui/tools.blood` | Stages 2 and 4 |
 | `stack.c`, two lines for the linker of Windows | `package.blood`, Windows only | Not in the Linux program. Goes when Blood has words for it, or with Windows |
 | The C library of the system, called by name | the list `ffi` in `package.blood` | It stays the door to Linux. Those that only copy memory or start threads can go. Whether Blood can do without it entirely is still to be looked up |
 | Scripts for making tables, packing and testing: Python, shell, JavaScript, Swift | `tools/`, `.github/`, `bench/` | Not part of the program. Port those that we use |

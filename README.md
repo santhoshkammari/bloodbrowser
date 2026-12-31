@@ -1,25 +1,75 @@
 # bloodbrowser
 
-The goal is the fastest and smallest browser there is, with every core part written in [Blood](https://blood-lang.org). [`PLAN.md`](PLAN.md) has the targets, today's numbers next to Chrome and the way there.
+**A small, fast browser for everyday use, written in [Blood](https://blood-lang.org).** It opens at once, blocks ads by itself, YouTube's too, and stays out of your way.
 
-It starts from **[Hemoglobin](https://github.com/G-man3207/Hemoglobin) 0.7.3** by Gustaf Ekfeldt, commit `37f513d38859b735dd3e3e11ad94754115b35386` of 30 December 2026. All of its code came in on that day, unchanged. The Git history here says what was changed since. [`HEMOGLOBIN.md`](HEMOGLOBIN.md) is its own README: what it can do, and what it can't yet. The program is still called `hemo`, but counts its versions anew, from 0.1.0 on.
+<img src="docs/assets/bloodbrowser-light.webp" width="49%" alt="The window by day: one slim bar with the address in the middle, and three tabs below it"> <img src="docs/assets/bloodbrowser-dark.webp" width="49%" alt="The same window by night">
 
-The code that bloodbrowser had before is on the branch `old-main`, and its fuller window, tabs and layout on `desktop` and `layout`.
+## Beside Chrome
+
+<!-- numbers -->
+| | bloodbrowser 0.7.0 | Chrome 159.0.8154.112 |
+|---|--:|--:|
+| Open the browser, empty tab ready | **13 ms** | 226 ms |
+| Open it with a page | **26 ms** | 244 ms |
+| Open a window again after the last one was closed (3) | **10 ms** | 229 ms |
+| Memory, one page | **36 MB** | 418 MB |
+| Memory, 100 tabs | **299 MB** | 1,505 MB |
+| Open it with Google's front page (1) | **182 ms** | 476 ms |
+| Google results after Enter (1), words offered as you type (2) | **42 ms** | 91 ms |
+| The same with that turned off | 184 ms | **91 ms** |
+| Speedometer 3.1, scripts and pages, more is better | 12.4 | **25.3** |
+| Size of the program | **38 MB** | 433 MB |
+
+Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
+<!-- end of numbers -->
+
+1. On a simulated Google with 40 ms there and back and 100 ms for a search, as that computer can't reach the real one.
+2. The setting "Offer words while I type". It is on from the start since 0.4.0, as in Chrome: Google then hears what you type before you press Enter. Chrome was measured with it on in both rows.
+3. A small process waits after the last window is closed. It has 1.6 MB of memory of its own, 15 MB with what the system keeps of the program, has no page of yours open, and can be turned off in the settings. Chrome ends with its last window.
+
+Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
+
+| | bloodbrowser | Chrome |
+|---|---|---|
+| Ads and trackers | Blocked from the start, with a switch for each website | Extensions can |
+| Ads in YouTube's films | Blocked, without an extension. Shorts may still show some | Extensions can |
+| What you type in the address bar | Goes to Google as you type, unless you turn that off | Goes to Google as you type, unless you turn that off |
+| Window | One slim bar, tabs below it, everything else behind one button. Light, dark, or dark for all websites | Tabs, toolbar and side panel |
+| Search | Google | Any engine |
+| Private windows, passwords, passkeys, history, bookmarks, downloads, find, print, PDF | Yes | Yes |
+| Bookmarks and passwords from another browser | Can be taken over from a file or another browser | Yes |
+| Each website in a locked process of its own | Yes | Yes |
+| Machine code made by websites' scripts | Never: safer, but slower for heavy web apps | Yes, faster |
+| Extensions, sync between devices, translation | No | Yes |
+| Films with copy protection, as on Netflix | No | Yes |
+| Updates | By hand, with each new package | By itself |
+
+**Left out on purpose**, as everyday browsing does without: developer tools, tabs at the side, spaces, pinned tabs, a bar of bookmarks, pages side by side.
+
+**It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
 ## Install
 
-For Linux on x86-64 with glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35 and newer) and a processor with AVX2. Get the newest `bloodbrowser-linux-x86_64.tar.gz` from the [releases](https://github.com/santhoshkammari/bloodbrowser/releases) while signed in to GitHub, as this repository is private. Then:
+For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the files from the [releases](https://github.com/santhoshkammari/bloodbrowser/releases) while signed in to GitHub, as this repository is private.
 
-    mkdir -p ~/.local
-    tar -xzf bloodbrowser-linux-x86_64.tar.gz -C ~/.local
-    ~/.local/bin/hemo
+**Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-Desktops find it as "bloodbrowser" after the next sign-in. A newer one goes over it with the same lines; your profile stays. Or take `bloodbrowser-x86_64.AppImage`, one file that runs as it is after `chmod +x`. To take it away: `rm ~/.local/bin/hemo ~/.local/share/applications/hemoglobin.desktop`.
+    sudo apt install ./bloodbrowser_0.7.0_amd64.deb
+
+It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
+
+    rm ~/.local/bin/hemo ~/.local/share/applications/hemoglobin.desktop
+
+**Any other Linux:** `tar -xzf bloodbrowser-linux-x86_64.tar.gz -C ~/.local`, then `~/.local/bin/hemo`. Or `bloodbrowser-x86_64.AppImage`, one file that runs as it is after `chmod +x`.
+
+[`docs/releasing.md`](docs/releasing.md) says how a version is made and published, and [`CHANGELOG.md`](CHANGELOG.md) what is new.
+
+## Measure it yourself
 
 Next to your Chrome, with searches on the real Google. It needs `xvfb` and `xdotool`:
 
     sudo apt install xvfb xdotool
-    sudo python3 ~/.local/share/doc/hemoglobin/race.py --user $USER --only start,search --settle 6 --guess --out race hemo=$HOME/.local/bin/hemo chrome=/usr/bin/google-chrome
+    sudo python3 /usr/share/doc/bloodbrowser/race.py --user $USER --only start,search --settle 6 --out race hemo=/usr/bin/hemo chrome=/usr/bin/google-chrome
 
 ## Build
 
@@ -29,13 +79,22 @@ Needs 64-bit Linux, Git, `curl`, Clang 16 or newer and [Blood](https://github.co
     blood build hemo.main --lto thin -o ./hemo
     ./hemo --once open "data:text/html,Hello"
 
-The last line prints `Hello`. `./hemo` by itself opens a window. Leave out `--lto thin` for a quicker build and a slower browser. Releases are built with `python3 tools/pack.py out`, which needs clang 20, lld 20 and `squashfs-tools`: it goes by a profile of what runs most, so they are faster.
+The last line prints `Hello`. `./hemo` by itself opens a window. Leave out `--lto thin` for a quicker build and a slower browser. Releases are built with `python3 tools/pack.py out`, which needs clang 20, lld 20, `dpkg-dev` and `squashfs-tools`: it goes by a profile of what runs most, so they are faster.
 
-## Different from Hemoglobin
+## Where it comes from
 
-- Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push.
+It starts from **[Hemoglobin](https://github.com/G-man3207/Hemoglobin) 0.7.3** by Gustaf Ekfeldt, commit `37f513d38859b735dd3e3e11ad94754115b35386` of 30 December 2026. All of its code came in on that day, unchanged. The Git history here says what was changed since. [`HEMOGLOBIN.md`](HEMOGLOBIN.md) is its own README: what it can do, and what it can't yet. The program is still called `hemo`, but counts its versions anew, from 0.1.0 on.
+
+The code that bloodbrowser had before is on the branch `old-main`, and its fuller window, tabs and layout on `desktop` and `layout`.
+
+### Different from Hemoglobin
+
+- The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button.
+- There are no developer tools.
+- Films on YouTube come without ads: `adblock/films.blood`. Its answers name the ads of a film in a few fields of JSON, and those get another name on their way to the page. The [lists of uBlock Origin](https://github.com/uBlockOrigin/uAssets), which Brave builds on, showed which ones; no code or list of theirs is in here.
+- Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push. The one that makes releases runs only for a tag or when somebody presses its button.
 - It never offers an update, and asks nobody for one. Hemoglobin's own releases would have taken the place of this program. Once bloodbrowser has releases, `RELEASES` and `RELEASE_KEYS` in `browser/newer.blood` say where they are and who signs them.
-- Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Nothing you type goes there before Enter, unless you turn on "Offer words while I type" in the settings: then Google hears what you type, as in Chrome, and when what you typed is a likely search, its results are there before you press Enter. A private window connects only when you search.
+- Google is the search engine, and for now the only one. It connects to Google when its window shows, when you come back to it and when you type into the address bar, so that a search starts at once. Google hears what you type before you press Enter, as in Chrome, and when that is a likely search, its results are there by then. Addresses don't go there. "Offer words while I type" in the settings turns that off, and a private window connects only when you search.
 - "Report" on a page that crashed opens the issues of bloodbrowser, not those of Hemoglobin.
 
 ## License

@@ -6,7 +6,7 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
     if b.pages[i].in_parts.size != 0 && !(x.message is .SavePart { at, .. } && at != 0) { b.pages[i].in_parts = InParts {} }
     if x.message is .WantsSheet { return b.stand(number) }
     if b.pages[i].role is .Ahead(_) || b.pages[i].has_read { return b.note_ahead(number, move x) }
-    if b.pages[i].role is .Interface(_) | .Plugin { return b.serve_trusted(number, move x) }
+    if b.pages[i].role is .Plugin { return b.serve_trusted(number, move x) }
     if b.pages[i].role is .Service(worker) { return b.obey_service(number, worker, move x) }
     if b.sleeper(number) is .Some(top) { return b.obey_sleeper(top, number, move x) }
     // A page without a document has nothing to ask for, and one that was replaced has nothing left to say.
@@ -35,6 +35,12 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
             b.news.push(.Tabs)
         }
         .Icon(address) => b.load_icon(id, number, address)
+        .IconIs(pixels) => if b.tabs[t].live == number && pixels.len() == (page.ICON_SIDE * page.ICON_SIDE * 4).to_u64() {
+            b.tabs[t].icon = move pixels
+            let address = b.tabs[t].url.clone()
+            b.keep_icon(address, "$RAW_ICON${std.enc.base64_str(b.tabs[t].icon, .Standard)}")
+            b.news.push(.Tabs)
+        }
         .Caret(at) => b.hear_caret(number, at)
         .Cursor { look, own, at } => {
             b.tabs[t].look = Look.checked(look, move own, at)
@@ -88,6 +94,7 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         .Preconnect(address) => if address.len() <= net.MAX_ADDRESS && !b.leaves_out(number, address, "GET", .Other) { b.net.preconnect(number, move address) }
         .Link(address) => {
             let link = cut(address, MAX_TITLE)
+            if link != "" { b.expect_page() }
             if std.mem.replace(mut b.tabs[t].link, link.clone()) != link { b.news.push(.Tabs) }
         }
         .Hint(text) => if b.is_up(id) { b.news.push(.Hint { page: b.tabs[t].live, text: harmless(cut(text, 1000)) }) }
@@ -291,7 +298,6 @@ priv fn Browser.obey_anywhere(mut b: Browser, number: u32, move message: page.Ou
         .SocketClose { id: socket, code, reason } => b.net.close_socket(number, socket, code, reason)
         .Call { id: call, wish } => b.hear_call(number, call, wish)
         .Reply { id: run, reply } => b.hear_reply(number, run, reply)
-        .Tools { id, text } => b.hear_tools(number, id, text)
         .Traced { from, to } => if b.top_of(number) is .Some((_, id)) && b.tab(id) is .Some(t) && b.tabs[t].traces.len() < 1000 { b.tabs[t].traces.insert(cut(from, MAX_TITLE), one_line(cut(to, 1000))) }
         .Event { name, text } => driver.note(mut b, number, "", .Says { name, text })
         .Gone(why) => b.lose_page(number, why)
@@ -350,7 +356,6 @@ priv fn Browser.hear_console(mut b: Browser, number: u32, m: page.Message) {
     // Requests that failed are told anyway.
     if m.level is .Error && !elsewhere && !m.text.starts_with("Failed to load ") { b.tabs[t].note(console_line(m)) }
     b.tabs[t].say(m)
-    b.stir(t, NEW_CONSOLE)
 }
 
 /// `Out.Caret`. The page around a frame knows where that is.
@@ -399,10 +404,7 @@ priv fn Browser.serve_trusted(mut b: Browser, number: u32, move x: Letter) needs
             b.asks.push((run, number, id))
             let name = asked.text("name") ?? ""
             let params = Params { all: asked.all.get("params") ?? std.json.Value.Null }
-            // `data` is what the developer tools say. "Clear" has a field of that name, too.
-            if name.starts_with("ui.") { b.news.push(.Asked { page: number, id: run, name, params: params.all.encode() }) }
-            else if params.flag("data") && b.page(number) is .Some(i) && b.pages[i].role is .Interface(_) { b.run_tools(run, name, params) }
-            else if name == "command" { b.add_command(run, number, params) }
+            if name == "command" { b.add_command(run, number, params) }
             else { b.run_as(run, name, params.all.encode()) }
         }
         .Gone(why) => b.lose_page(number, why)
@@ -650,7 +652,6 @@ fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) 
             return b.news.push(.Popup { page: number, address: n.url.clone() })
         }
         if b.tab(opened) is .Some(o) {
-            if n.behind && n.by_user && n.by_hand { b.opened_behind(opened) }
             b.tabs[o].from_script = true
             b.tabs[o].opened_by = number
             if b.is_forbidden(number, "allow-popups-to-escape-sandbox") { b.tabs[o].sandbox = b.pages[i].sandbox.clone() }
@@ -730,7 +731,6 @@ fn Browser.note(mut b: Browser, id: u32, text: str) {
     let t = b.tab(id) ?? return
     b.tabs[t].note(text)
     b.tabs[t].say(page.Message { level: .Warning, text: text.clone(), url: "", line: 0, column: 0 })
-    b.stir(t, NEW_CONSOLE)
 }
 
 /// A file was saved, which is nothing for the console.
@@ -754,10 +754,7 @@ priv fn Browser.paint(mut b: Browser, number: u32, x: u32, y: u32, width: u32, h
     b.pages[i].sheet.lies = Lies {}
     let (w, h) = page.pixels_of(b.pages[i].view)
     if b.pages[i].picture.width != w || b.pages[i].picture.height != h {
-        // The interface lies over the pages; where it hasn't painted, they show.
-        let clear = b.pages[i].role is .Interface(_)
-        let blank: u32 = if clear { 0 } else { 0xFFFF_FFFF }
-        b.pages[i].picture = paint.Bitmap { width: w, height: h, pixels: Vec.filled(w.to_u64() * h.to_u64(), blank), opaque: !clear }
+        b.pages[i].picture = paint.Bitmap { width: w, height: h, pixels: Vec.filled(w.to_u64() * h.to_u64(), 0xFFFF_FFFFu32), opaque: true }
         b.pages[i].fresh = []
     }
     // It may have painted for the size before the last one.
@@ -820,7 +817,7 @@ priv fn Browser.show_picture(mut b: Browser, number: u32) needs { std.sys.Clock 
     let is_same = slid.is_none() && parts.is_empty() && !is_other && b.pages[i].coast.by == by && !box_is_new
     // Also with nothing new its window may still have the last one to draw, and once we answer the page paints over that.
     if is_same && !(b.pages[i].role is .Tab(id) && b.is_up(id)) || b.pages[i].role is .Tab(id) && b.tab(id) is .Some(t) && !b.has_window(t) { return b.painted(number) }
-    if !(b.pages[i].role is .Interface(_) || b.pages[i].role is .Tab(id) && b.is_up(id)) {
+    if !(b.pages[i].role is .Tab(id) && b.is_up(id)) {
         if b.pages[i].role is .Tab(_) { b.pages[i].pack_at = std.sys.Clock.now() + PACKED_AFTER }
         b.painted(number)
     }
@@ -971,7 +968,7 @@ priv fn weight_of_all(all: Map<str, Store>) -> u64 {
 /// The number of the request for it. If a page takes it for something else, that becomes its picture.
 const ICON: u32 = 0xFFFF_FFFF
 
-/// Gets the picture for a tab. Nobody else decodes it but the interface, which is a page of its own.
+/// Gets the picture for a tab. The page itself decodes it, never this process: `page.In.DrawIcon`.
 fn Browser.load_icon(mut b: Browser, id: u32, number: u32, address: str) {
     let t = b.tab(id) ?? return
     if b.tabs[t].icon_url == address || address.len() > MAX_ICON { return }
@@ -982,7 +979,7 @@ fn Browser.load_icon(mut b: Browser, id: u32, number: u32, address: str) {
     b.net.abort(number, ICON)
     if address.starts_with("data:") {
         let r = try { url.data(url.parse(address, .None)?)? }
-        return if r is .Ok(x) { b.set_icon(t, x.1.clone()) }
+        return if r is .Ok(x) { b.give_icon(t, x.1.clone()) }
     }
     b.net.fetch(number, page.Request {
         id: ICON, url: address.clone(), method: "GET", headers: [], body: [], purpose: .Image, mode: .NoCors, credentials: .Include,
@@ -999,20 +996,10 @@ fn Browser.hear_icon(mut b: Browser, number: u32, move m: page.In) {
     if b.tabs[t].icon_data.len() > MAX_ICON {
         b.net.abort(number, ICON)
         b.tabs[t].icon_data = []
-    } else if done { b.set_icon(t, std.mem.take(mut b.tabs[t].icon_data)) }
+    } else if done { b.give_icon(t, std.mem.take(mut b.tabs[t].icon_data)) }
 }
 
-/// Takes it if it looks like a picture, whatever its server says.
-priv fn Browser.set_icon(mut b: Browser, t: u64, move data: Vec<u8>) {
-    let kind = std.mime.sniff(data).clone()
-    if !kind.starts_with("image/") {
-        if !std.text.from_utf8_lossy(data).contains("<svg") { return }
-        kind = "image/svg+xml"
-    }
-    b.tabs[t].icon = move data
-    b.tabs[t].icon_kind = move kind
-    b.news.push(.Tabs)
-}
+priv fn Browser.give_icon(mut b: Browser, t: u64, move data: Vec<u8>) { if b.page(b.tabs[t].live) is .Some(i) { b.pages[i].send(.DrawIcon(move data)) } }
 
 /// The page stands still until somebody answers.
 priv fn Browser.ask_user(mut b: Browser, id: u32, move d: Dialog) needs { std.sys.Clock } {

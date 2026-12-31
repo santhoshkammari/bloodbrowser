@@ -211,7 +211,7 @@ def memory(home):
         except PermissionError: raise SystemExit('Only root may read the memory of page processes. Run this with sudo and --user')
         except OSError: continue
         if '--extension-process' in words: continue  # `sleeper`
-        kind = (re.search(r'--type=([\w-]+)', words) or re.search(r' (--(?:page|key|files|share|ways|place|serve))\b', words))
+        kind = (re.search(r'--type=([\w-]+)', words) or re.search(r' (--(?:page(?=s?\b)|key|files|share|ways|place|serve))', words))
         kind = kind.group(1) if kind else 'main'
         numbers = {k: int(v) for k, v in re.findall(r'^(Pss|Pss_Anon|Pss_File|Pss_Shmem|Rss|Private_Dirty|AnonHugePages): +(\d+) kB', text, re.M)}
         for into in (total, kinds[kind]):
@@ -262,7 +262,7 @@ def spread(numbers):
 
 def race_starts(browsers, screen, base, args, out):
     """Browsers take turns, so that whatever else the computer does hits all of them."""
-    cases = [('first start ever', False, False), ('later start', True, False)] + ([('later start, disk cache empty', True, True)] if args.cold else [])
+    cases = [('first start ever', False, False), ('later start', True, False), ('opened again', True, False)] + ([('later start, disk cache empty', True, True)] if args.cold else [])
     for case, warm, cold in cases:
         homes = {}
         for b in browsers:
@@ -279,9 +279,13 @@ def race_starts(browsers, screen, base, args, out):
                     home = homes[b.name] if warm else Home(b.user)
                     if cold: empty_cache()
                     time.sleep(args.gap)
+                    # Ours leaves a process that waits when its last window is closed. Chrome on Linux does so only for some extensions.
+                    waits = launch(b, home, [b.path, '--wait'], screen) if case == 'opened again' and b.kind == 'hemo' else None
+                    if waits: time.sleep(1)
                     shot = f'{args.out}/{b.name}-{what}.png'.replace(' ', '-') if i == 0 and case == 'later start' else None
                     process, times = watch(b, home, b.command(home.path, [base + '/green'] if what == 'page' else []), screen, what == 'page', picture=shot)
-                    end(b, home, process, screen)
+                    if waits: process.wait()
+                    end(b, home, waits or process, screen)
                     if not warm: home.close()
                     if i >= 0: runs[b.name].append(times)
             for b in browsers:
@@ -310,9 +314,9 @@ def race_headless(browsers, base, args, out):
 
 
 def race_memory(browsers, screen, base, args, out):
-    for what, addresses in (('empty tab', []), ('one page', [base + '/article/1'])):
+    for what, addresses in (('empty tab', []), ('one page', [base + '/article/1']), ('no window', ['--wait'])):
         for b in browsers:
-            if b.kind == 'window' and addresses: continue
+            if b.kind == 'window' and addresses or b.kind != 'hemo' and what == 'no window': continue
             got = []
             for _ in range(args.memory_runs):
                 home = Home(b.user)
@@ -321,7 +325,7 @@ def race_memory(browsers, screen, base, args, out):
                 got.append(memory(home))
                 end(b, home, process, screen)
                 home.close()
-            out.append({'test': 'memory', 'what': what, 'browser': b.name, 'raw': got, 'pss': spread([m['Pss'] for m in got]), 'rss': spread([m['Rss'] for m in got]), 'processes': got[0]['processes']})
+            out.append({'test': 'memory', 'what': what, 'browser': b.name, 'raw': got, 'pss': spread([m['Pss'] for m in got]), 'rss': spread([m['Rss'] for m in got]), 'own': spread([m['Private_Dirty'] for m in got]), 'processes': got[0]['processes']})
             print(json.dumps({k: v for k, v in out[-1].items() if k != 'raw'}), flush=True)
 
 
@@ -406,9 +410,9 @@ def race_search(browsers, screen, base, args, out):
                     os.makedirs(folder)
                     if args.engine != 'https://www.google.com':
                         with open(folder + '/search', 'w') as f: f.write(search + '\n')
-                    # "Offer words while I type", which Chrome does unless told not to.
+                    # "Offer words while I type": on unless told not to, as in Chrome.
                     if args.guess:
-                        with open(folder + '/guess', 'w') as f: f.write('on\n')
+                        with open(folder + '/guess', 'w') as f: f.write(args.guess + '\n')
                     for at, _, files in os.walk(home.path + '/.local'):
                         for x in [at, *(os.path.join(at, y) for y in files)]: os.chown(x, b.user.pw_uid, b.user.pw_gid)
                 time.sleep(args.gap)
@@ -470,7 +474,7 @@ def main():
     p.add_argument('--speedometer', help='its folder, for --only scripts')
     p.add_argument('--engine', default='https://www.google.com')
     p.add_argument('--pause', type=float, default=0.3, help='seconds between the last letter of a search and Enter')
-    p.add_argument('--guess', action='store_true', help='bloodbrowser hears words from the search engine while somebody types, as Chrome does')
+    p.add_argument('--guess', choices=['on', 'off'], help='whether bloodbrowser hears words from the search engine while somebody types; without this, as it is installed')
     p.add_argument('--front', default='4285f4')
     p.add_argument('--hit', default='1a0dab')
     p.add_argument('--searches', default='front,new,again')
@@ -481,6 +485,8 @@ def main():
     user = pwd.getpwnam(args.user)
     browsers = [Browser(*x.split('=', 1), user) for x in args.browsers]
     os.makedirs(args.out, exist_ok=True)
+    # With room for only five that wait, some of 100 tabs try again after 1, 3 or 7 seconds.
+    http.server.ThreadingHTTPServer.request_queue_size = 256
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Pages)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
