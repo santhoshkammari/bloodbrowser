@@ -30,6 +30,14 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.8.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New are Google's results 18 ms after Enter, before 42, and 100 tabs that take 82 MB ten minutes later. A page at the start comes after 26 ms as before, but the computer had less time that hour: Chrome took 302 ms for it, before 244, and has 20.6 in Speedometer, before 25.3. In turns with 0.7.0 the page came after 23 ms in place of 26. One of those that sleep shows again 36 ms after somebody goes there: its picture is still here, and the page loads behind it.
+
+The race itself was mended. Its own server had to wait up to 5 ms for the loop that looks at the screen, again and again, which held up pages in both browsers. So the times for a page are not quite those of the races before.
+
+Of the 35 MB that one page takes, about 26 MB are the program itself, as far as it is in memory.
+
 ### With 0.7.0
 
 Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New is a window from the process that waits after the last one was closed, 10 ms, and what waits for that has 1.6 MB of its own. One page takes 36 MB, before 37, and an empty tab 33, before 35. The page of the first start is there sooner, too.
@@ -134,7 +142,7 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 |---|---|---|---|
 | 1 (done) | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
 | 2 (done, 0.3.0) | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
-| 3 (done, 0.8.0) | Tabs that sleep | Hidden tabs give back their picture right away. Since 0.6.0 that is packed after 10 seconds and takes 100 KB, before 630, and the page gives back its stack. Since 0.8.0 they sleep after an hour, and after 10 minutes beyond the tenth, not only when memory is short: `browser/room.blood` | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab. It is 263 MB awake, and 88 MB with 89 asleep |
+| 3 (done, 0.8.0) | Tabs that sleep | Hidden tabs give back their picture right away. Since 0.6.0 that is packed after 10 seconds and takes 100 KB, before 630, and the page gives back its stack. Since 0.8.0 they sleep after an hour, and after 10 minutes beyond the tenth, not only when memory is short: `browser/room.blood` | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab. It is 278 MB awake, and 82 MB with 89 asleep |
 | 3b (done, 0.5.0) | Fonts once | Each page had a copy of the font files of the system that it shows, 1.5 MB on a simple page. The browser puts them once into memory that all pages may read and none may write: `processes/shelf.blood`. Fonts of websites stay with their page | 100 tabs awake: 100 MB less. It is 127 MB: 671, before 798 |
 | 4 (done, 0.3.0) | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
 | 5 (begun, 0.8.0) | Nothing in advance | No spare page until there was time for it, and nothing read or asked before the first picture that it doesn't need. The process of the first page starts while the window is made, and the scripts for mouse and focus wait until there is something to point at: a page after 23 ms, before 26 | `window` in 8 ms, an empty tab in 25 MB |
