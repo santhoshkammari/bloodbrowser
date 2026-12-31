@@ -39,7 +39,7 @@ Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 
 6. Two tabs that do nothing. That is what a browser takes from the battery while you read.
 7. Of 1600 by 1200 pixels each, six in a row. A photo is kept with only as many pixels as it shows.
 
-It isn't a small browser that websites break in: on 1,011 pages of the public [web-platform-tests](https://github.com/web-platform-tests/wpt), picked at random, it passes 98.6 % of the checks that Chrome passes.
+It isn't a small browser that websites break in: on 4,910 pages of the public [web-platform-tests](https://github.com/web-platform-tests/wpt), picked at random, it passes 99.2 % of the checks that Chrome passes. And none of the 2,288 pages there that were made to bring browsers down did so.
 
 Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
 
