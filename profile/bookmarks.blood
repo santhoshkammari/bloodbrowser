@@ -10,12 +10,12 @@ fn Profile.read_stars(mut p: Profile) needs { std.sys.Fs } {
     if p.own != "" { p.stars = [x.clone() for x in std.text.from_utf8_lossy(std.sys.Fs.read("${p.own}/bookmarks") ?? []).lines()] }
 }
 
-/// Gives an address its star, or takes it away: in this folder, or wherever it is.
+/// Gives an address its star in this folder, or takes it away there: without a folder, wherever it is.
 fn Profile.star(mut p: Profile, address: str, title: str, on: bool, folder: str = "") -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     // Somebody may have changed the file.
     p.read_stars()
     if p.is_starred(address) == on { return false }
-    p.stars = if on { with_star(p.stars, address, title) } else {
+    p.stars = if on { with_star(p.stars, address, title, folder) } else {
         let all = shelve(p.stars)
         if folder != "" && !all.any({ x => x.folder == folder && address_in(x.line) == address }) { return false }
         unshelve(take_off_shelf(all, address, folder))
@@ -97,19 +97,19 @@ pub fn Browser.stars(b: Browser, text: str, from: u64, most: u64) -> Vec<Suggest
     b.profile.starred(std.text.lower(text).split_whitespace(), wall_seconds(), from, most, false)
 }
 
-/// Gives the page its star if it had none, and answers with what is on the shelf, not what the page is called now.
-pub fn Browser.star(mut b: Browser, id: u32) -> Option<(Suggestion, Vec<str>, bool)> needs { Machine } {
+/// Gives the page its star if it had none, in this folder, and answers with what is on the shelf, not what the page is called now.
+pub fn Browser.star(mut b: Browser, id: u32, into: str = "") -> Option<(Suggestion, Vec<str>, bool)> needs { Machine } {
     let t = b.tab(id) ?? return .None
     let address = b.tabs[t].url.clone()
     if !can_star(address) { return .None }
     let space = b.tabs[t].space
     let title = if b.tabs[t].origin_failed { "" } else { b.tabs[t].title.clone() }
-    let added = b.set_star(address, title, true)
+    let added = b.set_star(address, title, true, into)
     let all = shelve(b.profile.stars)
     // The same page can be pinned in more than one space.
     let i = all.find_index({ x => address_in(x.line) == address && if b.has_side { b.space_with(x.folder) == space } else { root_in(x.folder) == BAR } })
         ?? all.find_index({ x => address_in(x.line) == address }) ?? return .None
-    let folders = star_folders(all, b.profile.spaces, address, all[i].folder)
+    let folders = star_folders(all, b.side_spaces(), address, all[i].folder)
     .Some((Suggestion { title: all[i].line[address.len()..].clone().trim(), url: address, tab: 0, starred: true, folder: all[i].folder.clone() }, folders, added))
 }
 
@@ -133,7 +133,7 @@ pub fn Browser.edit_star(mut b: Browser, address: str, name: str, folders: (str,
     b.profile.read_stars()
     let all = shelve(b.profile.stars)
     let i = all.find_index({ x => x.folder == folder && address_in(x.line) == address }) ?? return ""
-    if !star_folders(all, b.profile.spaces, address, folder).contains(into) { return "" }
+    if !star_folders(all, b.side_spaces(), address, folder).contains(into) { return "" }
     let before = all[i].line.clone()
     if name.trim() != "" { all = with_new_name(all, address, name, folder) }
     let renamed = before != all[i].line
@@ -141,6 +141,56 @@ pub fn Browser.edit_star(mut b: Browser, address: str, name: str, folders: (str,
     all[i].folder = into.clone()
     if !b.shelve_again(all) { return "" }
     if !renamed { "Bookmark moved." } else if folder == into { "Bookmark renamed." } else { "Bookmark renamed and moved." }
+}
+
+/// The bookmark with this address in this folder, and where else it may go: for whoever changes it from a list.
+pub fn Browser.starred_at(b: Browser, address: str, folder: str) -> Option<(Suggestion, Vec<str>)> {
+    let all = shelve(b.profile.stars)
+    let i = all.find_index({ x => !x.is_folder && address_in(x.line) == address && (folder == "" || x.folder == folder) }) ?? return .None
+    .Some((Suggestion { title: all[i].line[address.len()..].clone().trim(), url: address.clone(), tab: 0, starred: true, folder: all[i].folder.clone() }, star_folders(all, b.side_spaces(), address, all[i].folder)))
+}
+
+/// Those whose pinned tabs are folders at the side.
+priv fn Browser.side_spaces(b: Browser) -> Vec<Space> { if b.has_side { b.profile.spaces.clone() } else { [] } }
+
+/// Whether a page can have a star, and whether it has one.
+pub fn Browser.star_of(b: Browser, address: str) -> (bool, bool) { (can_star(address), b.profile.is_starred(address)) }
+
+/// All bookmarks with their folders, each folder before what is in it: that has no address. Those that nothing is in come, too, but for the outermost.
+pub fn Browser.star_rows(b: Browser) -> Vec<Suggestion> needs { std.sys.Fs } {
+    let (out, icons, last): (Vec<Suggestion>, Map<str, str>, str) = ([], Map.new(), "")
+    for x in shelve(b.profile.stars) {
+        let address = if x.is_folder { "" } else { address_in(x.line) }
+        if !x.is_folder && !can_star(address) { continue }
+        let root = root_in(x.folder)
+        if root != last { out.push(Suggestion { url: "", title: root.clone(), tab: 0, folder: root.clone() }); last = root.clone() }
+        if x.is_folder { out.push(Suggestion { url: "", title: x.folder[(x.folder.rfind("/") ?? 0) + 1..].clone(), tab: 0, folder: x.folder.clone() }); continue }
+        let site = site_of(address)
+        if !icons.contains(site) { icons.insert(site.clone(), b.profile.icon(site)) }
+        out.push(Suggestion { title: x.line[address.len()..].clone().trim(), url: address, tab: 0, icon: icons.get_cloned(site) ?? "", starred: true, folder: x.folder.clone() })
+    }
+    out
+}
+
+/// Makes a folder in another one. Answers its whole name, also if it was there, or nothing.
+pub fn Browser.make_folder(mut b: Browser, around: str, name: str) -> str needs { Machine } {
+    if name.trim() == "" || around == "" || around.split("/").len() >= MOST_DEPTH { return "" }
+    b.profile.read_stars()
+    let (all, folder) = (shelve(b.profile.stars), folder_name(around, name))
+    make_folders(mut all, folder)
+    if b.shelve_again(all) { folder } else { "" }
+}
+
+/// Another name for a folder. One that is there already keeps its own.
+pub fn Browser.rename_folder(mut b: Browser, folder: str, name: str) needs { Machine } {
+    b.profile.read_stars()
+    if name.trim() != "" && folder.contains("/") { let _ = b.shelve_again(with_new_name(shelve(b.profile.stars), folder, name)) }
+}
+
+/// Takes a folder away. What was in it is where that was.
+pub fn Browser.drop_folder(mut b: Browser, folder: str) needs { Machine } {
+    b.profile.read_stars()
+    if folder.contains("/") { let _ = b.shelve_again(take_off_shelf(shelve(b.profile.stars), folder)) }
 }
 
 pub fn Browser.set_star(mut b: Browser, address: str, title: str, on: bool, folder: str = "") -> bool needs { Machine } {
