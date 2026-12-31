@@ -1,5 +1,8 @@
 /// The results of a search, asked for before Enter. When the search engine offers just what somebody has typed, or they are at one of its offers, they are likely to want that: the answer
 /// waits here, and Enter only has to show it. It goes by the same setting as the words that the search engine offers (`guesses.blood`), as it hears no more by this than by those.
+///
+/// A page reads that answer already, behind the one that shows: it runs what stands in it, lays it out and paints it. But nobody hears a word of it before Enter. What it says waits in
+/// `Page.said`: what it wants to load, to keep, to open or to ask, and its picture. If it isn't wanted, it goes with all that.
 namespace hemo
 
 priv struct Ahead {
@@ -10,26 +13,39 @@ priv struct Ahead {
     /// What has come so far, in its order, and about how many bytes.
     heard: Vec<page.In> = []
     size: u64 = 0
+    /// The page that reads it, or 0, and where that would follow: in which tab, on which page, at which entry of the history.
+    reads: u32 = 0
+    tab: u32 = 0
+    live: u32 = 0
+    at: u64 = 0
+    /// Whether `tend_ahead` has seen that the head is here.
+    is_seen: bool = false
 }
+
+/// A `Letter` as it came.
+struct Sealed { message: Vec<u8>, pixels: Vec<u8>, lies: Option<Lies> }
 
 /// Results get old, and Chrome keeps them as long.
 priv const AHEAD_TIME: u64 = 60 * SECOND
 priv const MOST_AHEAD: u64 = 8 * 1024 * 1024
+/// More messages than any page has before somebody sees it. One with more than that is loaded anew.
+priv const MOST_AHEAD_SAID: u64 = 5000
 
 /// The user is at one of the searches that the search engine offered.
-pub fn Browser.look_ahead(mut b: Browser, url: str) needs { Machine } {
+pub fn Browser.look_ahead(mut b: Browser, tab: u32, url: str) needs { Machine } {
     let engine = b.profile.search.split("%s")[0].clone()
-    if !b.is_private() && !b.is_driven && b.guesses().0 && url.starts_with(engine) { b.ask_ahead(url) }
+    if !b.is_private() && !b.is_driven && b.guesses().0 && url.starts_with(engine) { b.ask_ahead(tab, url) }
 }
 
-/// Asks for a page of the search engine that the user is likely to open next. Only one waits at a time.
-fn Browser.ask_ahead(mut b: Browser, url: str) needs { Machine } {
-    if b.ahead.number != 0 && b.ahead.url == url { return }
+/// Asks for a page of the search engine that the user is likely to open next in a tab. Only one waits at a time.
+fn Browser.ask_ahead(mut b: Browser, tab: u32, url: str) needs { std.sys.Clock } {
+    if b.ahead.number != 0 && b.ahead.url == url && b.ahead.tab == tab { return }
     b.leave_ahead()
-    b.ahead = Ahead { number: b.take_number(), url: url.clone(), until: std.sys.Clock.now() + AHEAD_TIME }
+    b.ahead = Ahead { number: b.take_number(), url: url.clone(), until: std.sys.Clock.now() + AHEAD_TIME, tab }
     b.net.ask_ahead(b.ahead.number, typed(url))
 }
 
+/// The page that read it goes with the next `tend_ahead`.
 fn Browser.leave_ahead(mut b: Browser) {
     let old = std.mem.replace(mut b.ahead, Ahead {})
     if old.number != 0 { b.net.forget(old.number) }
@@ -37,29 +53,99 @@ fn Browser.leave_ahead(mut b: Browser) {
 
 fn Browser.next_ahead(b: Browser) -> u64 { if b.ahead.number == 0 { std.u64.MAX } else { b.ahead.until } }
 
-fn Browser.tend_ahead(mut b: Browser, now: u64) { if b.next_ahead() <= now { b.leave_ahead() } }
+fn Browser.tend_ahead(mut b: Browser, now: u64) needs { Machine } {
+    if b.next_ahead() <= now { b.leave_ahead() }
+    for number in [p.number for p in b.pages if p.role is .Ahead(_) && p.number != b.ahead.reads] { b.drop_page(number) }
+    if !b.ahead.is_seen && b.ahead.heard.find({ m => m is .Head(_) }) is .Some(.Head(h)) {
+        b.ahead.is_seen = true
+        b.read_ahead(h.clone())
+    }
+}
 
 /// Something of that answer. Only a page is worth keeping: everything else is asked for again, and then the user hears what is wrong.
 fn Browser.hear_ahead(mut b: Browser, move m: page.In) {
+    // For the page it begins when somebody goes there, and what the network did before that would be in the past.
+    let m: page.In = if m is .Head(h) && h.timed is .Some(t) { .Head(page.Head { timed: .Some(page.Timed { steps: page.Steps {}, ..t.clone() }), ..h.clone() }) } else { m }
     let fits = match m {
         .Head(h) => h.status == 200 && !is_download(h)
         .Body { data, .. } => { b.ahead.size += data.len(); b.ahead.size <= MOST_AHEAD }
         .Failed { .. } => false
         _ => true
     }
-    if fits { b.ahead.heard.push(move m) } else { b.leave_ahead() }
+    if !fits { return b.leave_ahead() }
+    if b.page(b.ahead.reads) is .Some(i) { b.pages[i].send(m) }
+    b.ahead.heard.push(m)
+}
+
+/// Has a page read the answer whose head is here, as if its tab had gone there.
+priv fn Browser.read_ahead(mut b: Browser, h: page.Head) needs { Machine } {
+    let id = b.ahead.tab
+    let t = b.tab(id) ?? return
+    let is_html = h.headers.any({ x => x.0 == "content-type" && std.text.lower(x.1).contains("html") })
+    let u = url.parse(h.url, .None) catch { url.BadUrl { .. } => return }
+    if !is_html || h.redirected || !b.has_window(t) || !is_ours(b.tabs[t].user) || b.tabs[t].going.is_some() || b.tabs[t].opener.is_some() || b.tabs[t].sandbox.is_some() { return }
+    let origin = u.origin()
+    // So it finds its tab as it will be then. Nobody else sees that.
+    let (now, before) = (b.tabs[t].clone(), b.tabs[t].visit())
+    b.tabs[t].arrive(.Push, h.url, .None, 0, Mark { origin: origin.clone(), ..Mark {} }, .None)
+    b.tabs[t].url = h.url.clone()
+    b.tabs[t].zoom = b.zoom_for(t)
+    let number = b.take_page(.Ahead(id), b.view_of(id)) ?? 0
+    if b.page(number) is .Some(i) && b.net.hand_over(b.ahead.number, number, b.who_in(t)) {
+        b.ahead.number = number
+        b.ahead.reads = number
+        b.ahead.live = now.live
+        b.ahead.at = now.at
+        b.pages[i].url = h.url.clone()
+        b.pages[i].origin = origin.clone()
+        b.pages[i].came = .Anew
+        b.pages[i].storage = b.storage_for(t, number, h.url, origin)
+        if b.controller_for(b.pages[i].storage.clone(), h.url) == 0 {
+            b.pages[i].has_read = true
+            let opening = b.opening(t, i, before, false, "", [], "")
+            b.pages[i].send(.Open(opening))
+            b.pages[i].send(.Shown(false))
+            for m in b.ahead.heard.clone() { b.pages[i].send(m) }
+        }
+    }
+    b.tabs[t] = move now
+    if b.page(number) is .Some(i) && !b.pages[i].has_read { b.leave_ahead() }
+}
+
+/// What a page says while it isn't its turn.
+fn Page.note_ahead(mut p: Page, move x: Letter) { if p.said.len() < MOST_AHEAD_SAID { p.said.push(Sealed { message: pack(x.message), pixels: x.pixels.clone(), lies: x.lies }) } }
+
+/// Now it is its turn, so all that counts: `obey_all` begins with it.
+fn Page.speak_up(mut p: Page) {
+    p.has_read = false
+    p.is_behind = true
+}
+
+priv fn Browser.is_ahead(b: Browser, to: page.Navigation) -> bool { b.ahead.number != 0 && b.ahead.url == to.url && to.method == "GET" && !to.reload && to.by_user }
+
+/// The page that has read what this tab wants to show now, if it is still where it was then.
+fn Browser.take_ahead(mut b: Browser, id: u32, view: page.View, from: Option<u32>, is_kept: bool, to: page.Navigation) -> Option<u32> needs { Machine } {
+    if from.is_some() || is_kept || b.ahead.tab != id || !b.is_ahead(to) { return .None }
+    let (t, i) = (b.tab(id)?, b.page(b.ahead.reads)?)
+    if b.tabs[t].live != b.ahead.live || b.tabs[t].at != b.ahead.at || b.pages[i].said.len() == MOST_AHEAD_SAID { return .None }
+    b.pages[i].role = .Tab(id)
+    b.pages[i].begun = std.sys.Clock.now()
+    b.pages[i].fit(view)
+    .Some(b.ahead.reads)
 }
 
 /// Gives page `number` the answer that waits, or is on its way, if it wants to go just there. What is still to come goes to that page as well then.
 fn Browser.meet_ahead(mut b: Browser, number: u32, to: page.Navigation) -> bool needs { Machine } {
-    if b.ahead.number == 0 || b.ahead.url != to.url || to.method != "GET" || to.reload || to.past || !to.by_user { return false }
+    if !b.is_ahead(to) { return false }
     let who = b.who_at(number)
-    if who.user != 0 || !b.net.hand_over(b.ahead.number, number, who) { return false }
+    if who.user != 0 || number != b.ahead.reads && !b.net.hand_over(b.ahead.number, number, who) { return false }
     let old = std.mem.replace(mut b.ahead, Ahead {})
-    for m in move old.heard {
-        // For the page it begins now, and what the network did before that would be in the past.
-        let m: page.In = if m is .Head(h) && h.timed is .Some(t) { .Head(page.Head { timed: .Some(page.Timed { steps: page.Steps {}, ..t.clone() }), ..h.clone() }) } else { m }
-        b.hear_for(number, move m)
+    if number == old.reads {
+        b.net.dress(number, who)
+        // It has the rest already.
+        for m in move old.heard { if m is .Head(_) { b.hear_for(number, move m) } }
+        return true
     }
+    for m in move old.heard { b.hear_for(number, move m) }
     true
 }
