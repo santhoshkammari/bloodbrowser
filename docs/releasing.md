@@ -13,6 +13,7 @@ In one pull request:
 
        O=bench/results/latest; B="hemo=PATH/TO/hemo chrome=PATH/TO/chrome"
        sudo python3 bench/race.py --user $USER --out $O --only start,memory,tabs --runs 12 --later 620 $B
+       sudo python3 bench/race.py --user $USER --out $O --only moments,idle --runs 8 $B
        sudo python3 bench/race.py --user $USER --out $O --only scripts --iterations 10 --speedometer FOLDER $B
        G="--user $USER --only search --runs 8 --gap 0.2 --settle 6 --front 2277cc --settings $(cat KEY-HASH)"
        sudo python3 bench/race.py $G --out $O/search-off --searches front,new,again --guess off $B

@@ -118,7 +118,7 @@ On your computer, with the real one:
 | G3 (done) | Asked already: when Google offers just what you typed, or you are at one of its offers, the results are fetched before Enter. Goes by "Offer words while I type" | Under 60 ms: it is 51 |
 | G4 (done, 0.4.0) | Less to send: older results as the dictionary for the next (RFC 9842) | A second search with a third fewer bytes: 71 KB, before 106 KB. On the simulated line, which is as fast for few bytes as for many, it shows 43 ms after Enter, before 45 ms |
 | G5 (done, 0.8.0) | Read already: a page reads, runs and paints those results before Enter, behind the one that shows, and what it wants of the world waits until then: `browser/ahead.blood`. All letters share one connection for the words that Google offers | Under 25 ms: it is 16, with 0.3 s between the last letter and Enter, before 50 |
-| G6 | The first results fetched ahead, when the page asks for it | |
+| G6 (begun) | Connected to a result already when somebody clicks it, as the mouse rested on it: `profile/searching.blood`. To come: the first results fetched ahead, when the page asks for it | A click on a new website 85 ms sooner on the simulated line: 211 ms, before 296 |
 
 ## The three targets, and what physics says
 

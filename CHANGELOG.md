@@ -2,6 +2,10 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.9.0, 2026-12-31
+
+- Links to other websites open sooner. When the mouse rests on one, the connection is made already, and a click only has to ask for the page: 211 ms on the simulated line, before 296 ms. The website learns your address on the internet a little earlier, and nothing else. Never in a private window, never for names on the list of trackers, and "Connect to a website while I point at a link to it" in the settings turns it off.
+
 ## 0.8.0, 2026-12-31
 
 - Google's results are drawn before you press Enter. When they came ahead, as they do since 0.2.0 for what Google offers, a page behind the one that you see reads them, runs the scripts in them and paints them. At Enter it only has to come to the front: 16 ms on the simulated Google with 0.3 s between the last letter and Enter, before 50 ms. Nobody hears a word of that page before: what it wants to load, to keep or to tell anybody waits, and is gone with the page if you go elsewhere. It goes by the same switch, "Offer words while I type".

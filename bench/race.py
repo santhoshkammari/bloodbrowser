@@ -4,7 +4,7 @@
     sudo python3 bench/race.py --user $USER --out bench/results/laptop hemo=./hemo chrome=/usr/bin/google-chrome
 
 Root is only for reading the memory of page processes, which is closed to others, and for emptying the disk cache (--cold).
-The browsers run as --user. Every run gets a profile of its own. `--only start,headless,memory,tabs,scripts` does a part, `--runs` and `--tabs` say how many.
+The browsers run as --user. Every run gets a profile of its own. `--only start,headless,memory,tabs,moments,idle,scripts` does a part, `--runs` and `--tabs` say how many.
 A program that isn't hemo or Chrome, such as window=./bloodbrowser, only gets its empty window measured.
 
 The window is on a private X server that keeps its screen in a file. We look at that file all the time, so nobody has to tell us when something shows:
@@ -446,6 +446,66 @@ def race_search(browsers, screen, base, args, out):
             print(json.dumps({k: v for k, v in out[-1].items() if k != 'raw'}), flush=True)
 
 
+def race_moments(browsers, screen, base, args, out):
+    """What somebody does all day: from the key to the last picture that changes, with nothing new for 0.3 seconds after it, and to the first one."""
+    steps = [('new tab', 'ctrl+t'), ('switch tabs', 'ctrl+1'), (None, 'ctrl+2'), (None, 'ctrl+w'), ('find on the page', 'ctrl+f'), (None, 'Escape'), ('page down', 'Next'), (None, 'ctrl+l'), ('open a page', 'Return'), ('back', 'alt+Left')]
+    runs = {b.name: {what: [] for what, _ in steps if what} for b in browsers}
+    for i in range(-1, args.runs):
+        for b in browsers:
+            home = Home(b.user)
+            process = launch(b, home, b.command(home.path, [base + '/article/1']), screen)
+            time.sleep(args.settle)
+            # One that is there already, as its start would count otherwise.
+            hands = subprocess.Popen(['xdotool', '-'], stdin=subprocess.PIPE, env={'DISPLAY': screen.name, 'PATH': '/usr/bin:/bin'})
+            for what, press in steps:
+                if press == 'Return': key(screen, 'type', base + '/article/2')
+                time.sleep(0.4)
+                last, begun, seen = screen.look(), time.perf_counter(), []
+                hands.stdin.write(f'key {press}\n'.encode())
+                hands.stdin.flush()
+                while time.perf_counter() < (seen[-1] + 0.3 if seen else begun + 1):
+                    frame = screen.look()
+                    if frame != last: seen.append(time.perf_counter())
+                    last = frame
+                if what and i >= 0 and seen: runs[b.name][what].append([(t - begun) * 1000 for t in (seen[0], seen[-1])])
+            hands.stdin.close()
+            hands.wait()
+            end(b, home, process, screen)
+            home.close()
+    for b in browsers:
+        for what, all in runs[b.name].items():
+            out.append({'test': 'moments', 'what': what, 'browser': b.name, 'raw': all, 'first': spread([r[0] for r in all]), 'last': spread([r[1] for r in all])})
+            print(json.dumps({k: v for k, v in out[-1].items() if k != 'raw'}), flush=True)
+
+
+def worked(home):
+    """The milliseconds that all threads of a browser had a processor so far."""
+    ns = 0
+    for pid in family(home):
+        try:
+            for thread in os.listdir(f'/proc/{pid}/task'):
+                with open(f'/proc/{pid}/task/{thread}/schedstat') as f: ns += int(f.read().split()[0])
+        except OSError: pass
+    return ns / 1e6
+
+
+def race_idle(browsers, screen, base, args, out):
+    """What a browser does while somebody only reads, with two tabs that do nothing: that costs battery."""
+    for b in browsers:
+        got = []
+        for _ in range(args.memory_runs):
+            home = Home(b.user)
+            process = launch(b, home, b.command(home.path, [base + '/article/1', base + '/article/2']), screen)
+            time.sleep(args.settle + 5)
+            before = worked(home)
+            time.sleep(30)
+            got.append((worked(home) - before) / 30)
+            end(b, home, process, screen)
+            home.close()
+        out.append({'test': 'idle', 'what': 'milliseconds of each second', 'browser': b.name, 'raw': got, 'ms': spread(got)})
+        print(json.dumps({k: v for k, v in out[-1].items() if k != 'raw'}), flush=True)
+
+
 def race_scripts(browsers, screen, base, args, out):
     """Speedometer 3.1 from a folder: git clone --depth 1 -b release/3.1 https://github.com/WebKit/Speedometer"""
     if not args.speedometer: raise SystemExit('Where is Speedometer? --speedometer FOLDER')
@@ -510,6 +570,8 @@ def main():
             elif part == 'memory': race_memory(browsers, screen, base, args, out)
             elif part == 'tabs': race_tabs(real, screen, base, args, out)
             elif part == 'search': race_search(real, screen, base, args, out)
+            elif part == 'idle': race_idle(real, screen, base, args, out)
+            elif part == 'moments': race_moments(real, screen, base, args, out)
             elif part == 'scripts': race_scripts(real, screen, base, args, out)
             else: raise SystemExit(f'There is no part {part}')
             with open(f'{args.out}/{part}.json', 'w') as f: json.dump({'about': about, 'results': [r for r in out if r['test'] == part]}, f, indent=1)
