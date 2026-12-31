@@ -2,6 +2,11 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.8.0, 2026-12-31
+
+- Google's results are drawn before you press Enter. When they came ahead, as they do since 0.2.0 for what Google offers, a page behind the one that you see reads them, runs the scripts in them and paints them. At Enter it only has to come to the front. Nobody hears a word of that page before: what it wants to load, to keep or to tell anybody waits, and goes with it if you go elsewhere. It goes by the same switch, "Offer words while I type".
+- The first page of a start is there sooner: its process begins while the window is made, and scripts for the mouse and the focus wait until there is something to point at. RESULT
+
 ## 0.7.0, 2026-12-31
 
 - A window opens at once when you come back. After the last window is closed a small process waits, and the next start gets its window from that. It begins anew each time, so no page of yours stays open in it, and as before, whatever ends with the browser ends when you close the last window. It has 1.6 MB of memory of its own. On the cloud computer that we measure on, the window is there after 10 ms, and without the process after 13, Chrome's after 229. The switch is in the settings, under "Start", and so is one that has it wait from when you sign in to the computer. That one is off at first.

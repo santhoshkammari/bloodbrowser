@@ -18,12 +18,17 @@ priv struct Ahead {
     tab: u32 = 0
     live: u32 = 0
     at: u64 = 0
+    /// Whether `tend_ahead` has seen that the head is here.
+    is_seen: bool = false
 }
+
+/// A `Letter` as it came.
+struct Sealed { message: Vec<u8>, pixels: Vec<u8>, lies: Option<Lies> }
 
 /// Results get old, and Chrome keeps them as long.
 priv const AHEAD_TIME: u64 = 60 * SECOND
 priv const MOST_AHEAD: u64 = 8 * 1024 * 1024
-/// More messages than any page has before somebody sees it.
+/// More messages than any page has before somebody sees it. One with more than that is loaded anew.
 priv const MOST_AHEAD_SAID: u64 = 5000
 
 /// The user is at one of the searches that the search engine offered.
@@ -33,25 +38,32 @@ pub fn Browser.look_ahead(mut b: Browser, tab: u32, url: str) needs { Machine } 
 }
 
 /// Asks for a page of the search engine that the user is likely to open next in a tab. Only one waits at a time.
-fn Browser.ask_ahead(mut b: Browser, tab: u32, url: str) needs { Machine } {
+fn Browser.ask_ahead(mut b: Browser, tab: u32, url: str) needs { std.sys.Clock } {
     if b.ahead.number != 0 && b.ahead.url == url && b.ahead.tab == tab { return }
     b.leave_ahead()
     b.ahead = Ahead { number: b.take_number(), url: url.clone(), until: std.sys.Clock.now() + AHEAD_TIME, tab }
     b.net.ask_ahead(b.ahead.number, typed(url))
 }
 
-fn Browser.leave_ahead(mut b: Browser) needs { Machine } {
+/// The page that read it goes with the next `tend_ahead`.
+fn Browser.leave_ahead(mut b: Browser) {
     let old = std.mem.replace(mut b.ahead, Ahead {})
     if old.number != 0 { b.net.forget(old.number) }
-    if old.reads != 0 { b.drop_page(old.reads) }
 }
 
 fn Browser.next_ahead(b: Browser) -> u64 { if b.ahead.number == 0 { std.u64.MAX } else { b.ahead.until } }
 
-fn Browser.tend_ahead(mut b: Browser, now: u64) needs { Machine } { if b.next_ahead() <= now { b.leave_ahead() } }
+fn Browser.tend_ahead(mut b: Browser, now: u64) needs { Machine } {
+    if b.next_ahead() <= now { b.leave_ahead() }
+    for number in [p.number for p in b.pages if p.role is .Ahead(_) && p.number != b.ahead.reads] { b.drop_page(number) }
+    if !b.ahead.is_seen && b.ahead.heard.find({ m => m is .Head(_) }) is .Some(.Head(h)) {
+        b.ahead.is_seen = true
+        b.read_ahead(h.clone())
+    }
+}
 
 /// Something of that answer. Only a page is worth keeping: everything else is asked for again, and then the user hears what is wrong.
-fn Browser.hear_ahead(mut b: Browser, move m: page.In) needs { Machine } {
+fn Browser.hear_ahead(mut b: Browser, move m: page.In) {
     // For the page it begins when somebody goes there, and what the network did before that would be in the past.
     let m: page.In = if m is .Head(h) && h.timed is .Some(t) { .Head(page.Head { timed: .Some(page.Timed { steps: page.Steps {}, ..t.clone() }), ..h.clone() }) } else { m }
     let fits = match m {
@@ -61,8 +73,8 @@ fn Browser.hear_ahead(mut b: Browser, move m: page.In) needs { Machine } {
         _ => true
     }
     if !fits { return b.leave_ahead() }
-    b.ahead.heard.push(m.clone())
-    if m is .Head(h) { b.read_ahead(h) } else if b.page(b.ahead.reads) is .Some(i) { b.pages[i].send(move m) }
+    if b.page(b.ahead.reads) is .Some(i) { b.pages[i].send(m) }
+    b.ahead.heard.push(m)
 }
 
 /// Has a page read the answer whose head is here, as if its tab had gone there.
@@ -90,26 +102,23 @@ priv fn Browser.read_ahead(mut b: Browser, h: page.Head) needs { Machine } {
         b.pages[i].storage = b.storage_for(t, number, h.url, origin)
         if b.controller_for(b.pages[i].storage.clone(), h.url) == 0 {
             b.pages[i].has_read = true
-            b.pages[i].send(.Open(b.opening(t, i, before, false, "", [], "")))
+            let opening = b.opening(t, i, before, false, "", [], "")
+            b.pages[i].send(.Open(opening))
             b.pages[i].send(.Shown(false))
-            b.pages[i].send(.Head(h.clone()))
+            for m in b.ahead.heard.clone() { b.pages[i].send(m) }
         }
     }
     b.tabs[t] = move now
-    if b.page(number) is .Some(i) && !b.pages[i].has_read { b.drop_page(number) }
+    if b.page(number) is .Some(i) && !b.pages[i].has_read { b.leave_ahead() }
 }
 
 /// What a page says while it isn't its turn.
-fn Browser.note_ahead(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
-    let i = b.page(number) ?? return
-    if b.pages[i].said.len() < MOST_AHEAD_SAID { b.pages[i].said.push(move x) } else { b.lose_page(number, "it said too much") }
-}
+fn Page.note_ahead(mut p: Page, move x: Letter) { if p.said.len() < MOST_AHEAD_SAID { p.said.push(Sealed { message: pack(x.message), pixels: x.pixels.clone(), lies: x.lies }) } }
 
-/// Now it is its turn, so all that counts.
-fn Browser.obey_ahead(mut b: Browser, number: u32) needs { Machine } {
-    let i = b.page(number) ?? return
-    b.pages[i].has_read = false
-    for x in move std.mem.take(mut b.pages[i].said) { b.obey(number, move x) }
+/// Now it is its turn, so all that counts: `obey_all` begins with it.
+fn Page.speak_up(mut p: Page) {
+    p.has_read = false
+    p.is_behind = true
 }
 
 priv fn Browser.is_ahead(b: Browser, to: page.Navigation) -> bool { b.ahead.number != 0 && b.ahead.url == to.url && to.method == "GET" && !to.reload && to.by_user }
@@ -118,9 +127,10 @@ priv fn Browser.is_ahead(b: Browser, to: page.Navigation) -> bool { b.ahead.numb
 fn Browser.take_ahead(mut b: Browser, id: u32, view: page.View, from: Option<u32>, is_kept: bool, to: page.Navigation) -> Option<u32> needs { Machine } {
     if from.is_some() || is_kept || b.ahead.tab != id || !b.is_ahead(to) { return .None }
     let (t, i) = (b.tab(id)?, b.page(b.ahead.reads)?)
-    if b.tabs[t].live != b.ahead.live || b.tabs[t].at != b.ahead.at { return .None }
+    if b.tabs[t].live != b.ahead.live || b.tabs[t].at != b.ahead.at || b.pages[i].said.len() == MOST_AHEAD_SAID { return .None }
     b.pages[i].role = .Tab(id)
     b.pages[i].begun = std.sys.Clock.now()
+    b.pages[i].fit(view)
     .Some(b.ahead.reads)
 }
 
@@ -136,7 +146,6 @@ fn Browser.meet_ahead(mut b: Browser, number: u32, to: page.Navigation) -> bool 
         for m in move old.heard { if m is .Head(_) { b.hear_for(number, move m) } }
         return true
     }
-    if old.reads != 0 { b.drop_page(old.reads) }
     for m in move old.heard { b.hear_for(number, move m) }
     true
 }
