@@ -30,6 +30,14 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.9.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New in the race is what somebody does all day. A new tab is open and still after 21 ms, Chrome's after 627, as it moves in and has more to show. Another tab shows after 22 ms, Chrome's after 24, and going back takes 10 ms, Chrome's 39. With two tabs open that do nothing the browser works 0.1 ms in each second, Chrome 2.7. Page Down is the other way round: our page glides for 263 ms, Chrome's for 163, though ours begins after 3 ms and Chrome's after 13.
+
+The two browsers waited with their 100 tabs side by side this time, each on a screen of its own. 100 tabs take 297 MB, before 278: 0.8.0 took 292 on the same day, so that is the computer, or when each tab gets around to tidying up.
+
+The computer was slow that day: Speedometer gave Chrome 19.5, before 20.6 and in the night before 25.3, and us 9.7.
+
 ### With 0.8.0
 
 Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New are Google's results 18 ms after Enter, before 42, and 100 tabs that take 82 MB ten minutes later. A page at the start comes after 26 ms as before, but the computer had less time that hour: Chrome took 302 ms for it, before 244, and has 20.6 in Speedometer, before 25.3. In turns with 0.7.0 the page came after 23 ms in place of 26. One of those that sleep shows again 36 ms after somebody goes there: its picture is still here, and the page loads behind it.

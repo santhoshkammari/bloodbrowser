@@ -7,18 +7,23 @@
 ## Beside Chrome
 
 <!-- numbers -->
-| | bloodbrowser 0.8.0 | Chrome 159.0.8154.112 |
+| | bloodbrowser 0.9.0 | Chrome 159.0.8154.112 |
 |---|--:|--:|
-| Open the browser, empty tab ready | **14 ms** | 251 ms |
-| Open it with a page | **26 ms** | 302 ms |
-| Open a window again after the last one was closed (3) | **11 ms** | 304 ms |
-| Memory, one page | **35 MB** | 417 MB |
-| Memory, 100 tabs | **278 MB** | 1,509 MB |
-| The same 100 tabs, ten minutes later (4) | **82 MB** | 1,455 MB |
-| Open it with Google's front page (1) | **181 ms** | 504 ms |
-| Google results after Enter (1), words offered as you type (2) | **18 ms** | 121 ms |
-| The same with that turned off | 188 ms | **110 ms** |
-| Speedometer 3.1, scripts and pages, more is better | 11.1 | **20.6** |
+| Open the browser, empty tab ready | **18 ms** | 304 ms |
+| Open it with a page | **27 ms** | 307 ms |
+| Open a window again after the last one was closed (3) | **13 ms** | 311 ms |
+| Open a new tab, until nothing moves | **21 ms** | 627 ms |
+| Switch tabs, the same way | **22 ms** | 24 ms |
+| Go back, the same way | **10 ms** | 39 ms |
+| Memory, one page | **34 MB** | 421 MB |
+| Memory of its own, one page (5) | **8 MB** | 143 MB |
+| Memory, 100 tabs | **297 MB** | 1,540 MB |
+| The same 100 tabs, ten minutes later (4) | **83 MB** | 1,475 MB |
+| Work while you read, in ms of each second (6) | **0.1** | 2.7 |
+| Open it with Google's front page (1) | **181 ms** | 491 ms |
+| Google results after Enter (1), words offered as you type (2) | **18 ms** | 138 ms |
+| The same with that turned off | 190 ms | **115 ms** |
+| Speedometer 3.1, scripts and pages, more is better | 9.7 | **19.5** |
 | Size of the program | **38 MB** | 433 MB |
 
 Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
@@ -59,7 +64,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.8.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.9.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 
