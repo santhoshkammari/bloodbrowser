@@ -7,19 +7,19 @@
 ## Beside Chrome
 
 <!-- numbers -->
-| | bloodbrowser 0.4.0 | Chrome 159.0.8154.112 |
+| | bloodbrowser 0.5.0 | Chrome 159.0.8154.112 |
 |---|--:|--:|
-| Open the browser, empty tab ready | **16 ms** | 227 ms |
-| Open it with a page | **36 ms** | 255 ms |
-| Memory, one page | **37 MB** | 423 MB |
-| Memory, 100 tabs | **814 MB** | 1,518 MB |
-| Open it with Google's front page (1) | **184 ms** | 491 ms |
-| Google results after Enter (1), words offered as you type (2) | **42 ms** | 104 ms |
-| The same with that turned off | 185 ms | **100 ms** |
-| Speedometer 3.1, scripts and pages, more is better | 11.7 | **21.6** |
+| Open the browser, empty tab ready | **15 ms** | 217 ms |
+| Open it with a page | **35 ms** | 236 ms |
+| Memory, one page | **37 MB** | 416 MB |
+| Memory, 100 tabs | **451 MB** | 1,495 MB |
+| Open it with Google's front page (1) | **181 ms** | 483 ms |
+| Google results after Enter (1), words offered as you type (2) | **41 ms** | 87 ms |
+| The same with that turned off | 185 ms | **88 ms** |
+| Speedometer 3.1, scripts and pages, more is better | 13.0 | **26.4** |
 | Size of the program | **38 MB** | 433 MB |
 
-Measured on 2026-12-30 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
+Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
 <!-- end of numbers -->
 
 1. On a simulated Google with 40 ms there and back and 100 ms for a search, as that computer can't reach the real one.
