@@ -30,6 +30,16 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.10.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New in the race is a page with 24 photos of 1600 by 1200 pixels, six in a row. It is open and still after 57 ms, Chrome's after 79, and takes 51 MB, Chrome 438. With 0.9.0 such a page took 229 MB, as each photo was kept with all of its pixels.
+
+A film in full HD without a graphics card, in milliseconds of work each second: 325 in VP9 (Chrome 348) and 446 in AV1 (Chrome 298). AV1 was at 453 to 648 before, by how fast the computer was in that hour, and side by side it takes a fifth less now. Neither browser loses a picture.
+
+The computer was quicker than on the day of 0.9.0: Speedometer gave us 12.5 and Chrome 25.3. The memory of one page has two states, 8 and 12 MB of its own, by whether a second picture of the window has been given back yet. The median fell on the other side this time, and 0.9.0 does the same when raced again.
+
+On 1,011 pages of [web-platform-tests](https://github.com/web-platform-tests/wpt), picked at random from those that need neither https nor a driver, we pass 20,029 of the 20,322 checks that Chrome passes, 98.6 %. What is missing is spread thin: new proposals such as `Observable`, and corners of old standards.
+
 ### With 0.9.0
 
 Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New in the race is what somebody does all day. A new tab is open and still after 21 ms, Chrome's after 627, as it moves in and has more to show. Another tab shows after 22 ms, Chrome's after 24, and going back takes 10 ms, Chrome's 39. With two tabs open that do nothing the browser works 0.1 ms in each second, Chrome 2.7. Page Down is the other way round: our page glides for 263 ms, Chrome's for 163, though ours begins after 3 ms and Chrome's after 13.
