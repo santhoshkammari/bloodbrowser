@@ -5,6 +5,7 @@ What is new in each version of bloodbrowser, the newest first. Each part begins 
 ## 0.10.0, 2026-12-31
 
 - Pages full of photos take a lot less memory, and are there sooner. A large photo that shows small is kept with only as many pixels as it needs for that, and one in JPEG isn't even read with more. It gets the others as soon as you zoom in or a script asks for them. 24 photos of 1600 by 1200 pixels, six in a row: 65 MB for the whole browser, before 229 MB, and there after 186 ms, before 239 ms. More photos are read at the same time, too, on computers with four cores or more.
+- Films and photos in AV1, a format that YouTube uses, take about a quarter less work to unpack. The pictures are the very same.
 
 ## 0.9.0, 2026-12-31
 
