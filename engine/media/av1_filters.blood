@@ -210,8 +210,8 @@ struct CleanRoom {
 
 fn CleanRoom.new() -> CleanRoom { CleanRoom { ways: [], blocks: [[], []], places: [[], []], before: [], rows: [], guided: Guided.new() } }
 
-/// Stands for a sample outside of the picture. It is so far from any other that it counts for nothing.
-priv const OUTSIDE: i16 = 30000
+/// Stands for a sample outside of the picture. It is so far below any other that it counts for nothing.
+priv const OUTSIDE: i16 = -20000
 
 /// Does all that comes after the edges to the rows of a chunk: CDEF, widening and restoration. Clause 7.4. Above and below them are two rows more, which
 /// stay as they are.
@@ -384,41 +384,44 @@ priv fn unring_block(from: [i16], at: u64, n: u64, mut d: [i16], to: u64, stride
     // `Cdef_Pri_Taps`
     let taps = if first >> shift & 1 == 1 { [3i32, 3] } else { [4i32, 2] }
     let (fade1, fade2) = (fade_of(first, damping), fade_of(second, damping))
-    // Where the samples are that count, how much each does, and whether it goes by the first strength.
-    let around = [(0i64, 0i32, false); 12]
-    let count: u64 = 0
+    // How far away the samples are that count, on both sides, and for each such two how much they do, and what they may differ.
+    let (around, does) = ([0i64; 6], [many(0); 6])
+    let (strengths, fades, count) = ([many(0); 6], [0i16; 6], 0u64)
     for k in 0..2u64 {
         for (w, is_first) in [(way, true), (way + 2 & 7, false), (way + 6 & 7, false)] {
-            if (if is_first { first } else { second }) == 0 { continue }
+            let strength = if is_first { first } else { second }
+            if strength == 0 { continue }
             let (y, x) = WAYS_AROUND[w][k]
-            let by = y * n.to_i64() + x
-            let tap = if is_first { taps[k] } else { 2 - k.to_i32() }
-            around[count] = (by, tap, is_first)
-            around[count + 1] = (-by, tap, is_first)
-            count += 2
+            around[count] = y * n.to_i64() + x
+            does[count] = many(if is_first { taps[k] } else { 2 - k.to_i32() })
+            strengths[count] = many(strength)
+            fades[count] = (if is_first { fade1 } else { fade2 }).to_i16()
+            count += 1
         }
     }
     // Two rows of eight samples at a time, or four rows of four.
-    let (far, none, step) = (many(OUTSIDE.to_i32()), many(0), if wide == 8 { 2u64 } else { 4 })
+    let (none, turn, step) = (many(0), many(-32768), if wide == 8 { 2u64 } else { 4 })
     let i: u64 = 0
     while i < tall {
         let start = at + i * n
         let x = some_rows(from, start, n, wide)
-        let (sum, least, most) = (none, x, x)
+        let (sum, least, most) = (none, x + turn, x)
         for k in 0..count {
-            let (by, tap, is_first) = around[k]
-            let s = some_rows(from, (start.to_i64() + by).to_u64(), n, wide)
-            least = least.min(s)
-            most = most.max(std.simd.i16x16.select(s == far, x, s))
-            // `constrain`: what is too different counts less, and then not at all.
-            let by = s - x
-            let size = by.max(none - by)
-            let (strength, fade) = if is_first { (first, fade1) } else { (second, fade2) }
-            let much = (many(strength) - (size >> fade.to_i16())).max(none).min(size)
-            sum = sum + std.simd.i16x16.select(by < none, none - much, much) * many(tap)
+            let (strength, fade, two) = (strengths[k], fades[k], none)
+            for by in [around[k], -around[k]] {
+                let s = some_rows(from, (start.to_i64() + by).to_u64(), n, wide)
+                // What is `OUTSIDE` is below all others, and with half of all numbers added above them, so it never counts.
+                least = least.min(s + turn)
+                most = most.max(s)
+                // `constrain`: what is too different counts less, and then not at all.
+                let by = s - x
+                let much = (strength - (by.max(none - by) >> fade)).max(none)
+                two = two + by.max(none - much).min(much)
+            }
+            sum = sum + two * does[k]
         }
         let more = sum + many(8) + (sum >> 15) >> 4
-        let out = (x + more).max(least).min(most).to_array()
+        let out = (x + more).max(least + turn).min(most).to_array()
         for k in 0..step {
             let place = to + (i + k) * stride
             if wide == 8 { std.simd.i16x8.load_slice(out, k * 8).store_slice(mut d, place) } else { for c in 0..4u64 { d[place + c] = out[k * 4 + c] } }
@@ -431,12 +434,22 @@ priv fn unring_block(from: [i16], at: u64, n: u64, mut d: [i16], to: u64, stride
 @inline(always)
 @overflow(wrap)
 priv fn some_rows(d: [i16], at: u64, n: u64, wide: u64) -> simd<i16, 16> {
-    let all = [0u8; 40]
-    if wide == 8 {
-        std.simd.i16x8.load_slice(d, at).store(mut all, 0)
-        std.simd.i16x8.load_slice(d, at + n).store(mut all, 16)
-    } else { for k in 0..4u64 { std.simd.i16x8.load_slice(d, at + k * n).store(mut all, k * 8) } }
+    // As numbers of 64 bits in one list, so that nothing goes through memory in pieces: to wait for these is most of the work here.
+    let four: [u64; 4] = if wide == 8 {
+        let (a, b) = (two_halves(d, at), two_halves(d, at + n))
+        [a[0], a[1], b[0], b[1]]
+    } else { [two_halves(d, at)[0], two_halves(d, at + n)[0], two_halves(d, at + 2 * n)[0], two_halves(d, at + 3 * n)[0]] }
+    let all = [0u8; 32]
+    std.simd.u64x4.from_array(four).store(mut all, 0)
     std.simd.i16x16.load(all, 0)
+}
+
+/// Eight samples as two numbers.
+@inline(always)
+priv fn two_halves(d: [i16], at: u64) -> [u64; 2] {
+    let all = [0u8; 16]
+    std.simd.i16x8.load_slice(d, at).store(mut all, 0)
+    std.simd.u64x2.load(all, 0).to_array()
 }
 
 // --- Widening -----------------------------------------------------------------------------------
