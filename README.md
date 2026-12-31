@@ -7,16 +7,16 @@
 ## Beside Chrome
 
 <!-- numbers -->
-| | bloodbrowser 0.5.0 | Chrome 159.0.8154.112 |
+| | bloodbrowser 0.6.0 | Chrome 159.0.8154.112 |
 |---|--:|--:|
-| Open the browser, empty tab ready | **15 ms** | 217 ms |
-| Open it with a page | **35 ms** | 236 ms |
-| Memory, one page | **37 MB** | 416 MB |
-| Memory, 100 tabs | **451 MB** | 1,495 MB |
-| Open it with Google's front page (1) | **181 ms** | 483 ms |
-| Google results after Enter (1), words offered as you type (2) | **41 ms** | 87 ms |
-| The same with that turned off | 185 ms | **88 ms** |
-| Speedometer 3.1, scripts and pages, more is better | 13.0 | **26.4** |
+| Open the browser, empty tab ready | **14 ms** | 219 ms |
+| Open it with a page | **33 ms** | 244 ms |
+| Memory, one page | **37 MB** | 421 MB |
+| Memory, 100 tabs | **301 MB** | 1,456 MB |
+| Open it with Google's front page (1) | **181 ms** | 466 ms |
+| Google results after Enter (1), words offered as you type (2) | **40 ms** | 91 ms |
+| The same with that turned off | 182 ms | **90 ms** |
+| Speedometer 3.1, scripts and pages, more is better | 12.4 | **24.6** |
 | Size of the program | **38 MB** | 433 MB |
 
 Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 GB. Chrome is Chrome for Testing.
@@ -52,7 +52,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.5.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.6.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 

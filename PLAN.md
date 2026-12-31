@@ -30,6 +30,10 @@ Hemoglobin 0.7.3 (`37f513d38`), built here, next to Chrome for Testing 159.0.815
 
 `bench/results/` has the raw numbers, the commands and pictures of what was timed.
 
+### With 0.6.0
+
+Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New are the memory of 100 tabs, 301 MB, before 451, and a page in a new tab after 27 ms, before 33. The rest is as in 0.5.0.
+
 ### With 0.5.0
 
 Raced on the same computer, the numbers are in `README.md` and `bench/results/latest`. New is the memory of 100 tabs, 451 MB, before 814. The rest is as in 0.4.0. Speedometer went from 11.7 to 13.0, but Chrome's from 21.6 to 26.4 as well: so that is mostly the computer, which had more time that night.
@@ -122,11 +126,11 @@ Each is a pull request or a few. None goes into `main` before it builds, the tes
 |---|---|---|---|
 | 1 (done) | Ours | It never offers Hemoglobin's releases as updates, and asks nobody until bloodbrowser has releases of its own | No request to GitHub at the start |
 | 2 (done, 0.3.0) | The first picture in Blood | The toolbar is on the screen at once, drawn by Blood code in the browser process, while the rest starts behind it | `drawn` from 42 to 15 ms |
-| 3 | Tabs that sleep | Hidden tabs give back their picture right away. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
+| 3 (begun, 0.6.0) | Tabs that sleep | Hidden tabs give back their picture right away. Since 0.6.0 that is packed after 10 seconds and takes 100 KB, before 630, and the page gives back its stack. After some minutes, or beyond a number, they sleep, not only when memory is short | 100 tabs awake: under 750 MB. After they sleep: 5 MB more than one tab |
 | 3b (done, 0.5.0) | Fonts once | Each page had a copy of the font files of the system that it shows, 1.5 MB on a simple page. The browser puts them once into memory that all pages may read and none may write: `processes/shelf.blood`. Fonts of websites stay with their page | 100 tabs awake: 100 MB less. It is 127 MB: 671, before 798 |
 | 4 (done, 0.3.0) | The whole toolbar in Blood | Tabs, address bar, menus and the empty tab without HTML and JavaScript, piece by piece. The rarer sheets, such as settings, may stay pages that start when opened | One process less: 68 to 45 MB with an empty tab |
 | 5 | Nothing in advance | No spare page until there was time for it, and nothing read or asked before the first picture that it doesn't need | `window` in 8 ms, an empty tab in 25 MB |
-| 6 (begun, 0.5.0) | Pages that start ready | From the second page on, a page process is a copy of one that has set itself up already and does nothing else: `processes/ready.blood`. All of them share that memory until they write to it, 2 MB each today. The copy locks itself in as before, before it reads anything. What is weaker: memory lies at the same addresses in all of them, as in Chrome on Linux and Android, so whoever has broken into one page knows where things are in another. To come: the first page as well, and what the style sheet of the browser and the fonts become | 100 tabs awake: 505 MB, before 694, and 455 since a tab in the back gives back the end of its heap. A page in 20 ms, a simple awake one in 5 MB |
+| 6 (begun, 0.5.0) | Pages that start ready | From the second page on, a page process is a copy of one that has set itself up already and does nothing else: `processes/ready.blood`. All of them share that memory until they write to it, 2 MB each today. The copy locks itself in as before, before it reads anything. What is weaker: memory lies at the same addresses in all of them, as in Chrome on Linux and Android, so whoever has broken into one page knows where things are in another. Since 0.6.0 she has also read the browser's own style sheets and compiled the built-in scripts that every page or most websites need, 26 of them: `Page.warm`. To come: the first page as well, and what the fonts become | 100 tabs awake: 505 MB, before 694, and 455 since a tab in the back gives back the end of its heap. With 0.6.0 301 MB, and a page in a new tab after 27 ms, before 33. A page in 20 ms, a simple awake one in 5 MB: it is 3 MB |
 | 7 | Always there | A small process without a window waits and opens one at once. The user can switch it off | 1 MB of its own while it waits, `drawn` in 5 ms |
 | 8 | Scripts | The interpreter, where Chrome is twice as fast. Hemoglobin has no JIT on purpose: no memory is ever both written by a page and run as code. That stays unless a way with machine code is judged no less safe | Speedometer 3.1: 20 |
 | 9 (looked at, 0.3.0) | Others' Blood code | "chekc for blood based anyone did for us". See below: no engine comes in. The time goes to other places than the loop that they make faster | |

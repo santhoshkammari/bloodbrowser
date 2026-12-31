@@ -2,6 +2,11 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.6.0, 2026-12-31
+
+- New tabs open their pages sooner. The style sheets of the browser and the built-in scripts that most websites use are read and compiled once for all pages, and not in each one again. A small page that uses many of them is there after 27 ms in a new tab, before 33 ms.
+- Many tabs take less memory again, for the same reason. The picture of a tab in the back takes a sixth of what it did, and such a tab gives back its stack as well. 100 open tabs take 301 MB, before 451 MB, Chrome 1,456 MB. All on the cloud computer that we measure on.
+
 ## 0.5.0, 2026-12-31
 
 - Many tabs take less memory. The font files of the system are there once for all pages, and not once in each. And from the second page on, a page is a copy of one that is ready, and shares with the others what is the same in all. A tab in the back also gives back what its picture and its boxes took, where up to 2 MB stayed before.
