@@ -35,6 +35,7 @@ Measured on 2026-12-31 on a cloud computer with Linux, 4 cores (2.30GHz) and 16 
 4. Tabs that nobody looks at sleep after an hour, and after 10 minutes if there are more than 10. They load again when you go there. That can be turned off in the settings. Chrome is as it is after it was installed.
 5. The rest of its memory is mostly the program itself, as it is on the disk. The system can take that back whenever another program needs it.
 6. Two tabs that do nothing. That is what a browser takes from the battery while you read.
+7. Of 1600 by 1200 pixels each, six in a row. A photo is kept with only as many pixels as it shows.
 
 Yours will differ: "Measure it yourself" below runs the same on your computer. [`PLAN.md`](PLAN.md) has the goals, and what is still slow.
 

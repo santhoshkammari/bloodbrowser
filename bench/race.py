@@ -85,7 +85,7 @@ ARTICLE = ''.join(f'<h2>Part {i}</h2><p>' + ' '.join(f'word{(i * 37 + k * k) % 9
 
 
 class Pages(http.server.BaseHTTPRequestHandler):
-    """Two pages, from this computer: /green, and /article/N with 30 KB of text, some style and a script that says when it has loaded."""
+    """Three pages, from this computer: /green, /article/N with 30 KB of text, some style and a script that says when it has loaded, and /photos with 24 of 1600 by 1200 pixels, six in a row."""
     protocol_version = 'HTTP/1.1'
     loaded, sleep, slept = {}, 'later', None
     speedometer, score = None, None
@@ -98,6 +98,12 @@ class Pages(http.server.BaseHTTPRequestHandler):
             n = path.split('/')[2]
             body = (f'<!doctype html><title>Article {n}</title><style>body{{font:16px sans-serif;max-width:44em;margin:2em auto;line-height:1.5}}h2{{color:#246}}</style>'
                     f'<h1>Article {n}</h1>{ARTICLE}<script>addEventListener("load",()=>fetch("/loaded/{n}"))</script>')
+        elif path == '/photos':
+            body = ('<!doctype html><title>Photos</title><style>body{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}img{width:100%;aspect-ratio:4/3}</style>'
+                    + ''.join(f'<img src=/photo/{n}.jpg>' for n in range(24)))
+        elif path.startswith('/photo/'):
+            kind = 'image/jpeg'
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'photo.jpg'), 'rb') as f: body = f.read()
         elif path.startswith('/loaded/'):
             Pages.loaded.setdefault(path.split('/')[2], time.perf_counter())
             body, kind = 'ok', 'text/plain'
@@ -314,7 +320,7 @@ def race_headless(browsers, base, args, out):
 
 
 def race_memory(browsers, screen, base, args, out):
-    for what, addresses in (('empty tab', []), ('one page', [base + '/article/1']), ('no window', ['--wait'])):
+    for what, addresses in (('empty tab', []), ('one page', [base + '/article/1']), ('24 photos', [base + '/photos']), ('no window', ['--wait'])):
         for b in browsers:
             if b.kind == 'window' and addresses or b.kind != 'hemo' and what == 'no window': continue
             got = []
@@ -448,7 +454,7 @@ def race_search(browsers, screen, base, args, out):
 
 def race_moments(browsers, screen, base, args, out):
     """What somebody does all day: from the key to the last picture that changes, with nothing new for 0.3 seconds after it, and to the first one."""
-    steps = [('new tab', 'ctrl+t'), ('switch tabs', 'ctrl+1'), (None, 'ctrl+2'), (None, 'ctrl+w'), ('find on the page', 'ctrl+f'), (None, 'Escape'), ('page down', 'Next'), (None, 'ctrl+l'), ('open a page', 'Return'), ('back', 'alt+Left')]
+    steps = [('new tab', 'ctrl+t'), ('switch tabs', 'ctrl+1'), (None, 'ctrl+2'), (None, 'ctrl+w'), ('find on the page', 'ctrl+f'), (None, 'Escape'), ('page down', 'Next'), (None, 'ctrl+l'), ('open a page', '/article/2'), ('back', 'alt+Left'), (None, 'ctrl+l'), ('open 24 photos', '/photos')]
     runs = {b.name: {what: [] for what, _ in steps if what} for b in browsers}
     for i in range(-1, args.runs):
         for b in browsers:
@@ -458,10 +464,10 @@ def race_moments(browsers, screen, base, args, out):
             # One that is there already, as its start would count otherwise.
             hands = subprocess.Popen(['xdotool', '-'], stdin=subprocess.PIPE, env={'DISPLAY': screen.name, 'PATH': '/usr/bin:/bin'})
             for what, press in steps:
-                if press == 'Return': key(screen, 'type', base + '/article/2')
+                if press.startswith('/'): key(screen, 'type', base + press)
                 time.sleep(0.4)
                 last, begun, seen = screen.look(), time.perf_counter(), []
-                hands.stdin.write(f'key {press}\n'.encode())
+                hands.stdin.write(f'key {"Return" if press.startswith("/") else press}\n'.encode())
                 hands.stdin.flush()
                 while time.perf_counter() < (seen[-1] + 0.3 if seen else begun + 1):
                     frame = screen.look()

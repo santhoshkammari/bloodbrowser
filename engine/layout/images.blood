@@ -20,7 +20,8 @@ pub struct Images {
     /// The addresses whose pixels another thread reads now, and those that a picture of the page went without until then. That may only happen to
     /// those that are `late`: whoever shows them had nothing there until they came, so that nothing blinks.
     pub called: Set<str> = Set.new()
-    pub missed: Set<str> = Set.new()
+    /// With how many eighths of its pixels are enough.
+    pub missed: Map<str, u8> = Map.new()
     pub late: Set<str> = Set.new()
     /// Those whose file is still on its way. They are as large as its head says, and show what there is of it by now.
     pub coming: Set<str> = Set.new()
@@ -133,8 +134,9 @@ pub fn Images.take(mut i: Images, address: str, move b: paint.Bitmap, file: Vec<
 
 /// The same for more of a file, or all of it. What was read from the part before still shows until this is read, too.
 pub fn Images.take_more(mut i: Images, address: str, move b: paint.Bitmap, file: Vec<u8>, now: f64) {
-    if b.pixels.is_empty() && i.urls.remove(address) is .Some(old) && !old.pixels.is_empty() && (old.width, old.height) == (b.width, b.height) {
+    if b.has() == 0 && i.urls.remove(address) is .Some(old) && old.has() > 0 && (old.width, old.height) == (b.width, b.height) {
         b.pixels = move old.pixels
+        b.small = move old.small
         i.rough.insert(address.clone())
     }
     i.take(address, b, file, now)
@@ -159,16 +161,16 @@ pub fn Images.forget(mut i: Images, address: str) {
 /// The pixels of this address always stay.
 pub fn Images.stay(mut i: Images, address: str) { if i.urls.remove(address) is .Some(b) { i.urls.insert(address.clone(), paint.Bitmap { file: 0, stamp: 0, ..b }) } }
 
-/// Whether the pixels of an address are only in its file, or more of them than are here.
-pub fn Images.sleeps(i: Images, url: str) -> bool { i.urls.get_view(url) is .Some(b) && b.file != 0 && (b.pixels.is_empty() || i.rough.contains(url)) }
+/// Whether the pixels of an address are only in its file, or more of them than are here. With fewer `eighths` than 8 a `small` one is enough.
+pub fn Images.sleeps(i: Images, url: str, eighths: u8 = 8) -> bool { i.urls.get_view(url) is .Some(b) && b.file != 0 && (b.has() < eighths || i.rough.contains(url)) }
 
 /// Whether the pixels of an address may go, or are gone, because they could be read again.
 pub fn Images.may_sleep(i: Images, url: str) -> bool { i.urls.get_view(url) is .Some(b) && b.file != 0 }
 
 /// Reads the pixels of an address from its file if they aren't there. Answers whether that was so.
-pub fn Images.wake(mut i: Images, url: str) -> bool {
-    if !i.sleeps(url) { return false }
-    let read = if i.files.get_view(url) is .Some(f) { if i.coming.contains(url) { paint.Bitmap.begun(f.view_of()) } else { paint.Bitmap.decode(f.view_of()) } } else { Option<paint.Bitmap>.None }
+pub fn Images.wake(mut i: Images, url: str, eighths: u8 = 8) -> bool {
+    if !i.sleeps(url, eighths) { return false }
+    let read = if i.files.get_view(url) is .Some(f) { if i.coming.contains(url) { paint.Bitmap.begun(f.view_of()) } else { paint.Bitmap.decode(f.view_of(), if i.is_large(url) { eighths } else { 8 }) } } else { Option<paint.Bitmap>.None }
     i.put_pixels(url, move read)
     true
 }
@@ -179,7 +181,8 @@ pub fn Images.is_large(i: Images, url: str) -> bool { i.urls.get_view(url) is .S
 /// What another thread has read from the file of an address, which had this stamp then.
 pub fn Images.was_read(mut i: Images, url: str, stamp: u32, move read: Option<paint.Bitmap>) {
     i.called.remove(url)
-    if i.sleeps(url) && i.urls.get_view(url) is .Some(b) && b.stamp == stamp { i.put_pixels(url, move read) }
+    // Somebody may have needed more in the meantime, and read it.
+    if i.sleeps(url) && i.urls.get_view(url) is .Some(b) && b.stamp == stamp && (i.rough.contains(url) || (if read is .Some(x) { x.has() } else { 8 }) > b.has()) { i.put_pixels(url, move read) }
 }
 
 priv fn Images.put_pixels(mut i: Images, url: str, move read: Option<paint.Bitmap>) {
@@ -189,16 +192,20 @@ priv fn Images.put_pixels(mut i: Images, url: str, move read: Option<paint.Bitma
     // One that is broken behind its head shows nothing, and isn't read again. Of one that is still on its way there may only be too little yet.
     let new = if move read is .Some(b) { paint.Bitmap { file: old.file, stamp: old.stamp, ..b } } else if i.coming.contains(url) { paint.Bitmap { file: 0, stamp: 0, ..old } } else { paint.Bitmap { width: old.width, height: old.height, pixels: Vec.filled(old.width.to_u64() * old.height.to_u64(), 0), opaque: false } }
     new.secret = old.secret
+    for x in mut new.small { x.stamp = old.stamp }
     i.urls.insert(url.clone(), move new)
 }
 
 /// The same for all that were drawn, by the numbers of their files. If that `can_wait`, large ones that are `late` are only `missed`.
-pub fn Images.wake_drawn(mut i: Images, files: Vec<u32>, now: f64, can_wait: bool = false) -> bool {
+pub fn Images.wake_drawn(mut i: Images, files: Vec<(u32, u8)>, now: f64, can_wait: bool = false) -> bool {
     let news = false
-    for k in files {
+    for (k, eighths) in files {
         i.wanted[k - 1] = now
         let name = i.names[k - 1].clone()
-        if can_wait && i.sleeps(name) && i.is_large(name) && i.late.contains(name) { i.missed.insert(name) } else { news = i.wake(name) || news }
+        if !i.sleeps(name, eighths) { continue }
+        // With fewer pixels there is something to see until then.
+        let has_some = i.urls.get_view(name) is .Some(b) && b.has() > 0
+        if can_wait && i.is_large(name) && (i.late.contains(name) || has_some) { i.missed.insert(name, eighths) } else { news = i.wake(name, eighths) || news }
     }
     news
 }
@@ -206,7 +213,7 @@ pub fn Images.wake_drawn(mut i: Images, files: Vec<u32>, now: f64, can_wait: boo
 /// How many bytes the pixels take that could be read again.
 pub fn Images.awake(i: Images) -> u64 {
     let sum: u64 = 0
-    i.urls.for_each { _, b => if b.file != 0 { sum += b.pixels.len() * 4 } }
+    i.urls.for_each { _, b => if b.file != 0 { sum += (b.pixels.len() + if b.small.is_empty() { 0 } else { b.small[0].pixels.len() }) * 4 } }
     sum
 }
 
@@ -217,7 +224,10 @@ pub fn Images.rest(mut i: Images, before: f64, keep: Set<str>) {
         if i.wanted[k] > before || keep.contains(name) { continue }
         i.rough.remove(name)
         if i.urls.remove(name) is .Some(b) {
-            if b.file != 0 { b.pixels = [] }
+            if b.file != 0 {
+                b.pixels = []
+                b.small = []
+            }
             i.urls.insert(name, move b)
         }
     }

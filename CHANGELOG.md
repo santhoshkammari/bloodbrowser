@@ -2,6 +2,10 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.10.0, 2026-12-31
+
+- Pages full of photos take a lot less memory, and are there sooner. A large photo that shows small is kept with only as many pixels as it needs for that, and one in JPEG isn't even read with more. It gets the others as soon as you zoom in or a script asks for them. 24 photos of 1600 by 1200 pixels, six in a row: 65 MB for the whole browser, before 229 MB, and there after 186 ms, before 239 ms. More photos are read at the same time, too, on computers with four cores or more.
+
 ## 0.9.0, 2026-12-31
 
 - Links to other websites open sooner. When the mouse rests on one, the connection is made already, and a click only has to ask for the page: 211 ms on the simulated line, before 296 ms. The website learns your address on the internet a little earlier, and nothing else. Never in a private window, never for names on the list of trackers, and "Connect to a website while I point at a link to it" in the settings turns it off.
