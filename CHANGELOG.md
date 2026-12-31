@@ -6,6 +6,7 @@ What is new in each version of bloodbrowser, the newest first. Each part begins 
 
 - A window opens at once when you come back. After the last window is closed a small process waits, and the next start gets its window from that. It begins anew each time, so it knows nothing of what you did: as before, whatever ends with the browser ends when you close the last window. The switch is in the settings, under "Start", and so is one that has it wait from when you sign in to the computer. That one is off at first.
 - Every start is quicker: the first picture of the window no longer goes through a socket on X11, gets its memory at once, and the icon for the task bar comes after it.
+- Less memory while you read. On X11 the window gives back the memory in which its picture went to the screen, 4 MB, after two seconds without a new one. And the part of a page that is painted ahead for the mouse wheel, another 4 MB, goes after five seconds if you don't turn it, where it stayed for a minute.
 
 ## 0.6.0, 2026-12-31
 
