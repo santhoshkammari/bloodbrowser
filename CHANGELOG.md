@@ -2,6 +2,17 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.12.0, 2027-01-01
+
+- **The tabs go where you want them**: above the page, at the left, at the right, below it, or beside the address in one slim row. Choose it in the settings under "Layout", with a right click on a tab, or drag the tab bar by its three dots to another side of the window.
+- **A bar at the side** is as wide as you pull it. It can be thin, with the signs of the websites alone, and get wide while the mouse is on it. It can show all tab groups with their tabs, and a click on a name folds them away. And a tab can stand below the one that it came from: both move together.
+- **The address can be below the page**, and its menus then open upwards.
+- **All bars can hide.** They come back while the mouse touches the edge of the window, when you press `Ctrl+L`, for a moment at each new website, and as long as a page uses your camera or microphone.
+- **Your own buttons**: "Choose buttons" shows all that there are. Drag them along the bar, or away from it. The menu and the address always stay.
+- **Your own look**: a colour for the window, or one for each tab group, in the menu of the group. Bars in the colour of the website. Less or more space, and square or round corners. Words on a coloured bar are always black or white, whichever can be read.
+- **Layouts have names.** Save some, and `F8` goes from one to the next. "Put it into a file" makes one for others, and "Open a file" takes one in. Such a file can only say how the window looks.
+- `Shift+F8` brings the standard layout back, whatever the window looks like, and "Undo" the one before. Whoever updates keeps the window as it was.
+
 ## 0.11.0, 2026-12-31
 
 - **Bookmarks that you can see.** A star in the address field, or `Ctrl+D`, saves the page. Another press changes its name and folder, makes a new folder, or takes the bookmark away. A bar below the address shows what is in "Bookmark bar", with folders as menus; it is there once something is in it, and `Ctrl+Shift+B` or the settings hide it. "Bookmarks" in the menu lists all of them by folder, with a pencil to change one. "Import" there takes them over from Chrome, Firefox and others at any time, or from a file. Newer versions of Chrome lock theirs: export them there, and choose that file.
