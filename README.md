@@ -49,9 +49,10 @@ Yours will differ: "Measure it yourself" below runs the same on your computer. [
 | Ads in YouTube's films | Blocked, without an extension. Shorts may still show some | Extensions can |
 | What you type in the address bar | Goes to Google as you type, unless you turn that off | Goes to Google as you type, unless you turn that off |
 | Window | One slim bar, tabs below it, everything else behind one button. Light, dark, or dark for all websites | Tabs, toolbar and side panel |
+| Your own layout | Tabs on any side or beside the address, the address above or below, bars that hide, your own buttons, colours, spacing and corners. Layouts have names, go from one to the next with a key, and can be given to others as a file | Themes, and some buttons |
 | Search | Google | Any engine |
 | Bookmarks | A star, folders, and a bar that you can hide | A star, folders, and a bar that you can hide |
-| Tab groups | Sets of tabs with a name. The window shows one at a time, as in Safari | Colours for tabs in one row |
+| Tab groups | Sets of tabs with a name. The window shows one at a time, as in Safari, or all in a bar at the side | Colours for tabs in one row |
 | Size and font | The window and websites, each with a size and fonts of its own | Websites; the window goes by the system |
 | Private windows, passwords, passkeys, history, downloads, find, print, PDF | Yes | Yes |
 | Bookmarks and passwords from another browser | Can be taken over from a file or another browser | Yes |
@@ -61,7 +62,7 @@ Yours will differ: "Measure it yourself" below runs the same on your computer. [
 | Films with copy protection, as on Netflix | No | Yes |
 | Updates | By hand, with each new package | By itself |
 
-**Left out on purpose**, as everyday browsing does without: developer tools, tabs at the side, pinned tabs, pages side by side.
+**Left out on purpose**, as everyday browsing does without: developer tools, pinned tabs, pages side by side.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -71,7 +72,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.11.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.12.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 
@@ -106,10 +107,10 @@ The code that bloodbrowser had before is on the branch `old-main`, and its fulle
 
 ### Different from Hemoglobin
 
-- The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button.
+- The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button, until somebody has it otherwise: `profile/layout.blood` and `ui/frame.blood`.
 - Tabs that you don't look at sleep: `browser/room.blood`. Hemoglobin's do so only when the memory of the computer runs short.
 - There are no developer tools.
-- Its spaces are tab groups here, without a side for tabs: `profile/spaces.blood`. The window and websites can have a size and fonts of their own: `profile/looks.blood`.
+- Its spaces are tab groups here: `profile/spaces.blood`. The window and websites can have a size and fonts of their own: `profile/looks.blood`.
 - Films on YouTube come without ads: `adblock/films.blood`. Its answers name the ads of a film in a few fields of JSON, and those get another name on their way to the page. The [lists of uBlock Origin](https://github.com/uBlockOrigin/uAssets), which Brave builds on, showed which ones; no code or list of theirs is in here.
 - Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push. The one that makes releases runs only for a tag or when somebody presses its button.
 - It never offers an update, and asks nobody for one. Hemoglobin's own releases would have taken the place of this program. Once bloodbrowser has releases, `RELEASES` and `RELEASE_KEYS` in `browser/newer.blood` say where they are and who signs them.
