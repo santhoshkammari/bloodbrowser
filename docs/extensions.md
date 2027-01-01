@@ -14,7 +14,7 @@ For those of Firefox (`.xpi`) and Chrome (`.crx`), with manifest version 2 or 3.
 | Network | `webRequest`, in Firefox's way also to stop, lead elsewhere or change a request; requests of its own to the websites that it may see |
 | Others | `cookies`, `notifications`, `downloads`, lines in the menu of a page |
 
-Tried: OpenCode's Browse, Vimium, and eight of Mozilla's example extensions. Most extensions of the stores are untried.
+Tried: OpenCode's Browse, Vimium (its search box wants a click first and suggests nothing yet), and eight of Mozilla's example extensions. Most extensions of the stores are untried.
 
 **What doesn't yet**
 
