@@ -1,0 +1,218 @@
+/// Extensions as Chrome and Firefox have them: a folder with `manifest.json`, which says what there is and what it may do. What their scripts call is in `calls.blood`,
+/// and how those get there in `engine/web/script/extension.blood`.
+namespace hemo
+
+pub struct Extension {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub about: str = ""
+    /// Where its pages are: `chrome-extension://abc`.
+    pub base: str
+    folder: str
+    /// `manifest.json`, and the texts for `__MSG_name__` in the language of the user and in its own, as JSON.
+    manifest: str
+    words: Vec<str> = []
+    pub is_on: bool = true
+    /// The calls that it may make, and the addresses that it may read and change.
+    may: Vec<str> = []
+    hosts: Vec<str> = []
+    /// What it can ask for later.
+    may_ask: Vec<str> = []
+    scripts: Vec<ContentScript> = []
+    /// The page for its background, and the tab behind the windows that has it.
+    ground: str = ""
+    tab: u32 = 0
+    /// Its page with settings.
+    pub options: str = ""
+    policy: str = ""
+    open: Vec<str> = []
+    icon: str = ""
+    /// The pages that it is in, and whether they are its own.
+    pages: Vec<(u32, bool)> = []
+    /// Who hears of what, and whether that waits for the answer: the page, the event, and `blocking requestBody`.
+    listens: Vec<(u32, str, str)> = []
+    /// How its button looks, as JSON: in which tab, or 0 for all, what of it, and the value.
+    faces: Vec<(u32, str, str)> = []
+    menus: Vec<(str, str)> = []
+    alarms: Vec<Alarm> = []
+    /// What it keeps, as JSON, by `local key`. It is read when somebody first asks.
+    kept: Option<Map<str, str>> = .None
+    has_changed: bool = false
+    /// Tabs where the user called it, so that it may work there as long as they are at this site.
+    lent: Vec<(u32, str)> = []
+    /// What its pages said to the background before that was there: who, the number of the call, and the call.
+    early: Vec<(u32, u32, str)> = []
+    /// `start`, `install` or `update`: its background hears that once, and it is nothing then.
+    came: str = "start"
+}
+
+/// Scripts and styles that it has in the pages of others.
+struct ContentScript { id: str = "", matches: Vec<str>, but: Vec<str> = [], files: Vec<str> = [], css: Vec<str> = [], at: str = "idle", in_frames: bool = false, main: bool = false }
+
+struct Alarm { name: str, at: u64, every: u64 = 0 }
+
+/// Whether an address fits a pattern such as `*://*.example.com/*`: https://developer.chrome.com/docs/extensions/develop/concepts/match-patterns
+fn fits(pattern: str, u: url.Url) -> bool {
+    if pattern == "<all_urls>" { return u.scheme is "http" | "https" | "ws" | "wss" | "file" }
+    let at = pattern.find("://") ?? return false
+    let (scheme, rest) = (pattern[..at].clone(), pattern[at + 3..].clone())
+    let slash = rest.find("/") ?? return false
+    let (host, path) = (rest[..slash].clone(), rest[slash..].clone())
+    let own: str = if u.host is .Some(h) { h.clone() } else { "" }
+    if !(scheme == u.scheme || scheme == "*" && u.scheme is "http" | "https" | "ws" | "wss") { return false }
+    // With a port only that one counts.
+    let bare = if (try host.find(":")) is .Ok(k) { if "${u.port ?? 0}" != host[k + 1..] { return false }; host[..k].clone() } else { host.clone() }
+    let is_there = bare == "*" || bare == own || bare.starts_with("*.") && (own == bare[2..] || own.ends_with(bare[1..]))
+    is_there && matches(path, "${u.path}${if u.query is .Some(q) { "?$q" } else { "" }}")
+}
+
+fn Extension.may_at(e: Extension, address: str) -> bool { (try url.parse(address, .None)) is .Ok(u) && (u.origin() == e.base || e.hosts.any({ p => fits(p, u) })) }
+
+fn ContentScript.is_for(s: ContentScript, u: url.Url, is_top: bool) -> bool { (is_top || s.in_frames) && s.matches.any({ p => fits(p, u) }) && !s.but.any({ p => fits(p, u) }) }
+
+fn Params.part(p: Params, name: str) -> Params { Params { all: p.all.get(name) ?? std.json.Value.Null } }
+
+fn script_of(p: Params) -> ContentScript {
+    let at = (p.text("run_at") ?? p.text("runAt") ?? "").replace("document_", "")
+    ContentScript {
+        id: p.text("id") ?? "", matches: p.list("matches"), but: if p.list("exclude_matches").is_empty() { p.list("excludeMatches") } else { p.list("exclude_matches") }, files: p.list("js"), css: p.list("css"),
+        at: if at is "start" | "end" { at } else { "idle" }, in_frames: p.flag("all_frames") || p.flag("allFrames"), main: p.text("world") == .Some("MAIN"),
+    }
+}
+
+/// Reads the extension in a folder. `base`: as it was called before, or nothing for a new one. `mark`: what a package of Chrome says that it is called.
+fn extension_in(folder: str, base: str, mark: str, language: str) -> Extension needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
+    let text = std.sys.Fs.read_text("$folder/manifest.json") catch { _ => fail Wrong { why: "It has no manifest.json that can be read, so it is no extension" } }
+    let text = text.replace("\u{FEFF}", "")
+    let all = std.json.Value.parse(text) ?? std.json.Value.parse(ui.plain_json(text)) ?? fail Wrong { why: "Its manifest.json is broken" }
+    let m = Params { all }
+    let text = m.all.encode()
+    if m.all.get_view("theme").is_some() { fail Wrong { why: "This is a theme. Settings > Themes takes it" } }
+    let gecko = m.part("browser_specific_settings").part("gecko")
+    if gecko.all.is_null() { gecko = m.part("applications").part("gecko") }
+    let is_fox = !gecko.all.is_null() && mark == ""
+    // Who has a key of its own is called after that.
+    let called = if mark != "" { mark } else if m.text("key") is .Some(k) && (try std.enc.base64_decode_vec(k, .Standard)) is .Ok(bytes) { chrome_name(std.crypto.sha256(bytes)) } else { chrome_name(std.crypto.sha256(m.text("name") ?? folder)) }
+    let base = if base != "" { base.clone() } else if is_fox { "moz-extension://${page.uuid_of(std.sys.Random.bytes(16) ?? [])}" } else { "chrome-extension://$called" }
+    let e = Extension { id: if is_fox { gecko.text("id") ?? called } else { called }, name: "", version: m.text("version") ?? "0", base, folder: folder.clone(), manifest: text, options: "" }
+    for l in [language.replace("-", "_"), language.split("-")[0].clone(), m.text("default_locale") ?? ""] {
+        if l == "" || l.contains("/") || l.contains("..") { continue }
+        let t = std.sys.Fs.read_text("$folder/_locales/$l/messages.json") ?? continue
+        e.words.push(small_keys(parsed(ui.plain_json(t.replace("\u{FEFF}", "")))))
+    }
+    e.name = one_line(cut(e.said(m.text("name") ?? "An extension"), 100))
+    e.about = one_line(cut(e.said(m.text("description") ?? ""), 300))
+    let asked = m.list("permissions")
+    asked.append_move(m.list("host_permissions"))
+    for x in asked { if x.contains("://") || x == "<all_urls>" { e.hosts.push(x.clone()) } else { e.may.push(x.clone()) } }
+    for name in ["optional_permissions", "optional_host_permissions"] { e.may_ask.append_move(m.list(name)) }
+    if m.all.get_view("content_scripts") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { e.scripts.push(script_of(Params { all: x.to_owned() })) } } }
+    let ground = m.part("background")
+    let (files, worker) = (ground.list("scripts"), ground.text("service_worker") ?? "")
+    let kind = if ground.text("type") == .Some("module") { " type=module" } else { "" }
+    if files.is_empty() && worker != "" { files = [worker]; e.may.push("service worker") }
+    e.ground = ground.text("page") ?? if files.is_empty() { "" } else { "<!doctype html><meta charset=utf-8>${std.text.join(["<script$kind src=\"/${page.escaped(f)}\"></script>" for f in files], "")}" }
+    e.options = m.part("options_ui").text("page") ?? m.text("options_page") ?? ""
+    for name in ["action", "browser_action", "page_action"] {
+        let a = m.part(name)
+        if a.all.is_null() { continue }
+        if a.text("default_title") is .Some(x) { e.faces.push((0, "Title", quoted(e.said(x)))) }
+        if a.text("default_popup") is .Some(x) { e.faces.push((0, "Popup", quoted(x))) }
+        if e.icon == "" { e.icon = largest(a.part("default_icon").all) }
+    }
+    if e.icon == "" { e.icon = largest(m.part("icons").all) }
+    let policy = m.part("content_security_policy")
+    e.policy = policy.all.as_str() ?? policy.text("extension_pages") ?? "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+    if m.all.get_view("web_accessible_resources") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { e.open.push(s) } else { e.open.append_move(Params { all: x.to_owned() }.list("resources")) } } } }
+    e
+}
+
+/// What an extension is called for the user: `__MSG_name__` stands for a text in their language.
+fn Extension.said(e: Extension, text: str) -> str {
+    if !text.starts_with("__MSG_") || !text.ends_with("__") { return text.clone() }
+    let key = text[6..text.len() - 2].lower()
+    for w in e.words { if (try std.json.Value.parse(w)) is .Ok(v) && v.get_view(key) is .Some(x) && x.get_view("message") is .Some(t) { return t.as_str() ?? text.clone() } }
+    text.clone()
+}
+
+/// The names of texts count in small letters.
+priv fn small_keys(v: std.json.Value) -> str { "{${std.text.join(["${quoted(x.0.lower())}:${x.1}" for x in pairs_in(v)], ",")}}" }
+
+priv fn largest(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    let (size, out) = (0u64, "")
+    // What is much larger than the button takes longer to read.
+    for (key, value) in pairs_in(v) { let n = std.num.parse_u64(key) ?? 0; if n > size && (n <= 64 || size == 0) { size = n; out = parsed(value).as_str() ?? "" } }
+    out
+}
+
+/// Chrome writes the first half of a hash with the letters from a to p.
+fn chrome_name(hash: [u8]) -> str {
+    let out = ""
+    for b in hash[..16] { for x in [b >> 4, b & 15] { out.push("abcdefghijklmnop"[x.to_u64()..x.to_u64() + 1]) } }
+    out
+}
+
+fn is_chrome_name(text: str) -> bool { let bytes: [u8] = text; bytes.len() == 32 && bytes.all({ c => c >= 'a' && c <= 'p' }) }
+
+/// What an extension may do, for the user to read before they let it in.
+pub fn Extension.wants(e: Extension) -> Vec<str> {
+    let hosts = e.hosts.clone()
+    for s in e.scripts { hosts.append_move(s.matches.clone()) }
+    wants_of(e.may, hosts)
+}
+
+fn wants_of(may: Vec<str>, hosts: Vec<str>) -> Vec<str> {
+    let (out, sites): (Vec<str>, Vec<str>) = ([], [])
+    for h in hosts {
+        let rest: str = if (try h.find("://")) is .Ok(at) { let path: str = h[at + 3..].clone(); if (try path.find("/")) is .Ok(end) { path[..end].clone() } else { path } } else { "*" }
+        let site = if rest.starts_with("*.") { rest[2..].clone() } else { rest }
+        if !sites.contains(site) { sites.push(site) }
+    }
+    if sites.contains("*") { out.push("Read and change all that you see and do on all websites") }
+    else if !sites.is_empty() { out.push("Read and change what you see and do at ${std.text.join(sites[..std.num.min(sites.len(), 5)].to_vec(), ", ")}${if sites.len() > 5 { " and ${sites.len() - 5} more" } else { "" }}") }
+    for (name, what) in [
+        ("tabs", "See the addresses of your tabs"), ("webNavigation", "See where you go"), ("history", "See your history"), ("cookies", "Read the cookies of these websites, and so your sign-ins"), ("webRequest", "See what these websites load"),
+        ("downloads", "Save files"), ("notifications", "Show notifications"), ("clipboardRead", "Read what you copied"), ("debugger", "Look into your tabs and control them"),
+    ] { if may.any({ m => m == name }) { out.push(what.clone()) } }
+    out
+}
+
+/// What it may use of Chrome or Firefox that we don't have yet.
+pub fn Extension.lacks(e: Extension) -> Vec<str> { [m.clone() for m in e.may if !KNOWN[..].any({ h => h == m })] }
+
+const KNOWN: [str; 24] = [
+    "activeTab", "alarms", "background", "clipboardRead", "clipboardWrite", "contextMenus", "cookies", "downloads", "menus", "notifications", "scripting", "service worker", "storage", "tabs", "unlimitedStorage", "webNavigation", "webRequest", "webRequestBlocking",
+    "geolocation", "idle", "favicon", "offscreen", "tabGroups", "activityLog",
+]
+
+test "which addresses fit a pattern" {
+    for (pattern, address, want) in [
+        ("<all_urls>", "https://a.example/", true), ("<all_urls>", "chrome-extension://abc/x", false), ("*://*.example.com/*", "http://example.com/a?b", true), ("*://*.example.com/*", "https://x.example.com/", true), ("*://*.example.com/*", "https://notexample.com/", false),
+        ("https://a.example/x*", "https://a.example/xy?z=1", true), ("https://a.example/x*", "http://a.example/xy", false), ("http://localhost:3000/*", "http://localhost:3000/", true), ("http://localhost:3000/*", "http://localhost:4000/", false), ("http://localhost/*", "http://localhost:4000/", true), ("https://*/*", "https://b.example/", true), ("nonsense", "https://a.example/", false),
+    ] { assert fits(pattern, url.parse(address, .None)?) == want }
+}
+
+test "what stands in a manifest" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/hemo-manifest-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("$dir/_locales/en")?
+        std.sys.Fs.write("$dir/_locales/en/messages.json", std.bytes.of_str("{\"Title\":{\"message\":\"Tea\"}}"))?
+        std.sys.Fs.write("$dir/manifest.json", std.bytes.of_str(r##"{"manifest_version":3,"name":"__MSG_title__","version":"1.2","default_locale":"en", // here
+            "permissions":["tabs","storage","proxy"],"host_permissions":["https://*.tea.example/*"],"background":{"service_worker":"bg.js"},"action":{"default_popup":"p.html","default_icon":{"16":"a.png","32":"b.png"}},
+            "content_scripts":[{"matches":["https://tea.example/*"],"js":["c.js"],"run_at":"document_start"}],"web_accessible_resources":[{"resources":["x/*"],"matches":["<all_urls>"]}]}"##))?
+        let e = extension_in(dir, "", "", "en-US")?
+        assert e.name == "Tea" && e.version == "1.2" && e.base == "chrome-extension://${e.id}" && e.id.len() == 32 && e.icon == "b.png" && e.open == ["x/*"]
+        assert e.scripts[0].at == "start" && !e.scripts[0].in_frames && e.ground.contains("src=\"/bg.js\"") && e.lacks() == ["proxy"]
+        assert e.wants() == ["Read and change what you see and do at tea.example", "See the addresses of your tabs"]
+        assert e.may_at("https://a.tea.example/x") && !e.may_at("https://coffee.example/")
+        // Chrome calls one with a key after that, and Firefox has a name in the manifest and an address that no website can guess.
+        std.sys.Fs.write("$dir/manifest.json", std.bytes.of_str(r##"{"name":"Fox","version":"1","browser_specific_settings":{"gecko":{"id":"fox@example"}}}"##))?
+        let f = extension_in(dir, "", "", "de")?
+        assert f.id == "fox@example" && f.base.starts_with("moz-extension://") && extension_in(dir, f.base, "", "de")?.base == f.base
+        std.sys.Fs.write("$dir/manifest.json", std.bytes.of_str("{\"theme\":{}}"))?
+        assert (try extension_in(dir, "", "", "de")).is_err()
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}

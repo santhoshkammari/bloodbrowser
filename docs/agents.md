@@ -53,7 +53,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 ## In the browser of a user
 
-Commands work in a browser of their own unless you say otherwise. `--window`, over MCP `window: "front"`, asks for the tab in front of the user and stays with it if they switch tabs. `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
+`hemo mcp` works there by itself: in tabs behind the window, each with the sign-ins of the user once they said yes to that website. They are asked once for each, and not at all where they never were. With no window open it starts one. `hemo mcp --apart` has a browser of its own, as commands at a terminal do unless they say otherwise. `--window`, over MCP `window: "front"`, asks for the tab in front of the user and stays with it if they switch tabs. `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
 
 - Each `--session NAME` has its own tabs, cookies and storage until `hemo --behind --session NAME quit`, 30 minutes without a command, or the end of `hemo mcp`. Tabs still in a window then belong to the user.
 - While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into a field or an editor is told as `(filled in by the user)`, with all else that is in it, until you `fill` it, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.

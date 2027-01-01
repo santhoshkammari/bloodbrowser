@@ -1,0 +1,235 @@
+/// How extensions come and go. Each has a folder in `extensions` of the profile, and the file `list` there says which are on. Nobody checks who signed a package: the user
+/// says yes to what it may do, and until then none of its scripts runs.
+namespace hemo
+
+/// One that the user may want: it is unpacked, and waits for their word.
+pub struct Coming { pub extension: Extension, pub is_update: bool }
+
+priv const MOST_PACKED: u64 = 128 * 1024 * 1024
+priv const MOST_FILE: u64 = 32 * 1024 * 1024
+priv const MOST_UNPACKED: u64 = 256 * 1024 * 1024
+
+fn Browser.extensions_at(b: Browser) -> str { "${b.profile.own}/extensions" }
+
+/// Reads those of the last time, and starts them. Without any nothing happens.
+fn Browser.start_extensions(mut b: Browser) needs { Machine } {
+    if b.is_private() || b.is_driven || b.profile.own == "" { return }
+    let list = std.json.Value.parse(std.sys.Fs.read_text("${b.extensions_at()}/list") ?? return) ?? return
+    for i in 0..list.len() {
+        let p = Params { all: list.at(i) ?? continue }
+        let e = extension_in(p.text("folder") ?? "", p.text("base") ?? "", if (p.text("base") ?? "").starts_with("chrome") { p.text("id") ?? "" } else { "" }, b.languages[0]) catch {
+            Wrong { why } => { b.news.push(.Notice("The extension ${p.text("name") ?? ""} is broken: $why")); continue }
+        }
+        e.is_on = p.flag("on")
+        e.may.append_move(p.list("may"))
+        e.hosts.append_move(p.list("hosts"))
+        b.extensions.push(e)
+    }
+    b.house_extensions()
+}
+
+fn Browser.keep_list(mut b: Browser) needs { Machine } {
+    let lines: Vec<str> = []
+    for e in b.extensions {
+        // What it got later stands here, as the manifest doesn't say that.
+        let plain = extension_in(e.folder, e.base, if e.base.starts_with("chrome") { e.id.clone() } else { "" }, b.languages[0]) ?? continue
+        let (may, hosts) = ([quoted(x) for x in e.may if !plain.may.contains(x)], [quoted(x) for x in e.hosts if !plain.hosts.contains(x)])
+        lines.push("{\"id\":${quoted(e.id)},\"name\":${quoted(e.name)},\"base\":${quoted(e.base)},\"folder\":${quoted(e.folder)},\"on\":${e.is_on},\"may\":[${std.text.join(may, ",")}],\"hosts\":[${std.text.join(hosts, ",")}]}")
+    }
+    std.sys.Fs.make_dir_all(b.extensions_at()) ?? ()
+    b.keep("${b.extensions_at()}/list", std.bytes.of_str("[${std.text.join(lines, ",\n")}]\n"))
+}
+
+/// Tells the network where their files are, and which addresses they may read.
+fn Browser.house_extensions(mut b: Browser) {
+    b.net.house([net.Home { origin: e.base.clone(), folder: e.folder.clone(), open: e.open.clone(), policy: e.policy.clone(), ground: if e.ground.starts_with("<") { e.ground.clone() } else { "" } } for e in b.extensions if e.is_on])
+}
+
+/// Begins the background of one, once there is a window. The process that waits for the next one has none of them.
+fn Browser.wake_extension(mut b: Browser, k: u64) needs { Machine } {
+    let window = b.take_number()
+    let _ = try b.fronts.insert(0, Front { id: window, is_behind: true, view: DEFAULT_VIEW })
+    let tab = b.add_tab(false, 0, 0, window, .Some(0))
+    if b.tab(tab) is .Some(t) { b.tabs[t].agent = GROUND }
+    b.extensions[k].tab = tab
+    let page = if b.extensions[k].ground.starts_with("<") { net.GROUND.clone() } else { "/${b.extensions[k].ground}" }
+    b.load(tab, .None, typed("${b.extensions[k].base}$page"), .Push)
+}
+
+/// Whether its background only waits for a window.
+fn Browser.sleeps(b: Browser, k: u64) -> bool { b.extensions[k].is_on && b.extensions[k].ground != "" && b.extensions[k].tab == 0 && b.windows() > 0 }
+
+/// `Tab.agent` of the tabs with backgrounds: they are nobody's.
+const GROUND: u32 = std.u32.MAX
+
+priv fn Browser.rest_extension(mut b: Browser, k: u64) needs { Machine } {
+    let (base, tab) = (b.extensions[k].base.clone(), b.extensions[k].tab)
+    for id in [t.id for t in b.tabs if t.url.starts_with("$base/") && t.id != tab] { b.close_tab(id) }
+    if b.tab(tab) is .Some(t) {
+        let window = b.tabs[t].window
+        b.close_tab(tab)
+        b.close_front(window)
+    }
+    b.extensions[k].tab = 0
+    b.extensions[k].pages = []
+    b.extensions[k].listens = []
+    b.extensions[k].early = []
+    b.extensions[k].menus = []
+    b.extensions[k].alarms = []
+    b.extensions[k].faces.retain({ f => f.0 == 0 })
+}
+
+pub fn Browser.turn_extension(mut b: Browser, id: str, on: bool) needs { Machine } {
+    let k = b.extension(id) ?? return
+    if b.extensions[k].is_on == on { return }
+    if !on { b.rest_extension(k) }
+    b.extensions[k].is_on = on
+    b.house_extensions()
+    b.keep_list()
+    if on { b.extensions[k].came = "start" }
+    b.watch_requests()
+    b.news.push(.Tabs)
+}
+
+/// Takes one away, with all that it kept.
+pub fn Browser.remove_extension(mut b: Browser, id: str) needs { Machine } {
+    let k = b.extension(id) ?? return
+    b.rest_extension(k)
+    let e = b.extensions.try_remove(k) ?? return
+    b.forget_data(.Of(e.base))
+    b.let_keep()
+    // One that somebody writes stays where it is.
+    if e.folder.starts_with("${b.extensions_at()}/") { std.sys.Fs.remove_tree(e.folder) ?? () }
+    std.sys.Fs.remove(b.kept_at_place(e.id)) ?? ()
+    b.house_extensions()
+    b.keep_list()
+    b.watch_requests()
+    b.news.push(.Tabs)
+}
+
+fn Browser.extension(b: Browser, id: str) -> Option<u64> { b.extensions.find_index({ e => e.id == id }) }
+
+/// Gets one from its place in a store, and asks the user once it is here.
+pub fn Browser.fetch_extension(mut b: Browser, tab: u32, address: str) needs { Machine } {
+    b.adds = true
+    b.save_address(tab, address, "extension.${if address.contains("google") { "crx" } else { "xpi" }}")
+}
+
+/// Unpacks what is in a file, or reads a folder, and has the window ask the user about it.
+pub fn Browser.consider_extension(mut b: Browser, path: str) needs { Machine } {
+    match try b.unpack_extension(path) {
+        .Ok(e) => {
+            b.drop_coming()
+            b.coming = .Some(Coming { is_update: b.extension(e.id).is_some(), extension: e })
+            b.news.push(.Tabs)
+        }
+        .Err(x) => b.news.push(.Notice("This can't be added. ${x.why}"))
+    }
+}
+
+priv fn Browser.unpack_extension(mut b: Browser, path: str) -> Extension needs { Machine } fails { Wrong } {
+    if b.is_private() || b.profile.own == "" { fail Wrong { why: "A private window has no extensions" } }
+    let about = std.sys.Fs.stat(path) catch { _ => fail Wrong { why: "The file can't be read" } }
+    let language = b.languages[0].clone()
+    if about.kind is .Dir { return extension_in(path, if b.same_folder(path) is .Some(k) { b.extensions[k].base.clone() } else { "" }, "", language)? }
+    if about.len > MOST_PACKED { fail Wrong { why: "The file is too large" } }
+    let data = std.sys.Fs.read(path) catch { _ => fail Wrong { why: "The file can't be read" } }
+    let folder = "${b.extensions_at()}/new-${hex(std.sys.Random.bytes(8) ?? [])}"
+    let r = try {
+        unzip(data, folder)?
+        let mark = crx_mark(data)
+        let e = extension_in(folder, "", mark, language)?
+        // An update keeps its address, or it would lose all that is kept under that.
+        if b.extension(e.id) is .Some(k) { extension_in(folder, b.extensions[k].base, mark, language)? } else { e }
+    }
+    if r is .Err(_) { std.sys.Fs.remove_tree(folder) ?? () }
+    r?
+}
+
+priv fn Browser.same_folder(b: Browser, path: str) -> Option<u64> { b.extensions.find_index({ e => e.folder == path }) }
+
+priv fn Browser.drop_coming(mut b: Browser) needs { Machine } {
+    let .Some(c) = std.mem.replace(mut b.coming, .None) else { return }
+    if c.extension.folder.starts_with("${b.extensions_at()}/new-") { std.sys.Fs.remove_tree(c.extension.folder) ?? () }
+}
+
+/// What the user says to the one that they were asked about.
+pub fn Browser.answer_coming(mut b: Browser, may: bool) needs { Machine } {
+    b.news.push(.Tabs)
+    if !may { return b.drop_coming() }
+    let .Some(c) = std.mem.replace(mut b.coming, .None) else { return }
+    let Coming { extension: e, is_update } = c
+    let old = ""
+    if b.extension(e.id) is .Some(k) {
+        b.rest_extension(k)
+        if b.extensions[k].folder != e.folder && b.extensions[k].folder.starts_with("${b.extensions_at()}/") { old = b.extensions[k].folder.clone() }
+        let _ = b.extensions.try_remove(k)
+    }
+    let id = e.id.clone()
+    b.extensions.push(e)
+    if old != "" { std.sys.Fs.remove_tree(old) ?? () }
+    b.house_extensions()
+    b.keep_list()
+    if b.extension(id) is .Some(k) { b.extensions[k].came = if is_update { "update" } else { "install" } }
+    b.watch_requests()
+}
+
+/// Writes all files of a ZIP archive into a new folder. Packages of Chrome have some bytes of their own before it.
+fn unzip(d: [u8], folder: str) needs { std.sys.Fs } fails { Wrong } {
+    let broken = Wrong { why: "The file is damaged, or no extension" }
+    if d.len < 22 { fail broken }
+    let end = d.len - 22
+    while ui.low32(d, end) != 0x0605_4B50 { if end == 0 || d.len - end > 66_000 { fail broken }; end -= 1 }
+    let (size, from) = (ui.low32(d, end + 12), ui.low32(d, end + 16))
+    if size + from > end { fail broken }
+    let (at, begin, sum) = (end - size, end - size - from, 0u64)
+    for _ in 0..ui.low16(d, end + 10) {
+        if ui.low32(d, at) != 0x0201_4B50 { fail broken }
+        let (how, packed, full, letters, head) = (ui.low16(d, at + 10), ui.low32(d, at + 20), ui.low32(d, at + 24), ui.low16(d, at + 28), begin + ui.low32(d, at + 42))
+        if at + 46 + letters > d.len { fail broken }
+        let name = std.bytes.to_str(d[at + 46..at + 46 + letters]) ?? fail broken
+        at += 46 + letters + ui.low16(d, at + 30) + ui.low16(d, at + 32)
+        // None may be put anywhere else.
+        if name.starts_with("/") || name.contains("\\") || name.contains("\0") || name.split("/").any({ x => x == ".." }) { fail broken }
+        if name.ends_with("/") { continue }
+        let inner = head + 30 + ui.low16(d, head + 26) + ui.low16(d, head + 28)
+        sum += full
+        if ui.low32(d, head) != 0x0403_4B50 || inner + packed > d.len || full > MOST_FILE || sum > MOST_UNPACKED { fail broken }
+        let bytes = if how == 0 { d[inner..inner + packed].to_vec() } else if how == 8 { std.compress.deflate.inflate(d[inner..inner + packed], std.compress.deflate.Options { max_out: full, max_blocks: MOST_FILE }) catch { _ => fail broken } } else { fail broken }
+        let path = "$folder/$name"
+        let slash = path.rfind("/") ?? 0
+        try { std.sys.Fs.make_dir_all(path[..slash])?; std.sys.Fs.write(path, bytes)? } catch { _ => fail Wrong { why: "There is no room for it on the disk" } }
+    }
+}
+
+/// What a package of Chrome says that its extension is called, in its head: https://chromium.googlesource.com/chromium/src/+/main/components/crx_file/crx3.proto
+fn crx_mark(d: [u8]) -> str {
+    if !d.starts_with(b"Cr24") || ui.low32(d, 4) != 3 { return "" }
+    let end = std.num.min(12 + ui.low32(d, 8), d.len)
+    // The field 10000, signed data, which begins with the field 1: 16 bytes.
+    for i in 12..end.saturating_sub(21) { if d[i..i + 3] == b"\x82\xF1\x04" && d[i + 3] == 18 && d[i + 4] == 10 && d[i + 5] == 16 { return chrome_name(d[i + 6..i + 22]) } }
+    ""
+}
+
+/// Where the package of an extension is that a page of a store shows, or nothing if it shows none.
+pub fn package_of(address: str) -> str {
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => return "" }
+    let parts = u.path.split("/")
+    match u.host ?? "" {
+        "addons.mozilla.org" => if parts.find_index({ p => p == "addon" }) is .Some(i) && i + 1 < parts.len() && parts[i + 1] != "" { "https://addons.mozilla.org/firefox/downloads/latest/${parts[i + 1]}/latest.xpi" } else { "" }
+        "chromewebstore.google.com" => if parts.find({ p => p.len() == 32 && is_chrome_name(p) }) is .Some(id) { "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0.0.0&acceptformat=crx3&x=id%3D$id%26uc" } else { "" }
+        _ => ""
+    }
+}
+
+/// Whether a file that came is an extension.
+pub fn is_package(name: str) -> bool { name.ends_with(".xpi") || name.ends_with(".crx") }
+
+test "packages of stores" {
+    assert package_of("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/?src=x") == "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+    assert package_of("https://chromewebstore.google.com/detail/opencode/cjpalhdlnbpafiamejdnhcphjbkeiagm").contains("id%3Dcjpalhdlnbpafiamejdnhcphjbkeiagm%26uc") && package_of("https://a.example/addon/x") == "" && package_of("https://addons.mozilla.org/") == ""
+    let id: [u8] = b"0123456789abcdef"
+    let head: Vec<u8> = b"Cr24\x03\x00\x00\x00\x16\x00\x00\x00\x82\xF1\x04\x12\x0A\x10".to_vec()
+    head.append_move(id.to_vec())
+    assert crx_mark(head) == "dadbdcdddedfdgdhdidjgbgcgdgegfgg" && crx_mark(b"PK") == ""
+}

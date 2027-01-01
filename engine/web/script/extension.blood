@@ -1,0 +1,456 @@
+namespace web
+
+/// Extensions in a page: their content scripts in worlds of their own, and `chrome` and `browser` there and in their own pages. `$.use('extension').begin(words)` opens the
+/// worlds that `Opening.worlds` has as JSON: `[{ id, own, about, css, scripts: [{ at, main, code }] }]`, with more JSON in `about`. From then on all of it is in `Out.Ask` and `In.Told`:
+/// - `{ e, do, with }` with a number: a call, which `{ ok }` or `{ no }` with the same number answers.
+/// - `{ e, on, with, re }` with the number 0: news for the listeners of an event, and `{ e, re, ok }` or `{ e, re, no }` what they say to it, or `{ e, re, none }` if there are none.
+/// - `{ e, run: { code, css, main }, re, world }`: runs scripts, in a new world if there is none yet.
+pub const SOURCE_EXTENSION: str = r##"
+const window = globalThis, { document, CSSStyleSheet, addEventListener, setTimeout, console } = window
+const { Map, List, then, define, resolved, rejected } = $.use('base')
+const { replaceSync } = CSSStyleSheet?.prototype ?? {}
+const API = $.extensionApi()
+const worlds = new Map, asked = new Map
+let last = 0
+
+const say = world => (text, wants) => {
+  if (wants) asked.set(++last, world)
+  $.askBrowser(wants ? last : 0, text)
+  return last
+}
+const evaluate = (text, global) => $.scriptIn(text, global)()
+
+// What a page gave to its own lists and promises must not see any of this, so nothing here goes through those.
+const open = w => {
+  const old = worlds.get(w.id)
+  if (old) return old
+  const global = w.own ? undefined : $.use('boxes').makeBox().global, world = { global }
+  const made = evaluate(API, global)(say(world), w.about, evaluate)
+  world.hear = made.hear
+  for (const name of ['chrome', 'browser']) define(global ?? window, name, { value: made.api, writable: true, enumerable: true, configurable: true })
+  worlds.set(w.id, world)
+  return world
+}
+
+const run = (world, { code, css, main }) => {
+  for (let i = 0; i < css?.length; i++) {
+    const sheet = new CSSStyleSheet
+    $.call(replaceSync, sheet, css[i])
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]
+  }
+  let value
+  for (let i = 0; i < code?.length; i++) value = evaluate(code[i], main ? undefined : world.global)
+  return value
+}
+
+const attempt = (world, what) => { try { run(world, what) } catch (error) { console.error(error) } }
+
+const begin = words => {
+  const all = $.fromJson(words), end = new List, idle = new List
+  for (let i = 0; i < all.length; i++) {
+    const w = all[i], world = open(w), { scripts } = w
+    attempt(world, { css: w.css })
+    for (let k = 0; k < scripts?.length; k++) {
+      const s = scripts[k]
+      if (s.at === 'start') attempt(world, s)
+      else (s.at === 'end' ? end : idle).push({ world, s })
+    }
+  }
+  if (!end.length && !idle.length) return
+  const go = list => { for (let i = 0; i < list.length; i++) attempt(list[i].world, list[i].s) }
+  addEventListener('DOMContentLoaded', () => {
+    go(end)
+    setTimeout(() => go(idle), 0)
+  }, { once: true })
+}
+
+$.setHook($.hook('told'), (id, text) => {
+  const message = $.fromJson(text)
+  if (id) {
+    const world = asked.get(id)
+    asked.delete(id)
+    return world?.hear(id, text)
+  }
+  const world = message.world ? open(message.world) : worlds.get(message.e)
+  if (!world) return
+  if (!message.run) return world.hear(0, text)
+  let value
+  try { value = resolved(run(world, message.run)) } catch (error) { value = rejected(error) }
+  then(value, ok => world.hear(0, text, ok), error => world.hear(0, text, undefined, `${error?.message ?? error}`))
+})
+
+$.part({ begin })
+"##
+
+/// What makes `chrome` and `browser`. It runs in the world of the extension itself, with the built-in objects of that: a page can't have changed them.
+pub const EXTENSION_API: str = r##"
+(say, about, evaluate) => {
+  'use strict'
+  const { id, base, own, popup, manifest, words, can, lang } = JSON.parse(about)
+  const waiting = new Map, events = new Map, ports = new Map, queue = [], isFox = base.startsWith('moz')
+  let lastError, isUp = !own || document.readyState === 'complete', made = 0
+  const send = (message, wants) => say(JSON.stringify({ e: id, ...message }), wants)
+  const ask = (what, ...given) => new Promise((ok, no) => { waiting.set(send({ do: what, with: given }, true), { ok, no }) })
+  const oops = error => `${error?.message ?? error}`
+
+  // Calls give a promise, or take a function at the end that gets the same.
+  const method = f => (...given) => {
+    const back = typeof given.at(-1) === 'function' && given.pop()
+    let p
+    try { p = Promise.resolve(f(...given)) } catch (error) { p = Promise.reject(error) }
+    if (!back) return p
+    p.then(x => x === undefined ? back() : back(x), error => {
+      lastError = { message: oops(error) }
+      try { back() } finally { lastError = undefined }
+    })
+  }
+  const calls = (space, names) => Object.fromEntries(names.split(' ').map(name => [name, method((...given) => ask(`${space}.${name}`, ...given))]))
+
+  const event = (name, all = new Map) => {
+    if (name) events.set(name, all)
+    return {
+      addListener(f, ...how) {
+        if (name && (!all.size || how.length)) send({ do: 'listen', with: [name, how[1] ?? []] })
+        all.set(f, how)
+      },
+      removeListener(f) { all.delete(f) },
+      hasListener: f => all.has(f),
+      hasListeners: () => all.size > 0,
+    }
+  }
+  const eventsIn = (space, names) => Object.fromEntries(names.split(' ').map(name => [name, event(`${space}.${name}`)]))
+
+  // https://developer.chrome.com/docs/extensions/develop/concepts/match-patterns
+  const patterns = new Map
+  const fits = (pattern, url) => {
+    if (!patterns.has(pattern)) {
+      const plain = text => text.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')
+      const parts = /^(\*|[a-z-]+):\/\/([^/]*)(\/.*)$/.exec(pattern)
+      patterns.set(pattern, pattern === '<all_urls>' ? /^(https?|wss?|file|ftp):/ : !parts ? /^(?!)/ : new RegExp(
+        `^${parts[1] === '*' ? '(https?|wss?)' : parts[1]}://${parts[2] === '*' ? '[^/]*' : parts[2].startsWith('*.') ? `([^/]*\\.)?${plain(parts[2].slice(2))}` : plain(parts[2])}${parts[2].includes(':') ? '' : '(:\\d+)?'}${plain(parts[3])}$`))
+    }
+    return patterns.get(pattern).test(url)
+  }
+  const list = x => x === undefined || x === null ? undefined : Array.isArray(x) ? x : [x]
+  // What somebody may want to hear of only: `{ urls, types, tabId }`, or `{ url: [{ hostContains }] }`.
+  const wanted = (how, x) => {
+    if (!how || typeof how !== 'object' || !x || Array.isArray(how)) return true
+    if (how.urls && !how.urls.some(p => fits(p, x.url))) return false
+    if (how.types && !how.types.includes(x.type) || how.tabId >= 0 && how.tabId !== x.tabId) return false
+    if (!how.url?.length) return true
+    const u = new URL(x.url), parts = { url: x.url, host: u.hostname, path: u.pathname, query: u.search.slice(1) }
+    return how.url.some(rule => Object.entries(rule).every(([key, value]) => {
+      const at = Object.keys(parts).find(name => key.startsWith(name))
+      if (key === 'schemes') return value.includes(u.protocol.slice(0, -1))
+      if (!at) return true
+      const text = parts[at], kind = key.slice(at.length)
+      return kind === 'Contains' ? text.includes(value) : kind === 'Equals' ? text === value : kind === 'Prefix' ? text.startsWith(value) : kind === 'Suffix' ? text.endsWith(value) : kind === 'Matches' ? new RegExp(value).test(text) : true
+    }))
+  }
+
+  const answer = (re, value) => {
+    if (re) Promise.resolve(value).then(ok => send({ re, ok }), error => send({ re, no: oops(error) }))
+  }
+  // `onMessage`: whoever gives a promise, or `true` and calls `reply` later, answers.
+  const heard = (all, [message, sender], re) => {
+    if (!all.size) return send({ re, none: 1 })
+    let isDone = false, waits = false
+    const reply = value => { if (!isDone) { isDone = true; answer(re, value) } }
+    for (const f of [...all.keys()]) {
+      let out
+      try { out = f(message, sender, reply) } catch (error) { console.error(error) }
+      if (out === true) waits = true
+      else if (typeof out?.then === 'function') { waits = true; out.then(reply, error => { if (!isDone) { isDone = true; send({ re, no: oops(error) }) } }) }
+    }
+    if (!waits && !isDone) { isDone = true; send({ re, quiet: 1 }) }
+  }
+  const fire = ({ on, with: given = [], re }) => {
+    if (on === 'port') return ports.get(given[0])?.hear(given[1], given[2])
+    const all = events.get(on) ?? new Map
+    if (on === 'runtime.onMessage' || on === 'runtime.onMessageExternal') return heard(all, given, re)
+    if (on === 'runtime.onConnect') {
+      if (!all.size) return send({ do: 'port.close', with: [given[0]] })
+      given = [port(given[0], given[1], given[2])]
+    }
+    if (on === 'webRequest.onBeforeRequest' && given[0].requestBody?.raw) for (const part of given[0].requestBody.raw) part.bytes = Uint8Array.from(atob(part.bytes), c => c.charCodeAt(0)).buffer
+    let out
+    for (const [f, how] of [...all]) {
+      if (!wanted(how[0], given[0])) continue
+      try { out = f(...given) ?? out } catch (error) { console.error(error) }
+    }
+    answer(re, out)
+  }
+
+  const hear = (number, text, ok, no) => {
+    const message = JSON.parse(text)
+    if (number) {
+      const p = waiting.get(number)
+      waiting.delete(number)
+      return message.no === undefined ? p.ok(message.ok ?? undefined) : p.no(new Error(message.no))
+    }
+    if (message.run) return send(no === undefined ? { re: message.re, ok: ok ?? null } : { re: message.re, no })
+    if (isUp) fire(message)
+    else queue.push(message)
+  }
+  // A page of the extension hears of nothing before its scripts are there.
+  if (!isUp) addEventListener('DOMContentLoaded', () => setTimeout(() => {
+    isUp = true
+    for (const message of queue.splice(0)) fire(message)
+  }))
+
+  // A popup is as large as what is in it.
+  if (popup) addEventListener('load', () => new ResizeObserver(() => {
+    const { right, bottom } = document.body.getBoundingClientRect(), { marginRight, marginBottom } = getComputedStyle(document.body)
+    ask('action.size', Math.ceil(right + parseFloat(marginRight)), Math.ceil(Math.max(bottom + parseFloat(marginBottom), document.documentElement.offsetHeight)))
+  }).observe(document.body))
+
+  const port = (number, name, sender) => {
+    const all = [new Map, new Map], onMessage = event('', all[0]), onDisconnect = event('', all[1])
+    const p = {
+      name, sender, error: null, onMessage, onDisconnect,
+      postMessage(message) {
+        if (!ports.has(number)) throw new Error('Attempt to postMessage on disconnected port')
+        send({ do: 'port.post', with: [number, message] })
+      },
+      disconnect() { if (ports.delete(number)) send({ do: 'port.close', with: [number] }) },
+    }
+    ports.set(number, {
+      hear(what, message) {
+        if (what === 'end') {
+          ports.delete(number)
+          if (message) p.error = lastError = { message }
+        }
+        for (const f of [...all[what === 'end' ? 1 : 0].keys()]) try { what === 'end' ? f(p) : f(message, p) } catch (error) { console.error(error) }
+        lastError = undefined
+      },
+    })
+    return p
+  }
+  const connect = (to, { name = '' } = {}) => {
+    const number = `${id}.${Math.random().toString(36).slice(2)}.${++made}`, p = port(number, name)
+    send({ do: 'port.open', with: [number, name, to] })
+    return p
+  }
+
+  // --- What there is
+
+  const message = key => words.find(x => x[key.toLowerCase()])?.[key.toLowerCase()]
+  const getMessage = (key, given = []) => {
+    if (key === '@@extension_id') return base.split('/')[2]
+    if (key === '@@ui_locale') return lang.replace('-', '_')
+    if (key.startsWith('@@bidi_')) return { dir: 'ltr', reversed_dir: 'rtl', start_edge: 'left', end_edge: 'right' }[key.slice(7)] ?? ''
+    const m = message(key)
+    if (!m) return ''
+    const fill = text => text.replace(/\$(\d)/g, (_, n) => list(given)[n - 1] ?? '')
+    return fill(m.message.replace(/\$([\w@]+)\$/g, (_, name) => m.placeholders?.[name.toLowerCase()]?.content ?? '')).replaceAll('$$', '$')
+  }
+  const local = x => typeof x === 'string' ? x.replace(/__MSG_([\w@]+)__/g, (_, key) => getMessage(key)) : Array.isArray(x) ? x.map(local) : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, local(v)])) : x
+  const facts = local(manifest)
+  const getURL = path => `${base}/${`${path}`.replace(/^\//, '')}`
+
+  const area = name => ({
+    get: method(async keys => {
+      const names = keys === undefined || keys === null ? null : typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys)
+      const found = await ask('storage.get', name, names)
+      return names && !Array.isArray(keys) && typeof keys === 'object' ? { ...keys, ...found } : found
+    }),
+    set: method(items => ask('storage.set', name, Object.fromEntries(Object.entries(items).filter(x => x[1] !== undefined)))),
+    remove: method(keys => ask('storage.remove', name, list(keys))),
+    clear: method(() => ask('storage.remove', name, null)),
+    getKeys: method(async () => Object.keys(await ask('storage.get', name, null))),
+    getBytesInUse: method(async () => JSON.stringify(await ask('storage.get', name, null)).length),
+    setAccessLevel: method(async () => {}),
+    onChanged: event(`storage.${name}.onChanged`),
+  })
+  const toWhom = given => typeof given[0] === 'string' && given.length > 1 && typeof given[1] !== 'undefined' && /^([a-p]{32}|\{.*\}|.+@.+)$/.test(given[0]) ? given : [undefined, ...given]
+
+  const api = {
+    runtime: {
+      id,
+      get lastError() { return lastError },
+      getURL, getManifest: () => structuredClone(facts),
+      sendMessage: method((...given) => {
+        const [to, text] = toWhom(given)
+        if (to && to !== id) return Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'))
+        return ask('runtime.sendMessage', text)
+      }),
+      connect: (...given) => connect({}, given.find(x => x && typeof x === 'object')),
+      ...eventsIn('runtime', 'onMessage onConnect'),
+    },
+    i18n: { getMessage, getUILanguage: () => lang, getAcceptLanguages: method(async () => [...navigator.languages]), detectLanguage: method(async () => ({ isReliable: false, languages: [] })) },
+    extension: { getURL, inIncognitoContext: false, get lastError() { return lastError } },
+  }
+  if (can.includes('storage')) api.storage = { local: area('local'), sync: area('sync'), session: area('session'), managed: area('managed'), ...eventsIn('storage', 'onChanged') }
+  if (!own) {
+    // A page gets hold of functions from here, such as listeners. None of them may lead it to what makes code in this world.
+    for (const f of [() => {}, async () => {}, function* () {}, async function* () {}]) delete Object.getPrototypeOf(f).constructor
+    // The window of this world is another object than that of the page, which is where messages come from.
+    const { addEventListener: add, removeEventListener: drop } = globalThis, same = new WeakMap
+    const turned = f => {
+      if (typeof f !== 'function') return f
+      if (!same.has(f)) same.set(f, e => {
+        const { data, origin, ports, lastEventId, type, isTrusted, timeStamp } = e
+        const source = e.source === document.defaultView ? globalThis : e.source
+        f.call(globalThis, { data, origin, ports, lastEventId, type, isTrusted, timeStamp, source, target: globalThis, currentTarget: globalThis, preventDefault: () => e.preventDefault(), stopPropagation: () => e.stopPropagation(), stopImmediatePropagation: () => e.stopImmediatePropagation() })
+      })
+      return same.get(f)
+    }
+    globalThis.addEventListener = (type, f, how) => add(type, type === 'message' ? turned(f) : f, how)
+    globalThis.removeEventListener = (type, f, how) => drop(type, type === 'message' ? turned(f) : f, how)
+    return { hear, api }
+  }
+
+  Object.assign(api.runtime, {
+    ...calls('runtime', 'openOptionsPage reload'),
+    ...eventsIn('runtime', 'onInstalled onStartup onSuspend onSuspendCanceled onUpdateAvailable onMessageExternal onConnectExternal'),
+    getPlatformInfo: method(async () => ({ os: 'linux', arch: isFox ? 'x86-64' : 'x86-64', nacl_arch: 'x86-64' })),
+    getBackgroundPage: method(async () => null), setUninstallURL: method(async () => {}), requestUpdateCheck: method(async () => ({ status: 'no_update' })), getContexts: method(async () => []),
+    sendNativeMessage: method(async () => { throw new Error('This browser starts no other programs for extensions') }),
+    connectNative: name => {
+      const p = port(`native ${++made}`, name)
+      setTimeout(() => ports.get(`native ${made}`)?.hear('end', 'This browser starts no other programs for extensions'))
+      return p
+    },
+  })
+  if (isFox) api.runtime.getBrowserInfo = method(async () => ({ name: 'Firefox', vendor: 'Mozilla', version: '140.0', buildID: '20250101000000' }))
+  Object.assign(api.extension, { getViews: () => [window], getBackgroundPage: () => null, isAllowedIncognitoAccess: method(async () => false), isAllowedFileSchemeAccess: method(async () => false) })
+
+  const query = async (q = {}) => (await ask('tabs.all')).filter(t => Object.entries(q).every(([key, value]) =>
+    key === 'url' ? list(value).some(p => t.url && fits(p, t.url)) : key === 'title' ? t.title && new RegExp(`^${value.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.')}$`).test(t.title)
+      : key === 'currentWindow' || key === 'lastFocusedWindow' ? t.isFront === value : key === 'windowId' ? value === -2 ? t.isFront : t.windowId === value : key in t ? t[key] === value : value === false || value === undefined || value === null))
+  const first = (given, what) => typeof given[0] === 'number' ? given : [null, ...given]
+  const inject = async (target, { code, file, files, css, func, args = [], world, runAt, injectImmediately, origin }, isCss) => {
+    const text = func ? [`(${func})(...${JSON.stringify(args)})`] : code !== undefined ? [code] : undefined
+    return ask('scripting.run', { tabId: target.tabId, frameIds: target.frameIds, allFrames: target.allFrames }, { code: isCss ? undefined : text, css: isCss ? css !== undefined ? [css] : text : undefined, files: files ?? list(file), isCss, main: world === 'MAIN' })
+  }
+  const old = isCss => method(async (...given) => {
+    const [tabId, how] = first(given)
+    return (await inject({ tabId, allFrames: how.allFrames, frameIds: how.frameId === undefined ? undefined : [how.frameId] }, how, isCss)).map(x => x.result)
+  })
+  api.tabs = {
+    TAB_ID_NONE: -1, query: method(query),
+    get: method(async tab => (await query()).find(t => t.id === tab) ?? Promise.reject(new Error(`No tab with id: ${tab}.`))),
+    create: method((how = {}) => ask('tabs.create', how)),
+    ...calls('tabs', 'remove duplicate goBack goForward reload getCurrent move getZoom setZoom captureTab'),
+    update: method((...given) => ask('tabs.update', ...first(given))),
+    captureVisibleTab: method((...given) => ask('tabs.captureVisibleTab', ...first(given))),
+    sendMessage: method((tab, text, how) => ask('tabs.sendMessage', tab, text, how?.frameId ?? null)),
+    connect: (tab, how = {}) => connect({ tab, frame: how.frameId ?? null }, how),
+    executeScript: old(false), insertCSS: old(true), removeCSS: method(async () => {}), detectLanguage: method(async () => 'und'),
+    ...eventsIn('tabs', 'onCreated onUpdated onRemoved onActivated onMoved onAttached onDetached onReplaced onHighlighted onZoomChange'),
+  }
+  const withTabs = async (all, how) => {
+    const tabs = how?.populate ? await query() : undefined
+    return all.map(w => tabs ? { ...w, tabs: tabs.filter(t => t.windowId === w.id) } : w)
+  }
+  const one = pick => method(async (...given) => {
+    const [w, how] = first(given)
+    return (await withTabs((await ask('windows.all')).filter(x => pick(x, w)), how))[0] ?? Promise.reject(new Error(`No window with id: ${w}.`))
+  })
+  api.windows = {
+    WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2, getAll: method(async how => withTabs(await ask('windows.all'), how)), get: one((x, w) => x.id === w || w === -2 && x.focused), getCurrent: one(x => x.focused), getLastFocused: one(x => x.focused),
+    ...calls('windows', 'create update remove'), ...eventsIn('windows', 'onCreated onRemoved onFocusChanged onBoundsChanged'),
+  }
+  api.permissions = {
+    getAll: method(() => ask('permissions.all')), request: method(p => ask('permissions.request', p)), remove: method(p => ask('permissions.remove', p)),
+    contains: method(async ({ permissions = [], origins = [] }) => {
+      const has = await ask('permissions.all')
+      return permissions.every(p => has.permissions.includes(p)) && origins.every(p => has.origins.includes(p) || has.origins.some(x => x === '<all_urls>' || fits(x, p.replaceAll('*', 'x'))))
+    }),
+    ...eventsIn('permissions', 'onAdded onRemoved'),
+  }
+  api.management = { getSelf: method(async () => ({ id, name: facts.name, version: facts.version, enabled: true, type: 'extension', installType: 'normal' })), getAll: method(async () => []) }
+
+  const act = {
+    setBadgeText: 'text', setBadgeBackgroundColor: 'color', setBadgeTextColor: 'color', setTitle: 'title', setPopup: 'popup', setIcon: 'icon',
+    getBadgeText: 'text', getBadgeBackgroundColor: 'color', getTitle: 'title', getPopup: 'popup',
+  }
+  const action = () => ({
+    ...Object.fromEntries(Object.keys(act).map(name => {
+      const what = name.slice(3)
+      return [name, name[0] === 's' ? method((how = {}) => ask('action.set', what, how.tabId ?? 0, what === 'Icon' ? list(how.path && typeof how.path === 'object' ? Object.values(how.path) : how.path)?.at(-1) ?? null : how[act[name]] ?? null))
+        : method((how = {}) => ask('action.get', what, how?.tabId ?? 0))]
+    })),
+    enable: method(tab => ask('action.set', 'Off', tab ?? 0, null)), disable: method(tab => ask('action.set', 'Off', tab ?? 0, 'off')), isEnabled: method(async () => true),
+    openPopup: method(() => ask('action.openPopup')), getUserSettings: method(async () => ({ isOnToolbar: true })), ...eventsIn('action', 'onClicked onUserSettingsChanged'),
+  })
+  if (manifest.action) api.action = action()
+  if (manifest.browser_action) api.browserAction = action()
+  if (manifest.page_action) api.pageAction = { ...action(), show: method(async () => {}), hide: method(async () => {}) }
+
+  const WAYS = 'onBeforeNavigate onCommitted onDOMContentLoaded onCompleted onErrorOccurred onReferenceFragmentUpdated onHistoryStateUpdated onCreatedNavigationTarget onTabReplaced'
+  const REQUESTS = 'onBeforeRequest onBeforeSendHeaders onSendHeaders onHeadersReceived onAuthRequired onBeforeRedirect onResponseStarted onCompleted onErrorOccurred'
+  const more = {
+    webNavigation: () => ({ getAllFrames: method(({ tabId }) => ask('webNavigation.frames', tabId)), getFrame: method(async ({ tabId, frameId }) => (await ask('webNavigation.frames', tabId))?.find(f => f.frameId === frameId) ?? null), ...eventsIn('webNavigation', WAYS) }),
+    webRequest: () => ({ MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20, handlerBehaviorChanged: method(async () => {}), ...eventsIn('webRequest', REQUESTS) }),
+    scripting: () => ({
+      executeScript: method(how => inject(how.target, how)), insertCSS: method(async how => { await inject(how.target, how, true) }), removeCSS: method(async () => {}),
+      ...calls('scripting', 'registerContentScripts unregisterContentScripts getRegisteredContentScripts'),
+    }),
+    alarms: () => ({
+      create: method((...given) => ask('alarms.create', typeof given[0] === 'string' ? given[0] : '', given.find(x => x && typeof x === 'object') ?? {})),
+      get: method(async (name = '') => (await ask('alarms.all')).find(a => a.name === name)), getAll: method(() => ask('alarms.all')), clear: method((name = '') => ask('alarms.clear', name)), clearAll: method(() => ask('alarms.clear', null)),
+      ...eventsIn('alarms', 'onAlarm'),
+    }),
+    cookies: () => ({
+      getAll: method((how = {}) => ask('cookies.all', how.url ?? null).then(all => all.filter(c => ['name', 'path', 'secure', 'session'].every(k => how[k] === undefined || how[k] === null || c[k] === how[k]) && (!how.domain || `.${c.domain.replace(/^\./, '')}`.endsWith(`.${how.domain.replace(/^\./, '')}`))))),
+      get: method(async ({ url, name }) => (await ask('cookies.all', url)).find(c => c.name === name) ?? null), set: method(c => ask('cookies.set', c)),
+      remove: method(async ({ url, name }) => { await ask('cookies.set', { url, name, value: '', expirationDate: 1 }); return { url, name } }), getAllCookieStores: method(async () => [{ id: '0', tabIds: (await query()).map(t => t.id) }]),
+      ...eventsIn('cookies', 'onChanged'),
+    }),
+    notifications: () => ({
+      create: method((...given) => {
+        const name = typeof given[0] === 'string' && given[0] ? given[0] : `${Math.random()}`, { title = '', message = '' } = given.find(x => x && typeof x === 'object') ?? {}
+        return ask('notifications.create', name, title, message)
+      }),
+      clear: method(name => ask('notifications.clear', name)), update: method(async () => false), getAll: method(async () => ({})), getPermissionLevel: method(async () => 'granted'), ...eventsIn('notifications', 'onClicked onClosed onButtonClicked onShown'),
+    }),
+    downloads: () => ({ download: method(({ url }) => ask('downloads.download', url)), ...eventsIn('downloads', 'onCreated onChanged onErased') }),
+  }
+  for (const name of Object.keys(more)) if (can.includes(name)) api[name] = more[name]()
+  const clicks = new Map
+  const menus = () => {
+    const onClicked = event('menus.onClicked')
+    onClicked.addListener((info, tab) => clicks.get(info.menuItemId)?.(info, tab))
+    return {
+      create(how, back) {
+        const { onclick, ...rest } = how
+        rest.id ??= `${++made}`
+        if (onclick) clicks.set(rest.id, onclick)
+        ask('menus.create', rest).then(() => back?.(), error => { lastError = { message: oops(error) }; back?.(); lastError = undefined })
+        return rest.id
+      },
+      update: method((item, how) => ask('menus.update', `${item}`, how)), remove: method(item => ask('menus.remove', `${item}`)), removeAll: method(() => ask('menus.remove', null)), refresh: method(async () => {}), onClicked,
+      ACTION_MENU_TOP_LEVEL_LIMIT: 6, ...eventsIn('menus', 'onShown onHidden'),
+    }
+  }
+  if (can.includes('contextMenus') || can.includes('menus')) api.contextMenus = api.menus = menus()
+  // What an extension may use and we don't have yet: events that never come, and calls that say so.
+  for (const name of can) if (!(name in api) && /^[a-zA-Z]+$/.test(name) && !/^(activeTab|unlimitedStorage|background|clipboard|geolocation|webRequestBlocking|nativeMessaging|menus)/.test(name)) {
+    const there = {}
+    api[name] = new Proxy(there, { get: (_, key) => typeof key !== 'string' ? undefined : there[key] ??= /^on[A-Z]/.test(key) ? event(`${name}.${key}`) : /^[A-Z_]+$/.test(key) ? undefined : method(async () => { throw new Error(`${name}.${key} is not in this browser yet`) }) })
+  }
+  if (!api.commands) api.commands = { getAll: method(async () => []), ...eventsIn('commands', 'onCommand') }
+
+  // The background of an extension of today is a service worker by its manifest. Here it is a page, which has all that such a script counts on.
+  if (can.includes('service worker')) {
+    const done = new Set
+    Object.assign(window, {
+      skipWaiting: async () => {}, registration: { scope: `${base}/`, active: {}, showNotification: async () => {} },
+      clients: { claim: async () => {}, matchAll: async () => [], openWindow: url => ask('tabs.create', { url }) },
+      importScripts(...urls) {
+        for (const url of urls) {
+          const x = new XMLHttpRequest, address = new URL(url, location.href).href
+          if (done.has(address)) continue
+          done.add(address)
+          x.open('GET', address, false)
+          x.send()
+          evaluate(x.responseText)
+        }
+      },
+    })
+    setTimeout(() => { for (const name of ['install', 'activate']) dispatchEvent(Object.assign(new Event(name), { waitUntil() {} })) })
+  }
+  return { hear, api }
+}
+"##

@@ -2,6 +2,11 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.14.0, 2027-01-01
+
+- **OpenCode and other agents work in your browser**: `opencode mcp add bloodbrowser --global -- hemo mcp`, once. They use hidden tabs, so yours stay as they are. Where you are signed in, the window asks whether an agent may be you there, once for each website; the settings list what you said, and take it back. Websites where you never were open without a question. When an agent needs you, such as for a sign-in, it shows you its tab, and "Give it back" lets it go on. `hemo mcp` had a browser of its own before, where nobody was signed in: `hemo mcp --apart` still does.
+- **Extensions** of Firefox and Chrome, from a file or from the pages of their stores. The window says what one may do before it adds it. The settings have a switch, the options and "Remove" for each, and a button in the bar leads to their small windows. What they can use here, and what not yet, is in [`docs/extensions.md`](docs/extensions.md). Who has none pays nothing for it.
+
 ## 0.13.0, 2027-01-01
 
 - **Themes**, in the menu and in the settings under "Look". 32 are of blood: the red of fresh blood and the brown of old, moons, vampires and bloodstone, the blue, green and yellow blood that some animals have, and white ones for the day. Some draw a little of it on empty tabs: drops, rain, cells, veins, a heartbeat or a moon. 34 more are famous ones, such as Dracula, Nord, Gruvbox, Solarized, Catppuccin, Tokyo Night and Monokai, and White, Black, Grey and Sepia are plain.

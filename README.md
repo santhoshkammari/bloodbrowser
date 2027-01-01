@@ -63,7 +63,9 @@ Yours will differ: "Measure it yourself" below runs the same on your computer. [
 | Each website in a locked process of its own | Yes | Yes |
 | Cookies encrypted on the disk, with a key in the keyring | Yes, and what websites keep as well | Cookies |
 | Machine code made by websites' scripts | Never: safer, but slower for heavy web apps | Yes, faster |
-| Extensions, sync between devices, translation | No | Yes |
+| Extensions | Most of those for Firefox and Chrome that work with pages, tabs, requests and a small window of their own. [Not all](docs/extensions.md) | Its own |
+| AI agents, such as OpenCode | In hidden tabs, signed in as you are where you allow it | With an extension |
+| Sync between devices, translation | No | Yes |
 | Films with copy protection, as on Netflix | No | Yes |
 | Updates | By hand, with each new package | By itself |
 
@@ -77,7 +79,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.13.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.14.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 
@@ -86,6 +88,14 @@ It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line wit
 **Any other Linux:** `tar -xzf bloodbrowser-linux-x86_64.tar.gz -C ~/.local`, then `~/.local/bin/hemo`. Or `bloodbrowser-x86_64.AppImage`, one file that runs as it is after `chmod +x`.
 
 [`docs/releasing.md`](docs/releasing.md) says how a version is made and published, and [`CHANGELOG.md`](CHANGELOG.md) what is new.
+
+## Let OpenCode use it
+
+Once, in a terminal:
+
+    opencode mcp add bloodbrowser --global -- hemo mcp
+
+Then ask OpenCode for something on a website. It works in hidden tabs of your window. Where you were before, the window asks whether it may be you there, once for each website. "Settings", "Privacy" lists what you allowed. When it needs you, such as for a sign-in, it shows you the tab, and "Give it back" lets it go on. Claude Code, Cursor and others that take an MCP server work the same way with the command `hemo mcp`.
 
 ## Measure it yourself
 
@@ -115,6 +125,7 @@ The code that bloodbrowser had before is on the branch `old-main`, and its fulle
 - The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button, until somebody has it otherwise: `profile/layout.blood` and `ui/frame.blood`.
 - Tabs that you don't look at sleep: `browser/room.blood`. Hemoglobin's do so only when the memory of the computer runs short.
 - There are no developer tools.
+- Extensions of Firefox and Chrome: `extension/` in the browser, `engine/web/script/extension.blood` in pages. An agent of `hemo mcp` works in hidden tabs as the user, once they agreed.
 - Themes: `profile/themes.blood` has them as tables of eight colours each, `ui/themes.blood` makes a window of that in which everything can be read, and `ui/themes_in.blood` reads those of others. The famous ones are named after and have the colours of the works of their makers, who are in [`packaging/copyright`](packaging/copyright). None of their code is here.
 - Cookies, `localStorage` and databases of websites lie encrypted: `profile/locked.blood`. The websites of Microsoft share the cookies of a sign-in: `home_of` in `net/site.blood`.
 - Its spaces are tab groups here: `profile/spaces.blood`. The window and websites can have a size and fonts of their own: `profile/looks.blood`.
