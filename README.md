@@ -1,5 +1,8 @@
 # bloodbrowser
 
+<a href="https://github.com/santhoshkammari/bloodbrowser/stargazers"><img src="https://img.shields.io/github/stars/santhoshkammari/bloodbrowser?style=flat" alt="Stars"></a>
+<a href="https://hits.sh/github.com/santhoshkammari/bloodbrowser/"><img src="https://hits.sh/github.com/santhoshkammari/bloodbrowser.svg?label=visits&color=dc1f3a" alt="Visits"></a>
+
 **A small, fast browser for everyday use, written in [Blood](https://blood-lang.org).** It opens at once, blocks ads by itself, YouTube's too, and stays out of your way.
 
 <img src="docs/assets/bloodbrowser-light.webp" width="49%" alt="The window by day: one slim bar with the address in the middle, and three tabs below it"> <img src="docs/assets/bloodbrowser-dark.webp" width="49%" alt="The same window by night">
