@@ -107,7 +107,7 @@ fn Browser.database(mut b: Browser, number: u32, name: str) -> Option<u64> needs
     let folder = b.profile.folder_for(owner)
     if folder != "" {
         d.holder = READER
-        let _ = b.keeper.jobs.send(.Database { d: Database.new(owner, name, d.count), from: d.count, profile: folder })
+        let _ = b.keeper.jobs.send(.Database { d: Database.new(owner, name, d.count), from: d.count, profile: folder, key: b.profile.key })
     }
     b.databases.all.push(move d)
     .Some(b.databases.all.len() - 1)
@@ -220,7 +220,7 @@ fn Browser.change_database(mut b: Browser, number: u32, name: str, move c: Chang
     }
     let folder = b.profile.folder_for(owner)
     if folder != "" {
-        let (at, data) = b.databases.all[k].change_of(c)
+        let (at, data) = b.databases.all[k].change_of(c, b.profile.key)
         let more = data.len()
         b.databases.note_file(folder, k)
         b.keep(file_of_database(folder, owner, name), move data, at)
@@ -312,7 +312,7 @@ fn Browser.list_databases(mut b: Browser, number: u32, id: u32) needs { Machine 
     let owner = b.pages[i].storage.clone()
     let folder = b.profile.folder_for(owner)
     if owner == "" || folder == "" { return b.name_databases(number, id, []) }
-    let _ = b.keeper.jobs.send(.Databases { number, id, owner, profile: folder, known: b.databases.files.clone() })
+    let _ = b.keeper.jobs.send(.Databases { number, id, owner, profile: folder, known: b.databases.files.clone(), key: b.profile.key })
 }
 
 /// Answers that. `found`: what there is on the disk.
@@ -395,7 +395,7 @@ priv fn Databases.forget(mut x: Databases, i: u64) {
 // --- On the disk --------------------------------------------------------------------------------
 
 fn folder_of(profile: str, owner: str) -> str { "$profile/databases/${file_name(owner)}" }
-priv fn file_of_database(profile: str, owner: str, name: str) -> str { "${folder_of(profile, owner)}/${file_name(name)}" }
+fn file_of_database(profile: str, owner: str, name: str) -> str { "${folder_of(profile, owner)}/${file_name(name)}" }
 
 /// A database was read, for whoever waits for it.
 fn Browser.has_read(mut b: Browser, move d: Database, from: u64, profile: str) needs { Machine } {
@@ -411,15 +411,15 @@ fn Browser.has_read(mut b: Browser, move d: Database, from: u64, profile: str) n
 }
 
 /// Reads what is on the disk. What was cut off when the computer stopped doesn't count.
-fn Database.read(mut d: Database, profile: str) needs { std.sys.Fs } {
+fn Database.read(mut d: Database, profile: str, key: Option<[u8; 32]>) needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read(file_of_database(profile, d.owner, d.name)) ?? return
     let at: u64 = 0
     while next_piece(bytes, at) is .Some((from, to)) {
         if at == 0 {
-            let head = unpack<Heading>(bytes[from..to]) ?? return
+            let head = unpack<Heading>(unlocked(bytes[from..to], key)) ?? return
             if head.format != DB_FORMAT || head.owner != d.owner || head.name != d.name { return }
         } else {
-            let c = unpack<Change>(bytes[from..to]) ?? break
+            let c = unpack<Change>(unlocked(bytes[from..to], key)) ?? break
             d.apply(c)
         }
         at = to
@@ -431,7 +431,7 @@ fn Database.read(mut d: Database, profile: str) needs { std.sys.Fs } {
 }
 
 /// Where the piece at `at` is, after its length.
-priv fn next_piece(bytes: Vec<u8>, at: u64) -> Option<(u64, u64)> {
+fn next_piece(bytes: Vec<u8>, at: u64) -> Option<(u64, u64)> {
     if at + 4 > bytes.len() { return .None }
     let to = at + 4 + std.bytes.load_u32_le(bytes, at).to_u64()
     if to > bytes.len() { .None } else { .Some((at + 4, to)) }
@@ -442,9 +442,20 @@ priv fn add_piece(mut out: std.bytes.Bytes, piece: Vec<u8>) {
     out.push_bytes(piece)
 }
 
+/// A file with each of its pieces sealed.
+fn locked_pieces(bytes: Vec<u8>, key: [u8; 32]) -> Vec<u8> needs { std.sys.Random } {
+    let (out, at) = (std.bytes.Bytes.new(), 0u64)
+    while next_piece(bytes, at) is .Some((from, to)) {
+        add_piece(mut out, if from < to && bytes[from] == SEALED { bytes.slice(from, to) } else { locked(bytes.slice(from, to), .Some(key)) })
+        at = to
+    }
+    out.push_bytes(bytes[at..])
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// What an origin has on the disk, by the paths. Pages may ask for that again and again, and reading takes long, so each file is read once:
 /// from then on `change_database` notes what becomes of it.
-fn files_of(known: Map<str, Filed>, profile: str, owner: str) -> Vec<(str, Filed)> needs { std.sys.Fs } {
+fn files_of(known: Map<str, Filed>, profile: str, owner: str, key: Option<[u8; 32]>) -> Vec<(str, Filed)> needs { std.sys.Fs } {
     let out: Vec<(str, Filed)> = []
     let folder = folder_of(profile, owner)
     for e in std.sys.Fs.list(folder) ?? [] {
@@ -455,9 +466,9 @@ fn files_of(known: Map<str, Filed>, profile: str, owner: str) -> Vec<(str, Filed
             continue
         }
         let bytes = std.sys.Fs.read(path) ?? continue
-        let name = if next_piece(bytes, 0) is .Some((from, to)) && (try unpack<Heading>(bytes[from..to])) is .Ok(head) { head.name.clone() } else { "" }
+        let name = if next_piece(bytes, 0) is .Some((from, to)) && (try unpack<Heading>(unlocked(bytes[from..to], key))) is .Ok(head) { head.name.clone() } else { "" }
         let d = Database.new(owner, name, 0)
-        if file_name(name) == e.name { d.read(profile) }
+        if file_name(name) == e.name { d.read(profile, key) }
         out.push((path, Filed { name, version: d.version, size: d.size, len }))
     }
     out
@@ -472,20 +483,20 @@ priv fn Databases.note_file(mut x: Databases, profile: str, k: u64) {
 }
 
 /// What a change does to the file: where it goes, and what that is. At the end, or 0 and all of it anew when most of that is old, and nothing once the database is gone.
-priv fn Database.change_of(mut d: Database, c: Change) -> (u64, Vec<u8>) {
+fn Database.change_of(mut d: Database, c: Change, lock: Option<[u8; 32]>) -> (u64, Vec<u8>) needs { std.sys.Random } {
     let before = std.mem.replace(mut d.on_disk, 0)
     if d.version == 0 { return (0, []) }
     let out = std.bytes.Bytes.new()
     if before != 0 && before < d.size * 2 + 1024 * 1024 {
-        add_piece(mut out, pack(c))
+        add_piece(mut out, locked(pack(c), lock))
         d.on_disk = before + out.len()
         return (before, std.bytes.Bytes.into_vec(move out))
     }
-    add_piece(mut out, pack(Heading { format: DB_FORMAT, owner: d.owner.clone(), name: d.name.clone() }))
+    add_piece(mut out, locked(pack(Heading { format: DB_FORMAT, owner: d.owner.clone(), name: d.name.clone() }), lock))
     let from: Option<Vec<u8>> = .Some([])
     while move std.mem.replace(mut from, .None) is .Some(key) {
         let (_, records, next) = d.since(0, key)
-        add_piece(mut out, pack(Change { version: d.version, schema: if key.is_empty() { .Some(d.schema.clone()) } else { .None }, dropped: [], records: move records }))
+        add_piece(mut out, locked(pack(Change { version: d.version, schema: if key.is_empty() { .Some(d.schema.clone()) } else { .None }, dropped: [], records: move records }), lock))
         from = move next
     }
     d.on_disk = out.len()

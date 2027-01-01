@@ -1,0 +1,97 @@
+/// What lies sealed on the disk, and what happens when nobody has the key.
+namespace hemo
+
+priv const SESSION: str = "noise-key-of-a-session"
+
+priv fn is_told_in(file: str, what: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(file) ?? []
+    std.bytes.find(data, 0, data.len(), what) != data.len()
+}
+
+priv fn a_change(n: u32, value: str) -> Change { Change { version: 1, schema: if n == 1 { .Some([1]) } else { .None }, dropped: [], records: [page.DbRecord { store: 1, key: [n.to_u8()], value: .Some(std.bytes.of_str(value)) }] } }
+
+test "what is sealed opens with its key alone, and everything else stays what it is" {
+    provide { std.sys.Host } {
+        let (data, key) = (std.bytes.of_str(SESSION), Option<[u8; 32]>.Some([7; 32]))
+        let file = locked(data.clone(), key)
+        assert file[0] == SEALED && file != locked(data.clone(), key) && unlocked(file, key) == data && unlocked(file, .None) == file && unlocked(file, .Some([8; 32])) == file
+        assert locked(data.clone(), .None) == data && locked([], key).is_empty() && unlocked(data, key) == data && unlocked([SEALED, 1], key) == [SEALED, 1]
+        file[20] ^= 1
+        assert unlocked(file, key) == file
+    }
+}
+
+test "the session of a website is locked once the keyring is open, and comes back with the key" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, Jail, std.Unsafe, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (site, folder, key) = ("https://chat.example", b.profile.folder.clone(), Option<[u8; 32]>.Some([7; 32]))
+            let (cookies, store) = ("$folder/cookies", "$folder/storage/${file_name(site)}")
+            let base = file_of_database(folder, site, "signal")
+            let _ = b.net.set_cookie(net.Cookie { name: "s", value: "$SESSION", domain: "chat.example", host_only: true, path: "/", secure: true, http_only: true, same_site: .Lax, expires: .Some(wall_seconds() + 9999) })
+            let _ = b.profile.store(site, .Some("k"), .Some(SESSION))
+            // As it was up to 0.12.0: nobody asks for a key yet.
+            let d = Database.new(site, "signal", 0)
+            d.apply(a_change(1, SESSION))
+            let (_, first) = d.change_of(a_change(1, SESSION), .None)
+            b.keep(base, move first)
+            b.save()
+            b.let_keep()
+            assert is_told_in(cookies, SESSION) && is_told_in(store, SESSION) && is_told_in(base, SESSION) && !b.profile.is_locked()
+            // That was a question that the user never sees.
+            assert b.news.any({ n => n is .WantsKey }) && b.asks_quietly()
+            b.news.clear()
+            b.give_key([])
+            assert !b.purse.is_closed && !b.news.any({ n => n is .Notice(_) }) && !b.profile.is_locked()
+            b.save()
+            assert !b.news.any({ n => n is .WantsKey })
+            b.lock = SiteLock {}
+            b.save()
+            b.give_key([7; 32])
+            b.let_keep()
+            assert b.profile.is_locked() && !is_told_in(cookies, SESSION) && is_told_in(base, SESSION)
+            // The next change is sealed, and the browser seals what is left when it ends.
+            d.apply(a_change(2, SESSION))
+            let (at, more) = d.change_of(a_change(2, SESSION), key)
+            b.keep(base, move more, at)
+            b.let_keep()
+            let before = newest(base).1
+            b.lock_all()
+            assert !is_told_in(base, SESSION) && !is_told_in(store, SESSION) && newest(base).1 == before
+            let again = Database.new(site, "signal", 0)
+            again.read(folder, key)
+            assert again.records.len() == 2 && again.size == d.size && owner_at("databases", folder_of(folder, site), key) == site && owner_at("storage", store, key) == site
+            assert files_of(Map.new(), folder, site, key)[0].1.name == "signal"
+
+            // The next start: pages wait until the keyring has answered.
+            b.net.clear_cookies("")
+            b.profile.local = Map.new()
+            b.profile.key = .None
+            b.lock = SiteLock {}
+            b.begin_lock()
+            let (_, top) = b.pretend_tab("https://chat.example/")
+            b.set_off(top, .Document { from: .None, frame: .None, to: typed("https://chat.example/"), kept: .None })
+            assert b.lock.waits && b.lock.held.len() == 1 && !b.asks_quietly()
+            b.save()
+            b.let_keep()
+            b.give_key([7; 32])
+            assert !b.lock.waits && b.lock.held.is_empty() && b.net.cookies().any({ c => c.value == SESSION }) && b.profile.storage(site) == [("k", SESSION)]
+
+            // The user keeps it closed: they are nobody there now, and nothing is lost.
+            b.net.clear_cookies("")
+            b.profile.local = Map.new()
+            b.profile.key = .None
+            b.lock = SiteLock {}
+            b.begin_lock()
+            b.news.clear()
+            b.give_key([])
+            assert b.lock.is_shut && b.news.any({ n => n is .Notice(_) }) && b.profile.storage(site).is_empty() && b.net.cookies().is_empty()
+            let all = [cookies, store, base]
+            let was = [std.sys.Fs.read(x) ?? [] for x in all]
+            let _ = b.profile.store(site, .Some("k"), .Some("other"))
+            b.save()
+            b.let_keep()
+            b.lock_all()
+            assert [std.sys.Fs.read(x) ?? [] for x in all] == was
+        }
+    } }
+}
