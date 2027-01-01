@@ -1,0 +1,573 @@
+/// What extensions ask for, `Out.Ask`. Any page can send such words, so they count only from a page that an extension is in, and from one of a website only few do.
+namespace hemo
+
+/// Somebody waits for the answers of pages.
+struct Awaited {
+    id: u32
+    /// Who gets what comes of it: a page, and its number for the call.
+    page: u32 = 0
+    ask: u32 = 0
+    /// The pages that haven't answered.
+    left: Vec<u32>
+    due: u64
+    what: AwaitedKind
+}
+
+enum AwaitedKind {
+    /// The first answer counts. `heard`: somebody listened, and had nothing to say.
+    Message { heard: bool }
+    /// Results of scripts, with the frames that they ran in, and what went wrong last.
+    Scripts { all: Vec<str>, wrong: str }
+    /// A request stands still meanwhile: its number, its phase, and what becomes of it.
+    Request { id: u64, phase: u32, word: net.Word }
+}
+
+/// A connection between pages of an extension: who opened it, and who is at the other end.
+struct ExtensionPort { id: str, whose: str, from: u32, to: Vec<u32> }
+
+/// So long somebody waits for the answer to a message. Extensions ask the user things meanwhile.
+priv const PATIENCE_FOR_ANSWERS: u64 = 300 * SECOND
+/// And a website for what an extension says about a request.
+priv const PATIENCE_FOR_WORDS: u64 = 5 * SECOND
+
+/// What a call gives: JSON, why it failed, or nothing so far.
+priv enum Gives { Now(str), Later }
+
+fn Browser.hear_extension(mut b: Browser, number: u32, ask: u32, text: str) needs { Machine } {
+    let p = Params { all: std.json.Value.parse(text) ?? return }
+    let k = b.extension(p.text("e") ?? "") ?? return
+    let at = b.extensions[k].pages.find_index({ x => x.0 == number }) ?? return
+    let is_own = b.extensions[k].pages[at].1
+    if p.all.get_view("re") is .Some(re) { return b.hear_answer(number, (re.as_u64() ?? 0).to_u32(), p) }
+    let what = p.text("do") ?? ""
+    if !is_own && !(what is "listen" | "runtime.sendMessage" | "port.open" | "port.post" | "port.close" | "storage.get" | "storage.set" | "storage.remove") { return b.tell_call(number, ask, .Err(Wrong { why: "Only pages of the extension may do this" })) }
+    let space = what.split(".")[0].clone()
+    if space is "cookies" | "downloads" | "notifications" | "alarms" | "webNavigation" && !b.extensions[k].may.contains(space) { return b.tell_call(number, ask, .Err(Wrong { why: "The manifest doesn't ask for \"$space\"" })) }
+    match try b.do_call(k, number, ask, what, p.all.get("with") ?? std.json.Value.Null) {
+        .Ok(.Now(x)) => b.tell_call(number, ask, .Ok(x))
+        .Ok(.Later) => {}
+        .Err(e) => b.tell_call(number, ask, .Err(e))
+    }
+}
+
+/// The answer to a call, as JSON.
+fn Browser.tell_call(mut b: Browser, number: u32, ask: u32, r: Result<str, Wrong>) {
+    if ask == 0 { return }
+    let text = match r { .Ok(x) => "{\"ok\":${if x == "" { "null" } else { x.clone() }}}", .Err(e) => "{\"no\":${quoted(e.why)}}" }
+    if b.page(number) is .Some(i) { b.pages[i].send(.Told { id: ask, text }) }
+}
+
+/// An argument, and as one of these.
+priv fn fields_at(v: std.json.Value, i: u64) -> Params { Params { all: value_at(v, i) } }
+priv fn value_at(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? std.json.Value.Null }
+priv fn number_at(v: std.json.Value, i: u64) -> Option<u32> { .Some((value_at(v, i).as_u64()?).to_u32()) }
+priv fn text_at(v: std.json.Value, i: u64) -> str { value_at(v, i).as_str() ?? "" }
+
+/// The tab that a call names first, or the one in front.
+priv fn Browser.tab_meant(b: Browser, v: std.json.Value) -> u64 fails { Wrong } {
+    let id = number_at(v, 0) ?? b.active_in(b.front_of_tabs())
+    let t = b.tab(id) ?? fail Wrong { why: "No tab with id: $id." }
+    if !b.is_for_extensions(t) { fail Wrong { why: "No tab with id: $id." } }
+    t
+}
+
+/// Backgrounds and tabs of agents are none of their business.
+fn Browser.is_for_extensions(b: Browser, t: u64) -> bool { b.tabs[t].agent == 0 && b.has_window(t) && !b.tabs[t].is_settings() && !b.is_popup(b.tabs[t].window) }
+
+/// The window in front, below the popup of an extension.
+fn Browser.front_of_tabs(b: Browser) -> u32 {
+    for i in 0..b.fronts.len() { let f: view Front = b.fronts[b.fronts.len() - 1 - i]; if !f.is_popup && !f.is_behind && f.little.is_none() { return f.id } }
+    b.front()
+}
+
+/// Where an extension may lead a tab.
+priv fn Browser.place_for_extension(b: Browser, k: u64, address: str) -> str fails { Wrong } {
+    let u = url.parse(address, (try url.parse("${b.extensions[k].base}/", .None)).ok()) catch { url.BadUrl { .. } => fail Wrong { why: "Invalid url: \"${cut(address, 200)}\"." } }
+    if !(u.scheme is "http" | "https" || u.text() == "about:blank" || u.origin() == b.extensions[k].base) { fail Wrong { why: "Extensions can't open ${u.scheme}: addresses" } }
+    u.text()
+}
+
+priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str, v: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
+    let first = fields_at(v, 0)
+    match what {
+        "listen" => {
+            b.extensions[k].listens.retain({ x => x.0 != number || x.1 != text_at(v, 0) })
+            b.extensions[k].listens.push((number, text_at(v, 0), value_at(v, 1).encode()))
+            if text_at(v, 0).starts_with("webRequest.") { b.watch_requests() }
+            if text_at(v, 0) is "runtime.onInstalled" | "runtime.onStartup" { b.tell_arrival(k) }
+            .Now("")
+        }
+        // --- Messages
+        "runtime.sendMessage" => {
+            let to = [x.0 for x in b.extensions[k].pages if x.1 && x.0 != number]
+            b.pass_message(k, number, ask, to, value_at(v, 0))?
+        }
+        "tabs.sendMessage" => {
+            let t = b.tab_meant(v)?
+            let to = b.frames_of(t, if number_at(v, 2) is .Some(f) { [f] } else { [] })
+            b.pass_message(k, number, ask, [n for n in to if b.extensions[k].pages.any({ x => x.0 == n })], value_at(v, 1))?
+        }
+        "port.open" => {
+            let (id, name, to) = (text_at(v, 0), value_at(v, 1).encode(), fields_at(v, 2))
+            let ends: Vec<u32> = if to.number("tab")? is .Some(n) { b.frames_of(b.tab(n.to_u32()) ?? fail Wrong { why: "No such tab" }, if to.number("frame")? is .Some(f) { [f.to_u32()] } else { [] }) } else { [x.0 for x in b.extensions[k].pages if x.1 && x.0 != number] }
+            ends.retain({ n => b.extensions[k].pages.any({ x => x.0 == n }) })
+            if ends.is_empty() { b.tell_extension(k, number, "port", "${quoted(id)},\"end\",\"Could not establish connection. Receiving end does not exist.\""); return .Now("") }
+            let sender = b.sender(k, number)
+            b.extension_ports.push(ExtensionPort { id: id.clone(), whose: b.extensions[k].id.clone(), from: number, to: ends.clone() })
+            for n in ends { b.tell_extension(k, n, "runtime.onConnect", "${quoted(id)},$name,$sender") }
+            .Now("")
+        }
+        "port.post" => {
+            let i = b.extension_ports.find_index({ x => x.id == text_at(v, 0) && x.whose == b.extensions[k].id && (x.from == number || x.to.contains(number)) }) ?? return .Now("")
+            let to: Vec<u32> = if b.extension_ports[i].from == number { b.extension_ports[i].to.clone() } else { [b.extension_ports[i].from] }
+            let text = "${quoted(text_at(v, 0))},\"message\",${value_at(v, 1).encode()}"
+            for n in to { b.tell_extension(k, n, "port", text) }
+            .Now("")
+        }
+        "port.close" => { b.leave_port(k, text_at(v, 0), number); .Now("") }
+        // --- What it keeps
+        "storage.get" => {
+            b.read_kept(k)
+            let (area, names) = ("${text_at(v, 0)} ", value_at(v, 1))
+            let wanted = names_in(v, 1)
+            let out: Vec<str> = []
+            if b.extensions[k].kept is .Some(all) { for key in all.keys() { if key.starts_with(area) && (names.is_null() || wanted.contains(key[area.len()..])) { out.push("${quoted(key[area.len()..])}:${all.get_cloned(key) ?? "null"}") } } }
+            .Now("{${std.text.join(out, ",")}}")
+        }
+        "storage.set" | "storage.remove" => {
+            b.read_kept(k)
+            let (area, changes): (str, Vec<str>) = (text_at(v, 0), [])
+            let news: Vec<(str, str)> = []
+            if area == "managed" { fail Wrong { why: "This storage is read only" } }
+            if what == "storage.set" { news = pairs_in(value_at(v, 1)) }
+            else if !value_at(v, 1).is_null() { for name in names_in(v, 1) { news.push((name.clone(), "")) } }
+            if std.mem.replace(mut b.extensions[k].kept, .None) is .Some(kept) {
+                let all = kept
+                // No names: everything.
+                if what == "storage.remove" && value_at(v, 1).is_null() { for key in all.keys() { if key.starts_with("$area ") { let name: str = key[area.len() + 1..].clone(); news.push((name, "")) } } }
+                for (key, value) in news {
+                    let was = all.get_cloned("$area $key") ?? ""
+                    if was == value { continue }
+                    if value == "" { let _ = all.remove("$area $key") } else { all.insert("$area $key", value.clone()) }
+                    let parts: Vec<str> = []
+                    if was != "" { parts.push("\"oldValue\":$was") }
+                    if value != "" { parts.push("\"newValue\":$value") }
+                    changes.push("${quoted(key)}:{${std.text.join(parts, ",")}}")
+                }
+                let size = 0u64
+                for key in all.keys() { size += key.len() + (all.get_view(key)?? "").len() }
+                if size > MOST_KEPT { fail Wrong { why: "QUOTA_BYTES quota exceeded" } }
+                b.extensions[k].kept = .Some(all)
+            }
+            if changes.is_empty() { return .Now("") }
+            if area != "session" { b.extensions[k].has_changed = true; b.save_soon() }
+            let text = "{${std.text.join(changes, ",")}}"
+            b.fire(k, "storage.onChanged", "$text,${quoted(area)}")
+            b.fire(k, "storage.$area.onChanged", text)
+            .Now("")
+        }
+        // --- Tabs and windows
+        "tabs.all" => .Now("[${std.text.join([b.tab_text(k, t) for t in 0..b.tabs.len() if b.is_for_extensions(t)], ",")}]")
+        "tabs.getCurrent" => .Now(if b.tab(b.tab_with(number)) is .Some(t) && b.is_for_extensions(t) { b.tab_text(k, t) } else { "" })
+        "tabs.create" => {
+            let address = first.text("url") ?? ""
+            let id = b.open_tab(if address == "" { "about:blank" } else { b.place_for_extension(k, address)? }, first.text("active") != .Some("false"), 0, if first.number("openerTabId")? is .Some(n) { n.to_u32() } else { 0 }, if first.number("windowId")? is .Some(n) { n.to_u32() } else { b.front_of_tabs() })
+            if id == 0 { fail Wrong { why: "There is no room for another tab" } }
+            if first.number("index")? is .Some(n) { b.move_tab(id, n.to_u64()) }
+            b.look_at_tabs()
+            .Now(b.tab_text(k, b.tab(id) ?? fail Wrong { why: "The tab is closed" }))
+        }
+        "tabs.update" => {
+            let (t, how) = (b.tab_meant(v)?, fields_at(v, 1))
+            let id = b.tabs[t].id
+            if how.text("url") is .Some(address) { b.visit(id, b.place_for_extension(k, address)?) }
+            if how.flag("active") || how.flag("highlighted") { b.select(id) }
+            if how.text("muted") is .Some(on) { b.hush(id, on == "true") }
+            .Now(b.tab_text(k, b.tab(id) ?? fail Wrong { why: "The tab is closed" }))
+        }
+        "tabs.remove" => {
+            let all: Vec<u32> = if value_at(v, 0).is_array() { [n.to_u32() for n in numbers_of(value_at(v, 0))] } else { [b.tabs[b.tab_meant(v)?].id] }
+            for id in all { if b.tab(id) is .Some(t) && b.is_for_extensions(t) { b.close_tab(id) } }
+            .Now("")
+        }
+        "tabs.duplicate" => {
+            let id = b.tabs[b.tab_meant(v)?].id
+            b.duplicate(id)
+            .Now(b.tab_text(k, b.tab(b.active_in(b.front_of_tabs())) ?? fail Wrong { why: "The tab is closed" }))
+        }
+        "tabs.goBack" | "tabs.goForward" => { b.step(b.tabs[b.tab_meant(v)?].id, if what == "tabs.goBack" { -1 } else { 1 }); .Now("") }
+        "tabs.reload" => { b.reload(b.tabs[b.tab_meant(v)?].id, fields_at(v, if first.all.is_object() { 0 } else { 1 }).flag("bypassCache")); .Now("") }
+        "tabs.move" => {
+            let (t, how) = (b.tab_meant(v)?, fields_at(v, 1))
+            let id = b.tabs[t].id
+            if how.number("windowId")? is .Some(w) && b.fronts.any({ f => f.id == w.to_u32() && !f.is_behind }) { b.move_over(id, w.to_u32(), std.u64.MAX) }
+            if how.number("index")? is .Some(n) { b.move_tab(id, if n < 0.0 { std.u64.MAX } else { n.to_u64() }) }
+            .Now(b.tab_text(k, b.tab(id) ?? fail Wrong { why: "The tab is closed" }))
+        }
+        "tabs.getZoom" => .Now("${b.tabs[b.tab_meant(v)?].zoom}")
+        "tabs.setZoom" => {
+            let (id, to) = if value_at(v, 1).as_f64() is .Some(z) { (b.tabs[b.tab_meant(v)?].id, z) } else { (b.active_in(b.front_of_tabs()), value_at(v, 0).as_f64() ?? 1.0) }
+            b.zoom(id, if to == 0.0 { 1.0 } else { to.to_f32() })
+            .Now("")
+        }
+        "tabs.captureTab" | "tabs.captureVisibleTab" => {
+            let t = if what == "tabs.captureTab" { b.tab_meant(v)? } else { b.tab(b.active_in(number_at(v, 0) ?? b.front_of_tabs())) ?? fail Wrong { why: "There is no such window" } }
+            b.need_access(k, t)?
+            let run = b.take_number()
+            b.extension_shots.push((run, number, ask))
+            b.run_as(run, "screenshot", "{\"tab\":${b.tabs[t].id}}")
+            .Later
+        }
+        "windows.all" => .Now("[${std.text.join([b.window_text(f) for f in b.fronts if !f.is_behind && !f.is_popup && !f.is_closed && f.little.is_none()], ",")}]")
+        "windows.create" => {
+            let list = first.list("url")
+            if list.is_empty() { list.push(first.text("url") ?? "about:blank") }
+            let places = [b.place_for_extension(k, x)? for x in list]
+            let size: Option<(f32, f32)> = if first.text("type") is .Some("popup" | "panel") { .Some(((first.number("width")? ?? 420.0).to_f32(), (first.number("height")? ?? 600.0).to_f32())) } else { .None }
+            let w = b.add_front(size)
+            for address in places { let _ = b.open_tab(address, true, 0, 0, w) }
+            b.look_at_tabs()
+            let text = b.window_text(b.fronts[b.front_at(w)])
+            .Now("${text[..text.len() - 1]},\"tabs\":[${std.text.join([b.tab_text(k, t) for t in 0..b.tabs.len() if b.tabs[t].window == w], ",")}]}")
+        }
+        "windows.update" => {
+            let w = number_at(v, 0) ?? 0
+            let _ = b.fronts.find_index({ f => f.id == w && !f.is_behind }) ?? fail Wrong { why: "No window with id: $w." }
+            if fields_at(v, 1).flag("focused") { b.use_front(w); b.news.push(.Raise("")) }
+            .Now(b.window_text(b.fronts[b.front_at(w)]))
+        }
+        "windows.remove" => {
+            let w = number_at(v, 0) ?? 0
+            for id in [t.id for t in b.tabs if t.window == w && b.is_for_extensions(b.tab(t.id) ?? 0)] { b.close_tab(id) }
+            .Now("")
+        }
+        // --- Scripts in pages
+        "webNavigation.frames" => {
+            let t = b.tab(number_at(v, 0) ?? 0) ?? return .Now("")
+            .Now("[${std.text.join([b.frame_text(n) for n in b.frames_of(t, [])], ",")}]")
+        }
+        "scripting.run" => b.run_scripts(k, number, ask, first, fields_at(v, 1))?
+        "scripting.registerContentScripts" => {
+            for i in 0..first.all.len() { if first.all.at_view(i) is .Some(x) {
+                let s = script_of(Params { all: x.to_owned() })
+                if b.extensions[k].scripts.any({ y => y.id == s.id }) { fail Wrong { why: "Duplicate script ID '${s.id}'" } }
+                b.extensions[k].scripts.push(s)
+            } }
+            .Now("")
+        }
+        "scripting.unregisterContentScripts" => {
+            let ids = first.list("ids")
+            b.extensions[k].scripts.retain({ s => s.id == "" || !ids.is_empty() && !ids.contains(s.id) })
+            .Now("")
+        }
+        "scripting.getRegisteredContentScripts" => .Now("[${std.text.join(["{\"id\":${quoted(s.id)},\"matches\":[${std.text.join([quoted(m) for m in s.matches], ",")}],\"js\":[${std.text.join([quoted(f) for f in s.files], ",")}]}" for s in b.extensions[k].scripts if s.id != ""], ",")}]")
+        // --- Its button, and the rest
+        "action.set" => {
+            let (what, tab, value) = (text_at(v, 0), number_at(v, 1) ?? 0, value_at(v, 2))
+            b.extensions[k].faces.retain({ f => f.0 != tab || f.1 != what })
+            if !value.is_null() { b.extensions[k].faces.push((tab, what, value.encode())) }
+            b.news.push(.Tabs)
+            .Now("")
+        }
+        "action.get" => {
+            let face = b.extensions[k].face(number_at(v, 1) ?? 0, text_at(v, 0))
+            .Now(if face == "" { "\"\"" } else if text_at(v, 0) == "Popup" && face != "\"\"" { quoted("${b.extensions[k].base}/${unquoted(face)}") } else { face })
+        }
+        "action.openPopup" => { b.call_extension(b.extensions[k].id.clone()); .Now("") }
+        "runtime.openOptionsPage" => { b.open_options(k); .Now("") }
+        "runtime.reload" => {
+            let id = b.extensions[k].id.clone()
+            b.turn_extension(id, false)
+            b.turn_extension(id, true)
+            .Later
+        }
+        "permissions.all" => {
+            let may: Vec<str> = [quoted(x) for x in b.extensions[k].may if x != "service worker"]
+            .Now("{\"permissions\":[${std.text.join(may, ",")}],\"origins\":[${std.text.join([quoted(x) for x in b.extensions[k].hosts], ",")}]}")
+        }
+        "permissions.request" => {
+            let (may, hosts): (Vec<str>, Vec<str>) = ([x.clone() for x in first.list("permissions") if !b.extensions[k].may.contains(x)], [x.clone() for x in first.list("origins") if !b.extensions[k].hosts.contains(x)])
+            if may.is_empty() && hosts.is_empty() { return .Now("true") }
+            for x in may.clone() { if !b.extensions[k].may_ask.contains(x) { fail Wrong { why: "$x is not in the optional permissions of the manifest" } } }
+            for x in hosts.clone() { if !b.extensions[k].may_ask.any({ y => y == x || y is "<all_urls>" | "*://*/*" || (try url.parse(x.replace("*", "x"), .None)) is .Ok(u) && fits(y, u) }) { fail Wrong { why: "$x is not in the optional permissions of the manifest" } } }
+            b.request = .Some(ExtensionRequest { id: b.extensions[k].id.clone(), name: b.extensions[k].name.clone(), wants: wants_of(may, hosts), may, hosts, page: number, ask })
+            b.news.push(.Tabs)
+            .Later
+        }
+        "permissions.remove" => {
+            let (may, hosts) = (first.list("permissions"), first.list("origins"))
+            b.extensions[k].may.retain({ x => !may.contains(x) })
+            b.extensions[k].hosts.retain({ x => !hosts.contains(x) })
+            b.keep_list()
+            .Now("true")
+        }
+        "alarms.create" => {
+            let how = fields_at(v, 1)
+            let (now, every) = (std.sys.Clock.now(), some_time(how.number("periodInMinutes")? ?? 0.0))
+            let wait = if how.number("when")? is .Some(ms) { some_time(ms - (std.sys.Clock.wall().ns / 1_000_000).to_f64()) * 1.0e6 } else { some_time(how.number("delayInMinutes")? ?? every) * 60.0e9 }
+            b.extensions[k].alarms.retain({ a => a.name != text_at(v, 0) })
+            b.extensions[k].alarms.push(Alarm { name: text_at(v, 0), at: now + wait.min(1.0e18).to_u64(), every: (every * 60.0e9).min(1.0e18).to_u64() })
+            .Now("")
+        }
+        "alarms.all" => .Now("[${std.text.join([alarm_text(a) for a in b.extensions[k].alarms], ",")}]")
+        "alarms.clear" => {
+            let count = b.extensions[k].alarms.len()
+            if value_at(v, 0).is_null() { b.extensions[k].alarms = [] } else { b.extensions[k].alarms.retain({ a => a.name != text_at(v, 0) }) }
+            .Now("${b.extensions[k].alarms.len() < count}")
+        }
+        "cookies.all" => {
+            let all: Vec<net.Cookie> = if text_at(v, 0) != "" { b.net.cookies_for(url.parse(text_at(v, 0), .None) catch { _ => fail Wrong { why: "Invalid url" } }, 0) } else { b.net.cookies() }
+            .Now("[${std.text.join([cookie_text(c) for c in all if b.extensions[k].may_at("https://${c.domain.replace("*", "")}/") || b.extensions[k].may_at("http://${c.domain}/")], ",")}]")
+        }
+        "cookies.set" => {
+            let u = url.parse(first.text("url") ?? "", .None) catch { _ => fail Wrong { why: "Invalid url" } }
+            if !b.extensions[k].may_at(u.text()) { fail Wrong { why: "No host permissions for cookies at url: \"${u.text()}\"." } }
+            let (own, said): (str, str) = (u.host ?? "", first.text("domain") ?? "")
+            if said.starts_with(".") { said = said[1..].clone() }
+            if said != "" && own != said && !own.ends_with(".$said") { fail Wrong { why: "This website can't set cookies for $said" } }
+            let c = net.Cookie {
+                name: first.text("name") ?? "", value: first.text("value") ?? "", host_only: said == "", domain: if said == "" { own } else { said }, path: first.text("path") ?? "/", secure: first.flag("secure"), http_only: first.flag("httpOnly"),
+                same_site: match first.text("sameSite") ?? "" { "strict" => .Strict, "no_restriction" => .None, _ => .Lax }, expires: if first.number("expirationDate")? is .Some(at) { .Some(at.to_i64()) } else { .None },
+            }
+            let text = cookie_text(c)
+            if !b.net.set_cookie(c) { fail Wrong { why: "This is no cookie" } }
+            b.save_soon()
+            .Now(text)
+        }
+        "notifications.create" => {
+            let id = b.take_number()
+            b.extension_notes.retain({ x => x.1 != b.extensions[k].id || x.2 != text_at(v, 0) })
+            b.extension_notes.push((id, b.extensions[k].id.clone(), text_at(v, 0)))
+            b.news.push(.Notify { page: 0, id, key: "${b.extensions[k].id} ${text_at(v, 0)}", title: one_line(cut(text_at(v, 1), 200)), text: harmless("${b.extensions[k].name}\n${cut(text_at(v, 2), 1000)}"), buttons: [], picture: page.Small {}, stays: false })
+            .Now(quoted(text_at(v, 0)))
+        }
+        "notifications.clear" => {
+            for x in b.extension_notes { if x.1 == b.extensions[k].id && x.2 == text_at(v, 0) { b.news.push(.NotifyEnds { page: 0, id: x.0 }) } }
+            .Now("true")
+        }
+        "menus.create" => { b.extensions[k].menus.push((first.text("id") ?? "", first.all.encode())); .Now("") }
+        "menus.update" => {
+            let i = b.extensions[k].menus.find_index({ m => m.0 == text_at(v, 0) }) ?? fail Wrong { why: "Cannot find menu item with id ${text_at(v, 0)}" }
+            b.extensions[k].menus[i].1 = merged(b.extensions[k].menus[i].1, value_at(v, 1))
+            .Now("")
+        }
+        "menus.remove" => { if value_at(v, 0).is_null() { b.extensions[k].menus = [] } else { b.extensions[k].menus.retain({ m => m.0 != text_at(v, 0) }) }; .Now("") }
+        "downloads.download" => {
+            let address = b.place_for_extension(k, text_at(v, 0))?
+            b.save_address(b.active_in(b.front_of_tabs()), address)
+            .Now("1")
+        }
+        _ => fail Wrong { why: "${cut(what, 100)} is not in this browser yet" }
+    }
+}
+
+priv const MOST_KEPT: u64 = 64 * 1024 * 1024
+
+priv fn numbers_of(v: std.json.Value) -> Vec<u64> { [(v.at(i) ?? std.json.Value.Null).as_u64() ?? 0 for i in 0..v.len()] }
+
+/// The texts in a list, or the one that it is.
+fn Params.items(p: Params) -> Vec<str> { if p.all.as_str() is .Some(s) { [s] } else { [(p.all.at(i) ?? std.json.Value.Null).as_str() ?? "" for i in 0..p.all.len()] } }
+fn Params.texts(p: Params, name: str) -> Vec<str> { let x = p.part(name); x.items() }
+priv fn names_in(v: std.json.Value, i: u64) -> Vec<str> { let p = fields_at(v, i); p.items() }
+
+priv fn unquoted(text: str) -> str { (std.json.Value.parse(text) ?? std.json.Value.Null).as_str() ?? "" }
+
+/// The fields of an object, and their values as JSON.
+fn pairs_in(v: std.json.Value) -> Vec<(str, str)> {
+    let .Object { keys, values } = v else { return [] }
+    [(keys[i].clone(), values[i].encode()) for i in 0..keys.len()]
+}
+
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+/// An object with the fields of another one in the place of its own.
+priv fn merged(old: str, v: std.json.Value) -> str {
+    let all = pairs_in(v)
+    for x in pairs_in(parsed(old)) { if !all.any({ y => y.0 == x.0 }) { all.push(x.clone()) } }
+    "{${std.text.join(["${quoted(x.0)}:${x.1}" for x in all], ",")}}"
+}
+
+priv fn alarm_text(a: Alarm) -> str needs { std.sys.Clock } {
+    let at = (std.sys.Clock.wall().ns / 1_000_000).to_f64() + (a.at.to_f64() - std.sys.Clock.now().to_f64()) / 1.0e6
+    "{\"name\":${quoted(a.name)},\"scheduledTime\":${at.round().to_u64()}${if a.every > 0 { ",\"periodInMinutes\":${a.every.to_f64() / 60.0e9}" } else { "" }}}"
+}
+
+priv fn cookie_text(c: net.Cookie) -> str {
+    let domain = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+    "{\"name\":${quoted(c.name)},\"value\":${quoted(c.value)},\"domain\":${quoted(domain)},\"hostOnly\":${c.host_only},\"path\":${quoted(c.path)},\"secure\":${c.secure},\"httpOnly\":${c.http_only},\"session\":${c.expires.is_none()},\"storeId\":\"0\",\"sameSite\":\"${match c.same_site { .Strict => "strict", .Lax => "lax", _ => "no_restriction" }}\"${if c.expires is .Some(at) { ",\"expirationDate\":$at" } else { "" }}}"
+}
+
+/// Whether it may see and change what is in a tab: because of its permissions, or because the user called it there.
+fn Browser.need_access(b: Browser, k: u64, t: u64) fails { Wrong } {
+    let (address, id) = (b.tabs[t].url.clone(), b.tabs[t].id)
+    if !(b.extensions[k].may_at(address) || b.extensions[k].lent.contains((id, joined_site(address)))) { fail Wrong { why: "Cannot access contents of the page. Extension manifest must request permission to access the respective host." } }
+}
+
+/// The pages of a tab, the one at the top first. `only`: those with these numbers, as extensions know them.
+fn Browser.frames_of(b: Browser, t: u64, only: Vec<u32>) -> Vec<u32> {
+    [n for n in b.all_in(b.tabs[t].live) if b.page(n) is .Some(i) && b.pages[i].is_open && !(b.pages[i].kind is .Worker) && (only.is_empty() || only.contains(b.frame_number(n)))]
+}
+
+/// 0 for the page of a tab.
+fn Browser.frame_number(b: Browser, number: u32) -> u32 { if b.page(number) is .Some(i) && b.pages[i].role is .Child(_) { number } else { 0 } }
+
+priv fn Browser.frame_text(b: Browser, number: u32) -> str {
+    let above = if b.page(number) is .Some(i) && b.pages[i].role is .Child(around) { "${b.frame_number(around)}" } else { "-1" }
+    "{\"frameId\":${b.frame_number(number)},\"parentFrameId\":$above,\"url\":${quoted(b.url_of_page(number))},\"documentId\":\"$number\",\"errorOccurred\":false}"
+}
+
+/// Who sends something.
+priv fn Browser.sender(b: Browser, k: u64, number: u32) -> str {
+    let tab = if b.tab(b.tab_with(number)) is .Some(t) && b.is_for_extensions(t) { ",\"tab\":${b.tab_text(k, t)},\"frameId\":${b.frame_number(number)},\"documentId\":\"$number\"" } else { "" }
+    "{\"id\":${quoted(b.extensions[k].id)},\"url\":${quoted(b.url_of_page(number))},\"origin\":${quoted(if b.page(number) is .Some(i) { b.pages[i].origin.clone() } else { "" })}$tab}"
+}
+
+/// A tab as extensions know it. Where it is they only see with the permission for that.
+fn Browser.tab_text(b: Browser, k: u64, t: u64) -> str {
+    let (x, e): (view Tab, view Extension) = (b.tabs[t], b.extensions[k])
+    let row = b.strip(x.window)
+    let (w, h) = b.room_in(x.window)
+    let may = e.may.contains("tabs") || e.may_at(x.url) || e.lent.contains((x.id, joined_site(x.url)))
+    let status = if x.loading || x.going.is_some() { "loading" } else { "complete" }
+    let seen = if may { ",\"url\":${quoted(x.url)},\"title\":${quoted(x.name())}${if x.going.is_some() && x.goal != "" { ",\"pendingUrl\":${quoted(x.goal)}" } else { "" }}" } else { "" }
+    "{\"id\":${x.id},\"index\":${row.index_of(x.id) ?? 0},\"windowId\":${x.window},\"isFront\":${x.window == b.front_of_tabs()},\"active\":${b.active_in(x.window) == x.id},\"highlighted\":${b.active_in(x.window) == x.id},\"selected\":${b.active_in(x.window) == x.id},\"pinned\":false,\"incognito\":false,\"groupId\":-1,\"audible\":${x.is_heard},\"mutedInfo\":{\"muted\":${x.is_silent}},\"discarded\":${x.is_asleep},\"autoDiscardable\":true,\"width\":${w.to_u32()},\"height\":${h.to_u32()},\"status\":\"$status\"${if x.kin != 0 { ",\"openerTabId\":${x.kin}" } else { "" }}$seen}"
+}
+
+priv fn Browser.window_text(b: Browser, f: Front) -> str {
+    "{\"id\":${f.id},\"focused\":${f.id == b.front_of_tabs()},\"type\":\"${if f.size.is_some() { "popup" } else { "normal" }}\",\"state\":\"${if f.is_away { "minimized" } else { "normal" }}\",\"incognito\":false,\"alwaysOnTop\":false,\"width\":${f.view.width.to_u32()},\"height\":${f.view.height.to_u32()},\"top\":0,\"left\":0}"
+}
+
+priv fn Browser.pass_message(mut b: Browser, k: u64, number: u32, ask: u32, to: Vec<u32>, message: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
+    if to.is_empty() { fail Wrong { why: NOBODY_THERE } }
+    let (id, sender, text) = (b.take_number(), b.sender(k, number), message.encode())
+    b.awaited.push(Awaited { id, page: number, ask, left: to.clone(), due: std.sys.Clock.now() + PATIENCE_FOR_ANSWERS, what: .Message { heard: false } })
+    for n in to { b.tell_extension(k, n, "runtime.onMessage", "$text,$sender", id) }
+    .Later
+}
+
+priv const NOBODY_THERE: str = "Could not establish connection. Receiving end does not exist."
+
+/// Runs scripts or styles in pages of a tab.
+priv fn Browser.run_scripts(mut b: Browser, k: u64, number: u32, ask: u32, target: Params, how: Params) -> Gives needs { Machine } fails { Wrong } {
+    let id = (target.number("tabId")? ?? b.active_in(b.front_of_tabs()).to_f64()).to_u32()
+    let t = b.tab(id) ?? fail Wrong { why: "No tab with id: $id" }
+    if !b.is_for_extensions(t) { fail Wrong { why: "No tab with id: $id" } }
+    b.need_access(k, t)?
+    let only = if target.all.get_view("frameIds") is .Some(l) && l.len() > 0 { [n.to_u32() for n in numbers_of(l)] } else { [] }
+    let to = [n for n in b.frames_of(t, only) if !only.is_empty() || target.flag("allFrames") || b.frame_number(n) == 0]
+    // A frame can be from a website where it may do nothing.
+    to.retain({ n => b.frame_number(n) == 0 || b.extensions[k].may_at(b.url_of_page(n)) || b.url_of_page(n).starts_with("about:") })
+    if to.is_empty() { fail Wrong { why: "There is no such frame in the tab" } }
+    let (code, css) = (how.texts("code"), how.texts("css"))
+    for f in how.list("files") { let text = b.extensions[k].file(f)?; if how.flag("isCss") { css.push(text) } else { code.push(text) } }
+    let run = "{\"code\":[${std.text.join([quoted(x) for x in code], ",")}],\"css\":[${std.text.join([quoted(x) for x in css], ",")}],\"main\":${how.flag("main")}}"
+    let re = b.take_number()
+    b.awaited.push(Awaited { id: re, page: number, ask, left: to.clone(), due: std.sys.Clock.now() + PATIENCE_FOR_ANSWERS, what: .Scripts { all: [], wrong: "" } })
+    for n in to {
+        if !b.extensions[k].pages.any({ x => x.0 == n }) { b.extensions[k].pages.push((n, false)) }
+        let world = b.extensions[k].world(false, b.languages[0], "", "")
+        if b.page(n) is .Some(i) { b.pages[i].send(.Told { id: 0, text: "{\"e\":${quoted(b.extensions[k].id)},\"re\":$re,\"world\":$world,\"run\":$run}" }) }
+    }
+    .Later
+}
+
+/// A text file of the extension.
+fn Extension.file(e: Extension, name: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    let path = if name.starts_with(e.base) { name[e.base.len()..].clone() } else { name.clone() }
+    let real = (try std.sys.Fs.resolve("${e.folder}/${path.split("?")[0]}")).ok() ?? ""
+    if !real.starts_with("${e.folder}/") { fail Wrong { why: "Could not load file: '$name'." } }
+    std.text.from_utf8_lossy(std.sys.Fs.read(real) catch { _ => fail Wrong { why: "Could not load file: '$name'." } })
+}
+
+/// A page says what came of something, or is through with a script.
+fn Browser.hear_answer(mut b: Browser, number: u32, re: u32, p: Params) needs { Machine } {
+    let i = b.awaited.find_index({ x => x.id == re && x.left.contains(number) }) ?? return
+    b.awaited[i].left.retain({ n => n != number })
+    let (to, ask, is_last) = (b.awaited[i].page, b.awaited[i].ask, b.awaited[i].left.is_empty())
+    let ok: Option<str> = if p.all.get_view("ok").is_some() { .Some(p.part("ok").all.encode()) } else { .None }
+    let no = p.text("no")
+    match b.awaited[i].what.clone() {
+        .Message { heard } => {
+            let heard = heard || p.all.get_view("quiet").is_some()
+            if ok.is_some() || no.is_some() {
+                let _ = b.awaited.try_remove(i)
+                return b.tell_call(to, ask, if no is .Some(why) { .Err(Wrong { why }) } else { .Ok(ok ?? "") })
+            }
+            if !is_last { b.awaited[i].what = .Message { heard }; return }
+            let _ = b.awaited.try_remove(i)
+            b.tell_call(to, ask, if heard { .Ok("") } else { .Err(Wrong { why: NOBODY_THERE }) })
+        }
+        .Scripts { all, wrong } => {
+            if no is .Some(why) { wrong = why } else { all.push("{\"frameId\":${b.frame_number(number)},\"documentId\":\"$number\",\"result\":${ok ?? "null"}}") }
+            if !is_last { b.awaited[i].what = .Scripts { all, wrong }; return }
+            let _ = b.awaited.try_remove(i)
+            b.tell_call(to, ask, if all.is_empty() && wrong != "" { .Err(Wrong { why: wrong }) } else { .Ok("[${std.text.join(all, ",")}]") })
+        }
+        .Request { id, phase, word } => {
+            let word = if ok.is_some() { verdict_of(p.part("ok"), word) } else { word }
+            if !is_last { b.awaited[i].what = .Request { id, phase, word }; return }
+            let _ = b.awaited.try_remove(i)
+            let _ = b.net.give_word(id, phase, move word)
+        }
+    }
+}
+
+/// What a listener of `webRequest` wants to become of the request: https://developer.chrome.com/docs/extensions/reference/api/webRequest#type-BlockingResponse
+priv fn verdict_of(p: Params, old: net.Word) -> net.Word {
+    if p.flag("cancel") || old is .Fail { return .Fail }
+    if p.text("redirectUrl") is .Some(to) { return .Change { url: .Some(to), method: .None, headers: .None, cookies: .None, body: .None } }
+    if p.all.get_view("requestHeaders").is_some() { let all = p.headers("requestHeaders")
+        return .Change { url: .None, method: .None, headers: .Some(all), cookies: .None, body: .None } }
+    if p.all.get_view("responseHeaders").is_some() { let all = p.headers("responseHeaders")
+        return .Answer { status: .None, reason: .None, headers: .Some(all), body: .None } }
+    old.clone()
+}
+
+priv fn Params.headers(p: Params, name: str) -> Vec<(str, str)> {
+    let all = p.part(name)
+    let out: Vec<(str, str)> = []
+    for i in 0..all.all.len() { let h = fields_at(all.all, i); out.push((h.text("name") ?? "", h.text("value") ?? "")) }
+    out
+}
+
+/// A picture of a tab is there, for the extension that wanted it. Answers whether one did.
+fn Browser.give_shot(mut b: Browser, run: u32, text: str, data: Vec<u8>, failed: bool) -> bool {
+    let i = b.extension_shots.find_index({ x => x.0 == run }) ?? return false
+    let (_, number, ask) = b.extension_shots[i]
+    let _ = b.extension_shots.try_remove(i)
+    b.tell_call(number, ask, if failed { .Err(Wrong { why: text.clone() }) } else { .Ok(quoted("data:image/png;base64,${std.enc.base64_str(data, .Standard)}")) })
+    true
+}
+
+/// One end of a connection is gone. The other one hears it if nobody is left.
+fn Browser.leave_port(mut b: Browser, k: u64, id: str, number: u32) {
+    let i = b.extension_ports.find_index({ x => x.id == id && (x.from == number || x.to.contains(number)) }) ?? return
+    b.extension_ports[i].to.retain({ n => n != number })
+    let (from, to) = (b.extension_ports[i].from, b.extension_ports[i].to.clone())
+    if from != number && !to.is_empty() { return }
+    let _ = b.extension_ports.try_remove(i)
+    if from != number { to = [from] }
+    for n in to { b.tell_extension(k, n, "port", "${quoted(id)},\"end\"") }
+}
+
+// --- What it keeps ------------------------------------------------------------------------------
+
+fn Browser.kept_at_place(b: Browser, id: str) -> str { "${b.extensions_at()}/${file_name(id)}.kept" }
+
+priv fn Browser.read_kept(mut b: Browser, k: u64) needs { Machine } {
+    if b.extensions[k].kept.is_some() { return }
+    let out: Map<str, str> = Map.new()
+    let data = unlocked(std.sys.Fs.read(b.kept_at_place(b.extensions[k].id)) ?? [], b.profile.key)
+    for (key, value) in pairs_in(parsed(std.text.from_utf8_lossy(data))) { out.insert(key.clone(), value.clone()) }
+    b.extensions[k].kept = .Some(out)
+}
+
+/// Writes what changed, with the rest of the profile.
+fn Browser.save_extensions(mut b: Browser) needs { Machine } {
+    for k in 0..b.extensions.len() {
+        if !std.mem.replace(mut b.extensions[k].has_changed, false) { continue }
+        let parts: Vec<str> = []
+        if b.extensions[k].kept is .Some(all) { for key in all.keys() { if !key.starts_with("session ") { parts.push("${quoted(key)}:${all.get_cloned(key) ?? "null"}") } } }
+        b.keep(b.kept_at_place(b.extensions[k].id), locked(std.bytes.of_str("{${std.text.join(parts, ",")}}"), b.profile.key))
+    }
+}

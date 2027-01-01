@@ -1,0 +1,308 @@
+/// What extensions hear of, and what they have in which page. Nothing here costs anything while there are none.
+namespace hemo
+
+/// A tab as it was the last time that somebody told extensions.
+struct TabSeen { id: u32, window: u32, index: u64, url: str, title: str, loads: bool, is_active: bool }
+
+/// An extension asks the user for more than it has.
+pub struct ExtensionRequest { id: str, pub name: str, pub wants: Vec<str>, may: Vec<str>, hosts: Vec<str>, page: u32, ask: u32 }
+
+/// Tells one page of an extension that something happened. `given`: the arguments of the listeners, as JSON.
+fn Browser.tell_extension(mut b: Browser, k: u64, number: u32, on: str, given: str, re: u32 = 0) {
+    let text = "{\"e\":${quoted(b.extensions[k].id)},\"on\":${quoted(on)},\"with\":[$given]${if re != 0 { ",\"re\":$re" } else { "" }}}"
+    if b.page(number) is .Some(i) { b.pages[i].send(.Told { id: 0, text }) }
+}
+
+/// Tells all pages of it that listen to that.
+fn Browser.fire(mut b: Browser, k: u64, on: str, given: str) { for n in [x.0 for x in b.extensions[k].listens if x.1 == on] { b.tell_extension(k, n, on, given) } }
+
+// --- What they have in a page -------------------------------------------------------------------
+
+/// `Opening.worlds`: what extensions have in this page from the start.
+fn Browser.worlds_for(mut b: Browser, number: u32, address: str, is_top: bool) -> str needs { Machine } {
+    if b.extensions.is_empty() || b.is_private() { return "" }
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => return "" }
+    let out: Vec<str> = []
+    for k in 0..b.extensions.len() {
+        if !b.extensions[k].is_on { continue }
+        let is_own = u.origin() == b.extensions[k].base
+        if !is_own && !(u.scheme is "http" | "https" | "file") { continue }
+        let (scripts, css): (Vec<str>, Vec<str>) = ([], [])
+        if !is_own {
+            for s in b.extensions[k].scripts.clone() {
+                if !s.is_for(u, is_top) { continue }
+                let code = [quoted(b.extensions[k].file(f) ?? "") for f in s.files]
+                scripts.push("{\"at\":\"${s.at}\",\"main\":${s.main},\"code\":[${std.text.join(code, ",")}]}")
+                for f in s.css { css.push(quoted(b.extensions[k].file(f) ?? "")) }
+            }
+            if scripts.is_empty() && css.is_empty() { continue }
+        }
+        b.extensions[k].pages.retain({ x => x.0 != number })
+        b.extensions[k].pages.push((number, is_own))
+        out.push(b.extensions[k].world(is_own, b.languages[0], std.text.join(scripts, ","), std.text.join(css, ",")))
+    }
+    if out.is_empty() { "" } else { "[${std.text.join(out, ",")}]" }
+}
+
+/// What `script/extension.blood` takes for one.
+fn Extension.world(e: Extension, is_own: bool, language: str, scripts: str, css: str) -> str {
+    let may = [quoted(x) for x in e.may]
+    let about = "{\"id\":${quoted(e.id)},\"base\":${quoted(e.base)},\"own\":$is_own,\"manifest\":${e.manifest},\"words\":[${std.text.join(e.words, ",")}],\"can\":[${std.text.join(may, ",")}],\"lang\":${quoted(language)}}"
+    "{\"id\":${quoted(e.id)},\"own\":$is_own,\"about\":${quoted(about)},\"css\":[$css],\"scripts\":[$scripts]}"
+}
+
+/// Its background is there, or its listener for that: it hears once why it began.
+fn Browser.tell_arrival(mut b: Browser, k: u64) {
+    let why = b.extensions[k].came.clone()
+    let on = if why == "start" { "runtime.onStartup" } else { "runtime.onInstalled" }
+    if why == "" || !b.extensions[k].listens.any({ x => x.1 == on }) { return }
+    b.extensions[k].came = ""
+    b.fire(k, on, if why == "start" { "" } else { "{\"reason\":${quoted(why)}}" })
+}
+
+// --- In the loop --------------------------------------------------------------------------------
+
+/// Looks for what happened: pages that are gone, tabs that changed, and alarms.
+fn Browser.tend_extensions(mut b: Browser) needs { Machine } {
+    if b.extensions.is_empty() { return }
+    let now = std.sys.Clock.now()
+    for k in 0..b.extensions.len() {
+        let gone: Vec<u32> = [x.0 for x in b.extensions[k].pages if b.page(x.0).is_none()]
+        if !gone.is_empty() {
+            b.extensions[k].pages.retain({ x => !gone.contains(x.0) })
+            b.extensions[k].listens.retain({ x => !gone.contains(x.0) })
+            let cut_off: Vec<str> = [p.id.clone() for p in b.extension_ports if p.whose == b.extensions[k].id && (gone.contains(p.from) || p.to.any({ n => gone.contains(n) }))]
+            for id in cut_off { for n in gone { b.leave_port(k, id, n) } }
+            b.watch_requests()
+        }
+        for i in 0..b.extensions[k].alarms.len() {
+            let a = b.extensions[k].alarms[i].clone()
+            if a.at > now { continue }
+            b.extensions[k].alarms[i].at = if a.every > 0 { std.num.max(a.at + a.every, now) } else { std.u64.MAX }
+            b.fire(k, "alarms.onAlarm", "{\"name\":${quoted(a.name)},\"scheduledTime\":${std.sys.Clock.wall().ns / 1_000_000}}")
+        }
+        b.extensions[k].alarms.retain({ a => a.at != std.u64.MAX })
+    }
+    // Whoever waits for a page that is gone, or for too long, hears that nothing comes.
+    for (id, left, due) in [(x.id, x.left.clone(), x.due) for x in b.awaited] { for n in left { if due <= now || b.page(n).is_none() { b.hear_answer(n, id, Params { all: std.json.Value.Null }) } } }
+    b.look_at_tabs()
+}
+
+/// When that has to be next, at the latest.
+fn Browser.next_of_extensions(b: Browser) -> u64 {
+    let out = std.u64.MAX
+    for e in b.extensions { for a in e.alarms { out = std.num.min(out, a.at) } }
+    for x in b.awaited { out = std.num.min(out, x.due) }
+    out
+}
+
+/// Tells extensions what is different with the tabs since the last time.
+fn Browser.look_at_tabs(mut b: Browser) {
+    let now: Vec<TabSeen> = []
+    for t in 0..b.tabs.len() {
+        if !b.is_for_extensions(t) { continue }
+        let x: view Tab = b.tabs[t]
+        now.push(TabSeen { id: x.id, window: x.window, index: b.strip(x.window).index_of(x.id) ?? 0, url: x.url.clone(), title: x.name(), loads: x.loading || x.going.is_some(), is_active: b.active_in(x.window) == x.id })
+    }
+    let front = b.front_of_tabs()
+    let before = std.mem.replace(mut b.tabs_seen, now.clone())
+    let was_front = std.mem.replace(mut b.front_seen, front)
+    for k in 0..b.extensions.len() {
+        if !b.extensions[k].listens.any({ x => x.1.starts_with("tabs.") || x.1.starts_with("windows.") }) { continue }
+        for w in now { if !before.any({ x => x.window == w.window }) && now.find({ x => x.window == w.window }) is .Some(first) && first.id == w.id { b.fire(k, "windows.onCreated", "{\"id\":${w.window},\"focused\":${w.window == front},\"type\":\"normal\"}") } }
+        for x in now {
+            let t = b.tab(x.id) ?? continue
+            let .Some(o) = before.find({ o => o.id == x.id }) else {
+                b.fire(k, "tabs.onCreated", b.tab_text(k, t))
+                if x.is_active { b.fire(k, "tabs.onActivated", "{\"tabId\":${x.id},\"windowId\":${x.window}}") }
+                continue
+            }
+            let changes: Vec<str> = []
+            let may = b.tab_text(k, t).contains("\"url\":")
+            if x.loads != o.loads { changes.push("\"status\":\"${if x.loads { "loading" } else { "complete" }}\"") }
+            if may && x.url != o.url { changes.push("\"url\":${quoted(x.url)}") }
+            if may && x.title != o.title { changes.push("\"title\":${quoted(x.title)}") }
+            if !changes.is_empty() { b.fire(k, "tabs.onUpdated", "${x.id},{${std.text.join(changes, ",")}},${b.tab_text(k, t)}") }
+            if x.window != o.window {
+                b.fire(k, "tabs.onDetached", "${x.id},{\"oldWindowId\":${o.window},\"oldPosition\":${o.index}}")
+                b.fire(k, "tabs.onAttached", "${x.id},{\"newWindowId\":${x.window},\"newPosition\":${x.index}}")
+            } else if x.index != o.index && before.len() == now.len() { b.fire(k, "tabs.onMoved", "${x.id},{\"windowId\":${x.window},\"fromIndex\":${o.index},\"toIndex\":${x.index}}") }
+            if x.is_active && !o.is_active {
+                b.fire(k, "tabs.onActivated", "{\"tabId\":${x.id},\"windowId\":${x.window}}")
+                b.fire(k, "tabs.onHighlighted", "{\"tabIds\":[${x.id}],\"windowId\":${x.window}}")
+            }
+        }
+        for o in before {
+            let is_last = !now.any({ x => x.window == o.window })
+            if !now.any({ x => x.id == o.id }) { b.fire(k, "tabs.onRemoved", "${o.id},{\"windowId\":${o.window},\"isWindowClosing\":$is_last}") }
+            if is_last && before.find({ x => x.window == o.window }) is .Some(first) && first.id == o.id { b.fire(k, "windows.onRemoved", "${o.window}") }
+        }
+        if front != was_front { b.fire(k, "windows.onFocusChanged", "$front") }
+    }
+    // What the user let it do there holds only as long as the tab is at that site.
+    for k in 0..b.extensions.len() { if !b.extensions[k].lent.is_empty() {
+        let at = [(x.id, joined_site(x.url)) for x in now]
+        b.extensions[k].lent.retain({ l => at.contains(l) })
+    } }
+}
+
+/// `webNavigation`: what happened to a page on its way.
+fn Browser.tell_way(mut b: Browser, number: u32, address: str, what: str, error: str = "") needs { std.sys.Clock } {
+    let on = "webNavigation.$what"
+    if !b.extensions.any({ e => e.listens.any({ x => x.1 == on }) }) { return }
+    let (_, tab) = b.top_of(number) ?? return
+    let t = b.tab(tab) ?? return
+    if !b.is_for_extensions(t) || b.page(number) is .Some(i) && b.pages[i].kind is .Worker { return }
+    let to = if address != "" { address.clone() } else { b.url_of_page(number) }
+    let above = if b.page(number) is .Some(i) && b.pages[i].role is .Child(around) { "${b.frame_number(around)}" } else { "-1" }
+    let more = if error != "" { ",\"error\":${quoted(error)}" } else if what is "onCommitted" | "onHistoryStateUpdated" | "onReferenceFragmentUpdated" { ",\"transitionType\":\"link\",\"transitionQualifiers\":[]" } else { "" }
+    let text = "{\"tabId\":$tab,\"frameId\":${b.frame_number(number)},\"parentFrameId\":$above,\"processId\":$number,\"documentId\":\"$number\",\"url\":${quoted(to)},\"timeStamp\":${std.sys.Clock.wall().ns / 1_000_000}$more}"
+    for k in 0..b.extensions.len() { b.fire(k, on, text) }
+}
+
+// --- Requests -----------------------------------------------------------------------------------
+
+/// Has the network tell what goes on there as long as an extension listens to that, and hold what somebody wants to change.
+fn Browser.watch_requests(mut b: Browser) {
+    if b.is_watched { return }
+    let (on, holds, bodies) = (false, 0u32, false)
+    for e in b.extensions { for (_, name, how) in e.listens {
+        if !name.starts_with("webRequest.") { continue }
+        on = true
+        bodies = bodies || how.contains("requestBody")
+        if how.contains("locking") && e.may.contains("webRequestBlocking") { holds |= if name == "webRequest.onHeadersReceived" { net.HOLD_ANSWERED } else if name is "webRequest.onBeforeRequest" | "webRequest.onBeforeSendHeaders" { net.HOLD_SENT } else { 0 } }
+    } }
+    if on || b.hears_requests { b.net.watch(on, holds, if bodies { MOST_BODY } else { 0 }, 0, MOST_BODY * 4) }
+    b.hears_requests = on
+}
+
+/// So much of what a page sends an extension can see.
+priv const MOST_BODY: u64 = 1024 * 1024
+
+/// Tells extensions of a request.
+fn Browser.tell_request(mut b: Browser, s: net.Sighting) needs { Machine } {
+    let phase = s.phase()
+    let tab = b.tab_with(s.page)
+    let is_told = b.tab(tab) is .None || b.tab(tab) is .Some(t) && b.is_for_extensions(t)
+    let own = if b.page(s.page) is .Some(i) { b.pages[i].origin.clone() } else { "" }
+    let w: view net.Wish = s.wish
+    if !is_told || w.is_preflight || b.extensions.any({ e => e.base == own }) || url.is_extension(scheme_of(w.url)) { let _ = phase != 0 && b.net.give_word(s.id, phase, .Go); return }
+    let frame = b.frame_number(s.page)
+    let kind = if w.is_document { if w.is_frame { "sub_frame" } else { "main_frame" } } else { match w.purpose { .Document => "sub_frame", .Script => "script", .Style => "stylesheet", .Image => "image", .Font => "font", .Media | .Track => "media", .Fetch | .Json | .Text => "xmlhttprequest", .Other => "other" } }
+    let common = "\"requestId\":\"${s.id}\",\"url\":${quoted(w.url)},\"method\":${quoted(w.method)},\"tabId\":${if tab == 0 { "-1" } else { "$tab" }},\"frameId\":$frame,\"parentFrameId\":${if frame == 0 { "-1" } else { "0" }},\"type\":\"$kind\",\"timeStamp\":${s.time}${if own != "" && own != "null" { ",\"initiator\":${quoted(own)},\"originUrl\":${quoted(b.url_of_page(s.page))},\"documentUrl\":${quoted(b.url_of_page(s.page))}" } else { "" }}"
+    let told: Option<net.Told> = match s.what { .Answered(t) | .Ended(t) => .Some(t.clone()), _ => .None }
+    let answer = if told is .Some(t) { ",\"statusCode\":${t.status},\"statusLine\":${quoted("HTTP/1.1 ${t.status} ${t.reason}")},\"fromCache\":${t.from_cache},\"responseHeaders\":[${headers_text(t.headers)}]" } else { "" }
+    let leads = if told is .Some(t) && http.is_redirect(t.status) { if t.headers.find({ h => h.0.eq_ignore_ascii_case("location") }) is .Some(l) { l.1.clone() } else { "" } } else { "" }
+    let all: Vec<(str, str)> = match s.what {
+        .Sent => {
+            let body = if w.size is .Some(_) && b.net.body_of(s.id, true) is .Some(data) { ",\"requestBody\":{\"raw\":[{\"bytes\":\"${std.enc.base64_str(data, .Standard)}\"}]}" } else { "" }
+            let sent = ",\"requestHeaders\":[${headers_text(w.headers)}]"
+            // Those that came because of a redirect began before.
+            [("onBeforeRequest", body), ("onBeforeSendHeaders", sent.clone()), ("onSendHeaders", sent)]
+        }
+        .Answered(_) => if leads != "" { [("onHeadersReceived", answer.clone()), ("onBeforeRedirect", "$answer,\"redirectUrl\":${quoted(if (try url.parse(leads, (try url.parse(w.url, .None)).ok())) is .Ok(u) { u.text() } else { leads })}")] } else { [("onHeadersReceived", answer.clone()), ("onResponseStarted", answer)] }
+        .Ended(_) => if leads != "" { [] } else { [("onCompleted", answer)] }
+        .Failed(why) => [("onErrorOccurred", ",\"error\":${quoted("net::ERR_FAILED $why")}")]
+        .Login(_) => []
+    }
+    let asked: Vec<(u64, u32, str, str)> = []
+    for (name, more) in all {
+        let on = "webRequest.$name"
+        for k in 0..b.extensions.len() {
+            if !b.extensions[k].listens.any({ x => x.1 == on }) || !b.extensions[k].may_at(w.url) { continue }
+            for (n, how) in [(x.0, x.2.clone()) for x in b.extensions[k].listens if x.1 == on] {
+                if how.contains("locking") && phase != 0 && b.extensions[k].may.contains("webRequestBlocking") { asked.push((k, n, on.clone(), "{$common$more}")) } else { b.tell_extension(k, n, on, "{$common$more}") }
+            }
+        }
+    }
+    if asked.is_empty() { let _ = phase != 0 && b.net.give_word(s.id, phase, .Go); return }
+    let id = b.take_number()
+    b.awaited.push(Awaited { id, left: [x.1 for x in asked], due: std.sys.Clock.now() + PATIENCE_FOR_WORDS, what: .Request { id: s.id, phase, word: .Go } })
+    for (k, n, on, text) in asked { b.tell_extension(k, n, on, text, id) }
+}
+
+priv fn headers_text(all: Vec<(str, str)>) -> str { std.text.join(["{\"name\":${quoted(h.0)},\"value\":${quoted(h.1)}}" for h in all], ",") }
+
+// --- The user -----------------------------------------------------------------------------------
+
+/// One of them, for the window: its name, what its button says and shows, and whether it has one.
+pub struct ExtensionButton { pub id: str, pub name: str, pub title: str, pub badge: str, pub icon: str, pub has_popup: bool, pub is_off: bool }
+
+/// How its button looks in a tab.
+fn Extension.face(e: Extension, tab: u32, what: str) -> str {
+    for at in [tab, 0] { if e.faces.find({ f => f.0 == at && f.1 == what }) is .Some(f) { return f.2.clone() } }
+    ""
+}
+
+pub fn Browser.extension_buttons(b: Browser, tab: u32) -> Vec<ExtensionButton> {
+    [ExtensionButton {
+        id: e.id.clone(), name: e.name.clone(), title: if unquoted(e.face(tab, "Title")) == "" { e.name.clone() } else { one_line(cut(unquoted(e.face(tab, "Title")), 100)) }, badge: one_line(cut(unquoted(e.face(tab, "BadgeText")), 6)),
+        icon: e.icon.clone(), has_popup: unquoted(e.face(tab, "Popup")) != "", is_off: e.face(tab, "Off") != "",
+    } for e in b.extensions if e.is_on]
+}
+
+/// The user clicks on it, which lets it work in this tab. Its popup opens, or its background hears of that.
+pub fn Browser.call_extension(mut b: Browser, id: str) needs { Machine } {
+    let (k, tab) = (b.extension(id) ?? return, b.active_in(b.front_of_tabs()))
+    let t = b.tab(tab) ?? return
+    let site = joined_site(b.tabs[t].url)
+    if site != "" && b.extensions[k].may.contains("activeTab") && !b.extensions[k].lent.contains((tab, site.clone())) { b.extensions[k].lent.push((tab, site)) }
+    let popup = unquoted(b.extensions[k].face(tab, "Popup"))
+    if popup == "" { return b.fire(k, "action.onClicked", "${b.tab_text(k, t)},{\"modifiers\":[],\"button\":0}") }
+    let window = b.add_front(.Some(POPUP))
+    b.fronts[b.front_at(window)].is_popup = true
+    let _ = b.open_tab(if popup.starts_with(b.extensions[k].base) { popup } else { "${b.extensions[k].base}/$popup" }, true, 0, 0, window)
+}
+
+/// How large that is until it says so.
+priv const POPUP: (f32, f32) = (400.0, 560.0)
+
+/// Opens the page with its settings.
+fn Browser.open_options(mut b: Browser, k: u64) needs { Machine } { if b.extensions[k].options != "" { let _ = b.open_tab("${b.extensions[k].base}/${b.extensions[k].options}", true) } }
+pub fn Browser.open_extension_options(mut b: Browser, id: str) needs { Machine } { if b.extension(id) is .Some(k) { b.open_options(k) } }
+
+/// What the user says to an extension that wants more.
+pub fn Browser.answer_request(mut b: Browser, may: bool) needs { Machine } {
+    let .Some(r) = std.mem.replace(mut b.request, .None) else { return }
+    b.news.push(.Tabs)
+    if may && b.extension(r.id) is .Some(k) {
+        b.extensions[k].may.append_move(r.may.clone())
+        b.extensions[k].hosts.append_move(r.hosts.clone())
+        b.house_extensions()
+        b.keep_list()
+        b.fire(k, "permissions.onAdded", "{\"permissions\":[${std.text.join([quoted(x) for x in r.may], ",")}],\"origins\":[${std.text.join([quoted(x) for x in r.hosts], ",")}]}")
+    }
+    b.tell_call(r.page, r.ask, .Ok("$may"))
+}
+
+/// The lines that extensions have in the menu of a page: which one it is of, what it calls that, and the text.
+pub fn Browser.extension_lines(b: Browser, m: page.Menu) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for e in b.extensions {
+        for (id, text) in e.menus {
+            let p = Params { all: std.json.Value.parse(text) ?? continue }
+            let on = p.texts("contexts")
+            if on.is_empty() { on.push("page") }
+            let fits = on.any({ c => match c { "all" => true, "page" => m.link == "" && m.image == "" && m.selected == "" && !m.editable, "link" => m.link != "", "image" => m.image != "", "selection" => m.selected != "", "editable" => m.editable, "video" | "audio" => m.film != "", _ => false } })
+            if fits && p.text("visible") != .Some("false") && p.text("type") != .Some("separator") { out.push((e.id.clone(), id.clone(), one_line(cut((p.text("title") ?? "").replace("%s", cut(m.selected, 30)), 60)))) }
+        }
+    }
+    out
+}
+
+/// The user chose one of these.
+pub fn Browser.choose_line(mut b: Browser, id: str, line: str, m: page.Menu) {
+    let (k, t) = (b.extension(id) ?? return, b.tab(b.active_in(b.front_of_tabs())) ?? return)
+    let parts: Vec<str> = ["\"menuItemId\":${quoted(line)},\"editable\":${m.editable},\"frameId\":0,\"pageUrl\":${quoted(b.tabs[t].url)}"]
+    for (name, text) in [("linkUrl", m.link.clone()), ("srcUrl", if m.image != "" { m.image.clone() } else { m.film.clone() }), ("selectionText", m.selected.clone())] { if text != "" { parts.push("\"$name\":${quoted(text)}") } }
+    b.fire(k, "menus.onClicked", "{${std.text.join(parts, ",")}},${b.tab_text(k, t)}")
+}
+
+/// The user clicked on a notification of an extension, or it is gone. Answers whether it was one.
+fn Browser.follow_note(mut b: Browser, mark: u32, what: str) -> bool {
+    let i = b.extension_notes.find_index({ x => x.0 == mark }) ?? return false
+    let (_, id, name) = b.extension_notes[i].clone()
+    if b.extension(id) is .Some(k) { b.fire(k, if what.starts_with("click") { "notifications.onClicked" } else { "notifications.onClosed" }, quoted(name)) }
+    if !what.starts_with("click") { let _ = b.extension_notes.try_remove(i) }
+    true
+}
