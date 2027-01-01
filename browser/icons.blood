@@ -1,0 +1,215 @@
+/// The small pictures of websites for bookmarks whose website nobody opened here yet: those in the file of an import, and for a bookmark that shows without one, what its website has. That one
+/// is asked once, over an encrypted connection, as somebody who has no cookies there, and nobody else is. No picture is read in this process: a page that is nobody's does that, as for tabs.
+namespace hemo
+
+/// How far it is with the one that is its turn: the file of an import, `/favicon.ico`, the page that may name another one, and that one.
+@derive(Copy, Eq)
+priv enum IconStep { File, Usual, Page, Named }
+
+struct Icons {
+    /// The sites in line, with their picture if it came along, and all that were.
+    waits: Vec<(str, Vec<u8>)> = []
+    known: Vec<str> = []
+    /// The one that is its turn, or "", what the network calls its request and whose that is to it, what came, and from where.
+    site: str = ""
+    /// It answered something. Otherwise we may just have no network, and ask again after the next start.
+    has_answered: bool = false
+    step: IconStep = .File
+    asks: u32 = 0
+    user: u32 = 0
+    data: Vec<u8> = []
+    from: str = ""
+    /// The page that reads pictures, or 0.
+    painter: u32 = 0
+    due: u64 = std.u64.MAX
+    /// Windows hear of new ones now and then, not of each.
+    has_new: bool = false
+    told_at: u64 = 0
+}
+
+/// A start is for what the user wants to see. Later it goes on at once.
+priv const AFTER_START: u64 = 3 * SECOND
+priv const ICON_TIME: u64 = 6 * SECOND
+priv const PAINTER_STAYS: u64 = 10 * SECOND
+/// What is kept of a site without one, so that it isn't asked at each start: this word and the day.
+priv const NO_ICON: str = "none"
+priv const ASKS_AGAIN: i64 = 30
+/// As many sites in line as a large collection has.
+priv const MOST_WAIT: u64 = 10_000
+
+/// The user sees bookmarks without an icon: these addresses.
+pub fn Browser.want_icons(mut b: Browser, all: [str]) needs { Machine } {
+    if !b.may_keep() || !b.has_on("bookmark-icons") { return }
+    for address in all {
+        let site = site_of(address)
+        // Without encryption others on the way would see which bookmarks somebody has.
+        if !site.starts_with("https://") || b.icons.known.contains(site) || b.icons.waits.len() >= MOST_WAIT { continue }
+        b.icons.known.push(site.clone())
+        if b.profile.has_looked(site, wall_seconds() / 86_400) { continue }
+        b.icons.waits.push((site, []))
+    }
+    b.begin_icons()
+}
+
+/// Those that an import brought along, for the sites that have none here.
+fn Browser.take_icons(mut b: Browser, move all: Vec<(str, Vec<u8>)>) -> u64 needs { Machine } {
+    let (count, seen): (u64, Set<str>) = (0, Set.new())
+    if b.profile.folder == "" { return 0 }
+    for (address, data) in move all {
+        let site = site_of(address)
+        if !site.starts_with("http") || b.icons.waits.len() >= MOST_WAIT || b.profile.icon(site) != "" || !seen.insert(site.clone()) { continue }
+        b.icons.known.push(site.clone())
+        b.icons.waits.push((site, data))
+        count += 1
+    }
+    b.begin_icons()
+    count
+}
+
+priv fn Browser.begin_icons(mut b: Browser) needs { std.sys.Clock } {
+    if b.icons.site == "" && !b.icons.waits.is_empty() { b.icons.due = std.num.min(b.icons.due, std.sys.Clock.now() + if b.icons.told_at == 0 { AFTER_START } else { 0 }) }
+}
+
+fn Browser.next_icon(b: Browser) -> u64 { b.icons.due }
+
+fn Browser.tend_icons(mut b: Browser, now: u64) needs { Machine } {
+    if now < b.icons.due { return }
+    b.icons.due = std.u64.MAX
+    if b.icons.site != "" { return b.miss_icon() }
+    if b.icons.has_new && (b.icons.waits.is_empty() || now > b.icons.told_at + SECOND) {
+        b.icons.has_new = false
+        b.icons.told_at = now
+        b.kept_at += 1
+        b.news.push(.Tabs)
+    }
+    if move b.icons.waits.try_remove(0) is .Some((site, data)) {
+        b.icons.site = site
+        b.icons.has_answered = false
+        if data.is_empty() { b.ask_icon(.Usual, "${b.icons.site}/favicon.ico") } else { b.icons.step = .File; b.paint_icon(data) }
+    } else if b.icons.painter != 0 {
+        if b.icons.step != .File || now > b.icons.told_at + PAINTER_STAYS { b.end_icons() } else { b.icons.due = b.icons.told_at + PAINTER_STAYS + 1 }
+    }
+}
+
+/// Nobody needs the page now, nor what those websites gave us to remember.
+priv fn Browser.end_icons(mut b: Browser) needs { Machine } {
+    b.drop_page(std.mem.replace(mut b.icons.painter, 0))
+    if b.icons.user != 0 { b.net.drop_user(b.icons.user) }
+}
+
+priv fn Browser.ask_icon(mut b: Browser, step: IconStep, address: str) needs { Machine } {
+    if b.icons.user == 0 { b.icons.user = b.take_number() }
+    b.icons.step = step
+    b.icons.data = []
+    b.icons.from = address.clone()
+    b.icons.asks = b.take_number()
+    b.icons.due = std.sys.Clock.now() + ICON_TIME
+    b.net.navigate(b.icons.asks, .None, typed(address), net.Who { user: b.icons.user })
+}
+
+/// Something of an answer.
+fn Browser.hear_small(mut b: Browser, move m: page.In) needs { Machine } {
+    match move m {
+        .Head(h) => {
+            b.icons.has_answered = true
+            if h.status != 200 || !h.url.starts_with("https://") { b.miss_icon() } else { b.icons.from = h.url.clone() }
+        }
+        .Body { data, done, .. } => {
+            b.icons.data.append_move(data)
+            let is_full = b.icons.data.len() > MAX_ICON
+            if is_full && b.icons.step != .Page { return b.miss_icon() }
+            if !done && !is_full { return }
+            b.leave_small()
+            let all = std.mem.take(mut b.icons.data)
+            if b.icons.step != .Page { return b.paint_icon(all) }
+            // What a page names stands at its start.
+            let address = icon_named(std.text.from_utf8_lossy(all), b.icons.from)
+            if address.starts_with("https://") && address.len() < 4000 { b.ask_icon(.Named, address) } else if address.starts_with("data:") && (try { url.data(url.parse(address, .None)?)? }) is .Ok(x) { b.icons.step = .Named; b.paint_icon(x.1.clone()) } else { b.miss_icon() }
+        }
+        .Failed { .. } => b.miss_icon()
+        _ => {}
+    }
+}
+
+priv fn Browser.leave_small(mut b: Browser) { if b.icons.asks != 0 { b.net.forget(std.mem.replace(mut b.icons.asks, 0)) } }
+
+priv fn Browser.paint_icon(mut b: Browser, move data: Vec<u8>) needs { Machine } {
+    if b.page(b.icons.painter).is_none() { b.icons.painter = b.take_page(.Painter, b.plain_view(b.view())) ?? 0 }
+    let i = b.page(b.icons.painter) ?? return b.miss_icon()
+    b.icons.due = std.sys.Clock.now() + ICON_TIME
+    b.pages[i].send(.DrawIcon(move data))
+}
+
+/// What the page that reads pictures says. Nothing else that it says counts.
+fn Browser.hear_painter(mut b: Browser, number: u32, move m: page.Out) needs { Machine } {
+    let .IconIs(pixels) = move m else { return }
+    if number != b.icons.painter || b.icons.site == "" || b.icons.asks != 0 { return }
+    if pixels.len() != (page.ICON_SIDE * page.ICON_SIDE * 4).to_u64() { return b.miss_icon() }
+    let (site, icon) = (std.mem.take(mut b.icons.site), "$RAW_ICON${std.enc.base64_str(pixels, .Standard)}")
+    if b.profile.takes_icon(site, icon) is .Some(file) { if b.profile.fresh.len() > 300 { b.profile.fresh = Map.new() }; b.profile.fresh.insert(site, icon.clone()); b.keep(file, std.bytes.of_str(icon)) }
+    b.icons.has_new = true
+    b.icons.due = std.sys.Clock.now()
+}
+
+/// That was none: on to the next place where there may be one, or to the next site.
+priv fn Browser.miss_icon(mut b: Browser) needs { Machine } {
+    b.leave_small()
+    let site = b.icons.site.clone()
+    if site == "" { return }
+    if b.icons.step == .Usual { return b.ask_icon(.Page, "$site/") }
+    b.icons.site = ""
+    b.icons.due = std.sys.Clock.now()
+    // What a file had wrong, the website may have right.
+    if b.icons.step == .File { b.icons.known.retain { x => x != site }; return }
+    if b.icons.has_answered && b.profile.icon(site) == "" { b.keep(b.profile.icon_file(site), std.bytes.of_str("$NO_ICON ${wall_seconds() / 86_400}")) }
+}
+
+/// Whether there is an icon of this site, or was none not long ago.
+fn Profile.has_looked(p: Profile, site: str, today: i64) -> bool needs { std.sys.Fs } {
+    if p.icon(site) != "" { return true }
+    let text = std.sys.Fs.read_text(p.icon_file(site)) ?? return false
+    text.starts_with("$NO_ICON ") && (std.num.parse_i64(text[NO_ICON.len() + 1..].trim()) ?? 0) + ASKS_AGAIN > today
+}
+
+/// The address of the icon that the start of a page names, or "".
+priv fn icon_named(text: str, base: str) -> str {
+    let (small, from, out) = (text.ascii_lower_str(), 0u64, "")
+    while (try small[from..].find("<link")) is .Ok(k) {
+        let at = from + k + 5
+        let end = at + (small[at..].find(">") ?? return out)
+        from = end
+        if end - at > 200_000 { continue }
+        let rel = word_of(small[at..end], small[at..end], "rel")
+        if !rel.split_whitespace().any({ x => x == "icon" || x == "apple-touch-icon" }) { continue }
+        let href = plain(word_of(small[at..end], text[at..end], "href"))
+        if href == "" || (try url.parse(base, .None)).is_err() { continue }
+        let u = url.parse(href, .Some(url.parse(base, .None) ?? continue)) catch { url.BadUrl { .. } => continue }
+        // That for a phone is better than none.
+        if rel.contains("apple") { if out == "" { out = u.text() } } else { return u.text() }
+    }
+    out
+}
+
+/// What a tag says behind `name=`. `small`: the same in lower case.
+priv fn word_of(small: view str, tag: view str, name: str) -> str {
+    let from: u64 = 0
+    while (try small[from..].find(name)) is .Ok(k) {
+        let i = from + k
+        from = i + name.len()
+        if i == 0 || small.byte(i - 1) > ' ' && small.byte(i - 1) != '"' && small.byte(i - 1) != '\'' { continue }
+        let rest = tag[from..].trim_start()
+        if !rest.starts_with("=") { continue }
+        let rest = rest[1..].trim_start()
+        let quote = if rest.starts_with("\"") { "\"" } else if rest.starts_with("'") { "'" } else { "" }
+        if quote == "" { return rest.split_whitespace().get_cloned(0) ?? "" }
+        return rest[1..1 + (rest[1..].find(quote) ?? return "")].trim().clone()
+    }
+    ""
+}
+
+test "the icon that a page names" {
+    for (text, want) in [
+        ("<link rel=icon href=/a.png>", "https://a.example/a.png"), ("<LINK HREF='b.ico?x=1&amp;y=2' REL=\"Shortcut Icon\">", "https://a.example/de/b.ico?x=1&y=2"), ("<link rel=\"apple-touch-icon\" href=\"/t.png\"><link rel=\"icon\" href=\"//c.example/c.svg\">", "https://c.example/c.svg"),
+        ("<link rel=\"apple-touch-icon\" href=\"/t.png\"><link rel=stylesheet href=icon.css>", "https://a.example/t.png"), ("<link rel=icon data-href=/no.png>", ""), ("<link rel=icon", ""), ("<link rel=icon href=", ""), ("<link rel=icon href='/x>", ""), ("", ""), ("é<link href=\"data:image/png,x\" rel=icon>é", "data:image/png,x"),
+    ] { assert icon_named(text, "https://a.example/de/") == want }
+}

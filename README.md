@@ -52,7 +52,8 @@ Yours will differ: "Measure it yourself" below runs the same on your computer. [
 | Ads in YouTube's films | Blocked, without an extension. Shorts may still show some | Extensions can |
 | What you type in the address bar | Goes to Google as you type, unless you turn that off | Goes to Google as you type, unless you turn that off |
 | Window | One slim bar, tabs below it, everything else behind one button. Light, dark, or dark for all websites | Tabs, toolbar and side panel |
-| Your own layout | Tabs on any side or beside the address, the address above or below, bars that hide, your own buttons, colours, spacing and corners. Layouts have names, go from one to the next with a key, and can be given to others as a file | Themes, and some buttons |
+| Your own layout | Tabs on any side or beside the address, the address above or below, bars that hide, your own buttons, colours, spacing and corners. Layouts have names, go from one to the next with a key, and can be given to others as a file | Some buttons |
+| Themes | 32 of blood, 34 famous ones, four plain ones, one for the day and one for the night. Takes those of Chrome, Firefox, Visual Studio Code and Base16 from a file | From its store |
 | Search | Google | Any engine |
 | Bookmarks | A star, folders, and a bar that you can hide | A star, folders, and a bar that you can hide |
 | Tab groups | Sets of tabs with a name. The window shows one at a time, as in Safari, or all in a bar at the side | Colours for tabs in one row |
@@ -60,6 +61,7 @@ Yours will differ: "Measure it yourself" below runs the same on your computer. [
 | Private windows, passwords, passkeys, history, downloads, find, print, PDF | Yes | Yes |
 | Bookmarks and passwords from another browser | Can be taken over from a file or another browser | Yes |
 | Each website in a locked process of its own | Yes | Yes |
+| Cookies encrypted on the disk, with a key in the keyring | Yes, and what websites keep as well | Cookies |
 | Machine code made by websites' scripts | Never: safer, but slower for heavy web apps | Yes, faster |
 | Extensions, sync between devices, translation | No | Yes |
 | Films with copy protection, as on Netflix | No | Yes |
@@ -75,7 +77,7 @@ For Linux on x86-64 with glibc 2.34 or later and a processor with AVX2. Get the 
 
 **Ubuntu 22.04, Debian 12 and newer**, in the folder with the download:
 
-    sudo apt install ./bloodbrowser_0.12.0_amd64.deb
+    sudo apt install ./bloodbrowser_0.13.0_amd64.deb
 
 It is in the menu as "bloodbrowser", and `hemo` in a terminal. The same line with a newer file updates it, and `sudo apt remove bloodbrowser` takes it away. Your profile stays in both cases, in `~/.local/share/hemo`. If you had put 0.1.0 or 0.2.0 into `~/.local`, take that away first, or it goes on starting in place of this one:
 
@@ -113,6 +115,8 @@ The code that bloodbrowser had before is on the branch `old-main`, and its fulle
 - The window is drawn by the browser itself, in Blood: `ui/`. Hemoglobin's was a website of its own, with a process to run it. It is one bar with the address in the middle, tabs below it once there are two, and everything else behind one button, until somebody has it otherwise: `profile/layout.blood` and `ui/frame.blood`.
 - Tabs that you don't look at sleep: `browser/room.blood`. Hemoglobin's do so only when the memory of the computer runs short.
 - There are no developer tools.
+- Themes: `profile/themes.blood` has them as tables of eight colours each, `ui/themes.blood` makes a window of that in which everything can be read, and `ui/themes_in.blood` reads those of others. The famous ones are named after and have the colours of the works of their makers, who are in [`packaging/copyright`](packaging/copyright). None of their code is here.
+- Cookies, `localStorage` and databases of websites lie encrypted: `profile/locked.blood`. The websites of Microsoft share the cookies of a sign-in: `home_of` in `net/site.blood`.
 - Its spaces are tab groups here: `profile/spaces.blood`. The window and websites can have a size and fonts of their own: `profile/looks.blood`.
 - Films on YouTube come without ads: `adblock/films.blood`. Its answers name the ads of a film in a few fields of JSON, and those get another name on their way to the page. The [lists of uBlock Origin](https://github.com/uBlockOrigin/uAssets), which Brave builds on, showed which ones; no code or list of theirs is in here.
 - Its GitHub workflows are in `.github/workflows-off`, where GitHub doesn't run them. On a private repository they would use up paid minutes with each push. The one that makes releases runs only for a tag or when somebody presses its button.

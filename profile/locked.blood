@@ -1,0 +1,117 @@
+/// A lock on what websites know the user by: the cookies, and what scripts keep as `localStorage` and in databases, where WhatsApp has the keys of a session. Whoever gets at the files, as
+/// in a copy or on a disk from another computer, can't sign in with them: they lie sealed, and the key is in the keyring of the desktop, as for saved passwords. Each piece is sealed by itself,
+/// so a database still grows at its end. Without a keyring that is open everything stays as it was up to 0.12.0, and nobody is asked. What caches keep isn't locked: that are programs, no keys.
+namespace hemo
+
+/// The first byte of what is sealed. Something else may begin with that, too, but this key doesn't open it.
+const SEALED: u8 = 0xC5
+/// As long as this file is in a profile, there are such files: `some` beside older ones, or `all`.
+priv const LOCK: str = "locked"
+
+struct SiteLock {
+    /// The keyring is asked for the key, and pages wait for what it opens.
+    waits: bool = false
+    held: Vec<(u32, Route, u32)> = []
+    /// It stays closed. Then nobody writes over what somebody may still open.
+    is_shut: bool = false
+    /// Whether the keyring was asked in this run if it is open anyway, and is right now. Somebody else may need an answer even if it has to ask the user.
+    was_asked: bool = false
+    is_quiet: bool = false
+    is_needed: bool = false
+}
+
+fn locked(move data: Vec<u8>, key: Option<[u8; 32]>) -> Vec<u8> needs { std.sys.Random } {
+    if !data.is_empty() && key is .Some(k) && sealed(SEALED, data, k) is .Some(x) { std.bytes.Bytes.into_vec(move x) } else { data }
+}
+
+/// What was locked, or whatever it is.
+fn unlocked(data: [u8], key: Option<[u8; 32]>) -> Vec<u8> {
+    if data.len != 0 && data[0] == SEALED && key is .Some(k) && opened(data, k) is .Some(x) { std.bytes.Bytes.into_vec(move x) } else { data.to_vec() }
+}
+
+fn Profile.is_locked(p: Profile) -> bool needs { std.sys.Fs } { p.folder != "" && (std.sys.Fs.exists("${p.folder}/$LOCK") ?? false) }
+
+/// Whether a file is one of those.
+priv fn is_lockable(file: str) -> bool { file.ends_with("/cookies") || file.ends_with("/$GUESTS") || file.contains("/storage/") || file.contains("/databases/") }
+
+/// Before the first page: whether they have to wait for the key.
+fn Browser.begin_lock(mut b: Browser) needs { Machine } {
+    if !b.profile.is_locked() { return }
+    // Without a window nobody can ask the keyring.
+    b.lock.is_shut = !b.may_lock()
+    if !b.lock.is_shut {
+        b.lock.waits = true
+        b.ask_keyring()
+    }
+}
+
+priv fn Browser.may_lock(b: Browser) -> bool { std.os.linux() && b.options.window && !b.is_driven && b.profile.folder != "" }
+
+/// There is something to lock now. If the keyring is open we get a key, and if not nobody hears of it.
+fn Browser.want_lock(mut b: Browser) {
+    if b.lock.was_asked || b.lock.is_shut || b.profile.key.is_some() || !b.may_lock() { return }
+    b.lock.was_asked = true
+    if b.purse.is_asked { return }
+    b.lock.is_quiet = true
+    b.ask_keyring()
+}
+
+/// Whether the keyring shall say nothing rather than ask the user.
+pub fn Browser.asks_quietly(b: Browser) -> bool { b.lock.is_quiet }
+
+/// The keyring has answered. Answers whether others hear of it.
+fn Browser.take_lock(mut b: Browser, key: Option<[u8; 32]>) -> bool needs { Machine } {
+    let (waits, is_quiet) = (std.mem.replace(mut b.lock.waits, false), std.mem.replace(mut b.lock.is_quiet, false))
+    if key.is_some() && !b.lock.is_shut && b.profile.key.is_none() && b.may_lock() {
+        b.profile.key = key
+        if waits { b.load_cookies() } else if (try std.sys.Fs.write_atomic("${b.profile.folder}/$LOCK", "some\n")).is_ok() { b.save() } else { b.profile.key = .None }
+    } else if waits {
+        b.lock.is_shut = true
+        let words = b.lock_words()
+        b.news.push(.Notice(words))
+    }
+    for (number, r, hops) in move std.mem.take(mut b.lock.held) { if b.page(number).is_some() { b.set_off(number, move r, hops) } }
+    if !is_quiet || key.is_some() { return true }
+    b.purse.is_asked = false
+    if std.mem.replace(mut b.lock.is_needed, false) { b.ask_keyring() }
+    false
+}
+
+/// What the profile has of them, for each space that has its own.
+fn Browser.load_cookies(mut b: Browser) needs { Machine } {
+    for (id, user) in [(s.id, s.user()) for s in b.profile.spaces if s.id == 0 || s.is_apart] { for name in ["cookies", GUESTS] { b.profile.load_jar(b.net, if id == 0 { name.clone() } else { "space-$id/$name" }, user) } }
+}
+
+priv fn Profile.load_jar(mut p: Profile, network: net.Net, name: str, user: u32) needs { std.sys.Fs, std.sys.Clock } {
+    let key = p.key
+    let _ = p.read_from(name, { data => (try network.load_cookies(unlocked(data, key), user)).ok() })
+}
+
+/// Whether what shall go to this file must not.
+fn Browser.is_shut_out(b: Browser, file: str) -> bool { (b.lock.is_shut || b.lock.waits) && is_lockable(file) }
+
+/// Seals the files from before, once nobody uses them any more: the browser ends. They keep their time, which tells whose turn it is when somebody forgets the last hour.
+fn Browser.lock_all(b: Browser) needs { Machine } {
+    let .Some(key) = b.profile.key else { return }
+    let mark = "${b.profile.folder}/$LOCK"
+    if (std.sys.Fs.read_text(mark) ?? "").trim() == "all" { return }
+    for home in [b.profile.folder_of_user(s.user()) for s in b.profile.spaces if s.id == 0 || s.is_apart] {
+        for e in std.sys.Fs.list("$home/storage") ?? [] { lock_file("$home/storage/${e.name}", false, key) }
+        for o in std.sys.Fs.list("$home/databases") ?? [] { for e in std.sys.Fs.list("$home/databases/${o.name}") ?? [] { lock_file("$home/databases/${o.name}/${e.name}", true, key) } }
+    }
+    std.sys.Fs.write_atomic(mark, "all\n") ?? ()
+}
+
+priv fn lock_file(path: str, is_base: bool, key: [u8; 32]) needs { Machine } {
+    let (about, data) = (std.sys.Fs.stat(path) ?? return, std.sys.Fs.read(path) ?? return)
+    let out = if is_base { locked_pieces(data, key) } else if data.is_empty() || data[0] == SEALED { data.clone() } else { locked(data.clone(), .Some(key)) }
+    if out == data || (try std.sys.Fs.write_atomic(path, out)).is_err() { return }
+    std.sys.Fs.set_times(path, .Omit, .At { value: about.modified }) ?? ()
+}
+
+/// How that stands, as a sentence for people, or nothing where there is nothing to keep.
+pub fn Browser.lock_words(b: Browser) -> str {
+    if !b.may_lock() { "" } else if b.profile.key.is_some() { "Cookies, and what websites keep here, are encrypted on this computer. Their key is in your keyring." }
+    else if b.lock.is_shut { "Your keyring is closed, so websites don't know you now. After a new start of Hemoglobin it asks again." }
+    else if b.lock.was_asked && !b.lock.is_quiet { "There is no open keyring, so cookies, and what websites keep here, aren't encrypted. Whoever can read your files can use your sign-ins." } else { "" }
+}

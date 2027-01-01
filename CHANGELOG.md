@@ -2,6 +2,15 @@
 
 What is new in each version of bloodbrowser, the newest first. Each part begins with `## NUMBER, YEAR-MONTH-DAY`: `tools/pack.py` reads that.
 
+## 0.13.0, 2027-01-01
+
+- **Themes**, in the menu and in the settings under "Look". 32 are of blood: the red of fresh blood and the brown of old, moons, vampires and bloodstone, the blue, green and yellow blood that some animals have, and white ones for the day. Some draw a little of it on empty tabs: drops, rain, cells, veins, a heartbeat or a moon. 34 more are famous ones, such as Dracula, Nord, Gruvbox, Solarized, Catppuccin, Tokyo Night and Monokai, and White, Black, Grey and Sepia are plain.
+- **One theme for the day and one for the night.** Light, dark or as the system: with the last one the two take turns. Websites hear of dark and light as before. Whatever a theme says, words in the window can be read, and a private window looks like one under each of them.
+- **Themes from elsewhere**: "Open a file" takes those of Chrome and Firefox, packed or not, of Visual Studio Code and of Base16, and our own, which "Put it into a file" makes. Only colours are read from such a file, and a broken one changes nothing. `Shift+F8` still brings the standard look back.
+- **Bookmarks show the icons of their websites**, in the bar, in its folders, in the list and on the start page. An import takes over those that are in its file. What is missing is asked from the website itself, over an encrypted connection and without cookies, once for each website. "Fetch the icons of bookmarks" in the settings turns that off. Up to now an import threw the icons away, folders never showed any, and the bar didn't hear when one came.
+- **Who signs in to Teams or Office stays signed in there.** Their websites ask the one where you sign in from a hidden frame, and got no cookies there. Now those that belong to Microsoft share them among each other, as Microsoft asks for, and nobody else does.
+- **What websites know you by is locked**: cookies and what websites keep here, such as the keys of WhatsApp, lie encrypted on the disk, with the key in the keyring of your desktop. Whoever copies these files can't sign in with them. If the keyring is closed at a start it asks you to open it, and until then no page loads. Without a keyring all stays as it was. Older versions can't read these files: whoever goes back to one signs in again.
+
 ## 0.12.0, 2027-01-01
 
 - **The tabs go where you want them**: above the page, at the left, at the right, below it, or beside the address in one slim row. Choose it in the settings under "Layout", with a right click on a tab, or drag the tab bar by its three dots to another side of the window.
