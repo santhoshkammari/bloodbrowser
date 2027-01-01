@@ -40,6 +40,11 @@ fn Browser.hear_extension(mut b: Browser, number: u32, ask: u32, text: str) need
     let is_own = b.extensions[k].pages[at].1
     if p.all.get_view("re") is .Some(re) { return b.hear_answer(number, (re.as_u64() ?? 0).to_u32(), p) }
     let what = p.text("do") ?? ""
+    // Who speaks to a background that only begins waits for it.
+    if what is "runtime.sendMessage" | "port.open" && !b.is_awake(k) {
+        if b.extensions[k].early.len() < MOST_EARLY { b.extensions[k].early.push((number, ask, text.clone())) }
+        return
+    }
     if !is_own && !(what is "listen" | "runtime.sendMessage" | "port.open" | "port.post" | "port.close" | "storage.get" | "storage.set" | "storage.remove") { return b.tell_call(number, ask, .Err(Wrong { why: "Only pages of the extension may do this" })) }
     let space = what.split(".")[0].clone()
     if space is "cookies" | "downloads" | "notifications" | "alarms" | "webNavigation" && !b.extensions[k].may.contains(space) { return b.tell_call(number, ask, .Err(Wrong { why: "The manifest doesn't ask for \"$space\"" })) }
@@ -49,6 +54,11 @@ fn Browser.hear_extension(mut b: Browser, number: u32, ask: u32, text: str) need
         .Err(e) => b.tell_call(number, ask, .Err(e))
     }
 }
+
+priv const MOST_EARLY: u64 = 1000
+
+/// Whether its background is there, if it has one.
+fn Browser.is_awake(b: Browser, k: u64) -> bool { b.extensions[k].ground == "" || b.extensions[k].pages.any({ x => x.1 && b.tab_with(x.0) == b.extensions[k].tab }) }
 
 /// The answer to a call, as JSON.
 fn Browser.tell_call(mut b: Browser, number: u32, ask: u32, r: Result<str, Wrong>) {
@@ -88,6 +98,17 @@ priv fn Browser.place_for_extension(b: Browser, k: u64, address: str) -> str fai
 }
 
 priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str, v: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
+    match what.split(".")[0] {
+        "tabs" if what != "tabs.sendMessage" => b.do_tabs(k, number, ask, what, v)?
+        "windows" | "webNavigation" | "scripting" => b.do_windows(k, number, ask, what, v)?
+        "action" | "runtime" | "permissions" | "alarms" if what != "runtime.sendMessage" => b.do_own(k, number, ask, what, v)?
+        "cookies" | "notifications" | "menus" | "downloads" => b.do_others(k, number, ask, what, v)?
+        _ => b.do_talk(k, number, ask, what, v)?
+    }
+}
+
+/// Messages, and what it keeps.
+priv fn Browser.do_talk(mut b: Browser, k: u64, number: u32, ask: u32, what: str, v: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
     let first = fields_at(v, 0)
     match what {
         "listen" => {
@@ -97,7 +118,6 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             if text_at(v, 0) is "runtime.onInstalled" | "runtime.onStartup" { b.tell_arrival(k) }
             .Now("")
         }
-        // --- Messages
         "runtime.sendMessage" => {
             let to = [x.0 for x in b.extensions[k].pages if x.1 && x.0 != number]
             b.pass_message(k, number, ask, to, value_at(v, 0))?
@@ -125,7 +145,6 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             .Now("")
         }
         "port.close" => { b.leave_port(k, text_at(v, 0), number); .Now("") }
-        // --- What it keeps
         "storage.get" => {
             b.read_kept(k)
             let (area, names) = ("${text_at(v, 0)} ", value_at(v, 1))
@@ -166,12 +185,21 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             b.fire(k, "storage.$area.onChanged", text)
             .Now("")
         }
-        // --- Tabs and windows
+        _ => fail Wrong { why: "${cut(what, 100)} is not in this browser yet" }
+    }
+}
+
+/// Tabs.
+priv fn Browser.do_tabs(mut b: Browser, k: u64, number: u32, ask: u32, what: str, v: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
+    let first = fields_at(v, 0)
+    match what {
         "tabs.all" => .Now("[${std.text.join([b.tab_text(k, t) for t in 0..b.tabs.len() if b.is_for_extensions(t)], ",")}]")
         "tabs.getCurrent" => .Now(if b.tab(b.tab_with(number)) is .Some(t) && b.is_for_extensions(t) { b.tab_text(k, t) } else { "" })
         "tabs.create" => {
             let address = first.text("url") ?? ""
-            let id = b.open_tab(if address == "" { "about:blank" } else { b.place_for_extension(k, address)? }, first.text("active") != .Some("false"), 0, if first.number("openerTabId")? is .Some(n) { n.to_u32() } else { 0 }, if first.number("windowId")? is .Some(n) { n.to_u32() } else { b.front_of_tabs() })
+            if address != "" { address = b.place_for_extension(k, address)? } else { address = "about:blank" }
+            let (from, window) = ((first.number("openerTabId")? ?? 0.0).to_u32(), (first.number("windowId")? ?? b.front_of_tabs().to_f64()).to_u32())
+            let id = b.open_tab(address, first.text("active") != .Some("false"), 0, from, window)
             if id == 0 { fail Wrong { why: "There is no room for another tab" } }
             if first.number("index")? is .Some(n) { b.move_tab(id, n.to_u64()) }
             b.look_at_tabs()
@@ -180,7 +208,7 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
         "tabs.update" => {
             let (t, how) = (b.tab_meant(v)?, fields_at(v, 1))
             let id = b.tabs[t].id
-            if how.text("url") is .Some(address) { b.visit(id, b.place_for_extension(k, address)?) }
+            if how.text("url") is .Some(address) { let to = b.place_for_extension(k, address)?; b.visit(id, to) }
             if how.flag("active") || how.flag("highlighted") { b.select(id) }
             if how.text("muted") is .Some(on) { b.hush(id, on == "true") }
             .Now(b.tab_text(k, b.tab(id) ?? fail Wrong { why: "The tab is closed" }))
@@ -195,8 +223,8 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             b.duplicate(id)
             .Now(b.tab_text(k, b.tab(b.active_in(b.front_of_tabs())) ?? fail Wrong { why: "The tab is closed" }))
         }
-        "tabs.goBack" | "tabs.goForward" => { b.step(b.tabs[b.tab_meant(v)?].id, if what == "tabs.goBack" { -1 } else { 1 }); .Now("") }
-        "tabs.reload" => { b.reload(b.tabs[b.tab_meant(v)?].id, fields_at(v, if first.all.is_object() { 0 } else { 1 }).flag("bypassCache")); .Now("") }
+        "tabs.goBack" | "tabs.goForward" => { let t = b.tab_meant(v)?; let id = b.tabs[t].id; b.step(id, if what == "tabs.goBack" { -1 } else { 1 }); .Now("") }
+        "tabs.reload" => { let t = b.tab_meant(v)?; let id = b.tabs[t].id; b.reload(id, fields_at(v, if first.all.is_object() { 0 } else { 1 }).flag("bypassCache")); .Now("") }
         "tabs.move" => {
             let (t, how) = (b.tab_meant(v)?, fields_at(v, 1))
             let id = b.tabs[t].id
@@ -215,9 +243,18 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             b.need_access(k, t)?
             let run = b.take_number()
             b.extension_shots.push((run, number, ask))
-            b.run_as(run, "screenshot", "{\"tab\":${b.tabs[t].id}}")
+            let id = b.tabs[t].id
+            b.run_as(run, "screenshot", "{\"tab\":$id}")
             .Later
         }
+        _ => fail Wrong { why: "${cut(what, 100)} is not in this browser yet" }
+    }
+}
+
+/// Windows, frames and scripts in pages.
+priv fn Browser.do_windows(mut b: Browser, k: u64, number: u32, ask: u32, what: str, v: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
+    let first = fields_at(v, 0)
+    match what {
         "windows.all" => .Now("[${std.text.join([b.window_text(f) for f in b.fronts if !f.is_behind && !f.is_popup && !f.is_closed && f.little.is_none()], ",")}]")
         "windows.create" => {
             let list = first.list("url")
@@ -241,7 +278,6 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             for id in [t.id for t in b.tabs if t.window == w && b.is_for_extensions(b.tab(t.id) ?? 0)] { b.close_tab(id) }
             .Now("")
         }
-        // --- Scripts in pages
         "webNavigation.frames" => {
             let t = b.tab(number_at(v, 0) ?? 0) ?? return .Now("")
             .Now("[${std.text.join([b.frame_text(n) for n in b.frames_of(t, [])], ",")}]")
@@ -261,7 +297,14 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             .Now("")
         }
         "scripting.getRegisteredContentScripts" => .Now("[${std.text.join(["{\"id\":${quoted(s.id)},\"matches\":[${std.text.join([quoted(m) for m in s.matches], ",")}],\"js\":[${std.text.join([quoted(f) for f in s.files], ",")}]}" for s in b.extensions[k].scripts if s.id != ""], ",")}]")
-        // --- Its button, and the rest
+        _ => fail Wrong { why: "${cut(what, 100)} is not in this browser yet" }
+    }
+}
+
+/// Its button, what it may do, and when it wakes.
+priv fn Browser.do_own(mut b: Browser, k: u64, number: u32, ask: u32, what: str, v: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
+    let first = fields_at(v, 0)
+    match what {
         "action.set" => {
             let (what, tab, value) = (text_at(v, 0), number_at(v, 1) ?? 0, value_at(v, 2))
             b.extensions[k].faces.retain({ f => f.0 != tab || f.1 != what })
@@ -273,7 +316,13 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             let face = b.extensions[k].face(number_at(v, 1) ?? 0, text_at(v, 0))
             .Now(if face == "" { "\"\"" } else if text_at(v, 0) == "Popup" && face != "\"\"" { quoted("${b.extensions[k].base}/${unquoted(face)}") } else { face })
         }
-        "action.openPopup" => { b.call_extension(b.extensions[k].id.clone()); .Now("") }
+        // How large the popup would be.
+        "action.size" => {
+            let (w, wide, high) = (b.window_of(number), value_at(v, 0).as_f64() ?? 0.0, value_at(v, 1).as_f64() ?? 0.0)
+            if b.is_popup(w) { let i = b.front_at(w); b.fronts[i].size = .Some((wide.max(50.0).min(800.0).to_f32(), high.max(25.0).min(600.0).to_f32())); b.news.push(.Tabs) }
+            .Now("")
+        }
+        "action.openPopup" => { let id = b.extensions[k].id.clone(); b.call_extension(id); .Now("") }
         "runtime.openOptionsPage" => { b.open_options(k); .Now("") }
         "runtime.reload" => {
             let id = b.extensions[k].id.clone()
@@ -315,6 +364,14 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
             if value_at(v, 0).is_null() { b.extensions[k].alarms = [] } else { b.extensions[k].alarms.retain({ a => a.name != text_at(v, 0) }) }
             .Now("${b.extensions[k].alarms.len() < count}")
         }
+        _ => fail Wrong { why: "${cut(what, 100)} is not in this browser yet" }
+    }
+}
+
+/// What belongs to websites and the computer.
+priv fn Browser.do_others(mut b: Browser, k: u64, number: u32, ask: u32, what: str, v: std.json.Value) -> Gives needs { Machine } fails { Wrong } {
+    let first = fields_at(v, 0)
+    match what {
         "cookies.all" => {
             let all: Vec<net.Cookie> = if text_at(v, 0) != "" { b.net.cookies_for(url.parse(text_at(v, 0), .None) catch { _ => fail Wrong { why: "Invalid url" } }, 0) } else { b.net.cookies() }
             .Now("[${std.text.join([cookie_text(c) for c in all if b.extensions[k].may_at("https://${c.domain.replace("*", "")}/") || b.extensions[k].may_at("http://${c.domain}/")], ",")}]")
@@ -336,25 +393,29 @@ priv fn Browser.do_call(mut b: Browser, k: u64, number: u32, ask: u32, what: str
         }
         "notifications.create" => {
             let id = b.take_number()
-            b.extension_notes.retain({ x => x.1 != b.extensions[k].id || x.2 != text_at(v, 0) })
-            b.extension_notes.push((id, b.extensions[k].id.clone(), text_at(v, 0)))
-            b.news.push(.Notify { page: 0, id, key: "${b.extensions[k].id} ${text_at(v, 0)}", title: one_line(cut(text_at(v, 1), 200)), text: harmless("${b.extensions[k].name}\n${cut(text_at(v, 2), 1000)}"), buttons: [], picture: page.Small {}, stays: false })
+            let (own, name, who) = (b.extensions[k].id.clone(), text_at(v, 0), b.extensions[k].name.clone())
+            b.extension_notes.retain({ x => x.1 != own || x.2 != name })
+            b.extension_notes.push((id, own.clone(), name.clone()))
+            b.news.push(.Notify { page: 0, id, key: "$own $name", title: one_line(cut(text_at(v, 1), 200)), text: harmless("$who\n${cut(text_at(v, 2), 1000)}"), buttons: [], picture: page.Small {}, stays: false })
             .Now(quoted(text_at(v, 0)))
         }
         "notifications.clear" => {
-            for x in b.extension_notes { if x.1 == b.extensions[k].id && x.2 == text_at(v, 0) { b.news.push(.NotifyEnds { page: 0, id: x.0 }) } }
+            let old: Vec<u32> = [x.0 for x in b.extension_notes if x.1 == b.extensions[k].id && x.2 == text_at(v, 0)]
+            for id in old { b.news.push(.NotifyEnds { page: 0, id }) }
             .Now("true")
         }
         "menus.create" => { b.extensions[k].menus.push((first.text("id") ?? "", first.all.encode())); .Now("") }
         "menus.update" => {
             let i = b.extensions[k].menus.find_index({ m => m.0 == text_at(v, 0) }) ?? fail Wrong { why: "Cannot find menu item with id ${text_at(v, 0)}" }
-            b.extensions[k].menus[i].1 = merged(b.extensions[k].menus[i].1, value_at(v, 1))
+            let text = merged(b.extensions[k].menus[i].1, value_at(v, 1))
+            b.extensions[k].menus[i].1 = text
             .Now("")
         }
         "menus.remove" => { if value_at(v, 0).is_null() { b.extensions[k].menus = [] } else { b.extensions[k].menus.retain({ m => m.0 != text_at(v, 0) }) }; .Now("") }
         "downloads.download" => {
             let address = b.place_for_extension(k, text_at(v, 0))?
-            b.save_address(b.active_in(b.front_of_tabs()), address)
+            let tab = b.active_in(b.front_of_tabs())
+            b.save_address(tab, address)
             .Now("1")
         }
         _ => fail Wrong { why: "${cut(what, 100)} is not in this browser yet" }
@@ -465,7 +526,7 @@ priv fn Browser.run_scripts(mut b: Browser, k: u64, number: u32, ask: u32, targe
     b.awaited.push(Awaited { id: re, page: number, ask, left: to.clone(), due: std.sys.Clock.now() + PATIENCE_FOR_ANSWERS, what: .Scripts { all: [], wrong: "" } })
     for n in to {
         if !b.extensions[k].pages.any({ x => x.0 == n }) { b.extensions[k].pages.push((n, false)) }
-        let world = b.extensions[k].world(false, b.languages[0], "", "")
+        let world = b.extensions[k].world(false, false, b.languages[0], "", "")
         if b.page(n) is .Some(i) { b.pages[i].send(.Told { id: 0, text: "{\"e\":${quoted(b.extensions[k].id)},\"re\":$re,\"world\":$world,\"run\":$run}" }) }
     }
     .Later
@@ -482,7 +543,8 @@ fn Extension.file(e: Extension, name: str) -> str needs { std.sys.Fs } fails { W
 /// A page says what came of something, or is through with a script.
 fn Browser.hear_answer(mut b: Browser, number: u32, re: u32, p: Params) needs { Machine } {
     let i = b.awaited.find_index({ x => x.id == re && x.left.contains(number) }) ?? return
-    b.awaited[i].left.retain({ n => n != number })
+    // Two listeners of a page answer twice.
+    if b.awaited[i].left.find_index({ n => n == number }) is .Some(at) { let _ = b.awaited[i].left.try_remove(at) }
     let (to, ask, is_last) = (b.awaited[i].page, b.awaited[i].ask, b.awaited[i].left.is_empty())
     let ok: Option<str> = if p.all.get_view("ok").is_some() { .Some(p.part("ok").all.encode()) } else { .None }
     let no = p.text("no")
